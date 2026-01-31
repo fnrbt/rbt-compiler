@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- IR: Shared intermediate representations -->
+    <Compile Include="IR\Types.fs" />
+    <Compile Include="IR\StructLayout.fs" />
+    <Compile Include="IR\TypedPtr.fs" />
+    <Compile Include="IR\LinearCps.fs" />
+    <Compile Include="IR\HighLang.fs" />
+    <Compile Include="IR\LowIR.fs" />
+
+    <!-- CodeGen: HighLang → machine code -->
+    <Compile Include="CodeGen\LinearCodeGen.fs" />
+    <Compile Include="CodeGen\LowCodeGen.fs" />
+
+    <!-- QuoteLang: F# quotations support -->
+    <Compile Include="QuoteLang.fs" />
+    <Compile Include="NamedFunctions.fs" />
+    <Compile Include="FunctionDemo.fs" />
+    <Compile Include="QuotationCompiler.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\lib\Asm\Asm.fsproj" />
+  </ItemGroup>
+
+</Project>

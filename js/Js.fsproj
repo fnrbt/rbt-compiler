@@ -7,20 +7,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- IR: Types and code generation -->
-    <Compile Include="IR\Types.fs" />
-    <Compile Include="IR\StructLayout.fs" />
-    <Compile Include="IR\TypedPtr.fs" />
-    <Compile Include="IR\LinearCps.fs" />
-    <Compile Include="IR\HighLang.fs" />
-    <Compile Include="IR\LowIR.fs" />
-    <Compile Include="IR\LinearCodeGen.fs" />
-    <Compile Include="IR\LowCodeGen.fs" />
-    <Compile Include="IR\QuoteLang.fs" />
-    <Compile Include="IR\NamedFunctions.fs" />
-    <Compile Include="IR\FunctionDemo.fs" />
-    <Compile Include="IR\QuotationCompiler.fs" />
-
     <!-- Value representation -->
     <Compile Include="Value\Tagged.fs" />
     <Compile Include="Value\JsTypes.fs" />
@@ -29,10 +15,10 @@
     <Compile Include="Object\Shape.fs" />
     <Compile Include="Object\JsObject.fs" />
 
-    <!-- Runtime context structs -->
+    <!-- Runtime context (needed by QuoteLang) -->
     <Compile Include="Runtime\Context.fs" />
 
-    <!-- QuoteLang: JS-specific quotation compiler -->
+    <!-- QuoteLang: F# quotations → HighLang (needed by Intrinsics) -->
     <Compile Include="Compile\QuoteLang.fs" />
 
     <!-- Runtime -->
@@ -44,7 +30,7 @@
     <Compile Include="Runtime\TypedPtrExamples.fs" />
     <Compile Include="Runtime\Gc.fs" />
 
-    <!-- Language -->
+    <!-- Language: JS → AST -->
     <Compile Include="Lang\Ast.fs" />
     <Compile Include="Lang\Lexer.fs" />
     <Compile Include="Lang\Parser.fs" />
@@ -52,12 +38,12 @@
     <!-- Inline caches -->
     <Compile Include="IC\PropertyIC.fs" />
 
-    <!-- Compiler -->
+    <!-- Compile: JS AST → HighLang -->
     <Compile Include="Compile\RuntimeFunctions.fs" />
     <Compile Include="Compile\JsToIR.fs" />
     <Compile Include="Compile\Compile.fs" />
 
-    <!-- DOM integration (WIP - excluded until dependencies exist) -->
+    <!-- DOM integration (WIP) -->
     <!-- <Compile Include="Dom\SharedMemory.fs" /> -->
     <!-- <Compile Include="Dom\DomIntrinsics.fs" /> -->
     <!-- <Compile Include="Dom\DomBuiltins.fs" /> -->
@@ -67,7 +53,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\lib\Asm\Asm.fsproj" />
+    <ProjectReference Include="..\compiler\Compiler.fsproj" />
   </ItemGroup>
 
 </Project>
