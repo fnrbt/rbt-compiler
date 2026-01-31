@@ -1,0 +1,128 @@
+/// Hidden classes (shapes) for fast property access
+///
+/// Shapes form a transition tree rooted at the empty shape.
+/// Each shape transition adds one property at a specific slot index.
+/// Objects with the same property sequence share the same shape.
+///
+/// Example:
+///   var p = {};      // Shape: {}
+///   p.x = 1;         // Shape: {} -> {x:0}
+///   p.y = 2;         // Shape: {x:0} -> {x:0, y:1}
+module Js.Object.Shape
+
+open System
+open System.Collections.Generic
+
+/// A shape (hidden class) describing object structure
+type Shape = {
+    /// Unique shape ID (used for IC checks)
+    Id: int64
+    /// Parent shape (before this property was added), None for root
+    Parent: Shape option
+    /// Property name added by this transition (None for root)
+    PropertyName: string option
+    /// Slot index for the property added by this transition
+    PropertyIndex: int
+    /// Child shapes (property name -> child shape)
+    Transitions: Dictionary<string, Shape>
+    /// All property names -> slot indices (cached for lookup)
+    PropertyMap: Dictionary<string, int>
+    /// Total number of slots needed for this shape
+    SlotCount: int
+}
+
+/// Shape registry manages shape allocation and transitions
+type ShapeRegistry() =
+    let mutable nextId = 1L
+    let shapes = Dictionary<int64, Shape>()
+
+    /// The empty shape (root of all transition trees)
+    let emptyShape =
+        let shape = {
+            Id = 0L
+            Parent = None
+            PropertyName = None
+            PropertyIndex = -1
+            Transitions = Dictionary()
+            PropertyMap = Dictionary()
+            SlotCount = 0
+        }
+        shapes.[0L] <- shape
+        shape
+
+    member _.EmptyShape = emptyShape
+
+    member _.GetShape(id: int64) =
+        match shapes.TryGetValue(id) with
+        | true, shape -> Some shape
+        | false, _ -> None
+
+    /// Transition from current shape by adding a property
+    /// Returns existing transition if already cached, otherwise creates new shape
+    member this.Transition(fromShape: Shape, propertyName: string) : Shape =
+        // Check if transition already exists
+        match fromShape.Transitions.TryGetValue(propertyName) with
+        | true, existingShape -> existingShape
+        | false, _ ->
+            // Check if property already exists in this shape
+            if fromShape.PropertyMap.ContainsKey(propertyName) then
+                // Property already exists, no transition needed
+                fromShape
+            else
+                // Create new shape
+                let newSlotIndex = fromShape.SlotCount
+                let newPropertyMap = Dictionary(fromShape.PropertyMap)
+                newPropertyMap.[propertyName] <- newSlotIndex
+
+                let newShape = {
+                    Id = nextId
+                    Parent = Some fromShape
+                    PropertyName = Some propertyName
+                    PropertyIndex = newSlotIndex
+                    Transitions = Dictionary()
+                    PropertyMap = newPropertyMap
+                    SlotCount = fromShape.SlotCount + 1
+                }
+
+                nextId <- nextId + 1L
+                shapes.[newShape.Id] <- newShape
+                fromShape.Transitions.[propertyName] <- newShape
+                newShape
+
+    /// Look up property slot in a shape
+    member _.LookupSlot(shape: Shape, propertyName: string) : int option =
+        match shape.PropertyMap.TryGetValue(propertyName) with
+        | true, slot -> Some slot
+        | false, _ -> None
+
+    /// Get all property names for a shape
+    member _.GetPropertyNames(shape: Shape) : string list =
+        shape.PropertyMap.Keys |> Seq.toList
+
+    /// Get shape by walking transition chain from empty
+    /// Useful for reconstructing shapes from property lists
+    member this.GetOrCreateShape(propertyNames: string list) : Shape =
+        let mutable current = emptyShape
+        for name in propertyNames do
+            current <- this.Transition(current, name)
+        current
+
+/// Global shape registry
+let registry = ShapeRegistry()
+
+/// Get the empty shape
+let empty() = registry.EmptyShape
+
+/// Transition to a new shape with an added property
+let addProperty (shape: Shape) (propertyName: string) : Shape =
+    registry.Transition(shape, propertyName)
+
+/// Look up property slot index in a shape
+let lookupSlot (shape: Shape) (propertyName: string) : int option =
+    registry.LookupSlot(shape, propertyName)
+
+/// Get the shape ID (for IC comparisons)
+let shapeId (shape: Shape) = shape.Id
+
+/// Get slot count (for allocation sizing)
+let slotCount (shape: Shape) = shape.SlotCount

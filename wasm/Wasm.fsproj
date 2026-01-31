@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="WasmCodec.Core.fs" />
+    <Compile Include="WasmCodec.Extended.fs" />
+    <Compile Include="WasmCodec.SIMD.fs" />
+    <Compile Include="WasmCodec.Atomic.fs" />
+    <Compile Include="WasmCodec.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\lib\BinStruct\BinStruct.fsproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,153 @@
+/// Two-space copying collector heap for JavaScript objects
+module Js.Runtime.Heap
+
+open System
+open System.Runtime.InteropServices
+open Js.Value.Tagged
+open Js.Object.Shape
+open Js.Object.JsObject
+
+module Tagged = Js.Value.Tagged
+
+/// Default heap size (4 MB total, 2MB per semispace)
+[<Literal>]
+let DEFAULT_HEAP_SIZE = 4 * 1024 * 1024
+
+/// Two-space heap allocator
+type Heap(size: int) =
+    let memory = Marshal.AllocHGlobal(nativeint size)
+    let spaceSize = size / 2
+
+    // Current semispace (0 or 1)
+    let mutable currentSpace = 0
+    // Start at offset 8 to reserve first 8 bytes for special values
+    // (null at 0, undefined at 2, true at 4, false at 6)
+    let mutable nextFree = 8
+
+    /// Get base of current from-space
+    member _.FromSpaceBase() =
+        memory + nativeint (currentSpace * spaceSize)
+
+    /// Get limit of current from-space
+    member _.FromSpaceLimit() =
+        memory + nativeint ((currentSpace + 1) * spaceSize)
+
+    /// Get base of to-space
+    member _.ToSpaceBase() =
+        memory + nativeint ((1 - currentSpace) * spaceSize)
+
+    /// Get current free pointer
+    member _.FreePtr() =
+        memory + nativeint (currentSpace * spaceSize + nextFree)
+
+    /// Get space size
+    member _.SpaceSize = spaceSize
+
+    /// Allocate raw bytes, returns pointer
+    member this.AllocRaw(bytes: int) : nativeint =
+        // Align to 8 bytes
+        let aligned = (bytes + 7) &&& ~~~7
+        if nextFree + aligned > spaceSize then
+            failwith "Heap overflow - need GC"
+        let ptr = this.FromSpaceBase() + nativeint nextFree
+        nextFree <- nextFree + aligned
+        ptr
+
+    /// Flip spaces (called after GC)
+    member this.FlipSpaces(newFree: int) =
+        currentSpace <- 1 - currentSpace
+        nextFree <- newFree
+
+    /// Allocate a JavaScript object with given initial slot capacity
+    member this.AllocObject(initialSlots: int) : nativeint =
+        let size = objectSize (max initialSlots MAX_SLOTS)
+        let ptr = this.AllocRaw(size)
+        // Initialize with empty shape
+        initObject ptr
+        initSlots ptr (max initialSlots MAX_SLOTS)
+        ptr
+
+    /// Allocate a JavaScript object and return as JsValue
+    member this.AllocObjectValue(initialSlots: int) : JsValue =
+        let ptr = this.AllocObject(initialSlots)
+        ofObject ptr
+
+    /// Allocate a string (stores length + UTF-8 bytes)
+    member this.AllocString(s: string) : nativeint =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(s)
+        let ptr = this.AllocRaw(4 + bytes.Length)
+        // Write length
+        Marshal.WriteInt32(ptr, bytes.Length)
+        // Write bytes
+        Marshal.Copy(bytes, 0, ptr + nativeint 4, bytes.Length)
+        ptr
+
+    /// Allocate a string and return as JsValue
+    member this.AllocStringValue(s: string) : JsValue =
+        let ptr = this.AllocString(s)
+        ofString ptr
+
+    /// Read a string from a string pointer
+    member _.ReadString(ptr: nativeint) : string =
+        let length = Marshal.ReadInt32(ptr)
+        let bytes = Array.zeroCreate<byte> length
+        Marshal.Copy(ptr + nativeint 4, bytes, 0, length)
+        System.Text.Encoding.UTF8.GetString(bytes)
+
+    /// Get used memory
+    member _.Used = nextFree
+
+    /// Get total size
+    member _.Size = size
+
+    /// Reset heap (for testing/GC)
+    member _.Reset() =
+        // Start at 8 to preserve reserved special value slots
+        nextFree <- 8
+
+    interface IDisposable with
+        member _.Dispose() =
+            Marshal.FreeHGlobal(memory)
+
+/// Global heap instance
+let mutable globalHeap : Heap option = None
+
+/// Initialize global heap
+let init (size: int) =
+    match globalHeap with
+    | Some h -> (h :> IDisposable).Dispose()
+    | None -> ()
+    let heap = new Heap(size)
+    globalHeap <- Some heap
+
+    // Set heap base for pointer compression
+    // Special values (null, undefined, true, false) are at reserved offsets 0, 2, 4, 6
+    // They don't need actual allocation - they're identified purely by their address
+    Tagged.initHeapBase (heap.FromSpaceBase())
+
+/// Initialize with default size
+let initDefault() = init DEFAULT_HEAP_SIZE
+
+/// Get global heap
+let get() =
+    match globalHeap with
+    | Some h -> h
+    | None ->
+        initDefault()
+        globalHeap.Value
+
+/// Allocate an object
+let allocObject() =
+    get().AllocObject(8)
+
+/// Allocate an object as JsValue
+let allocObjectValue() =
+    get().AllocObjectValue(8)
+
+/// Allocate a string as JsValue
+let allocStringValue (s: string) =
+    get().AllocStringValue(s)
+
+/// Read a string from pointer
+let readString (ptr: nativeint) =
+    get().ReadString(ptr)

@@ -1,0 +1,476 @@
+/// JavaScript parser (recursive descent with factored patterns)
+module Js.Lang.Parser
+
+open Js.Lang.Ast
+open Js.Lang.Lexer
+
+type ParserState = {
+    Tokens: TokenInfo array
+    mutable Pos: int
+}
+
+let create (tokens: TokenInfo list) =
+    { Tokens = Array.ofList tokens; Pos = 0 }
+
+let private atEnd state =
+    state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
+
+let private peek state =
+    if state.Pos >= state.Tokens.Length then TEof
+    else state.Tokens.[state.Pos].Token
+
+let private advance state =
+    let tok = peek state
+    state.Pos <- state.Pos + 1
+    tok
+
+let private check state tok = peek state = tok
+
+let private matchTok state tok =
+    if check state tok then
+        advance state |> ignore
+        true
+    else false
+
+let private expect state tok =
+    if not (matchTok state tok) then
+        failwithf "Expected %A but got %A" tok (peek state)
+
+// ============================================================================
+// Combinators
+// ============================================================================
+
+/// Parse binary operators left-associative (with stop set optimization)
+let private binaryOp state parseOperand tokOpPairs =
+    let mutable left = parseOperand state
+    let tokens = tokOpPairs |> List.map fst
+    while List.exists (check state) tokens do
+        let tok = advance state
+        let op = tokOpPairs |> List.find (fst >> (=) tok) |> snd
+        let right = parseOperand state
+        left <- EBinary(op, left, right)
+    left
+
+/// Parse separated list until stop token (nla_repsep)
+let private sepByUntil state stop sep parseItem =
+    let mutable items = []
+    while not (check state stop) && not (atEnd state) do
+        items <- parseItem state :: items
+        if not (check state stop) then expect state sep
+    List.rev items
+
+/// Parse zero-or-more until stop token
+let private manyUntil state stop parseItem =
+    let mutable items = []
+    while not (check state stop) && not (atEnd state) do
+        items <- parseItem state :: items
+    List.rev items
+
+/// Optional parse with lookahead
+let private optional state tok f =
+    if matchTok state tok then Some (f()) else None
+
+/// Parse between delimiters (e.g., parentheses, brackets, braces)
+let private bracketed state open' close parser =
+    expect state open'
+    let result = parser state
+    expect state close
+    result
+
+/// Parse postfix operations (for call chains like foo.bar[0](args))
+let private postfix state parseBase handlers =
+    let mutable expr = parseBase state
+    let mutable cont = true
+    while cont do
+        match List.tryFind (fun (tok, _) -> check state tok) handlers with
+        | Some (tok, handler) ->
+            advance state |> ignore
+            expr <- handler state expr
+        | None -> cont <- false
+    expr
+
+// ============================================================================
+// Expression parsing
+// ============================================================================
+
+let rec private parsePrimary state =
+    match peek state with
+    | TNumber n -> advance state |> ignore; ENumber n
+    | TString s -> advance state |> ignore; EString s
+    | TTrue -> advance state |> ignore; EBool true
+    | TFalse -> advance state |> ignore; EBool false
+    | TNull -> advance state |> ignore; ENull
+    | TUndefined -> advance state |> ignore; EUndefined
+    | TThis -> advance state |> ignore; EThis
+    | TIdent name -> advance state |> ignore; EVar name
+    | TLParen -> bracketed state TLParen TRParen parseExpr
+    | TLBrace -> parseObjectLiteral state
+    | TLBracket -> parseArrayLiteral state
+    | TFunction -> parseFunctionExpr state
+    | TNew -> parseNewExpr state
+    | _ -> failwithf "Unexpected token %A" (peek state)
+
+and private parseObjectLiteral state =
+    bracketed state TLBrace TRBrace (fun state ->
+        sepByUntil state TRBrace TComma (fun state ->
+            let name =
+                match peek state with
+                | TIdent n | TString n -> advance state |> ignore; n
+                | TNumber n -> advance state |> ignore; string n
+                | _ -> failwith "Expected property name"
+            expect state TColon
+            (name, parseAssignment state)
+        )
+    ) |> EObject
+
+and private parseArrayLiteral state =
+    bracketed state TLBracket TRBracket (fun state ->
+        sepByUntil state TRBracket TComma (fun state -> parseAssignment state)
+    ) |> EArray
+
+and private parseFunctionExpr state =
+    expect state TFunction
+    let name = optional state (TIdent "_") (fun () ->
+        match advance state with TIdent n -> n | _ -> failwith "unreachable"
+    )
+    let parameters = parseParameters state
+    let body = parseBlock state
+    EFunction(name, parameters, body)
+
+and private parseNewExpr state =
+    expect state TNew
+    let ctor = parseCall state
+    match ctor with
+    | ECall(fn, args) -> ENew(fn, args)
+    | _ -> ENew(ctor, [])
+
+and private parseCall state =
+    postfix state parsePrimary [
+        TLParen, (fun state expr ->
+            let args = if check state TRParen then []
+                       else sepByUntil state TRParen TComma (fun state -> parseAssignment state)
+            expect state TRParen
+            ECall(expr, args))
+        TDot, (fun state expr ->
+            match advance state with
+            | TIdent prop -> EProperty(expr, prop)
+            | _ -> failwith "Expected property name after '.'")
+        TLBracket, (fun state expr ->
+            let index = parseExpr state
+            expect state TRBracket
+            EIndex(expr, index))
+    ]
+
+and private parseUnary state =
+    match peek state with
+    | TMinus -> advance state |> ignore; EUnary(Neg, parseUnary state)
+    | TNot -> advance state |> ignore; EUnary(Not, parseUnary state)
+    | TTypeOf -> advance state |> ignore; EUnary(TypeOf, parseUnary state)
+    | TBitNot -> advance state |> ignore; EUnary(BitNot, parseUnary state)
+    | TPlusPlus -> advance state |> ignore; EUnary(PreInc, parseUnary state)
+    | TMinusMinus -> advance state |> ignore; EUnary(PreDec, parseUnary state)
+    | _ -> parsePostfix state
+
+and private parsePostfix state =
+    let expr = parseCall state
+    match peek state with
+    | TPlusPlus -> advance state |> ignore; EUnary(PostInc, expr)
+    | TMinusMinus -> advance state |> ignore; EUnary(PostDec, expr)
+    | _ -> expr
+
+// All binary operators factored out with JS precedence (low to high):
+// || → && → | → ^ → & → ==/!= → </> → <<>> → +- → */% → unary
+and private parseMul state = binaryOp state parseUnary [TStar, Mul; TSlash, Div; TPercent, Mod]
+and private parseAdd state = binaryOp state parseMul [TPlus, Add; TMinus, Sub]
+and private parseBitShift state = binaryOp state parseAdd [TLeftShift, Shl; TRightShift, Shr]
+and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge]
+and private parseEquality state = binaryOp state parseComparison [TEq, Eq; TNe, Ne; TStrictEq, StrictEq; TStrictNe, StrictNe]
+and private parseBitAnd state = binaryOp state parseEquality [TBitAnd, BitAnd]
+and private parseBitXor state = binaryOp state parseBitAnd [TBitXor, BitXor]
+and private parseBitOr state = binaryOp state parseBitXor [TBitOr, BitOr]
+and private parseAnd state = binaryOp state parseBitOr [TAnd, And]
+and private parseOr state = binaryOp state parseAnd [TOr, Or]
+
+and private parseTernary state =
+    let cond = parseOr state
+    if matchTok state TQuestion then
+        let thenExpr = parseAssignment state
+        expect state TColon
+        let elseExpr = parseAssignment state
+        ETernary(cond, thenExpr, elseExpr)
+    else cond
+
+and private parseAssignment state =
+    let expr = parseTernary state
+    if matchTok state TAssign then
+        if not (Expr.isLValue expr) then failwith "Invalid assignment target"
+        EAssign(expr, parseAssignment state)
+    else
+        // Check for compound assignment operators
+        let compoundOp =
+            match peek state with
+            | TPlusAssign -> Some AddAssign
+            | TMinusAssign -> Some SubAssign
+            | TStarAssign -> Some MulAssign
+            | TSlashAssign -> Some DivAssign
+            | TPercentAssign -> Some ModAssign
+            | TBitAndAssign -> Some BitAndAssign
+            | TBitOrAssign -> Some BitOrAssign
+            | TBitXorAssign -> Some BitXorAssign
+            | TLeftShiftAssign -> Some ShlAssign
+            | TRightShiftAssign -> Some ShrAssign
+            | _ -> None
+        match compoundOp with
+        | Some op ->
+            advance state |> ignore
+            if not (Expr.isLValue expr) then failwith "Invalid assignment target"
+            ECompoundAssign(op, expr, parseAssignment state)
+        | None -> expr
+
+and private parseExpr state = parseAssignment state
+
+and private parseParameters state =
+    bracketed state TLParen TRParen (fun state ->
+        if check state TRParen then []
+        else sepByUntil state TRParen TComma (fun state ->
+            match advance state with
+            | TIdent p -> p
+            | _ -> failwith "Expected parameter name"
+        )
+    )
+
+// ============================================================================
+// Statement parsing
+// ============================================================================
+
+and private parseBlock state =
+    bracketed state TLBrace TRBrace (fun state ->
+        manyUntil state TRBrace (fun state -> parseStmt state)
+    )
+
+and private parseStmt state : Stmt =
+    match peek state with
+    | TVar -> parseVarDecl state
+    | TLet -> parseLetDecl state
+    | TConst -> parseConstDecl state
+    | TFunction -> parseFunctionDecl state
+    | TIf -> parseIf state
+    | TWhile -> parseWhile state
+    | TDo -> parseDoWhile state
+    | TFor -> parseFor state
+    | TSwitch -> parseSwitch state
+    | TReturn -> parseReturn state
+    | TThrow -> parseThrow state
+    | TTry -> parseTryCatch state
+    | TBreak -> advance state |> ignore; matchTok state TSemi |> ignore; SBreak
+    | TContinue -> advance state |> ignore; matchTok state TSemi |> ignore; SContinue
+    | TLBrace -> SBlock (parseBlock state)
+    | TSemi -> advance state |> ignore; SEmpty
+    | _ ->
+        let expr = parseExpr state
+        matchTok state TSemi |> ignore
+        SExpr expr
+
+and private parseVarDecl state =
+    expect state TVar
+    match advance state with
+    | TIdent name ->
+        let init = optional state TAssign (fun () -> parseExpr state)
+        matchTok state TSemi |> ignore
+        SVar(name, init)
+    | _ -> failwith "Expected variable name"
+
+and private parseLetDecl state =
+    expect state TLet
+    match advance state with
+    | TIdent name ->
+        let init = optional state TAssign (fun () -> parseExpr state)
+        matchTok state TSemi |> ignore
+        SLet(name, init)
+    | _ -> failwith "Expected variable name"
+
+and private parseConstDecl state =
+    expect state TConst
+    match advance state with
+    | TIdent name ->
+        expect state TAssign  // const must have initializer
+        let init = parseExpr state
+        matchTok state TSemi |> ignore
+        SConst(name, init)
+    | _ -> failwith "Expected variable name"
+
+and private parseFunctionDecl state =
+    expect state TFunction
+    match advance state with
+    | TIdent name ->
+        let parameters = parseParameters state
+        let body = parseBlock state
+        SFunction(name, parameters, body)
+    | _ -> failwith "Expected function name"
+
+and private parseIf state =
+    expect state TIf
+    let cond = bracketed state TLParen TRParen parseExpr
+    let thenBranch = parseStmt state
+    let elseBranch = optional state TElse (fun () -> parseStmt state)
+    SIf(cond, thenBranch, elseBranch)
+
+and private parseWhile state =
+    expect state TWhile
+    let cond = bracketed state TLParen TRParen parseExpr
+    let body = parseStmt state
+    SWhile(cond, body)
+
+and private parseDoWhile state =
+    expect state TDo
+    let body = parseStmt state
+    expect state TWhile
+    let cond = bracketed state TLParen TRParen parseExpr
+    matchTok state TSemi |> ignore
+    SDoWhile(body, cond)
+
+and private parseSwitch state =
+    expect state TSwitch
+    let expr = bracketed state TLParen TRParen parseExpr
+    expect state TLBrace
+    let cases = parseSwitchCases state []
+    expect state TRBrace
+    SSwitch(expr, List.rev cases)
+
+and private parseSwitchCases state acc =
+    match peek state with
+    | TRBrace -> acc
+    | TCase ->
+        advance state |> ignore
+        let test = parseExpr state
+        expect state TColon
+        let body = parseCaseBody state []
+        parseSwitchCases state ({ Test = Some test; Body = List.rev body } :: acc)
+    | TDefault ->
+        advance state |> ignore
+        expect state TColon
+        let body = parseCaseBody state []
+        parseSwitchCases state ({ Test = None; Body = List.rev body } :: acc)
+    | _ -> failwith "Expected case or default in switch"
+
+and private parseCaseBody state acc =
+    match peek state with
+    | TCase | TDefault | TRBrace -> acc
+    | _ ->
+        let stmt = parseStmt state
+        parseCaseBody state (stmt :: acc)
+
+and private parseFor state =
+    expect state TFor
+    expect state TLParen
+
+    // Check for for-in or for-of: for (var/let/const x in/of ...)
+    match peek state with
+    | TVar | TLet | TConst ->
+        let declKind = advance state
+        match advance state with
+        | TIdent name ->
+            // Now check: is this for-in, for-of, or regular for?
+            match peek state with
+            | TIn ->
+                // for-in: for (var x in obj)
+                advance state |> ignore
+                let varDecl =
+                    match declKind with
+                    | TVar -> ForVar name
+                    | TLet -> ForLet name
+                    | TConst -> ForConst name
+                    | _ -> failwith "unreachable"
+                let obj = parseExpr state
+                expect state TRParen
+                let body = parseStmt state
+                SForIn(varDecl, obj, body)
+            | TOf ->
+                // for-of: for (var x of arr)
+                advance state |> ignore
+                let varDecl =
+                    match declKind with
+                    | TVar -> ForVar name
+                    | TLet -> ForLet name
+                    | TConst -> ForConst name
+                    | _ -> failwith "unreachable"
+                let iterable = parseExpr state
+                expect state TRParen
+                let body = parseStmt state
+                SForOf(varDecl, iterable, body)
+            | _ ->
+                // Regular for: for (var x = ...; ...; ...)
+                let init =
+                    let initExpr = optional state TAssign (fun () -> parseExpr state)
+                    match declKind with
+                    | TVar -> SVar(name, initExpr)
+                    | TLet -> SLet(name, initExpr)
+                    | TConst ->
+                        match initExpr with
+                        | Some e -> SConst(name, e)
+                        | None -> failwith "const requires initializer"
+                    | _ -> failwith "unreachable"
+                expect state TSemi
+                let cond = if check state TSemi then None else Some (parseExpr state)
+                expect state TSemi
+                let incr = if check state TRParen then None else Some (parseExpr state)
+                expect state TRParen
+                let body = parseStmt state
+                SFor(Some init, cond, incr, body)
+        | _ -> failwith "Expected variable name"
+    | TSemi ->
+        // for (; cond; incr)
+        advance state |> ignore
+        let cond = if check state TSemi then None else Some (parseExpr state)
+        expect state TSemi
+        let incr = if check state TRParen then None else Some (parseExpr state)
+        expect state TRParen
+        let body = parseStmt state
+        SFor(None, cond, incr, body)
+    | _ ->
+        // for (expr; cond; incr)
+        let initExpr = parseExpr state
+        expect state TSemi
+        let cond = if check state TSemi then None else Some (parseExpr state)
+        expect state TSemi
+        let incr = if check state TRParen then None else Some (parseExpr state)
+        expect state TRParen
+        let body = parseStmt state
+        SFor(Some (SExpr initExpr), cond, incr, body)
+
+and private parseReturn state =
+    expect state TReturn
+    let value =
+        if check state TSemi || atEnd state then None
+        else Some (parseExpr state)
+    matchTok state TSemi |> ignore
+    SReturn value
+
+and private parseThrow state =
+    expect state TThrow
+    let value = parseExpr state
+    matchTok state TSemi |> ignore
+    SThrow value
+
+and private parseTryCatch state =
+    expect state TTry
+    let tryBody = parseBlock state
+    expect state TCatch
+    let exnVar = bracketed state TLParen TRParen (fun state ->
+        match advance state with
+        | TIdent name -> name
+        | _ -> failwith "Expected exception variable name"
+    )
+    let catchBody = parseBlock state
+    let finallyBody =
+        if matchTok state TFinally then
+            Some (parseBlock state)
+        else
+            None
+    STry(tryBody, exnVar, catchBody, finallyBody)
+
+let parse (input: string) : Program =
+    let tokens = Lexer.tokenize input
+    let state = create tokens
+    let stmts = manyUntil state TEof (fun state -> parseStmt state)
+    stmts
