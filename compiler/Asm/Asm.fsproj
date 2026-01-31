@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="BinaryWriter.fs" />
+    <Compile Include="Encoding.fs" />
+    <Compile Include="X64Codec.fs" />
+    <Compile Include="BackendInterface.fs" />
+    <Compile Include="Backend.fs" />
+    <Compile Include="StructuredV2.fs" />
+    <Compile Include="StructuredAsm.fs" />
+    <Compile Include="Memory.fs" />
+    <Compile Include="Jit.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\lib\BinStruct\BinStruct.fsproj" />
+  </ItemGroup>
+
+</Project>
