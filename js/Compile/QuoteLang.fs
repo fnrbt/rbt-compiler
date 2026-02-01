@@ -11,9 +11,13 @@ open Microsoft.FSharp.Reflection
 open Js.IR.Types
 open Js.Value.JsTypes
 open Js.Runtime.Context
+open Js.QuoteLang.TypedPtr
 
 /// Alias for HighLang to avoid conflicts with Quotations.Expr
 module HL = Js.IR.HighLang
+
+/// Use consolidated quotation compiler
+module QLang = Js.QuoteLang.QuoteLang
 
 // ============================================================================
 // Memory operation markers (for quotations)
@@ -553,10 +557,11 @@ let rec extractParams (expr: Expr) : string list * Expr =
         (p.Name :: more, inner)
     | _ -> ([], expr)
 
-/// Define an intrinsic from a quotation
+/// Define an intrinsic from a quotation using consolidated compiler
 let defineIntrinsic (name: string) (quotation: Expr) : Intrinsic =
     let (parameters, body) = extractParams quotation
-    let impBody = quotationToExpr body
+    // Use consolidated QuoteLang compiler with TypedPtr support
+    let impBody = QLang.compileTypedQuotation body
     { Name = name; Parameters = parameters; Body = impBody }
 
 // ============================================================================

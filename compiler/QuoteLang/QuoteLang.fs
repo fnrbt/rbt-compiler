@@ -134,6 +134,12 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
         (HL.Load(W64, ptrImp), TInt64, env')
 
+    // Ignore - evaluate for side effects, return unit (0)
+    | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // Evaluate arg for side effects, result is unit (0)
+        (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), TInt64, env')
+
     // store8/store32/store64
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store8" ->
         let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
@@ -175,6 +181,15 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let layout = typeToLayout elemType
         let size = layoutSize layout
         (HL.Lit (HL.LInt (int64 size)), TInt64, env)
+
+    // allocPtr() - get current heap allocation pointer
+    | Call(None, mi, []) when mi.Name = "allocPtr" ->
+        (HL.Builtin("AllocPtr", []), TInt64, env)
+
+    // allocPtrSet(value) - set heap allocation pointer, return old value
+    | Call(None, mi, [valueExpr]) when mi.Name = "allocPtrSet" ->
+        let (valueImp, _, env') = quotationToImpTyped env valueExpr
+        (HL.Builtin("AllocPtrSet", [valueImp]), TInt64, env')
 
     // Struct field access: obj.Field
     | PropertyGet(Some objExpr, propInfo, []) ->

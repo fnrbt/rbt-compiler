@@ -647,6 +647,40 @@ let rec substExpr (subst: Map<string, HL.Expr>) (expr: HL.Expr) : HL.Expr =
         HL.JsNewArray(List.map (substExpr subst) elems)
     | HL.JsNewObject(props) ->
         HL.JsNewObject(props |> List.map (fun (name, value) -> (name, substExpr subst value)))
+    // Control flow constructs (from TypedPtr intrinsics)
+    | HL.Let(vars, value, body) ->
+        // Remove bound vars from subst for body (shadowing)
+        let subst' = vars |> List.fold (fun s v -> Map.remove v s) subst
+        HL.Let(vars, substExpr subst value, substExpr subst' body)
+    | HL.Seq(a, b) ->
+        HL.Seq(substExpr subst a, substExpr subst b)
+    | HL.If(cond, thenBr, elseBr) ->
+        HL.If(substExpr subst cond, substExpr subst thenBr, substExpr subst elseBr)
+    | HL.Set(v, value) ->
+        // Set doesn't substitute the variable name, just the value
+        HL.Set(v, substExpr subst value)
+    | HL.Loop body ->
+        HL.Loop(substExpr subst body)
+    | HL.Break(level, values) ->
+        HL.Break(level, List.map (substExpr subst) values)
+    | HL.Continue level ->
+        HL.Continue level
+    | HL.Return values ->
+        HL.Return(List.map (substExpr subst) values)
+    | HL.Lambda(paramNames, body) ->
+        // Remove params from subst for body
+        let subst' = paramNames |> List.fold (fun s v -> Map.remove v s) subst
+        HL.Lambda(paramNames, substExpr subst' body)
+    | HL.LetRec(bindings, body) ->
+        // Remove all bound names from subst
+        let names = bindings |> List.map (fun (n, _, _) -> n)
+        let subst' = names |> List.fold (fun s v -> Map.remove v s) subst
+        let bindings' = bindings |> List.map (fun (n, ps, b) ->
+            let subst'' = ps |> List.fold (fun s v -> Map.remove v s) subst'
+            (n, ps, substExpr subst'' b))
+        HL.LetRec(bindings', substExpr subst' body)
+    | HL.Block body ->
+        HL.Block(substExpr subst body)
 
 /// Collect all variables assigned (Set) in an expression (local variables)
 let rec collectAssignedVars (expr: HL.Expr) : Set<string> =
