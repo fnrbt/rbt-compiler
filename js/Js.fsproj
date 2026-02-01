@@ -28,6 +28,7 @@
     <Compile Include="Runtime\Intrinsics.fs" />
     <Compile Include="Runtime\TypedRuntime.fs" />
     <Compile Include="Runtime\TypedPtrExamples.fs" />
+    <Compile Include="Runtime\Array.fs" />
     <Compile Include="Runtime\Gc.fs" />
 
     <!-- Language: JS → AST -->

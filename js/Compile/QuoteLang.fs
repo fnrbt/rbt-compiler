@@ -853,6 +853,176 @@ let createRegistry () : IntrinsicRegistry =
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
     @>
 
+    // -------------------------------------------------------------------------
+    // Large array operations (≥32 elements, trie-based)
+    // Layout: [Tag:4][Length:4][Depth:4][TailLen:4][Root:8][Tail:8] = 32 bytes
+    // - Tag = 1 (large array)
+    // - Depth = trie depth (0 = leaf only, 1 = node→leaf, etc.)
+    // - TailLen = elements in tail buffer (0-32)
+    // - Root = pointer to trie root node/leaf (0 if empty)
+    // - Tail = pointer to tail buffer (always allocated)
+    // -------------------------------------------------------------------------
+
+    // Allocate trie leaf (32 x 4-byte compressed values = 128 bytes)
+    def "__trie_leaf_alloc" <@ fun () ->
+        let ptr = allocPtr()
+        let newPtr = ptr + 128L  // 32 * 4 = 128 bytes
+        ignore (allocPtrSet newPtr)
+        ptr
+    @>
+
+    // Allocate trie internal node (32 x 8-byte child pointers = 256 bytes)
+    // NOTE: Does NOT zero-initialize - caller must set children before use
+    def "__trie_node_alloc" <@ fun () ->
+        let ptr = allocPtr()
+        let newPtr = ptr + 256L  // 32 * 8 = 256 bytes
+        ignore (allocPtrSet newPtr)
+        ptr
+    @>
+
+    // Allocate large array header + tail buffer
+    // Returns tagged pointer to header
+    def "__large_arr_alloc" <@ fun (length: int64) (tailLen: int64) ->
+        let headerPtr = allocPtr()
+        let tailPtr = headerPtr + 32L  // Header is 32 bytes
+        let newPtr = tailPtr + 128L    // Tail buffer is 128 bytes
+        ignore (allocPtrSet newPtr)
+        // Initialize header
+        ignore (store32 headerPtr 1L)              // Tag = 1 (large array)
+        ignore (store32 (headerPtr + 4L) length)   // Length
+        ignore (store32 (headerPtr + 8L) 0L)       // Depth = 0 initially
+        ignore (store32 (headerPtr + 12L) tailLen) // TailLen
+        ignore (store64 (headerPtr + 16L) 0L)      // Root = null
+        ignore (store64 (headerPtr + 24L) tailPtr) // Tail pointer
+        headerPtr ||| 1L
+    @>
+
+    // Get element from trie leaf by local index (0-31)
+    def "__trie_leaf_get" <@ fun (leafPtr: int64) (localIdx: int64) ->
+        let elemAddr = leafPtr + localIdx * 4L
+        let compressed = load32 elemAddr
+        let signbit = (compressed >>> 31) &&& 1L
+        compressed ||| (signbit * 0xFFFFFFFF00000000L)
+    @>
+
+    // Set element in trie leaf by local index (0-31)
+    def "__trie_leaf_set" <@ fun (leafPtr: int64) (localIdx: int64) (value: int64) ->
+        let elemAddr = leafPtr + localIdx * 4L
+        let compressed = value &&& 0xFFFFFFFFL
+        ignore (store32 elemAddr compressed)
+        value
+    @>
+
+    // Get child pointer from trie node by index (0-31)
+    def "__trie_node_get" <@ fun (nodePtr: int64) (childIdx: int64) ->
+        load64 (nodePtr + childIdx * 8L)
+    @>
+
+    // Set child pointer in trie node by index (0-31)
+    def "__trie_node_set" <@ fun (nodePtr: int64) (childIdx: int64) (childPtr: int64) ->
+        ignore (store64 (nodePtr + childIdx * 8L) childPtr)
+        childPtr
+    @>
+
+    // Get element from large array by index (handles trie traversal)
+    // For now, only supports depth 0 and 1 (up to 1024 elements in trie + tail)
+    def "__large_arr_get" <@ fun (arr: int64) (idx: int64) ->
+        let rawIdx = idx >>> 1  // Smi to raw
+        let ptr = arr &&& ~~~1L
+        let len = load32 (ptr + 4L)
+        let depth = load32 (ptr + 8L)
+        let tailLen = load32 (ptr + 12L)
+        let root = load64 (ptr + 16L)
+        let tail = load64 (ptr + 24L)
+
+        // Number of elements in trie (not in tail)
+        let trieLen = len - tailLen
+
+        // Check if index is in tail
+        if rawIdx >= trieLen then
+            // Access tail buffer
+            let tailIdx = rawIdx - trieLen
+            let elemAddr = tail + tailIdx * 4L
+            let compressed = load32 elemAddr
+            let signbit = (compressed >>> 31) &&& 1L
+            compressed ||| (signbit * 0xFFFFFFFF00000000L)
+        else
+            // Access trie
+            if depth = 0L then
+                // Depth 0: root is a leaf
+                let elemAddr = root + rawIdx * 4L
+                let compressed = load32 elemAddr
+                let signbit = (compressed >>> 31) &&& 1L
+                compressed ||| (signbit * 0xFFFFFFFF00000000L)
+            else
+                // Depth 1+: traverse trie
+                // For depth 1: child = (idx >> 5) & 31, leafIdx = idx & 31
+                let childIdx = (rawIdx >>> 5) &&& 31L
+                let leafIdx = rawIdx &&& 31L
+                let leafPtr = load64 (root + childIdx * 8L)
+                let elemAddr = leafPtr + leafIdx * 4L
+                let compressed = load32 elemAddr
+                let signbit = (compressed >>> 31) &&& 1L
+                compressed ||| (signbit * 0xFFFFFFFF00000000L)
+    @>
+
+    // Set element in large array by index
+    def "__large_arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
+        let rawIdx = idx >>> 1  // Smi to raw
+        let ptr = arr &&& ~~~1L
+        let len = load32 (ptr + 4L)
+        let depth = load32 (ptr + 8L)
+        let tailLen = load32 (ptr + 12L)
+        let root = load64 (ptr + 16L)
+        let tail = load64 (ptr + 24L)
+
+        let trieLen = len - tailLen
+
+        if rawIdx >= trieLen then
+            // Set in tail buffer
+            let tailIdx = rawIdx - trieLen
+            let elemAddr = tail + tailIdx * 4L
+            ignore (store32 elemAddr (value &&& 0xFFFFFFFFL))
+            value
+        else
+            // Set in trie
+            if depth = 0L then
+                let elemAddr = root + rawIdx * 4L
+                ignore (store32 elemAddr (value &&& 0xFFFFFFFFL))
+                value
+            else
+                let childIdx = (rawIdx >>> 5) &&& 31L
+                let leafIdx = rawIdx &&& 31L
+                let leafPtr = load64 (root + childIdx * 8L)
+                let elemAddr = leafPtr + leafIdx * 4L
+                ignore (store32 elemAddr (value &&& 0xFFFFFFFFL))
+                value
+    @>
+
+    // Push to large array (append to tail, flush if full)
+    // Returns the new length as Smi
+    def "__large_arr_push" <@ fun (arr: int64) (value: int64) ->
+        let ptr = arr &&& ~~~1L
+        let len = load32 (ptr + 4L)
+        let tailLen = load32 (ptr + 12L)
+        let tail = load64 (ptr + 24L)
+
+        // Store value in tail at tailLen position
+        let elemAddr = tail + tailLen * 4L
+        ignore (store32 elemAddr (value &&& 0xFFFFFFFFL))
+
+        // Increment tailLen and len
+        let newTailLen = tailLen + 1L
+        let newLen = len + 1L
+        ignore (store32 (ptr + 4L) newLen)
+        ignore (store32 (ptr + 12L) newTailLen)
+
+        // TODO: Handle tail overflow (flush to trie when tailLen = 32)
+        // For now, just leave it - will need to implement flush later
+
+        newLen <<< 1  // Return as Smi
+    @>
+
     printfn "Defined %d intrinsics" registry.Intrinsics.Count
     registry
 
