@@ -120,6 +120,31 @@ type JsStringChar =
     val mutable Char: byte
 
 // ============================================================================
+// Runtime-internal structures (64-bit values for full pointers)
+// ============================================================================
+
+/// Arguments object header: [shapeId:8][length:8]
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type ArgumentsHeader =
+    val mutable ShapeId: int64
+    val mutable Length: int64
+
+/// Arguments element (full 64-bit JsVal)
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type ArgumentsElem =
+    val mutable Value: int64
+
+/// Object header with full 64-bit shape (for runtime use)
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type RuntimeObjectHeader =
+    val mutable ShapeId: int64
+
+/// Object slot with full 64-bit value
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type RuntimeSlot =
+    val mutable Value: int64
+
+// ============================================================================
 // Size Constants
 // ============================================================================
 
@@ -132,3 +157,7 @@ module Sizes =
     let ObjectSlot = 4L    // sizeOf<JsObjectSlot>()
     let StringHeader = 8L  // sizeOf<JsStringHeader>()
     let StringChar = 1L    // sizeOf<JsStringChar>()
+    // Runtime-internal (64-bit)
+    let ArgumentsHeader = 16L  // sizeOf<ArgumentsHeader>()
+    let ArgumentsElem = 8L     // sizeOf<ArgumentsElem>()
+    let RuntimeSlot = 8L       // sizeOf<RuntimeSlot>()

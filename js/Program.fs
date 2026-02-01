@@ -1061,6 +1061,30 @@ let testJit() =
 
     printfn "  JIT: %d/%d passed" passed total
 
+/// Interactive REPL for testing JavaScript
+let replLoop () =
+    printfn "\n=========================================="
+    printfn "JavaScript REPL"
+    printfn "Type JS expressions, 'q' to quit"
+    printfn "=========================================="
+
+    let mutable running = true
+    while running do
+        printf "\njs> "
+        let input = System.Console.ReadLine()
+        if input = null || input.Trim().ToLower() = "q" then
+            running <- false
+            printfn "Goodbye!"
+        elif input.Trim() = "" then
+            ()
+        else
+            try
+                let result = run input
+                let display = Js.Runtime.Builtins.valueToString result
+                printfn "=> %s" display
+            with ex ->
+                printfn "Error: %s" ex.Message
+
 [<EntryPoint>]
 let main args =
     printfn "JavaScript Engine with Shape Caching"
@@ -1096,5 +1120,10 @@ let main args =
     // Full test suite has other issues (decimal numbers, negation)
     // runAllTests()
 
-    printfn "=== Done ==="
+    // Check for REPL mode
+    if args.Length > 0 && args.[0] = "--repl" then
+        replLoop()
+    else
+        printfn "=== Done ==="
+        printfn "(Run with --repl for interactive mode)"
     0

@@ -12,6 +12,7 @@ open Js.Asm.Jit
 open Js.IR.NamedFunctions
 open Js.IR.HighLang
 open Js.QuoteLang.QuoteLang
+open Js.QuoteLang.TypedPtr
 open Js.IR.Types
 
 // ============================================================================
@@ -366,14 +367,15 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
         let mutable i = 0L
         // Phase 1: Copy available args
         while i < argCount && i < declaredCount do
-            let src = srcPtr + i * 8L
-            let dst = destPtr + i * 8L
-            store64 (nativeint dst) (load64 (nativeint src))
+            let src: Ptr<RuntimeSlot> = ptr (srcPtr + i * 8L)
+            let dst: Ptr<RuntimeSlot> = ptr (destPtr + i * 8L)
+            let value = (src .*-> fun s -> s.Value) |> deref
+            (dst .*-> fun s -> s.Value) *<- value
             i <- i + 1L
         // Phase 2: Fill remaining with undefined
         while i < declaredCount do
-            let dst = destPtr + i * 8L
-            store64 (nativeint dst) undefined
+            let dst: Ptr<RuntimeSlot> = ptr (destPtr + i * 8L)
+            (dst .*-> fun s -> s.Value) *<- undefined
             i <- i + 1L
         0L
     @>
@@ -386,9 +388,10 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
     // Object layout: [shapeId:8][slot0:4][slot1:4]...
     // Slot 0 is __proto__ at offset 8
     let getPrototypeAddr = compile <@ fun obj ->
-        let ptr = obj &&& ~~~1L  // Clear tag
+        let objPtr: Ptr<RuntimeObjectHeader> = ptr (obj &&& ~~~1L)  // Clear tag, cast to object header
+        let slot0Ptr: Ptr<JsObjectSlot> = (objPtr .+. 8L) |> cast  // Skip header, point to slot 0
         // Load 32-bit compressed value from slot 0, sign-extend
-        let compressed = load32 (nativeint (ptr + 8L))
+        let compressed = int64 ((slot0Ptr .*-> fun s -> s.Value) |> deref)
         // Sign extension: if bit 31 set, fill upper 32 bits with 1s
         let signBit = compressed &&& 0x80000000L
         if signBit <> 0L then
@@ -399,9 +402,10 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
 
     // SetPrototype: write __proto__ to slot 0
     let setPrototypeAddr = compile <@ fun obj proto ->
-        let ptr = obj &&& ~~~1L  // Clear tag
+        let objPtr: Ptr<RuntimeObjectHeader> = ptr (obj &&& ~~~1L)  // Clear tag
+        let slot0Ptr: Ptr<JsObjectSlot> = (objPtr .+. 8L) |> cast  // Skip header, point to slot 0
         // Store compressed 32-bit value to slot 0
-        store32 (nativeint (ptr + 8L)) proto
+        (slot0Ptr .*-> fun s -> s.Value) *<- int32 proto
         0L  // Return unit
     @>
 
@@ -427,9 +431,10 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
                 result <- value
                 found <- 1L
             else
-                // Move to prototype
-                let ptr = current &&& ~~~1L
-                let proto = load32 (nativeint (ptr + 8L))
+                // Move to prototype - read from slot 0 at offset 8
+                let objPtr: Ptr<RuntimeObjectHeader> = ptr (current &&& ~~~1L)
+                let slot0Ptr: Ptr<JsObjectSlot> = (objPtr .+. 8L) |> cast
+                let proto = int64 ((slot0Ptr .*-> fun s -> s.Value) |> deref)
                 // Sign extend compressed pointer
                 let signBit = proto &&& 0x80000000L
                 current <- if signBit <> 0L then proto ||| 0xFFFFFFFF00000000L else proto

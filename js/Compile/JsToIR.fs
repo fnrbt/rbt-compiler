@@ -729,7 +729,7 @@ let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) :
     let body = substExpr subst renamedBody
 
     // Simple extraction: look for Return at the end of a flat Seq
-    // Complex intrinsics (with If/While) should be compiled as functions instead
+    // Or treat the body as an expression if it's a simple operation
     let rec extractReturn (expr: HL.Expr) : HL.Expr option * HL.Expr list =
         match expr with
         | HL.Return [e] -> (Some e, [])
@@ -738,6 +738,9 @@ let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) :
             match result with
             | Some _ -> (result, a :: suffix)
             | None -> (None, [expr])
+        // Simple expression cases - treat as the result directly
+        | HL.Var _ | HL.Lit _ | HL.Op(_, _) | HL.Load(_, _)
+        | HL.Let(_, _, _) -> (Some expr, [])
         | _ -> (None, [expr])
 
     match extractReturn body with
