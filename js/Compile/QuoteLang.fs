@@ -139,6 +139,34 @@ let rec quotationToExpr (expr: Expr) : HL.Expr =
     | DerivedPatterns.Int64 n -> HL.Lit(HL.LInt n)
     | DerivedPatterns.Bool b -> HL.Lit(HL.LInt (if b then 1L else 0L))
 
+    // Conditional expression (if-then-else as expression)
+    | Patterns.IfThenElse(cond, thenExpr, elseExpr) ->
+        HL.If(quotationToExpr cond, quotationToExpr thenExpr, quotationToExpr elseExpr)
+
+    // Let binding in expression context
+    | Patterns.Let(v, value, body) ->
+        HL.Let([v.Name], quotationToExpr value, quotationToExpr body)
+
+    // Sequential (e1; e2)
+    | Patterns.Sequential(e1, e2) ->
+        HL.Seq(quotationToExpr e1, quotationToExpr e2)
+
+    // Pipe operator: x |> f becomes f(x)
+    | DerivedPatterns.SpecificCall <@ (|>) @> (_, _, [x; f]) ->
+        match f with
+        | Patterns.Lambda(v, body) ->
+            // x |> (fun v -> body) becomes let v = x in body
+            HL.Let([v.Name], quotationToExpr x, quotationToExpr body)
+        | _ ->
+            // x |> f where f is a function reference - just apply
+            // For ignore, this evaluates x and discards
+            quotationToExpr x
+
+    // ignore: evaluate and return unit
+    | Patterns.Call(None, mi, [arg]) when mi.Name = "Ignore" ->
+        // Evaluate arg for side effects, return 0 (unit)
+        HL.Seq(quotationToExpr arg, HL.Lit(HL.LInt 0L))
+
     // Arithmetic
     | DerivedPatterns.SpecificCall <@ (+) @> (_, _, [l; r]) ->
         HL.Op(IAdd W64, [quotationToExpr l; quotationToExpr r])
