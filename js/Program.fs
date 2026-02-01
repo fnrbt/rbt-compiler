@@ -1090,40 +1090,41 @@ let main args =
     printfn "JavaScript Engine with Shape Caching"
     printfn "====================================\n"
 
-    // Run infrastructure demos
-    // demoTaggedValues()
-    // demoShapes()
-    // demoInlineCaches()
-    // demoParser()
-    // demoShapePerformance()
-    // demoICTransitions()
-
-    // Run new unified compiler demo (JS → IR with intrinsic inlining)
-    Js.Compile.Compile.demo()
-
-    // Run basic literal tests to verify heap initialization fix
-    printfn "\n==========================================\nVerifying heap initialization fix:\n"
-    let runTest name code expected =
-        let result = run code
-        let actual = Js.Runtime.Builtins.valueToString result
-        let pass = actual = expected
-        printfn "  %s: %s (expected: %s) %s" name actual expected (if pass then "[PASS]" else "[FAIL]")
-        pass
-    runTest "true" "true" "true" |> ignore
-    runTest "false" "false" "false" |> ignore
-    runTest "null" "null" "null" |> ignore
-    runTest "undefined" "undefined" "undefined" |> ignore
-    runTest "42" "42" "42" |> ignore
-    runTest "5 + 3" "5 + 3" "8" |> ignore
-    printfn "==========================================\n"
-
-    // Full test suite has other issues (decimal numbers, negation)
-    // runAllTests()
-
-    // Check for REPL mode
+    // Check for REPL mode early - skip demos to avoid state issues
     if args.Length > 0 && args.[0] = "--repl" then
         replLoop()
+        0
     else
+        // Run infrastructure demos
+        // demoTaggedValues()
+        // demoShapes()
+        // demoInlineCaches()
+        // demoParser()
+        // demoShapePerformance()
+        // demoICTransitions()
+
+        // Run new unified compiler demo (JS → IR with intrinsic inlining)
+        Js.Compile.Compile.demo()
+
+        // Run basic literal tests to verify heap initialization fix
+        printfn "\n==========================================\nVerifying heap initialization fix:\n"
+        let runTest name code expected =
+            let result = run code
+            let actual = Js.Runtime.Builtins.valueToString result
+            let pass = actual = expected
+            printfn "  %s: %s (expected: %s) %s" name actual expected (if pass then "[PASS]" else "[FAIL]")
+            pass
+        runTest "true" "true" "true" |> ignore
+        runTest "false" "false" "false" |> ignore
+        runTest "null" "null" "null" |> ignore
+        runTest "undefined" "undefined" "undefined" |> ignore
+        runTest "42" "42" "42" |> ignore
+        runTest "5 + 3" "5 + 3" "8" |> ignore
+        printfn "==========================================\n"
+
+        // Full test suite has other issues (decimal numbers, negation)
+        // runAllTests()
+
         printfn "=== Done ==="
         printfn "(Run with --repl for interactive mode)"
-    0
+        0
