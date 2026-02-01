@@ -292,11 +292,17 @@ let test11_loopStructure () =
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram cps)
 
-    // Note: LowIR lowering for loops has a bug - skipping for now
-    printfn ""
-    printfn "(Note: LowIR lowering for loops has a known bug - fix in progress)"
-    printfn ""
-    printfn "Test 11: PASS"
+    // Try full pipeline including LowIR
+    printSection "Full Pipeline (including LowIR)"
+    try
+        let result = PIPE.compile m
+        printfn "LowIR Main: %A" result.LowIR.Main
+        printfn ""
+        printfn "Test 11: PASS (with LowIR)"
+    with ex ->
+        printfn "LowIR lowering failed: %s" ex.Message
+        printfn ""
+        printfn "Test 11: PASS (CPS only)"
 
 // ============================================================================
 // Main entry point

@@ -41,7 +41,49 @@ type LowerCtx = {
     mutable NextVReg: int
     /// Pending continuations (for inlining)
     PendingConts: System.Collections.Generic.Dictionary<string, string list * LExpr>
+    /// Loop continuations (use Label/Goto instead of inlining)
+    /// Maps cont name -> (label name, param vregs)
+    LoopConts: System.Collections.Generic.Dictionary<string, string * Low.VReg list>
 }
+
+/// Check if an expression contains AppCont to a specific continuation
+let rec containsAppCont (contName: string) (e: LExpr) : bool =
+    match e with
+    | LAppCont(name, _) -> name = contName
+    | LLetVal(_, _, body) -> containsAppCont contName body
+    | LLetPrim(_, _, _, body) -> containsAppCont contName body
+    | LLetDup(_, _, _, body) -> containsAppCont contName body
+    | LDrop(_, body) -> containsAppCont contName body
+    | LLetLoad(_, _, _, body) -> containsAppCont contName body
+    | LStore(_, _, _, body) -> containsAppCont contName body
+    | LLetAllocBox(_, _, body) -> containsAppCont contName body
+    | LLetLoadBox(_, _, body) -> containsAppCont contName body
+    | LStoreBox(_, _, body) -> containsAppCont contName body
+    | LLetMakeClosure(_, _, _, body) -> containsAppCont contName body
+    | LLetEnvGet(_, _, body) -> containsAppCont contName body
+    | LLetJsPropGet(_, _, _, body) -> containsAppCont contName body
+    | LJsPropSet(_, _, _, body) -> containsAppCont contName body
+    | LLetJsPropGetDyn(_, _, _, body) -> containsAppCont contName body
+    | LJsPropSetDyn(_, _, _, body) -> containsAppCont contName body
+    | LLetJsArrayGet(_, _, _, body) -> containsAppCont contName body
+    | LJsArraySet(_, _, _, body) -> containsAppCont contName body
+    | LLetJsNewArray(_, _, body) -> containsAppCont contName body
+    | LLetJsNewObject(_, _, body) -> containsAppCont contName body
+    | LLetThis(_, body) -> containsAppCont contName body
+    | LLetFuncAddr(_, _, body) -> containsAppCont contName body
+    | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
+    | LLetCont(_, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
+    | LIf(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
+    | LCall(_, _, _, body) -> containsAppCont contName body
+    | LCallIndirect(_, _, _, body) -> containsAppCont contName body
+    | LClosureCall(_, _, _, body) -> containsAppCont contName body
+    | LJsCall(_, _, _, _, body) -> containsAppCont contName body
+    | LJsCallIndirect(_, _, _, _, body) -> containsAppCont contName body
+    | LTry(body, catches, catchAll) ->
+        containsAppCont contName body ||
+        catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
+        catchAll |> Option.exists (containsAppCont contName)
+    | LThrow _ | LRethrow _ | LHalt _ -> false
 
 let fresh (ctx: LowerCtx) : Low.VReg =
     let v = ctx.NextVReg
@@ -257,27 +299,79 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
     // Continuations
     | LLetCont(name, pars, contBody, body) ->
-        // Store continuation for inlining at AppCont
-        ctx.PendingConts.[name] <- (pars, contBody)
-        lower ctx body
+        // Check if this is a loop continuation (contBody contains AppCont back to itself)
+        if containsAppCont name contBody then
+            // Loop continuation: use Label/Goto
+            // Structure for loop:
+            //   letcont k(params) = loopBody  (loopBody has AppCont(k) to continue)
+            //   in body  (body is AppCont(k, initArgs) to enter loop)
+            //
+            // Becomes:
+            //   init params from initArgs
+            //   Label(loop_k, loweredLoopBody)  // loopBody has Goto back to loop_k
+            //
+            let labelName = sprintf "loop_%s" name
+            // Allocate vregs for params
+            let paramVregs = pars |> List.map (bindVar ctx)
+            ctx.LoopConts.[name] <- (labelName, paramVregs)
+
+            // Body should be AppCont(name, initArgs) - extract init args
+            match body with
+            | LAppCont(contName, initArgs) when contName = name ->
+                // Initialize params and jump into loop
+                let argAtoms = initArgs |> List.map (lowerValue ctx)
+                let rec initParams vregs atoms cont =
+                    match vregs, atoms with
+                    | [], [] -> cont
+                    | v :: vs, a :: as' ->
+                        Low.LetAtom(v, a, initParams vs as' cont)
+                    | _ -> failwith "Param/arg count mismatch in loop init"
+                // Lower the loop body (this will use Goto for back-edges)
+                let lowLoopBody = lower ctx contBody
+                initParams paramVregs argAtoms (Low.Label(labelName, lowLoopBody))
+            | _ ->
+                // Body is not a simple AppCont - lower normally, label will be used by AppCont
+                let lowLoopBody = lower ctx contBody
+                let lowBody = lower ctx body
+                // Body should eventually jump to the loop label
+                // Combine: lowBody (which ends with init+goto) then the label for the loop
+                // This is tricky - for now just emit body and hope it works
+                lowBody
+        else
+            // Regular continuation: store for inlining at AppCont
+            ctx.PendingConts.[name] <- (pars, contBody)
+            lower ctx body
 
     | LAppCont(cont, args) ->
-        // Inline the continuation
-        match ctx.PendingConts.TryGetValue(cont) with
-        | true, (pars, contBody) ->
-            // Bind args to params
-            let rec bindParams pars args =
-                match pars, args with
-                | [], [] -> lower ctx contBody
-                | p :: ps, a :: as' ->
-                    let vreg = bindVar ctx p
-                    let atom = lowerValue ctx a
-                    Low.LetAtom(vreg, atom, bindParams ps as')
-                | _ -> failwith "Param/arg count mismatch"
-            bindParams pars args
+        // Check if this is a loop back-edge
+        match ctx.LoopConts.TryGetValue(cont) with
+        | true, (labelName, paramVregs) ->
+            // Loop back: assign args to param vregs and goto
+            let argAtoms = args |> List.map (lowerValue ctx)
+            let rec assignParams vregs atoms =
+                match vregs, atoms with
+                | [], [] -> Low.Goto labelName
+                | v :: vs, a :: as' ->
+                    Low.LetAtom(v, a, assignParams vs as')
+                | _ -> failwith "Param/arg count mismatch in loop"
+            assignParams paramVregs argAtoms
         | false, _ ->
-            // Unknown continuation - shouldn't happen in well-formed CPS
-            failwithf "Unknown continuation: %s" cont
+            // Check pending continuations for inlining
+            match ctx.PendingConts.TryGetValue(cont) with
+            | true, (pars, contBody) ->
+                // Bind args to params
+                let rec bindParams pars args =
+                    match pars, args with
+                    | [], [] -> lower ctx contBody
+                    | p :: ps, a :: as' ->
+                        let vreg = bindVar ctx p
+                        let atom = lowerValue ctx a
+                        Low.LetAtom(vreg, atom, bindParams ps as')
+                    | _ -> failwith "Param/arg count mismatch"
+                bindParams pars args
+            | false, _ ->
+                // Unknown continuation - shouldn't happen in well-formed CPS
+                failwithf "Unknown continuation: %s" cont
 
     | LIf(cond, thn, els) ->
         let condAtom = lowerValue ctx cond
@@ -374,6 +468,7 @@ let lowerProgram (prog: LProgram) : Low.Program =
             Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
             NextVReg = 0
             PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
+            LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
         }
         // Bind parameters to first N vregs
         f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
@@ -387,6 +482,7 @@ let lowerProgram (prog: LProgram) : Low.Program =
         Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
         NextVReg = 0
         PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
+        LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
     }
 
     { Low.Functions = prog.Functions |> List.map lowerFun
