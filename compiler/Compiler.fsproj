@@ -18,6 +18,7 @@
     <Compile Include="IR\LowIR.fs" />
     <Compile Include="IR\LowerToLowIR.fs" />
     <Compile Include="IR\CpsPipeline.fs" />
+    <Compile Include="IR\CpsPipelineTest.fs" />
 
     <!-- CodeGen: HighLang → machine code -->
     <Compile Include="CodeGen\LinearCodeGen.fs" />
