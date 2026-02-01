@@ -11,7 +11,7 @@ open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open Js.IR.NamedFunctions
 open Js.IR.HighLang
-open Js.IR.QuoteLang
+open Js.QuoteLang.QuoteLang
 open Js.IR.Types
 
 // ============================================================================
@@ -507,7 +507,7 @@ let runDemo () =
     let jit = new JitCompiler(1024 * 1024)
 
     // Create runtime context for intrinsics that need it
-    use ctx = new Js.Compile.QuoteLang.RuntimeContextManager()
+    use ctx = new Js.Runtime.Context.RuntimeContextManager()
     let ctxAddr = ctx.ContextAddress
 
     let table = init jit ctxAddr

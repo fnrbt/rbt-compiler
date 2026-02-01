@@ -1,6 +1,6 @@
 /// Typed pointer system for QuoteLang
 /// Provides type-safe pointer operations that compile to efficient loads/stores
-module Js.IR.TypedPtr
+module Js.QuoteLang.TypedPtr
 
 open System.Runtime.InteropServices
 

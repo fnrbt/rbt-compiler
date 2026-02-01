@@ -1,7 +1,7 @@
 /// Examples of typed pointer usage - both functional and operator styles
 module Js.Runtime.TypedPtrExamples
 
-open Js.IR.TypedPtr
+open Js.QuoteLang.TypedPtr
 
 // ============================================================================
 // Functional Style (pipe-friendly)

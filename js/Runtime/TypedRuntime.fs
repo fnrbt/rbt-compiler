@@ -2,7 +2,7 @@
 /// These are quotation-compatible - QuoteLang compiles them to efficient machine code
 module Js.Runtime.TypedRuntime
 
-open Js.IR.TypedPtr
+open Js.QuoteLang.TypedPtr
 
 // ============================================================================
 // Array Operations

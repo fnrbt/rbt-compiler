@@ -9,7 +9,6 @@
     <!-- IR: Shared intermediate representations -->
     <Compile Include="IR\Types.fs" />
     <Compile Include="IR\StructLayout.fs" />
-    <Compile Include="IR\TypedPtr.fs" />
     <Compile Include="IR\LinearCps.fs" />
     <Compile Include="IR\HighLang.fs" />
     <Compile Include="IR\ANF.fs" />
@@ -25,10 +24,10 @@
     <Compile Include="CodeGen\LowCodeGen.fs" />
 
     <!-- QuoteLang: F# quotations support -->
-    <Compile Include="QuoteLang.fs" />
+    <Compile Include="QuoteLang\TypedPtr.fs" />
+    <Compile Include="QuoteLang\QuoteLang.fs" />
     <Compile Include="NamedFunctions.fs" />
     <Compile Include="FunctionDemo.fs" />
-    <Compile Include="QuotationCompiler.fs" />
   </ItemGroup>
 
   <ItemGroup>

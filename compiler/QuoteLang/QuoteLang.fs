@@ -1,7 +1,7 @@
 /// QuoteLang: F# quotation to IR compiler
 /// Translates F# quotations (<@ ... @>) to imperative IR (Expr/Expr)
 /// Also provides typed memory intrinsics: fromPtr<T>, load64, store64, etc.
-module Js.IR.QuoteLang
+module Js.QuoteLang.QuoteLang
 
 open System
 open Microsoft.FSharp.Quotations
