@@ -12,7 +12,12 @@
     <Compile Include="IR\TypedPtr.fs" />
     <Compile Include="IR\LinearCps.fs" />
     <Compile Include="IR\HighLang.fs" />
+    <Compile Include="IR\ANF.fs" />
+    <Compile Include="IR\CpsConvert.fs" />
+    <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
+    <Compile Include="IR\LowerToLowIR.fs" />
+    <Compile Include="IR\CpsPipeline.fs" />
 
     <!-- CodeGen: HighLang → machine code -->
     <Compile Include="CodeGen\LinearCodeGen.fs" />

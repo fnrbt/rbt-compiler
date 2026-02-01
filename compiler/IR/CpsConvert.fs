@@ -1,0 +1,489 @@
+/// CPS Conversion
+/// Converts ANF to CPS (Continuation-Passing Style)
+///
+/// Produces CPS where:
+/// - Every expression calls a continuation
+/// - Continuations accept multiple values
+/// - Assignments become bindings (except boxed vars)
+/// - Try/Catch as region markers, Throw/Rethrow as terminators
+module Js.IR.CpsConvert
+
+open Js.IR.Types
+open Js.IR.ANF
+
+// ============================================================================
+// CPS IR
+// ============================================================================
+
+/// CPS values (atomic)
+type CpsValue =
+    | CpsConst of int64
+    | CpsVar of string
+
+/// CPS primitives
+type CpsPrim =
+    | CpsOp of Op
+    | CpsJsOp of JsOp
+    | CpsBuiltin of string
+    | CpsIntrinsic of Intrinsic
+
+/// CPS expressions (all tail position)
+type CpsExpr =
+    // Bind value
+    | CpsLetVal of var: string * value: CpsValue * body: CpsExpr
+
+    // Primitive operation
+    | CpsLetPrim of var: string * prim: CpsPrim * args: CpsValue list * body: CpsExpr
+
+    // Memory operations
+    | CpsLetLoad of var: string * width: Width * ptr: CpsValue * body: CpsExpr
+    | CpsStore of width: Width * ptr: CpsValue * value: CpsValue * body: CpsExpr
+
+    // Box operations
+    | CpsLetAllocBox of var: string * initial: CpsValue * body: CpsExpr
+    | CpsLetLoadBox of var: string * box: CpsValue * body: CpsExpr
+    | CpsStoreBox of box: CpsValue * value: CpsValue * body: CpsExpr
+
+    // Closure operations
+    | CpsLetMakeClosure of var: string * funcName: string * captures: CpsValue list * body: CpsExpr
+    | CpsLetEnvGet of var: string * slot: int * body: CpsExpr
+
+    // JS structural
+    | CpsLetJsPropGet of var: string * obj: CpsValue * prop: string * body: CpsExpr
+    | CpsJsPropSet of obj: CpsValue * prop: string * value: CpsValue * body: CpsExpr
+    | CpsLetJsPropGetDyn of var: string * obj: CpsValue * key: CpsValue * body: CpsExpr
+    | CpsJsPropSetDyn of obj: CpsValue * key: CpsValue * value: CpsValue * body: CpsExpr
+    | CpsLetJsArrayGet of var: string * arr: CpsValue * idx: CpsValue * body: CpsExpr
+    | CpsJsArraySet of arr: CpsValue * idx: CpsValue * value: CpsValue * body: CpsExpr
+    | CpsLetJsNewArray of var: string * elems: CpsValue list * body: CpsExpr
+    | CpsLetJsNewObject of var: string * props: (string * CpsValue) list * body: CpsExpr
+    | CpsLetThis of var: string * body: CpsExpr
+    | CpsLetFuncAddr of var: string * funcName: string * body: CpsExpr
+    | CpsLetICGet of var: string * obj: CpsValue * propHash: int64 * icDataAddr: int64 * body: CpsExpr
+
+    // Continuation definition and application
+    | CpsLetCont of name: string * params: string list * contBody: CpsExpr * body: CpsExpr
+    | CpsAppCont of cont: string * args: CpsValue list
+
+    // Conditional
+    | CpsIf of cond: CpsValue * thn: CpsExpr * els: CpsExpr
+
+    // Calls (with continuation)
+    | CpsCall of var: string * func: string * args: CpsValue list * body: CpsExpr
+    | CpsCallIndirect of var: string * addr: CpsValue * args: CpsValue list * body: CpsExpr
+    | CpsClosureCall of var: string * closure: CpsValue * args: CpsValue list * body: CpsExpr
+    | CpsJsCall of var: string * func: string * thisArg: CpsValue * args: CpsValue list * body: CpsExpr
+    | CpsJsCallIndirect of var: string * addr: CpsValue * thisArg: CpsValue * args: CpsValue list * body: CpsExpr
+
+    // Exception handling (regions, not edges)
+    | CpsTry of body: CpsExpr
+             * catches: (int * string list * CpsExpr) list
+             * catchAll: CpsExpr option
+    | CpsThrow of tag: int * payload: CpsValue list
+    | CpsRethrow of depth: int
+
+    // Halt (function return)
+    | CpsHalt of CpsValue
+
+/// CPS function definition
+type CpsFunDef = {
+    Name: string
+    Params: string list
+    Body: CpsExpr
+}
+
+/// CPS program
+type CpsProgram = {
+    Functions: CpsFunDef list
+    Main: CpsExpr
+}
+
+// ============================================================================
+// Fresh name generator
+// ============================================================================
+
+type FreshGen() =
+    let mutable counter = 0
+    member _.Fresh(prefix: string) =
+        counter <- counter + 1
+        sprintf "%s_%d" prefix counter
+    member _.FreshCont() =
+        counter <- counter + 1
+        sprintf "k_%d" counter
+
+// ============================================================================
+// Control frame for structured control flow
+// ============================================================================
+
+/// Control frame for Block/Loop
+type CtrlFrame = {
+    /// Continuation for loop (None for Block)
+    LoopCont: string option
+    /// Continuation for break
+    BreakCont: string
+    /// Variables to thread through (live across iterations)
+    LiveVars: string list
+}
+
+/// CPS conversion context
+type CpsCtx = {
+    Fresh: FreshGen
+    /// Current control stack
+    CtrlStack: CtrlFrame list
+    /// Current mutable state: original var -> current binding name
+    MutState: Map<string, string>
+}
+
+// ============================================================================
+// Value conversion
+// ============================================================================
+
+/// Convert ANF Value to CPS Value
+let convertValue (ctx: CpsCtx) (v: Value) : CpsValue =
+    match v with
+    | VVar x ->
+        // Check if this variable has been renamed due to mutation
+        match Map.tryFind x ctx.MutState with
+        | Some renamed -> CpsVar renamed
+        | None -> CpsVar x
+    | VInt n -> CpsConst n
+    | VFloat _ -> failwith "Float not yet supported in CPS"
+    | VBool b -> CpsConst (if b then 1L else 0L)
+    | VString _ -> failwith "String not yet supported in CPS"
+    | VNull -> CpsConst 0L
+    | VUndefined -> CpsConst 0L
+
+/// Convert a list of values
+let convertValues (ctx: CpsCtx) (vs: Value list) : CpsValue list =
+    vs |> List.map (convertValue ctx)
+
+// ============================================================================
+// CPS conversion
+// ============================================================================
+
+/// Convert AExpr to CpsExpr
+/// k: continuation that receives the result value
+let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExpr =
+    match e with
+    | AVal v ->
+        k (convertValue ctx v) ctx
+
+    | ALet(names, rhs, body) ->
+        cpsComplex ctx names rhs (fun ctx' ->
+            cps ctx' body k)
+
+    | ASeq(eff, body) ->
+        cpsComplex ctx [] eff (fun ctx' ->
+            cps ctx' body k)
+
+    | AIf(c, t, e) ->
+        let cv = convertValue ctx c
+        // Create join continuation for the result
+        let kJoin = ctx.Fresh.FreshCont()
+        let result = ctx.Fresh.Fresh "r"
+        CpsLetCont(kJoin, [result],
+            k (CpsVar result) ctx,
+            CpsIf(cv,
+                cps ctx t (fun tv ctx' -> CpsAppCont(kJoin, [tv])),
+                cps ctx e (fun ev ctx' -> CpsAppCont(kJoin, [ev]))))
+
+    | ABlock(body) ->
+        // Create break continuation
+        let kBreak = ctx.Fresh.FreshCont()
+        let result = ctx.Fresh.Fresh "r"
+        let frame = { LoopCont = None; BreakCont = kBreak; LiveVars = [] }
+        let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
+        CpsLetCont(kBreak, [result],
+            k (CpsVar result) ctx,
+            cps ctx' body (fun v ctx'' ->
+                // Normal completion: break with value
+                CpsAppCont(kBreak, [v])))
+
+    | ALoop(body) ->
+        // Create loop and break continuations
+        let kLoop = ctx.Fresh.FreshCont()
+        let kBreak = ctx.Fresh.FreshCont()
+        let result = ctx.Fresh.Fresh "r"
+        let frame = { LoopCont = Some kLoop; BreakCont = kBreak; LiveVars = [] }
+        let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
+        CpsLetCont(kBreak, [result],
+            k (CpsVar result) ctx,
+            CpsLetCont(kLoop, [],
+                cps ctx' body (fun _ ctx'' ->
+                    // Body completes: loop again
+                    CpsAppCont(kLoop, [])),
+                CpsAppCont(kLoop, [])))  // Enter loop
+
+    | ABreak(depth, vs) ->
+        if depth < ctx.CtrlStack.Length then
+            let frame = ctx.CtrlStack.[depth]
+            let v = if List.isEmpty vs then CpsConst 0L else convertValue ctx (List.head vs)
+            CpsAppCont(frame.BreakCont, [v])
+        else
+            failwithf "Break depth %d exceeds control stack" depth
+
+    | AContinue(depth) ->
+        if depth < ctx.CtrlStack.Length then
+            let frame = ctx.CtrlStack.[depth]
+            match frame.LoopCont with
+            | Some loopCont -> CpsAppCont(loopCont, [])
+            | None -> failwith "Continue targets a Block, not a Loop"
+        else
+            failwithf "Continue depth %d exceeds control stack" depth
+
+    | AReturn(vs) ->
+        let v = if List.isEmpty vs then CpsConst 0L else convertValue ctx (List.head vs)
+        CpsHalt v
+
+    | ATry(body, catches, catchAll) ->
+        CpsTry(
+            cps ctx body k,
+            catches |> List.map (fun (tag, binds, h) ->
+                (tag, binds, cps ctx h k)),
+            catchAll |> Option.map (fun h -> cps ctx h k))
+
+    | AThrow(tag, payload) ->
+        CpsThrow(tag, convertValues ctx payload)
+
+    | ARethrow(depth) ->
+        CpsRethrow depth
+
+/// Convert complex expression, binding results to names
+and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> CpsExpr) : CpsExpr =
+    match c with
+    | CVal v ->
+        // Simple value binding
+        let value = convertValue ctx v
+        let result = if List.isEmpty names then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetVal(result, value, k ctx)
+
+    | CSet(name, v) ->
+        // Mutation: create new binding for the variable
+        let value = convertValue ctx v
+        let newName = ctx.Fresh.Fresh ("mut_" + name)
+        let ctx' = { ctx with MutState = Map.add name newName ctx.MutState }
+        CpsLetVal(newName, value, k ctx')
+
+    | COp(op, args) ->
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetPrim(result, CpsOp op, argVals, k ctx)
+
+    | CJsOp(op, args) ->
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetPrim(result, CpsJsOp op, argVals, k ctx)
+
+    | CLoad(w, ptr) ->
+        let ptrVal = convertValue ctx ptr
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetLoad(result, w, ptrVal, k ctx)
+
+    | CStore(w, ptr, v) ->
+        let ptrVal = convertValue ctx ptr
+        let vVal = convertValue ctx v
+        CpsStore(w, ptrVal, vVal, k ctx)
+
+    | CCall(f, args) ->
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsCall(result, f, argVals, k ctx)
+
+    | CCallIndirect(addr, args) ->
+        let addrVal = convertValue ctx addr
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsCallIndirect(result, addrVal, argVals, k ctx)
+
+    | CBuiltin(name, args) ->
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetPrim(result, CpsBuiltin name, argVals, k ctx)
+
+    | CIntrinsic(intr, args) ->
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetPrim(result, CpsIntrinsic intr, argVals, k ctx)
+
+    | CJsPropGet(obj, prop) ->
+        let objVal = convertValue ctx obj
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetJsPropGet(result, objVal, prop, k ctx)
+
+    | CJsPropSet(obj, prop, v) ->
+        let objVal = convertValue ctx obj
+        let vVal = convertValue ctx v
+        CpsJsPropSet(objVal, prop, vVal, k ctx)
+
+    | CJsPropGetDyn(obj, key) ->
+        let objVal = convertValue ctx obj
+        let keyVal = convertValue ctx key
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetJsPropGetDyn(result, objVal, keyVal, k ctx)
+
+    | CJsPropSetDyn(obj, key, v) ->
+        let objVal = convertValue ctx obj
+        let keyVal = convertValue ctx key
+        let vVal = convertValue ctx v
+        CpsJsPropSetDyn(objVal, keyVal, vVal, k ctx)
+
+    | CJsArrayGet(arr, idx) ->
+        let arrVal = convertValue ctx arr
+        let idxVal = convertValue ctx idx
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetJsArrayGet(result, arrVal, idxVal, k ctx)
+
+    | CJsArraySet(arr, idx, v) ->
+        let arrVal = convertValue ctx arr
+        let idxVal = convertValue ctx idx
+        let vVal = convertValue ctx v
+        CpsJsArraySet(arrVal, idxVal, vVal, k ctx)
+
+    | CJsNewArray(elems) ->
+        let elemVals = convertValues ctx elems
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetJsNewArray(result, elemVals, k ctx)
+
+    | CJsNewObject(props) ->
+        let propVals = props |> List.map (fun (n, v) -> (n, convertValue ctx v))
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetJsNewObject(result, propVals, k ctx)
+
+    | CJsCall(f, thisArg, args) ->
+        let thisVal = convertValue ctx thisArg
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsJsCall(result, f, thisVal, argVals, k ctx)
+
+    | CJsCallIndirect(addr, thisArg, args) ->
+        let addrVal = convertValue ctx addr
+        let thisVal = convertValue ctx thisArg
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsJsCallIndirect(result, addrVal, thisVal, argVals, k ctx)
+
+    | CThis ->
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "this" else List.head names
+        CpsLetThis(result, k ctx)
+
+    | CFuncAddr(name) ->
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "addr" else List.head names
+        CpsLetFuncAddr(result, name, k ctx)
+
+    | CICGet(obj, h, ic) ->
+        let objVal = convertValue ctx obj
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetICGet(result, objVal, h, ic, k ctx)
+
+    | CAllocBox(v) ->
+        let vVal = convertValue ctx v
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "box" else List.head names
+        CpsLetAllocBox(result, vVal, k ctx)
+
+    | CLoadBox(b) ->
+        let bVal = convertValue ctx b
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsLetLoadBox(result, bVal, k ctx)
+
+    | CStoreBox(b, v) ->
+        let bVal = convertValue ctx b
+        let vVal = convertValue ctx v
+        CpsStoreBox(bVal, vVal, k ctx)
+
+    | CMakeClosure(funcName, caps) ->
+        let capVals = convertValues ctx caps
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "clo" else List.head names
+        CpsLetMakeClosure(result, funcName, capVals, k ctx)
+
+    | CEnvGet(slot) ->
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "env" else List.head names
+        CpsLetEnvGet(result, slot, k ctx)
+
+    | CClosureCall(clo, args) ->
+        let cloVal = convertValue ctx clo
+        let argVals = convertValues ctx args
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
+        CpsClosureCall(result, cloVal, argVals, k ctx)
+
+    | CLambda(_, _) ->
+        failwith "Lambda should be closure-converted before CPS"
+
+// ============================================================================
+// Entry points
+// ============================================================================
+
+/// Convert an ANF function to CPS
+let convertFunction (f: AFunDef) : CpsFunDef =
+    let fresh = FreshGen()
+    let ctx = {
+        Fresh = fresh
+        CtrlStack = []
+        MutState = Map.empty
+    }
+    let body = cps ctx f.Body (fun v _ -> CpsHalt v)
+    { Name = f.Name; Params = f.Params; Body = body }
+
+/// Convert an ANF module to CPS
+let convertModule (m: AModule) : CpsProgram =
+    let convertedFuncs = m.Functions |> List.map convertFunction
+
+    let fresh = FreshGen()
+    let mainCtx = {
+        Fresh = fresh
+        CtrlStack = []
+        MutState = Map.empty
+    }
+    let mainBody = cps mainCtx m.Main (fun v _ -> CpsHalt v)
+
+    { Functions = convertedFuncs; Main = mainBody }
+
+// ============================================================================
+// Pretty printer
+// ============================================================================
+
+let rec prettyValue (v: CpsValue) : string =
+    match v with
+    | CpsConst n -> string n
+    | CpsVar x -> x
+
+let rec prettyExpr (indent: string) (e: CpsExpr) : string =
+    let i = indent + "  "
+    match e with
+    | CpsLetVal(x, v, body) ->
+        sprintf "%slet %s = %s\n%s" indent x (prettyValue v) (prettyExpr indent body)
+    | CpsLetPrim(x, prim, args, body) ->
+        let primStr = match prim with
+                      | CpsOp op -> sprintf "%A" op
+                      | CpsJsOp op -> sprintf "%A" op
+                      | CpsBuiltin n -> n
+                      | CpsIntrinsic i -> sprintf "%A" i
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = %s(%s)\n%s" indent x primStr argsStr (prettyExpr indent body)
+    | CpsLetCont(name, params, contBody, body) ->
+        let paramsStr = String.concat ", " params
+        sprintf "%sletcont %s(%s) =\n%s%sin\n%s" indent name paramsStr (prettyExpr i contBody) indent (prettyExpr indent body)
+    | CpsAppCont(cont, args) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%s%s(%s)" indent cont argsStr
+    | CpsIf(c, t, e) ->
+        sprintf "%sif %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
+    | CpsCall(x, f, args, body) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = call %s(%s)\n%s" indent x f argsStr (prettyExpr indent body)
+    | CpsHalt v ->
+        sprintf "%shalt %s" indent (prettyValue v)
+    | CpsTry(body, catches, catchAll) ->
+        let catchStr = catches |> List.map (fun (tag, binds, h) ->
+            sprintf "%scatch #%d(%s):\n%s" indent tag (String.concat ", " binds) (prettyExpr i h))
+        let catchAllStr = catchAll |> Option.map (fun h ->
+            sprintf "%scatch_all:\n%s" indent (prettyExpr i h)) |> Option.defaultValue ""
+        sprintf "%stry {\n%s%s} %s%s" indent (prettyExpr i body) indent (String.concat "" catchStr) catchAllStr
+    | CpsThrow(tag, payload) ->
+        sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
+    | _ -> sprintf "%s..." indent
+
+let prettyProgram (p: CpsProgram) : string =
+    let funcs = p.Functions |> List.map (fun f ->
+        sprintf "fun %s(%s) =\n%s" f.Name (String.concat ", " f.Params) (prettyExpr "  " f.Body))
+    let main = sprintf "main =\n%s" (prettyExpr "  " p.Main)
+    String.concat "\n\n" (funcs @ [main])

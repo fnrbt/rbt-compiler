@@ -588,8 +588,55 @@ module CPS =
         | LetRec(_, _) ->
             failwith "LetRec not yet supported in CPS transform"
 
-        | Throw(_, _) | Try(_, _, _) | Rethrow(_) ->
-            failwith "Exceptions not yet supported in CPS transform"
+        | Throw(tag, payload) ->
+            // Throw: evaluate payload, then throw to exception handler
+            trArgs payload (fun payloadVals st ->
+                LC.Throw("__exn", if payloadVals.IsEmpty then LC.Const 0L else List.head payloadVals))
+
+        | Try(body, catches, catchAll) ->
+            // Try: setup exception region, evaluate body
+            // For now, we lower to a simple structure that the runtime interprets
+            // The body is evaluated with a push of exception handler
+            let kJoin = fresh.FreshCont()
+            let result = fresh.Fresh "r"
+
+            // Create the join continuation for after try/catch
+            LC.LetCont(kJoin, [result],
+                k (LC.Var result) mutState,
+
+                // Build catch handlers as nested continuations
+                let rec buildCatches catches catchAll bodyExpr =
+                    match catches with
+                    | [] ->
+                        match catchAll with
+                        | Some h ->
+                            // catch_all handler
+                            let kCatchAll = fresh.FreshCont()
+                            let exnVal = fresh.Fresh "exn"
+                            LC.LetCont(kCatchAll, [exnVal],
+                                transformWithCtrlAndMut fresh ctrl mutState h (fun hv st ->
+                                    LC.AppCont(kJoin, [hv])),
+                                LC.PushCatchFrame(LC.Const 0L, kCatchAll,
+                                    bodyExpr,
+                                    LC.AppCont(kJoin, [LC.Const 0L])))
+                        | None -> bodyExpr
+                    | (tag, binds, handler) :: rest ->
+                        let kCatch = fresh.FreshCont()
+                        let catchParams = if List.isEmpty binds then [fresh.Fresh "exn"] else binds
+                        LC.LetCont(kCatch, catchParams,
+                            transformWithCtrlAndMut fresh ctrl mutState handler (fun hv st ->
+                                LC.AppCont(kJoin, [hv])),
+                            buildCatches rest catchAll bodyExpr)
+
+                // Transform the try body
+                let bodyTransformed = transformWithCtrlAndMut fresh ctrl mutState body (fun bv st ->
+                    LC.AppCont(kJoin, [bv]))
+
+                buildCatches catches catchAll bodyTransformed)
+
+        | Rethrow(depth) ->
+            // Rethrow: propagate exception to outer handler
+            LC.ThrowWithUnwind(LC.Const 0L, LC.Const 0L)
 
         // JS-specific constructs
         | JsCall(func, thisArg, args) ->
