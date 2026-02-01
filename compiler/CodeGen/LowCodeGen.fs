@@ -430,6 +430,18 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
                            Instr(X64.movImm64 Reg.RAX 0UL)
                        ]
 
+                   // Allocation pointer operations (R12 is alloc ptr)
+                   | LowBuiltin("AllocPtr"), [] ->
+                       // Return current R12 value in RAX
+                       Instr(X64.movRegReg Reg.RAX allocPtrReg)
+
+                   | LowBuiltin("AllocPtrSet"), [newValue] ->
+                       seqList [
+                           // Set R12 to new value, return old value in RAX
+                           loadAtomTo ctx newValue Reg.RAX
+                           Instr(X64.movRegReg allocPtrReg Reg.RAX)
+                       ]
+
                    // JS semantics operations - call runtime helpers
                    | LowJsOp(jsOp), args ->
                        // For now, just fail - JS ops need runtime support
