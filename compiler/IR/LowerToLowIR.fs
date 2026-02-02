@@ -44,6 +44,13 @@ type LowerCtx = {
     /// Loop continuations (use Label/Goto instead of inlining)
     /// Maps cont name -> (label name, param vregs)
     LoopConts: System.Collections.Generic.Dictionary<string, string * Low.VReg list>
+    /// Lifted continuations (AwaitResume/Escaping) that become functions
+    /// These will be added to the program's function list
+    LiftedConts: ResizeArray<Low.FunDef>
+    /// Closure-converted continuations: these have a closure value bound
+    /// and should be called via LClosureCall, not inlined
+    /// Maps continuation name -> number of parameters (excluding env)
+    ClosureConts: System.Collections.Generic.Dictionary<string, int>
 }
 
 /// Check if an expression contains AppCont to a specific continuation
@@ -83,7 +90,6 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
         containsAppCont contName body ||
         catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
         catchAll |> Option.exists (containsAppCont contName)
-    | LAwait _ -> false
     | LThrow _ | LRethrow _ | LHalt _ -> false
 
 let fresh (ctx: LowerCtx) : Low.VReg =
@@ -347,9 +353,42 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 lower ctx body
 
         | Linearity.AwaitResume | Linearity.Escaping ->
-            // Closure-converted continuation: store for lookup
-            // The body contains LLetMakeClosure which creates the closure value
-            ctx.PendingConts.[name] <- (pars, contBody)
+            // Closure-converted continuation: emit as a separate function
+            // The closure will reference this function by name
+            //
+            // Create a fresh context for the continuation function
+            // First parameter is 'env' (the closure pointer), rest are the actual params
+            let contCtx = {
+                Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
+                NextVReg = 0
+                PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
+                LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+                LiftedConts = ctx.LiftedConts  // Share lifted conts collection
+                ClosureConts = System.Collections.Generic.Dictionary<string, int>()  // Fresh for nested
+            }
+            // Bind parameters to VRegs (env is first if present)
+            pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
+            contCtx.NextVReg <- List.length pars
+
+            // Lower the continuation body
+            let lowContBody = lower contCtx contBody
+
+            // Add to lifted functions
+            let contFun: Low.FunDef = {
+                Name = name
+                Params = List.length pars
+                Body = lowContBody
+            }
+            ctx.LiftedConts.Add(contFun)
+
+            // Register as closure-converted continuation
+            // Parameters include env, so actual arg count is (pars.Length - 1)
+            // But wait - the linearization adds env to params, so we need to track the actual param count
+            // Looking at linearization: envParams = envParam :: pars, so pars here already has env prepended
+            // The call will be LClosureCall(name, args) where args excludes env (runtime provides it)
+            ctx.ClosureConts.[name] <- List.length pars - 1  // Exclude env param
+
+            // Continue with the main body
             lower ctx body
 
     | LAppCont(cont, args) ->
@@ -366,22 +405,40 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | _ -> failwith "Param/arg count mismatch in loop"
             assignParams paramVregs argAtoms
         | false, _ ->
-            // Check pending continuations for inlining
-            match ctx.PendingConts.TryGetValue(cont) with
-            | true, (pars, contBody) ->
-                // Bind args to params
-                let rec bindParams pars args =
-                    match pars, args with
-                    | [], [] -> lower ctx contBody
-                    | p :: ps, a :: as' ->
-                        let vreg = bindVar ctx p
-                        let atom = lowerValue ctx a
-                        Low.LetAtom(vreg, atom, bindParams ps as')
-                    | _ -> failwith "Param/arg count mismatch"
-                bindParams pars args
+            // Check if this is a closure-converted continuation
+            match ctx.ClosureConts.TryGetValue(cont) with
+            | true, _ ->
+                // Closure call: the continuation is a closure value bound to variable 'cont'
+                // LClosureCall loads funcPtr from closure, calls with closure as env + args
+                let closureAtom = lowerValue ctx (LVar cont)
+                let argAtoms = args |> List.map (lowerValue ctx)
+                // ClosureCall is a tail call (no result binding, no body)
+                // We need a result register but it's for the halted value
+                let resultReg = fresh ctx
+                let funcPtrReg = fresh ctx
+                // Load function pointer from closure[0]
+                Low.LetLoad(funcPtrReg, W64, closureAtom,
+                    // Call with closure as env (first arg) + original args
+                    // This is a tail call - it should end execution
+                    Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
+                        Low.Return(Low.Vreg resultReg)))
             | false, _ ->
-                // Unknown continuation - shouldn't happen in well-formed CPS
-                failwithf "Unknown continuation: %s" cont
+                // Check pending continuations for inlining
+                match ctx.PendingConts.TryGetValue(cont) with
+                | true, (pars, contBody) ->
+                    // Bind args to params
+                    let rec bindParams pars args =
+                        match pars, args with
+                        | [], [] -> lower ctx contBody
+                        | p :: ps, a :: as' ->
+                            let vreg = bindVar ctx p
+                            let atom = lowerValue ctx a
+                            Low.LetAtom(vreg, atom, bindParams ps as')
+                        | _ -> failwith "Param/arg count mismatch"
+                    bindParams pars args
+                | false, _ ->
+                    // Unknown continuation - shouldn't happen in well-formed CPS
+                    failwithf "Unknown continuation: %s" cont
 
     | LIf(cond, thn, els) ->
         let condAtom = lowerValue ctx cond
@@ -463,14 +520,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     | LRethrow depth ->
         Low.ThrowWithUnwind(Low.Lit 0L, Low.Lit 0L)
 
-    | LAwait(promise, resumeCont) ->
-        // Await: save continuation closure to promise
-        // After closure conversion, resumeCont is a variable holding the closure
-        let promiseAtom = lowerValue ctx promise
-        let contAtom = lowerValue ctx (LVar resumeCont)
-        Low.LetPrim(fresh ctx, Low.LowBuiltin "__promise_set_continuation",
-            [promiseAtom; contAtom],
-            Low.Return(Low.Lit 0L))
+    // Note: LAwait no longer exists - await is expanded at CPS level into control flow
 
     | LHalt v ->
         let atom = lowerValue ctx v
@@ -482,12 +532,17 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
 /// Lower a linear program to LowIR
 let lowerProgram (prog: LProgram) : Low.Program =
+    // Shared collection for lifted continuations across all functions
+    let liftedConts = ResizeArray<Low.FunDef>()
+
     let lowerFun (f: LFunDef) : Low.FunDef =
         let ctx = {
             Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
             NextVReg = 0
             PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
             LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+            LiftedConts = liftedConts
+            ClosureConts = System.Collections.Generic.Dictionary<string, int>()
         }
         f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
         ctx.NextVReg <- List.length f.Params
@@ -500,7 +555,13 @@ let lowerProgram (prog: LProgram) : Low.Program =
         NextVReg = 0
         PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
         LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+        LiftedConts = liftedConts
+        ClosureConts = System.Collections.Generic.Dictionary<string, int>()
     }
 
-    { Low.Functions = prog.Functions |> List.map lowerFun
-      Low.Main = lower mainCtx prog.Main }
+    let loweredFunctions = prog.Functions |> List.map lowerFun
+    let loweredMain = lower mainCtx prog.Main
+
+    // Combine original functions with lifted continuations
+    { Low.Functions = loweredFunctions @ (liftedConts |> Seq.toList)
+      Low.Main = loweredMain }

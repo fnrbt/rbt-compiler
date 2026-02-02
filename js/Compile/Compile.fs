@@ -1,5 +1,5 @@
 /// Main JS compiler using unified IR pipeline
-/// JS → Expr → LinearCPS → LowIR → x64
+/// JS → Expr → ANF → CPS → Linear → LowIR → x64
 module Js.Compile.Compile
 
 open System.Runtime.InteropServices
@@ -10,27 +10,49 @@ open Js.Asm.Jit
 open Js.Lang.Parser
 open Js.Runtime.Builtins
 open Js.Runtime.Context
+open Js.Runtime.BuiltinRegistry
 // Alias for backward compatibility with existing code
 module Intrinsics = Js.Runtime.Builtins
 open Js.Compile.JsToIR
 module HL = Js.IR.HighLang
+module ANF = Js.IR.ANF
+module CpsConvert = Js.IR.CpsConvert
+module Linearity = Js.IR.Linearity
+module LowerToLowIR = Js.IR.LowerToLowIR
 module Low = Js.IR.LowIR
 open Js.IR.LowCodeGen
+open Js.IR.Types
+
+// ============================================================================
+// Builtin Registry Bridge
+// ============================================================================
+
+/// Get a BuiltinRegistry from the js BuiltinRegistry
+let getBuiltinRegistry () : Js.IR.Types.BuiltinRegistry =
+    { TryGetAddress = fun name ->
+        if Js.Runtime.BuiltinRegistry.isBuiltin name then
+            Some (Js.Runtime.BuiltinRegistry.getAddress name)
+        else
+            None }
 
 // ============================================================================
 // Heap State for JIT
 // ============================================================================
 
 /// Heap state passed to JIT code
-/// Layout: [0:8] = allocation pointer (R12)
-///         [8:16] = heap base (for special value computation)
+/// Layout: [0:8]  = allocation pointer (R12)
+///         [8:8]  = heap base (for special value computation)
+///         [16:8] = microtask queue head
+///         [24:8] = microtask queue tail
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type HeapState =
     val mutable AllocPtr: nativeint
     val mutable HeapBase: nativeint
+    val mutable MicrotaskHead: nativeint
+    val mutable MicrotaskTail: nativeint
 
 /// Global heap state (mutable, updated by JIT code)
-let mutable private heapState = HeapState(AllocPtr = 0n, HeapBase = 0n)
+let mutable private heapState = HeapState(AllocPtr = 0n, HeapBase = 0n, MicrotaskHead = 0n, MicrotaskTail = 0n)
 
 /// Get pointer to heap state
 let private getHeapStatePtr () =
@@ -60,28 +82,43 @@ type CompiledFunc = delegate of unit -> int64
 
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
-    // HL.Expr → LinearCPS
-    let cps = HL.transform ir
+    // Wrap expression in a module with no functions
+    let prog: HL.Module = { Functions = []; Main = ir }
 
-    // LinearCPS → LowIR
-    let lowIR = Low.lower cps
+    // HL.Module → ANF
+    let anfProg = ANF.anfModule prog
 
-    // LowIR → machine code bytes
-    let code = compileToBytes backend lowIR
+    // ANF → CPS
+    let cpsProg = CpsConvert.convertModule anfProg
+
+    // CPS → Linear (with closure conversion)
+    let linearProg = Linearity.linearizeProgram cpsProg
+
+    // Linear → LowIR
+    let lowProg = LowerToLowIR.lowerProgram linearProg
+
+    // LowIR Program → machine code bytes (with builtin registry)
+    let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
 
     // Write to executable memory
     jit.WriteCode(code)
 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    // Module → LinearCPS Module
-    let cpsProg = HL.transformProgram prog
+    // HL.Module → ANF
+    let anfProg = ANF.anfModule prog
 
-    // LinearCPS Module → LowIR Program
-    let lowProg = Low.lowerProgram cpsProg
+    // ANF → CPS
+    let cpsProg = CpsConvert.convertModule anfProg
 
-    // LowIR Program → machine code bytes
-    let code = compileProgramToBytes backend lowProg
+    // CPS → Linear (with closure conversion)
+    let linearProg = Linearity.linearizeProgram cpsProg
+
+    // Linear → LowIR
+    let lowProg = LowerToLowIR.lowerProgram linearProg
+
+    // LowIR Program → machine code bytes (with builtin registry)
+    let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
 
     // Write to executable memory
     jit.WriteCode(code)
@@ -167,12 +204,14 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
         Main = HL.Return [HL.Const 0L]
     }
 
-    // Compile through pipeline
-    let cpsProg = HL.transformProgram prog
-    let lowProg = Low.lowerProgram cpsProg
+    // Compile through pipeline: HL → ANF → CPS → Linearity → LowIR
+    let anfProg = ANF.anfModule prog
+    let cpsProg = CpsConvert.convertModule anfProg
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg
 
     // Compile to bytes - this will include prologue for the function
-    let code = compileProgramToBytes backend lowProg
+    let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
 
     // Write to executable memory
     let addr = jit.WriteCode(code)
@@ -199,14 +238,43 @@ let initHeapState () =
     if Js.Runtime.Heap.globalHeap.IsNone then
         Js.Runtime.Heap.initDefault()
     let heap = Js.Runtime.Heap.get()
-    heapState <- HeapState(AllocPtr = heap.FreePtr(), HeapBase = heap.FromSpaceBase())
+    heapState <- HeapState(
+        AllocPtr = heap.FreePtr(),
+        HeapBase = heap.FromSpaceBase(),
+        MicrotaskHead = 0n,  // Empty queue
+        MicrotaskTail = 0n)
 
-/// Run a compiled function with heap state
+/// Run a compiled function with heap state and process microtask queue
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // Get pinned pointer to heap state
     use handle = fixed &heapState
     let ptr = NativeInterop.NativePtr.toNativeInt handle
-    func.Invoke(ptr)
+    let result = func.Invoke(ptr)
+
+    // Process microtask queue (promise continuations)
+    // Queue node layout: [callback:8][arg:8][next:8]
+    let mutable iterations = 0
+    let maxIterations = 10000  // Prevent infinite loops
+    while heapState.MicrotaskHead <> 0n && iterations < maxIterations do
+        iterations <- iterations + 1
+        let nodePtr = heapState.MicrotaskHead
+        let callback = Marshal.ReadInt64(nodePtr, 0)
+        let arg = Marshal.ReadInt64(nodePtr, 8)
+        let next = Marshal.ReadInt64(nodePtr, 16)
+
+        // Update queue head
+        heapState.MicrotaskHead <- nativeint next
+        if next = 0L then
+            heapState.MicrotaskTail <- 0n
+
+        // Call the callback with the argument
+        // Callback signature: (heapState: nativeint, arg: int64) -> int64
+        if callback <> 0L then
+            let callbackPtr = nativeint callback
+            let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
+            callbackDelegate.Invoke(ptr) |> ignore
+
+    result
 
 let demo () =
     printfn ""
@@ -234,8 +302,6 @@ let demo () =
     printfn "  AST: %A" ast1
     let ir1 = compileUser ast1
     printfn "  IR: %A" ir1
-    let cps1 = HL.transform ir1
-    printfn "  CPS: %s" (Js.IR.LinearCps.prettyPrint cps1)
     let func1 = compileUserSource jit source1
     let result1 = runWithHeap func1
     // Result is Smi-encoded: (21+21)<<1 = 84

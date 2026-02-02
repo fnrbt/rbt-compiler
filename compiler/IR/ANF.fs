@@ -103,7 +103,7 @@ and AComplex =
     | CClosureCall of closure: Value * args: Value list
 
     // Async/await
-    | CAwait of promise: Value                          // await a promise
+    | CAwait of promise: Value * asyncPromise: string   // await promise; asyncPromise is the async function's own promise
 
 /// Function definition
 type AFunDef = {
@@ -204,7 +204,7 @@ and freeVarsComplex (bound: Set<string>) (c: AComplex) : Set<string> =
     | CEnvGet _ -> Set.empty
     | CClosureCall(clo, args) ->
         Set.union (freeVarsValue bound clo) (args |> List.map (freeVarsValue bound) |> Set.unionMany)
-    | CAwait(promise) -> freeVarsValue bound promise
+    | CAwait(promise, _) -> freeVarsValue bound promise
 
 /// Find mutated variables
 let rec mutatedVarsExpr (e: AExpr) : Set<string> =
@@ -317,10 +317,11 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
             ALet([t], CLoad(w, pv), k [VVar t]))
 
     | HL.Store(w, ptr, value) ->
+        // Store is an effect - it doesn't produce a meaningful result
+        // Pass 0L as the "result" since store doesn't return anything useful
         anfValue fresh ptr (fun pv ->
             anfValue fresh value (fun vv ->
-                let t = fresh.Fresh "r"
-                ALet([t], CStore(w, pv, vv), k [VVar t])))
+                ALet([], CStore(w, pv, vv), k [VInt 0L])))
 
     // Calls
     | HL.Call(func, args) ->
@@ -443,10 +444,10 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
         failwith "LetRec not yet supported in ANF"
 
     // Async/await
-    | HL.Await(promise) ->
+    | HL.Await(promise, asyncPromise) ->
         anfValue fresh promise (fun pv ->
             let t = fresh.Fresh "awaited"
-            ALet([t], CAwait(pv), k [VVar t]))
+            ALet([t], CAwait(pv, asyncPromise), k [VVar t]))
 
 /// Convert single expression to a single Value
 and anfValue (fresh: FreshGen) (e: HL.Expr) (k: Value -> AExpr) : AExpr =
@@ -597,7 +598,7 @@ let rec prettyComplex (c: AComplex) : string =
     | CMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" f (caps |> List.map prettyValue |> String.concat ", ")
     | CEnvGet(slot) -> sprintf "env_get(%d)" slot
     | CClosureCall(clo, args) -> sprintf "closure_call(%s, [%s])" (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ")
-    | CAwait(promise) -> sprintf "await(%s)" (prettyValue promise)
+    | CAwait(promise, asyncPromise) -> sprintf "await(%s, %s)" (prettyValue promise) asyncPromise
 
 and prettyExpr (e: AExpr) : string =
     let indent s = s |> String.collect (fun c -> if c = '\n' then "\n  " else string c)

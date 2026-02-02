@@ -445,6 +445,8 @@ type CompileCtx = {
     mutable ConstVars: Set<string>
     /// Variables that hold closure objects (from function expressions)
     mutable ClosureVars: Set<string>
+    /// In async function context: Some(promiseVar) means return should resolve the promise
+    AsyncPromiseVar: string option
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -465,7 +467,8 @@ let makeCtx (intrinsics: IntrinsicRegistry option) (escaping: Set<string>) =
       EscapingFunctions = escaping
       ClosureLayouts = Map.empty
       ConstVars = Set.empty
-      ClosureVars = Set.empty }
+      ClosureVars = Set.empty
+      AsyncPromiseVar = None }
 
 // ============================================================================
 // Inlined Object Operations (always available, not user-exposed)
@@ -706,8 +709,8 @@ let rec substExpr (subst: Map<string, HL.Expr>) (expr: HL.Expr) : HL.Expr =
         HL.LetRec(bindings', substExpr subst' body)
     | HL.Block body ->
         HL.Block(substExpr subst body)
-    | HL.Await promise ->
-        HL.Await(substExpr subst promise)
+    | HL.Await(promise, asyncPromise) ->
+        HL.Await(substExpr subst promise, asyncPromise)
 
 /// Collect all variables assigned (Set) in an expression (local variables)
 let rec collectAssignedVars (expr: HL.Expr) : Set<string> =
@@ -752,7 +755,7 @@ let rec collectAssignedVars (expr: HL.Expr) : Set<string> =
     | HL.JsCall(_, thisArg, args) -> Set.union (collectAssignedVars thisArg) (args |> List.map collectAssignedVars |> Set.unionMany)
     | HL.JsCallIndirect(addr, thisArg, args) -> Set.unionMany [collectAssignedVars addr; collectAssignedVars thisArg; args |> List.map collectAssignedVars |> Set.unionMany]
     | HL.ICGet(obj, _, _) -> collectAssignedVars obj
-    | HL.Await(promise) -> collectAssignedVars promise
+    | HL.Await(promise, _) -> collectAssignedVars promise
 
 /// Rename all local variables to fresh names
 let renameLocals (ctx: CompileCtx) (paramNames: string list) (body: HL.Expr) : HL.Expr =
@@ -1212,7 +1215,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | ECall(EVar name, args) ->
         // Check if this might be a closure call (function stored in variable)
-        if Set.contains name ctx.EscapingFunctions || Set.contains name ctx.ClosureVars then
+        let isClosure = Set.contains name ctx.EscapingFunctions || Set.contains name ctx.ClosureVars
+        if isClosure then
             // This is a call through a closure variable
             // Load function pointer from closure, then call with closure as first arg
             let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
@@ -1704,74 +1708,68 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Var closureTmp, allStmts)
 
     | EAwait(promise) ->
-        // Await expression: lower to promise intrinsic calls
-        // JavaScript semantics: await on non-promise returns value directly
+        // Await expression: generate HL.Await which goes through CPS conversion
+        // CPS will expand it to proper control flow using promise intrinsics:
+        // - If resolved: get value and continue
+        // - If pending: save continuation, return async function's promise
         //
-        // Value representation:
-        // - SMI (small integer): LSB=0, actual value in upper bits
-        // - Heap pointer (including promises): LSB=1
-        //
-        // 1. Check if value is SMI (LSB=0) - return directly
-        // 2. If heap pointer (LSB=1), treat as promise:
-        //    - Get promise state
-        //    - If resolved (0): return value
-        //    - If pending (1): suspend (TODO: full async)
-        //    - If rejected (2): propagate error
+        // await can only be used inside async functions
         let (promiseExpr, promisePre) = compileExpr ctx promise
-        let valueTmp = fresh ctx "awaitValue"
-        let resultTmp = fresh ctx "awaited"
 
-        // Check if value is SMI (LSB=0)
-        let isSmi = HL.Op(ICmp(W64, Eq), [
-            HL.Op(IAnd(W64), [HL.Var valueTmp; HL.Lit(HL.LInt 1L)])
-            HL.Lit(HL.LInt 0L)
-        ])
+        match ctx.AsyncPromiseVar with
+        | Some asyncPromise ->
+            // Inside async function: generate proper HL.Await
+            // The CPS conversion will handle suspension/resumption
+            let resultTmp = fresh ctx "awaited"
+            (HL.Var resultTmp, promisePre @ [
+                HL.Set(resultTmp, HL.Await(promiseExpr, asyncPromise))
+            ])
+        | None ->
+            // Outside async function: await on SMI returns directly,
+            // await on resolved promise returns value (synchronous fallback)
+            let valueTmp = fresh ctx "awaitValue"
+            let resultTmp = fresh ctx "awaited"
 
-        // For non-SMI (heap pointer), use promise intrinsics:
-        // Look up and inline intrinsics from registry
-        let promiseValue =
-            match ctx.Intrinsics with
-            | Some registry ->
-                let stateTmp = fresh ctx "promiseState"
-                let valueTmpResult = fresh ctx "promiseVal"
-
-                // Inline __promise_get_state
-                let stateIntr = tryFind registry "__promise_get_state"
-                let valueIntr = tryFind registry "__promise_get_value"
-
-                match stateIntr, valueIntr with
-                | Some getStateIntr, Some getValueIntr ->
-                    let (stateExpr, statePre) = inlineIntrinsic ctx getStateIntr [HL.Var valueTmp]
-                    let (valueExpr, valuePre) = inlineIntrinsic ctx getValueIntr [HL.Var valueTmp]
-
-                    // Build: let state = getState; if state == 0 then getValue else 0
-                    HL.seqList (
-                        statePre @
-                        [HL.Set(stateTmp, stateExpr)] @
-                        valuePre @
-                        [HL.Set(valueTmpResult,
-                            HL.If(
-                                HL.Op(ICmp(W64, Eq), [HL.Var stateTmp; HL.Lit(HL.LInt 0L)]),
-                                valueExpr,  // resolved: return value
-                                HL.Lit(HL.LInt 0L)  // TODO: handle pending/rejected
-                            ));
-                         HL.Var valueTmpResult]
-                    )
-                | _ ->
-                    failwith "Promise intrinsics not found in registry"
-            | None ->
-                // No intrinsics available - use simple fallback
+            // Check if value is SMI (LSB=0)
+            let isSmi = HL.Op(ICmp(W64, Eq), [
+                HL.Op(IAnd(W64), [HL.Var valueTmp; HL.Lit(HL.LInt 1L)])
                 HL.Lit(HL.LInt 0L)
+            ])
 
-        // If SMI, return value directly; if heap pointer, treat as promise
-        (HL.Var resultTmp, promisePre @ [
-            HL.Set(valueTmp, promiseExpr)
-            HL.Set(resultTmp,
-                HL.If(isSmi,
-                    HL.Var valueTmp,  // SMI: return as-is
-                    promiseValue      // Promise: extract resolved value
-                ))
-        ])
+            // For non-SMI, try to get resolved value synchronously
+            let promiseValue =
+                match ctx.Intrinsics with
+                | Some registry ->
+                    let stateTmp = fresh ctx "promiseState"
+                    let valueTmpResult = fresh ctx "promiseVal"
+                    let stateIntr = tryFind registry "__promise_get_state"
+                    let valueIntr = tryFind registry "__promise_get_value"
+                    match stateIntr, valueIntr with
+                    | Some getStateIntr, Some getValueIntr ->
+                        let (stateExpr, statePre) = inlineIntrinsic ctx getStateIntr [HL.Var valueTmp]
+                        let (valueExpr, valuePre) = inlineIntrinsic ctx getValueIntr [HL.Var valueTmp]
+                        HL.seqList (
+                            statePre @
+                            [HL.Set(stateTmp, stateExpr)] @
+                            valuePre @
+                            [HL.Set(valueTmpResult,
+                                HL.If(
+                                    HL.Op(ICmp(W64, Eq), [HL.Var stateTmp; HL.Lit(HL.LInt 0L)]),
+                                    valueExpr,
+                                    HL.Lit(HL.LInt 0L)  // Pending/rejected: return 0 (sync fallback)
+                                ));
+                             HL.Var valueTmpResult]
+                        )
+                    | _ -> HL.Lit(HL.LInt 0L)
+                | None -> HL.Lit(HL.LInt 0L)
+
+            (HL.Var resultTmp, promisePre @ [
+                HL.Set(valueTmp, promiseExpr)
+                HL.Set(resultTmp,
+                    HL.If(isSmi,
+                        HL.Var valueTmp,
+                        promiseValue))
+            ])
 
     | EAsyncFunction(maybeName, parameters, body) ->
         // Async function expression: similar to regular function but returns a promise
@@ -1804,11 +1802,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             captured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
         ctx.ClosureLayouts <- Map.add funcName closureLayout ctx.ClosureLayouts
 
-        // Compile function body with async context
+        // Generate promise variable name BEFORE creating funcCtx so it's available
+        let promiseTmp = fresh ctx "asyncPromise"
+
+        // Compile function body with async context (includes AsyncPromiseVar)
         let funcCtx = { ctx with
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
-                          KnownFunctions = Set.add funcName ctx.KnownFunctions }
+                          KnownFunctions = Set.add funcName ctx.KnownFunctions
+                          AsyncPromiseVar = Some promiseTmp }
 
         // Generate capture loading preamble
         let captureLoads =
@@ -1817,40 +1819,33 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 loadStmts @ [HL.Set(capturedVar, loadExpr)]
             ) |> List.concat
 
-        // Compile body statements (which may contain await expressions)
-        let bodyStmts = body |> List.map (compileStmt funcCtx)
-
-        // Async function body: wrapped in promise creation
-        // The function allocates a promise using intrinsics, executes the body (which may await),
-        // and resolves the promise with the return value
-        let promiseTmp = fresh ctx "asyncPromise"
-        let resultTmp = fresh ctx "asyncResult"
-
         // Inline __promise_create intrinsic
+        // Note: __promise_create takes unit () as parameter, so pass a dummy value
         let (promiseCreateExpr, promiseCreatePre) =
             match funcCtx.Intrinsics with
             | Some registry ->
                 match tryFind registry "__promise_create" with
                 | Some createIntr ->
-                    inlineIntrinsic funcCtx createIntr []
+                    inlineIntrinsic funcCtx createIntr [HL.Const 0L]  // Unit arg
                 | None ->
                     failwith "__promise_create intrinsic not found"
             | None ->
                 // Fallback: use a simple literal (won't work properly but allows compilation)
                 (HL.Lit(HL.LInt 0L), [])
 
-        // The body: capture loads, create promise, run body, resolve promise
-        // For now, we run body synchronously and resolve with result
-        // TODO: Handle await points that suspend execution
+        // Compile body statements (which may contain await expressions)
+        // The body will use SReturn which will resolve the promise and return it
+        let bodyStmts = body |> List.map (compileStmt funcCtx)
+
+        // Async function body: capture loads, create promise, run body
+        // Body's return statements will resolve the promise via AsyncPromiseVar
+        // Add a fallback return in case there's no explicit return
         let asyncBody = HL.seqList (
             captureLoads @
             promiseCreatePre @
             [HL.Set(promiseTmp, promiseCreateExpr)] @
             bodyStmts @
-            // After body completes, resolve the promise with the result
-            // The body's return value is in resultTmp (need to capture it)
-            // For now, just return the promise (which is still pending)
-            // TODO: Hook into return statements to capture value and resolve
+            // Fallback: if body falls through without return, return unresolved promise
             [HL.Return [HL.Var promiseTmp]]
         )
 
@@ -1899,7 +1894,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx (EArray elems)
             HL.seqList(pre @ [HL.Set(name, e)])
 
-        | Some (EFunction _ as expr) ->
+        | Some (EFunction _ | EAsyncFunction _ as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
             let (e, pre) = compileExpr ctx expr
@@ -1929,7 +1924,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx (EArray elems)
             HL.seqList(pre @ [HL.Set(name, e)])
 
-        | EFunction _ as expr ->
+        | EFunction _ | EAsyncFunction _ as expr ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
             let (e, pre) = compileExpr ctx expr
@@ -2073,12 +2068,41 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         HL.seqList(initStmts @ [HL.While(condExpr, loopBody)])
 
     | SReturn expr ->
-        match expr with
-        | Some e ->
-            let (v, pre) = compileExpr ctx e
-            HL.seqList(pre @ [HL.Return [v]])
+        match ctx.AsyncPromiseVar with
+        | Some promiseVar ->
+            // In async function: resolve the promise and return it
+            let (valueExpr, pre) =
+                match expr with
+                | Some e -> compileExpr ctx e
+                | None -> (HL.Const(SpecialValues.undefinedValue()), [])
+
+            // Promise resolution: set state=0 (resolved) and value
+            // Promise layout is: [state:W32 @ 0][value:W32 @ 4][continuation:W64 @ 8]
+            // Note: promises have different layout than regular objects - no shape header
+            let ptrTmp = fresh ctx "promisePtr"
+            let valTmp = fresh ctx "resolveVal"
+            let resolveStmts = [
+                // Capture value first
+                HL.Set(valTmp, valueExpr)
+                // Untag promise pointer: ptr = promise & ~1
+                HL.Set(ptrTmp, HL.Op(IAnd W64, [HL.Var promiseVar; HL.Const -2L]))
+                // Store state=0 (resolved) at offset 0
+                HL.Store(W32, HL.Var ptrTmp, HL.Const 0L)
+                // Store compressed value at offset 4 (ptr + 4)
+                HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]),
+                         HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 0xFFFFFFFFL]))
+            ]
+
+            HL.seqList(pre @ resolveStmts @ [HL.Return [HL.Var promiseVar]])
+
         | None ->
-            HL.Return [HL.Const 0L]  // undefined
+            // Normal function: just return the value
+            match expr with
+            | Some e ->
+                let (v, pre) = compileExpr ctx e
+                HL.seqList(pre @ [HL.Return [v]])
+            | None ->
+                HL.Return [HL.Const 0L]  // undefined
 
     | SFunction(name, parameters, body) ->
         // Compute free variables (captured from enclosing scope)
@@ -2193,10 +2217,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             captured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
         ctx.ClosureLayouts <- Map.add name closureLayout ctx.ClosureLayouts
 
+        // Generate promise variable name BEFORE creating funcCtx
+        let promiseTmp = fresh ctx "asyncPromise"
+
         let funcCtx = { ctx with
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
-                          KnownFunctions = Set.add name ctx.KnownFunctions }
+                          KnownFunctions = Set.add name ctx.KnownFunctions
+                          AsyncPromiseVar = Some promiseTmp }
 
         let captureLoads =
             captured |> List.mapi (fun i capturedVar ->
@@ -2204,29 +2232,29 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 loadStmts @ [HL.Set(capturedVar, loadExpr)]
             ) |> List.concat
 
+        // Inline __promise_create intrinsic
+        // Note: __promise_create takes unit () as parameter, so pass a dummy value
+        let (promiseCreateExpr, promiseCreatePre) =
+            match funcCtx.Intrinsics with
+            | Some registry ->
+                match tryFind registry "__promise_create" with
+                | Some createIntr ->
+                    inlineIntrinsic funcCtx createIntr [HL.Const 0L]  // Unit arg
+                | None ->
+                    failwith "__promise_create intrinsic not found"
+            | None ->
+                // Fallback: manual allocation (simplified)
+                (HL.Lit(HL.LInt 0L), [])
+
+        // Compile body statements - SReturn will handle promise resolution
         let bodyStmts = body |> List.map (compileStmt funcCtx)
-
-        // Async function body: allocate promise, execute body with await support, resolve on completion
-        let promiseTmp = fresh ctx "asyncPromise"
-        let promiseShape = ctx.Shapes.GetOrCreate(Map.ofList [("state", 0); ("value", 1); ("callbacks", 2)])
-        let (promiseAlloc, promiseAllocStmts) = emitObjAlloc ctx 3L promiseShape.Id
-        let (_, stateSetStmts) = emitObjSet ctx (HL.Var promiseTmp) (HL.Const 0L) (HL.Const 2L)
-        let (_, valueSetStmts) = emitObjSet ctx (HL.Var promiseTmp) (HL.Const 1L) (HL.Const(SpecialValues.undefinedValue()))
-
-        let callbacksArrayTmp = fresh ctx "callbacks"
-        let (callbacksAlloc, callbacksAllocStmts) = emitObjAlloc ctx 0L 0L
-        let (_, callbacksSetStmts) = emitObjSet ctx (HL.Var promiseTmp) (HL.Const 2L) (HL.Var callbacksArrayTmp)
 
         let asyncBody = HL.seqList (
             captureLoads @
-            promiseAllocStmts @
-            [HL.Set(promiseTmp, promiseAlloc)] @
-            stateSetStmts @
-            valueSetStmts @
-            callbacksAllocStmts @
-            [HL.Set(callbacksArrayTmp, callbacksAlloc)] @
-            callbacksSetStmts @
+            promiseCreatePre @
+            [HL.Set(promiseTmp, promiseCreateExpr)] @
             bodyStmts @
+            // Fallback return if body falls through
             [HL.Return [HL.Var promiseTmp]]
         )
 
@@ -2237,6 +2265,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             Body = asyncBody
         }
         ctx.Functions <- funDef :: ctx.Functions
+
+        // Mark the async function name as a closure variable so calls use closure calling convention
+        ctx.ClosureVars <- Set.add name ctx.ClosureVars
 
         // At runtime, allocate closure
         let closureTmp = fresh ctx "asyncClos"

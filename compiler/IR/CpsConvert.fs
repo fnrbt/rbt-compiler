@@ -88,8 +88,8 @@ type CpsExpr =
     | CpsThrow of tag: int * payload: CpsValue list
     | CpsRethrow of depth: int
 
-    // Async/await
-    | CpsAwait of promise: CpsValue * resumeCont: string
+    // Note: CpsAwait no longer exists - await is expanded to control flow at CPS level
+    // using builtins: __promise_get_state, __promise_get_value, __promise_set_continuation
 
     // Halt (function return)
     | CpsHalt of CpsValue
@@ -427,18 +427,41 @@ and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> Cp
             // We need to create a closure from it - but that happens in linearization
             CpsLetVal(result, CpsVar kLambda, k ctx))
 
-    | CAwait(promise) ->
-        // Await: create an AwaitResume continuation for the code after await
-        // This continuation is lifted to a function so it can be saved to a pending promise
+    | CAwait(promise, asyncPromise) ->
+        // Await expands into control flow at CPS level using simple promise builtins
+        // No special CpsAwait node - just regular if/continuation/builtin calls
         let promiseVal = convertValue ctx promise
         let kResume = ctx.Fresh.FreshCont()
         let result = if names.IsEmpty then ctx.Fresh.Fresh "awaited" else List.head names
+
+        // Temporaries for checks
+        let isHeapVar = ctx.Fresh.Fresh "is_heap"
+        let stateVar = ctx.Fresh.Fresh "promise_state"
+        let valueVar = ctx.Fresh.Fresh "promise_value"
+
         // Create AwaitResume continuation - semantically OneShot but lifted to a function
         // The continuation takes the awaited result as parameter
+        // Note: Linearization will convert this to a closure if it has free variables.
+        // After linearization, kResume will be bound to the closure value.
         CpsLetCont(kResume, [result], AwaitResume,
             k ctx,  // After resumption, continue with the rest
-            // CpsAwait: runtime checks promise state, calls kResume when resolved
-            CpsAwait(promiseVal, kResume))
+            // First check: is the awaited value a heap pointer (potential promise)?
+            // Heap pointers have bit 0 = 1, SMIs have bit 0 = 0
+            CpsLetPrim(isHeapVar, CpsOp (Types.IAnd Types.W64), [promiseVal; CpsConst 1L],
+                CpsIf(CpsVar isHeapVar,
+                    // Is a heap pointer - check promise state
+                    CpsLetPrim(stateVar, CpsBuiltin "__promise_get_state", [promiseVal],
+                        // if state == 0 (resolved)
+                        CpsIf(CpsVar stateVar,
+                            // state != 0 (pending): save continuation and return async promise
+                            CpsLetPrim("_", CpsBuiltin "__promise_set_continuation", [promiseVal; CpsVar kResume],
+                                // Return the async function's own promise
+                                CpsHalt(convertValue ctx (VVar asyncPromise))),
+                            // state == 0 (resolved): get value and call resume continuation
+                            CpsLetPrim(valueVar, CpsBuiltin "__promise_get_value", [promiseVal],
+                                CpsAppCont(kResume, [CpsVar valueVar])))),
+                    // Not a heap pointer - treat as immediate value, resume directly
+                    CpsAppCont(kResume, [promiseVal]))))
 
 // ============================================================================
 // Entry points
@@ -513,8 +536,6 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%stry {\n%s%s} %s%s" indent (prettyExpr i body) indent (String.concat "" catchStr) catchAllStr
     | CpsThrow(tag, payload) ->
         sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
-    | CpsAwait(promise, resumeCont) ->
-        sprintf "%sawait %s then %s" indent (prettyValue promise) resumeCont
     | _ -> sprintf "%s..." indent
 
 let prettyProgram (p: CpsProgram) : string =

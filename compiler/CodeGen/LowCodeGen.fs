@@ -28,17 +28,13 @@ type AllocCtx = {
 
 let private isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
 
-/// Available registers for allocation (platform-specific)
-/// Windows volatile: RAX, RCX, RDX, R8, R9, R10, R11
-/// Linux volatile:   + RSI, RDI
+/// Available registers for allocation
 /// We reserve:
 ///   RAX - results and scratch in binary ops
+///   RCX - scratch for binary ops
 ///   R12 - allocation pointer (callee-saved, pinned)
-let allocatableRegs =
-    if isWindows then
-        [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
-    else
-        [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX; Reg.RSI; Reg.RDI]
+///   R13 - context pointer (callee-saved, pinned)
+let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
 
 /// Allocation pointer register (pinned)
 let allocPtrReg = Reg.R12
@@ -127,30 +123,36 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
     match atom with
     | Lit n -> Instr(X64.movImm64 Reg.RAX (uint64 n))
     | Vreg vr ->
-        match ctx.VRegLoc.[vr] with
-        | InReg reg ->
+        match ctx.VRegLoc.TryGetValue(vr) with
+        | true, InReg reg ->
             if reg = Reg.RAX then Nil
             else Instr(X64.movRegReg Reg.RAX reg)
-        | Stack offset ->
+        | true, Stack offset ->
             if offset >= -128 && offset <= 127 then
                 Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
             else
                 Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+        | false, _ ->
+            let allocated = ctx.VRegLoc.Keys |> Seq.sort |> Seq.map string |> String.concat ", "
+            failwithf "VReg %d not allocated. Allocated VRegs: [%s]" vr allocated
 
 /// Load atom into specific register
 let loadAtomTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
     match atom with
     | Lit n -> Instr(X64.movImm64 dest (uint64 n))
     | Vreg vr ->
-        match ctx.VRegLoc.[vr] with
-        | InReg reg ->
+        match ctx.VRegLoc.TryGetValue(vr) with
+        | true, InReg reg ->
             if reg = dest then Nil
             else Instr(X64.movRegReg dest reg)
-        | Stack offset ->
+        | true, Stack offset ->
             if offset >= -128 && offset <= 127 then
                 Instr(movRegMemDisp8 dest Reg.RBP (int8 offset))
             else
                 Instr(movRegMemDisp32 dest Reg.RBP offset)
+        | false, _ ->
+            let allocated = ctx.VRegLoc.Keys |> Seq.sort |> Seq.map string |> String.concat ", "
+            failwithf "VReg %d not allocated in loadAtomTo. Allocated VRegs: [%s]" vr allocated
 
 /// Store RAX to location
 let storeTo (ctx: AllocCtx) (loc: Location) : S =
@@ -256,7 +258,7 @@ let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
 
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)
-let private genPrimop (ctx: AllocCtx) (primop: Primop) (args: Atom list) : S =
+let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primop) (args: Atom list) : S =
     match primop, args with
     // Sized arithmetic operations
     | LowOp(IAdd _), [a; b] ->
@@ -432,15 +434,42 @@ let private genPrimop (ctx: AllocCtx) (primop: Primop) (args: Atom list) : S =
             Instr(X64.movRegReg allocPtrReg Reg.RAX)
         ]
 
+    // Context pointer read (R13 holds context pointer)
+    | LowBuiltin("CtxPtr"), [] ->
+        // Return R13 value in RAX
+        Instr(X64.movRegReg Reg.RAX Reg.R13)
+
     // JS semantics operations - call runtime helpers
     | LowJsOp(jsOp), _ ->
         // For now, just fail - JS ops need runtime support
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
+
+    // Pre-compiled builtins - look up address and generate call
+    | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
+        let addr = BuiltinRegistry.getAddress builtins name
+        // Push args in reverse order (stack calling convention)
+        let pushArgs = args |> List.rev |> List.map (fun arg ->
+            seqList [
+                loadAtomTo ctx arg Reg.RAX
+                Instr(X64.push Reg.RAX)
+            ])
+        let argBytes = List.length args * 8
+        seqList [
+            // Push arguments
+            yield! pushArgs
+            // Load function address and call
+            Instr(X64.movImm64 Reg.RAX (uint64 addr))
+            Instr(X64.callReg Reg.RAX)
+            // Clean up stack (caller cleanup)
+            if argBytes > 0 then
+                Instr(X64.addImm32 Reg.RSP argBytes)
+        ]
+
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
 
 /// Compile LowIR to structured assembly
 /// Uses iterative accumulation for linear sequences to avoid stack overflow
-let rec compile (ctx: AllocCtx) (expr: Expr) : S =
+let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
     // Accumulator for linear sequences (avoids deep recursion on let-chains)
     let acc = ResizeArray<S>()
     let mutable current = expr
@@ -457,7 +486,7 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
 
         | LetPrim(vr, primop, args, body) ->
             let loc = allocate ctx vr
-            acc.Add(genPrimop ctx primop args)
+            acc.Add(genPrimop ctx builtins primop args)
             acc.Add(storeTo ctx loc)
             current <- body
 
@@ -569,13 +598,27 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
             current <- body
 
         | CallIndirect(vr, addr, args, body) ->
+            // Use same stack-based calling convention as Call (internal functions)
             let loc = allocate ctx vr
+            let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
+            let allocatedCallerSaved =
+                ctx.VRegLoc
+                |> Seq.choose (fun kv ->
+                    match kv.Value with
+                    | InReg reg when List.contains reg callerSavedRegs -> Some reg
+                    | _ -> None)
+                |> Seq.distinct |> Seq.toList
+            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
+            // Push args in reverse order (stack-based convention)
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
                 acc.Add(Instr(X64.push Reg.RCX))
-            acc.Add(loadAtom ctx addr)
+            // Load function address and call
+            acc.Add(loadAtomTo ctx addr Reg.RAX)
             acc.Add(Instr [| 0xFFuy; 0xD0uy |])  // call rax
+            // Clean up stack
             if args.Length > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP (args.Length * 8)))
+            for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
 
@@ -660,7 +703,7 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
 
         | Label(name, body) ->
             // Compile body (recurses for tree structure, OK)
-            acc.Add(LabelBlock [(name, compile ctx body)])
+            acc.Add(LabelBlock [(name, compile ctx builtins body)])
             running <- false
 
         | Loop(_, _, _, _, _) ->
@@ -685,8 +728,8 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
                     loadAtom ctx cond
                     Br(Cond.CZero Reg.RAX, "if_else", "if_then")
                 ])
-                ("if_then", compile thenCtx thenBranch)
-                ("if_else", compile elseCtx elseBranch)
+                ("if_then", compile thenCtx builtins thenBranch)
+                ("if_else", compile elseCtx builtins elseBranch)
             ])
             running <- false
 
@@ -701,7 +744,7 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
                     storeContextField exnChainOffset Reg.RSP
                     Js.Asm.StructuredAsm.Goto "catch_body"
                 ])
-                ("catch_body", compile ctx body)
+                ("catch_body", compile ctx builtins body)
                 ("catch_pop", seqList [
                     Instr(movRegMem Reg.RDX Reg.RSP)
                     storeContextField exnChainOffset Reg.RDX
@@ -712,9 +755,9 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
                     Instr(movRegMem Reg.RDX Reg.RSP)
                     storeContextField exnChainOffset Reg.RDX
                     Instr(X64.addImm32 Reg.RSP 24)
-                    compile ctx afterBody
+                    compile ctx builtins afterBody
                 ])
-                ("catch_after", compile ctx afterBody)
+                ("catch_after", compile ctx builtins afterBody)
             ])
             running <- false
 
@@ -780,7 +823,7 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
                         storeTo ctx loc
                         Js.Asm.StructuredAsm.Goto "ic_done"
                     ])
-                    ("ic_done", compile ctx body)
+                    ("ic_done", compile ctx builtins body)
                 ])
             else
                 // Polymorphic IC
@@ -873,7 +916,7 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
                         storeTo ctx loc
                         Js.Asm.StructuredAsm.Goto "pic_done"
                     ])
-                    ("pic_done", compile ctx body)
+                    ("pic_done", compile ctx builtins body)
                 ])
             running <- false
 
@@ -883,7 +926,7 @@ let rec compile (ctx: AllocCtx) (expr: Expr) : S =
 /// Compile to executable bytes
 /// Generated function signature: nativeint (heapStatePtr) -> int64
 /// heapStatePtr points to: [0:8] = allocation pointer
-let compileToBytes (backend: IBackend) (expr: Expr) : byte[] =
+let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
     let ctx = {
         // Windows x64 volatile registers only (safe to clobber without save/restore)
         // RAX (0) = result, RCX = scratch for binary ops
@@ -894,7 +937,7 @@ let compileToBytes (backend: IBackend) (expr: Expr) : byte[] =
         IsMainEntry = true  // Main entry: handle R12 save/restore
     }
 
-    let body = compile ctx expr
+    let body = compile ctx builtins expr
 
     // Argument register for heapStatePtr (first arg)
     let argReg = if isWindows then Reg.RCX else Reg.RDI
@@ -921,7 +964,7 @@ let compileToBytes (backend: IBackend) (expr: Expr) : byte[] =
 
 /// Compile to executable bytes with patches for direct calls
 /// Generated function signature: nativeint (heapStatePtr) -> int64
-let compileToBytesWithPatches (backend: IBackend) (expr: Expr) : byte[] * AddrPatch list =
+let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
@@ -929,7 +972,7 @@ let compileToBytesWithPatches (backend: IBackend) (expr: Expr) : byte[] * AddrPa
         IsMainEntry = true
     }
 
-    let body = compile ctx expr
+    let body = compile ctx builtins expr
 
     let argReg = if isWindows then Reg.RCX else Reg.RDI
 
@@ -948,8 +991,55 @@ let compileToBytesWithPatches (backend: IBackend) (expr: Expr) : byte[] * AddrPa
 
     Js.Asm.StructuredAsm.compileWithPatches backend "main" full
 
+/// Compile a standalone function with internal calling convention
+/// Used for builtins - no main wrapper, just the function itself
+/// Args passed on stack at [rbp+16], [rbp+24], ...
+let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func: FunDef) : byte[] =
+    let ctx = {
+        FreeRegs = allocatableRegs
+        VRegLoc = System.Collections.Generic.Dictionary()
+        StackOffset = -8
+        IsMainEntry = false  // Internal function calling convention
+    }
+
+    // Function prologue
+    let prologue = seqList [
+        Instr(X64.push Reg.RBP)
+        Instr(X64.movRegReg Reg.RBP Reg.RSP)
+        Instr(X64.subImm32 Reg.RSP 256)
+    ]
+
+    // Load parameters from stack into vregs
+    let loadParams =
+        [0 .. func.Params - 1] |> List.map (fun i ->
+            let offset = 16 + i * 8  // [rbp + 16 + i*8]
+            let loc = allocate ctx i
+            match loc with
+            | InReg reg ->
+                if offset <= 127 then
+                    Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                else
+                    Instr(movRegMemDisp32 reg Reg.RBP offset)
+            | Stack stackOffset ->
+                seqList [
+                    if offset <= 127 then
+                        Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                    else
+                        Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                    storeTo ctx (Stack stackOffset)
+                ]
+        ) |> seqList
+
+    // Function body
+    let body = compile ctx builtins func.Body
+
+    // Full function
+    let full = seqList [prologue; loadParams; body]
+
+    Js.Asm.StructuredAsm.compile backend func.Name full
+
 /// Compile a program with function definitions
-let compileProgramToBytes (backend: IBackend) (prog: Program) : byte[] =
+let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) : byte[] =
     // Compile each function as a labeled block
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
@@ -967,36 +1057,36 @@ let compileProgramToBytes (backend: IBackend) (prog: Program) : byte[] =
                 Instr(X64.subImm32 Reg.RSP 256)
             ]
 
-            // Load parameters from stack into vregs
-            // Parameters are at [rbp+16], [rbp+24], [rbp+32], ... (after call pushed return address and rbp)
+            // Load parameters into vregs
+            // Stack-based convention: all params on stack at [rbp+16], [rbp+24], ...
             let loadParams =
                 [0 .. func.Params - 1] |> List.map (fun i ->
-                    // Allocate vreg for parameter
-                    let loc = allocate ctx i
-                    // Load from stack: mov dest, [rbp + (16 + i*8)]
+                    // Parameter on stack at [rbp + 16 + i*8]
                     let offset = 16 + i * 8
-                    let loadInstr =
-                        match loc with
-                        | InReg reg ->
-                            // mov reg, [rbp + offset]
+                    let loc = allocate ctx i
+                    match loc with
+                    | InReg reg ->
+                        if offset <= 127 then
+                            Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                        else
+                            Instr(movRegMemDisp32 reg Reg.RBP offset)
+                    | Stack stackOffset ->
+                        // Load to RAX then store to local stack slot
+                        seqList [
                             if offset <= 127 then
-                                Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
                             else
-                                Instr(movRegMemDisp32 reg Reg.RBP offset)
-                        | Stack stackOffset ->
-                            // Load to RAX then store to stack
-                            seqList [
-                                if offset <= 127 then
-                                    Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
-                                else
-                                    Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
-                                storeTo ctx (Stack stackOffset)
-                            ]
-                    loadInstr
+                                Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                            storeTo ctx (Stack stackOffset)
+                        ]
                 ) |> seqList
 
             // Function body
-            let body = compile ctx func.Body
+            let body =
+                try
+                    compile ctx builtins func.Body
+                with ex ->
+                    failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
             (func.Name, seqList [prologue; loadParams; body]))
 
     // Compile main (with heap state setup)
@@ -1019,7 +1109,7 @@ let compileProgramToBytes (backend: IBackend) (prog: Program) : byte[] =
         // Load allocation pointer from context into R12
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
     ]
-    let mainBody = compile mainCtx prog.Main
+    let mainBody = compile mainCtx builtins prog.Main
 
     // Assemble everything: main first, then functions
     let full = LabelBlock (

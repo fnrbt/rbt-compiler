@@ -7,30 +7,39 @@ open Js.Object.Shape
 open Js.Object.JsObject
 open Js.Runtime.Heap
 open Js.Runtime.Builtins
+open Js.Runtime.BuiltinRegistry
 open Js.Lang.Parser
 open Js.Compile.Compile
 open Js.IC.PropertyIC
 open Js.Asm.Jit
 
-// Global JIT compiler for test runner
+// Global JIT compiler and intrinsic registry for test runner
 let mutable private globalTestJit: JitCompiler option = None
+let mutable private globalRegistry: IntrinsicRegistry option = None
 
 /// Initialize JIT and heap for tests
 let private ensureJitInitialized() =
-    match globalTestJit with
-    | Some jit -> jit
-    | None ->
+    match globalTestJit, globalRegistry with
+    | Some jit, Some _ -> jit
+    | _ ->
         if Js.Runtime.Heap.globalHeap.IsNone then
             Js.Runtime.Heap.initDefault()
         initHeapState()
         let jit = new JitCompiler(4 * 1024 * 1024)  // 4 MB
+
+        // Initialize builtin registry (compiled promise operations, etc.)
+        Js.Runtime.BuiltinRegistry.initialize jit
+
+        let registry = Js.Runtime.Builtins.createRegistry()
         globalTestJit <- Some jit
+        globalRegistry <- Some registry
         jit
 
 /// Run JavaScript code and return the result as JsValue
+/// Uses intrinsics for async/await support
 let run (code: string) : JsValue =
     let jit = ensureJitInitialized()
-    let func = compileUserWithFunctions jit code
+    let func = compileWithFunctions jit globalRegistry code
     let result = runWithHeap func
     JsValue.FromBits(uint64 result)
 
@@ -838,9 +847,29 @@ let testLevel16() =
     printfn "  Level 16: %d/%d passed" passed total
     (passed, total)
 
-/// Level 17: Global Object Methods
+/// Level 17: Async/Await Functions
 let testLevel17() =
-    printfn "\n=== Level 17: Global Object Methods ==="
+    printfn "\n=== Level 17: Async/Await Functions ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    let testAsync name code =
+        total <- total + 1
+        if runTest name code None then passed <- passed + 1
+
+    // Basic async function - just test it parses and returns something
+    testAsync "Async function call" "async function test() { return 42; } test()"
+
+    printfn "  Level 17: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 18: Global Object Methods
+let testLevel18() =
+    printfn "\n=== Level 18: Global Object Methods ==="
     let mutable passed = 0
     let mutable total = 0
 
@@ -897,7 +926,8 @@ let runAllTests() =
         // testLevel14()
         // testLevel15()
         // testLevel16()
-        // testLevel17()
+        testLevel17()  // Async/Await tests
+        // testLevel18()  // Global methods
     ]
 
     let totalPassed = results |> List.sumBy fst
@@ -1120,6 +1150,57 @@ let main args =
         runTest "undefined" "undefined" "undefined" |> ignore
         runTest "42" "42" "42" |> ignore
         runTest "5 + 3" "5 + 3" "8" |> ignore
+        printfn "==========================================\n"
+
+        // Test async function
+        printfn "==========================================\nTesting async/await:\n"
+        try
+            // First test regular closure without captures
+            printfn "  Test 1: Regular closure (no captures)"
+            let closureResult = run "var f = function(x) { return x + 1; }; f(41)"
+            printfn "    Result: %O" closureResult
+
+            // Test simple non-closure function first
+            printfn "\n  Test 2: Simple function"
+            let simpleResult = run "function f(x) { return x + 1; } f(41)"
+            printfn "    Result: %O" simpleResult
+
+            // Test async function without explicit return
+            printfn "\n  Test 3a: Async function (no return)"
+            let asyncResult1 = run "async function test() { } test()"
+            printfn "    Result: %O" asyncResult1
+
+            // Test async function with return
+            printfn "\n  Test 3b: Async function (with return)"
+            let asyncResult2 = run "async function test() { return 42; } test()"
+            printfn "    Result: %O" asyncResult2
+            printfn "    Result bits: 0x%016X" asyncResult2.Bits
+            printfn "    Is heap pointer: %b" (asyncResult2.Bits &&& 1UL = 1UL)
+
+            // Test await on synchronous value (SMI)
+            // await on non-promise should return the value directly
+            printfn "\n  Test 4: Await on synchronous value"
+            let awaitSyncResult = run "async function test() { return await 42; } test()"
+            printfn "    Result: %O" awaitSyncResult
+            // Read promise state and value
+            let promiseBits = awaitSyncResult.Bits
+            if promiseBits &&& 1UL = 1UL then
+                // It's a heap pointer (promise)
+                let promisePtr = int64 (promiseBits &&& ~~~1UL)
+                let statePtr = promisePtr
+                let valuePtr = promisePtr + 4L
+                let state = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint statePtr)
+                let value = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint valuePtr)
+                printfn "    Promise state: %d (0=resolved, 1=pending)" state
+                printfn "    Promise value: %d (SMI encoded)" value
+                if state = 0 && value = 84 then  // 84 = 42 << 1 (SMI encoded)
+                    printfn "    PASS: Promise resolved with 42"
+                else
+                    printfn "    Note: State=%d, Value=%d" state value
+
+        with ex ->
+            printfn "  Test error: %s" ex.Message
+            printfn "  Stack: %s" (ex.StackTrace.Replace("\n", "\n  "))
         printfn "==========================================\n"
 
         // Full test suite has other issues (decimal numbers, negation)

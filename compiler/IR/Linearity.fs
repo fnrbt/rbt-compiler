@@ -89,8 +89,7 @@ type LExpr =
     | LThrow of tag: int * payload: LValue list
     | LRethrow of depth: int
 
-    // Async/await
-    | LAwait of promise: LValue * resumeCont: string
+    // Note: LAwait no longer exists - await is expanded at CPS level
 
     // Halt
     | LHalt of LValue
@@ -228,9 +227,6 @@ let rec freeVarsL (e: LExpr) : Set<string> =
 
     | LRethrow _ ->
         Set.empty
-
-    | LAwait(promise, _) ->
-        freeValue promise
 
     | LHalt v ->
         freeValue v
@@ -372,9 +368,6 @@ let rec countUses (e: CpsExpr) : Map<string, int> =
     | CpsRethrow _ ->
         Map.empty
 
-    | CpsAwait(promise, _) ->
-        countValue promise Map.empty
-
     | CpsHalt v ->
         countValue v Map.empty
 
@@ -443,21 +436,22 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         // Create copies if needed
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetVal(var, lv, linearize ctx''' body))
+        // Wrapper goes INSIDE the let, not outside: let x = v in <wrapper body>
+        LLetVal(var, lv, wrapper (linearize ctx''' body))
 
     | CpsLetPrim(var, prim, args, body) ->
         let largs, ctx' = linearizeValues ctx args
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetPrim(var, linearizePrim prim, largs, linearize ctx''' body))
+        LLetPrim(var, linearizePrim prim, largs, wrapper (linearize ctx''' body))
 
     | CpsLetLoad(var, width, ptr, body) ->
         let lptr, ctx' = linearizeValue ctx ptr
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetLoad(var, width, lptr, linearize ctx''' body))
+        LLetLoad(var, width, lptr, wrapper (linearize ctx''' body))
 
     | CpsStore(width, ptr, value, body) ->
         let lptr, ctx' = linearizeValue ctx ptr
@@ -469,14 +463,14 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetAllocBox(var, linitial, linearize ctx''' body))
+        LLetAllocBox(var, linitial, wrapper (linearize ctx''' body))
 
     | CpsLetLoadBox(var, box, body) ->
         let lbox, ctx' = linearizeValue ctx box
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetLoadBox(var, lbox, linearize ctx''' body))
+        LLetLoadBox(var, lbox, wrapper (linearize ctx''' body))
 
     | CpsStoreBox(box, value, body) ->
         let lbox, ctx' = linearizeValue ctx box
@@ -488,20 +482,20 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetMakeClosure(var, funcName, lcaptures, linearize ctx''' body))
+        LLetMakeClosure(var, funcName, lcaptures, wrapper (linearize ctx''' body))
 
     | CpsLetEnvGet(var, slot, body) ->
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx', wrapper = createCopies ctx var uses
         let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-        wrapper (LLetEnvGet(var, slot, linearize ctx'' body))
+        LLetEnvGet(var, slot, wrapper (linearize ctx'' body))
 
     | CpsLetJsPropGet(var, obj, prop, body) ->
         let lobj, ctx' = linearizeValue ctx obj
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetJsPropGet(var, lobj, prop, linearize ctx''' body))
+        LLetJsPropGet(var, lobj, prop, wrapper (linearize ctx''' body))
 
     | CpsJsPropSet(obj, prop, value, body) ->
         let lobj, ctx' = linearizeValue ctx obj
@@ -514,7 +508,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx''', wrapper = createCopies ctx'' var uses
         let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-        wrapper (LLetJsPropGetDyn(var, lobj, lkey, linearize ctx4 body))
+        LLetJsPropGetDyn(var, lobj, lkey, wrapper (linearize ctx4 body))
 
     | CpsJsPropSetDyn(obj, key, value, body) ->
         let lobj, ctx' = linearizeValue ctx obj
@@ -528,7 +522,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx''', wrapper = createCopies ctx'' var uses
         let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-        wrapper (LLetJsArrayGet(var, larr, lidx, linearize ctx4 body))
+        LLetJsArrayGet(var, larr, lidx, wrapper (linearize ctx4 body))
 
     | CpsJsArraySet(arr, idx, value, body) ->
         let larr, ctx' = linearizeValue ctx arr
@@ -541,7 +535,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetJsNewArray(var, lelems, linearize ctx''' body))
+        LLetJsNewArray(var, lelems, wrapper (linearize ctx''' body))
 
     | CpsLetJsNewObject(var, props, body) ->
         let rec linearizeProps ctx acc = function
@@ -553,26 +547,26 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetJsNewObject(var, lprops, linearize ctx''' body))
+        LLetJsNewObject(var, lprops, wrapper (linearize ctx''' body))
 
     | CpsLetThis(var, body) ->
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx', wrapper = createCopies ctx var uses
         let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-        wrapper (LLetThis(var, linearize ctx'' body))
+        LLetThis(var, wrapper (linearize ctx'' body))
 
     | CpsLetFuncAddr(var, funcName, body) ->
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx', wrapper = createCopies ctx var uses
         let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-        wrapper (LLetFuncAddr(var, funcName, linearize ctx'' body))
+        LLetFuncAddr(var, funcName, wrapper (linearize ctx'' body))
 
     | CpsLetICGet(var, obj, propHash, icDataAddr, body) ->
         let lobj, ctx' = linearizeValue ctx obj
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LLetICGet(var, lobj, propHash, icDataAddr, linearize ctx''' body))
+        LLetICGet(var, lobj, propHash, icDataAddr, wrapper (linearize ctx''' body))
 
     | CpsLetCont(name, pars, kind, contBody, body) ->
         // Continuations are tricky - params are bound in contBody
@@ -617,12 +611,22 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 let lcontBodyWithEnv = addEnvGets 0 freeVars lcontBody
 
                 // Convert free vars to LValues for capture
-                let captureVals = freeVars |> List.map (fun fv -> LVar fv)
+                // IMPORTANT: Use the outer context to get proper copy names
+                // The free vars are original names (from contBody linearized with empty Copies),
+                // but the outer scope might have copies. We need to linearize the captures
+                // in the outer scope to get the right names.
+                let captureVals, ctx' =
+                    freeVars |> List.fold (fun (vals, c) fv ->
+                        let lval, c' = linearizeValue c (CpsVar fv)
+                        (vals @ [lval], c')
+                    ) ([], ctx)
 
                 // The continuation becomes a closure
                 // LLetCont defines the closure body, then LLetMakeClosure creates the value
+                // Use ctx' (after consuming captures) to linearize the rest of the body
+                let lbody' = linearize ctx' body
                 LLetCont(name, envParams, Escaping, lcontBodyWithEnv,
-                    LLetMakeClosure(name, name, captureVals, lbody))
+                    LLetMakeClosure(name, name, captureVals, lbody'))
 
     | CpsAppCont(cont, args) ->
         let largs, _ = linearizeValues ctx args
@@ -640,7 +644,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx'', wrapper = createCopies ctx' var uses
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-        wrapper (LCall(var, func, largs, linearize ctx''' body))
+        LCall(var, func, largs, wrapper (linearize ctx''' body))
 
     | CpsCallIndirect(var, addr, args, body) ->
         let laddr, ctx' = linearizeValue ctx addr
@@ -648,7 +652,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx''', wrapper = createCopies ctx'' var uses
         let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-        wrapper (LCallIndirect(var, laddr, largs, linearize ctx4 body))
+        LCallIndirect(var, laddr, largs, wrapper (linearize ctx4 body))
 
     | CpsClosureCall(var, closure, args, body) ->
         let lclosure, ctx' = linearizeValue ctx closure
@@ -656,7 +660,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx''', wrapper = createCopies ctx'' var uses
         let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-        wrapper (LClosureCall(var, lclosure, largs, linearize ctx4 body))
+        LClosureCall(var, lclosure, largs, wrapper (linearize ctx4 body))
 
     | CpsJsCall(var, func, thisArg, args, body) ->
         let lthis, ctx' = linearizeValue ctx thisArg
@@ -664,7 +668,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx''', wrapper = createCopies ctx'' var uses
         let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-        wrapper (LJsCall(var, func, lthis, largs, linearize ctx4 body))
+        LJsCall(var, func, lthis, largs, wrapper (linearize ctx4 body))
 
     | CpsJsCallIndirect(var, addr, thisArg, args, body) ->
         let laddr, ctx' = linearizeValue ctx addr
@@ -673,7 +677,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
         let copies, ctx4, wrapper = createCopies ctx''' var uses
         let ctx5 = { ctx4 with Copies = Map.add var copies ctx4.Copies }
-        wrapper (LJsCallIndirect(var, laddr, lthis, largs, linearize ctx5 body))
+        LJsCallIndirect(var, laddr, lthis, largs, wrapper (linearize ctx5 body))
 
     | CpsTry(body, catches, catchAll) ->
         let lbody = linearize ctx body
@@ -688,10 +692,6 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
     | CpsRethrow depth ->
         LRethrow depth
-
-    | CpsAwait(promise, resumeCont) ->
-        let lpromise, _ = linearizeValue ctx promise
-        LAwait(lpromise, resumeCont)
 
     | CpsHalt v ->
         let lv, _ = linearizeValue ctx v
@@ -718,7 +718,9 @@ and createCopies (ctx: LinearCtx) (var: string) (uses: int) : string list * Line
                 let wrapper body = LLetDup(prev, copy, LVar prev, body)
                 makeDups copy (remaining - 1) (prev :: acc) (wrapper :: wrappers)
         let copies, wrappers = makeDups var n [] []
-        let wrapper = wrappers |> List.fold (fun acc w -> w >> acc) id
+        // Compose wrappers so that the first dup (var -> copy1) is outermost
+        // (acc >> w)(x) = w(acc(x)), so wrappers are applied in list order
+        let wrapper = wrappers |> List.fold (fun acc w -> acc >> w) id
         copies, ctx, wrapper
 
 // ============================================================================
@@ -766,8 +768,22 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%s%s(%s)" indent cont (args |> List.map prettyValue |> String.concat ", ")
     | LIf(c, t, e) ->
         sprintf "%sif %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
-    | LAwait(promise, resumeCont) ->
-        sprintf "%sawait %s then %s" indent (prettyValue promise) resumeCont
     | LHalt v ->
         sprintf "%shalt %s" indent (prettyValue v)
-    | _ -> sprintf "%s..." indent
+    | LStore(width, ptr, value, body) ->
+        sprintf "%sstore[%A] %s <- %s\n%s" indent width (prettyValue ptr) (prettyValue value) (prettyExpr indent body)
+    | LLetLoad(x, width, ptr, body) ->
+        sprintf "%slet %s = load[%A] %s\n%s" indent x width (prettyValue ptr) (prettyExpr indent body)
+    | LLetAllocBox(x, init, body) ->
+        sprintf "%slet %s = allocbox(%s)\n%s" indent x (prettyValue init) (prettyExpr indent body)
+    | LLetLoadBox(x, box, body) ->
+        sprintf "%slet %s = loadbox(%s)\n%s" indent x (prettyValue box) (prettyExpr indent body)
+    | LStoreBox(box, value, body) ->
+        sprintf "%sstorebox %s <- %s\n%s" indent (prettyValue box) (prettyValue value) (prettyExpr indent body)
+    | LCall(x, func, args, body) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = call %s(%s)\n%s" indent x func argsStr (prettyExpr indent body)
+    | LCallIndirect(x, addr, args, body) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = call_indirect %s(%s)\n%s" indent x (prettyValue addr) argsStr (prettyExpr indent body)
+    | _ -> sprintf "%s<unhandled>" indent
