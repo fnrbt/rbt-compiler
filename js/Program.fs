@@ -1159,10 +1159,9 @@ let main args =
         runTest "42 === 43" "42 === 43" "false" |> ignore
         runTest "5 < 10" "5 < 10" "true" |> ignore
         runTest "10 > 5" "10 > 5" "true" |> ignore
-        // String comparison (pointer equality for now - content comparison needs more IR work)
-        // TODO: String content comparison requires loop support in IR
-        // runTest "\"a\" === \"a\"" "\"a\" === \"a\"" "true" |> ignore  // Would need content comparison
-        runTest "var x = \"hi\"; x === x" "var x = \"hi\"; x === x" "true" |> ignore  // Same pointer works
+        // String comparison (pointer equality - same allocation works)
+        // TODO: Content comparison requires compiled function
+        runTest "var x = \"hi\"; x === x" "var x = \"hi\"; x === x" "true" |> ignore
         // Arrow functions - first test stored in variable
         runTest "var f = x => x + 1; f(41)" "var f = x => x + 1; f(41)" "42" |> ignore
         runTest "var g = () => 42; g()" "var g = () => 42; g()" "42" |> ignore

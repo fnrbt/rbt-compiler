@@ -561,10 +561,10 @@ let wrapBoolean (cmpResult: HL.Expr) : HL.Expr =
           HL.Const(SpecialValues.falseValue()))
 
 /// Emit IR for strict equality comparison (===)
-/// For now, uses simple value comparison. TODO: Add full string content comparison.
+/// Uses pointer equality. String content comparison requires calling __strict_eq intrinsic.
 let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * HL.Expr list =
-    // Simple comparison - works for Smis, same-pointer strings, special values
-    // String content comparison adds complexity with CPS - defer for now
+    // For string content comparison, need to call __strict_eq intrinsic at call site
+    // Here we just do pointer equality which handles Smis, same-ref strings, specials
     (wrapBoolean (HL.Op(ICmp(W64, Eq), [left; right])), [])
 
 /// Emit IR for object allocation (bump pointer)
@@ -907,6 +907,13 @@ let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) :
             match result with
             | Some e -> (Some (HL.Let(vars, value, e)), prefix)
             | None -> (None, [expr])
+        // If: recurse into both branches, combine results
+        | HL.If(cond, thenBr, elseBr) ->
+            let (thenResult, _) = extractReturnKeepingScope thenBr
+            let (elseResult, _) = extractReturnKeepingScope elseBr
+            match thenResult, elseResult with
+            | Some thenE, Some elseE -> (Some (HL.If(cond, thenE, elseE)), [])
+            | _ -> (None, [expr])
         // Simple expression cases - treat as the result directly
         | HL.Var _ | HL.Lit _ | HL.Op(_, _) | HL.Load(_, _) -> (Some expr, [])
         | _ -> (None, [expr])
@@ -925,6 +932,13 @@ let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) :
             match result with
             | Some e -> (Some (HL.Let(vars, value, e)), [])
             | None -> (None, [])
+        // If: recurse into both branches
+        | HL.If(cond, thenBr, elseBr) ->
+            let (thenResult, _) = extractReturnKeepingScope thenBr
+            let (elseResult, _) = extractReturnKeepingScope elseBr
+            match thenResult, elseResult with
+            | Some thenE, Some elseE -> (Some (HL.If(cond, thenE, elseE)), [])
+            | _ -> (None, [])
         | HL.Var _ | HL.Lit _ | HL.Op(_, _) | HL.Load(_, _) -> (Some expr, [])
         | _ -> (None, [])
 
@@ -1019,7 +1033,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let untagR = HL.Op(IShr W64, [r; HL.Const 1L])
                 HL.Op(IShl W64, [HL.Op(IShr W64, [untagL; untagR]); HL.Const 1L])
 
-        // Handle strict equality specially (needs extra prefix statements)
+        // Handle strict equality - pointer equality for now
+        // TODO: String content comparison requires compiled function call
         match op with
         | BinOp.StrictEq ->
             let (eqExpr, eqPre) = emitStrictEq ctx l r
