@@ -561,11 +561,10 @@ let wrapBoolean (cmpResult: HL.Expr) : HL.Expr =
           HL.Const(SpecialValues.falseValue()))
 
 /// Emit IR for strict equality comparison (===)
-/// For now, uses simple value comparison. Strings with same content but different
-/// pointers will compare as not equal. TODO: implement proper string content comparison.
+/// For now, uses simple value comparison. TODO: Add full string content comparison.
 let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * HL.Expr list =
     // Simple comparison - works for Smis, same-pointer strings, special values
-    // TODO: Add string content comparison once we have copy/reference tracking
+    // String content comparison adds complexity with CPS - defer for now
     (wrapBoolean (HL.Op(ICmp(W64, Eq), [left; right])), [])
 
 /// Emit IR for object allocation (bump pointer)
