@@ -1155,6 +1155,13 @@ let main args =
         runTest "3.14" "3.14" "3.14" |> ignore
         runTest "2.5" "2.5" "2.5" |> ignore
         runTest "0.123" "0.123" "0.123" |> ignore
+        runTest "42 === 42" "42 === 42" "true" |> ignore
+        runTest "42 === 43" "42 === 43" "false" |> ignore
+        runTest "5 < 10" "5 < 10" "true" |> ignore
+        runTest "10 > 5" "10 > 5" "true" |> ignore
+        // Note: String content comparison not yet implemented - uses pointer equality
+        // runTest "\"a\" === \"a\"" "\"a\" === \"a\"" "true" |> ignore  // Would fail (different allocations)
+        runTest "var x = \"hi\"; x === x" "var x = \"hi\"; x === x" "true" |> ignore  // Same pointer
         printfn "==========================================\n"
 
         // Test async function

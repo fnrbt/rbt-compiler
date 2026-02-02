@@ -552,6 +552,22 @@ let canBeSmi (n: float) : bool =
     n >= -1073741824.0 &&  // -2^30
     n <= 1073741823.0      // 2^30 - 1
 
+/// Convert a comparison result (0/1) to proper JS boolean (true/false heap values)
+/// ICmp returns 0 or 1, but JS needs the special true/false heap pointers
+let wrapBoolean (cmpResult: HL.Expr) : HL.Expr =
+    // if cmpResult then trueValue else falseValue
+    HL.If(cmpResult,
+          HL.Const(SpecialValues.trueValue()),
+          HL.Const(SpecialValues.falseValue()))
+
+/// Emit IR for strict equality comparison (===)
+/// For now, uses simple value comparison. Strings with same content but different
+/// pointers will compare as not equal. TODO: implement proper string content comparison.
+let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * HL.Expr list =
+    // Simple comparison - works for Smis, same-pointer strings, special values
+    // TODO: Add string content comparison once we have copy/reference tracking
+    (wrapBoolean (HL.Op(ICmp(W64, Eq), [left; right])), [])
+
 /// Emit IR for object allocation (bump pointer)
 /// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed)
 /// Uses AllocPtr/AllocPtrSet which map to R12 at codegen
@@ -970,12 +986,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | BinOp.Mod ->
                 // (a % b) works correctly for Smis since tag bit is same
                 HL.JsOp(JsMod, [l; r])
-            | BinOp.Lt -> HL.Op(ICmp(W64, Lt), [l; r])
-            | BinOp.Le -> HL.Op(ICmp(W64, Le), [l; r])
-            | BinOp.Gt -> HL.Op(ICmp(W64, Gt), [l; r])
-            | BinOp.Ge -> HL.Op(ICmp(W64, Ge), [l; r])
-            | BinOp.Eq | BinOp.StrictEq -> HL.Op(ICmp(W64, Eq), [l; r])
-            | BinOp.Ne | BinOp.StrictNe -> HL.Op(ICmp(W64, Ne), [l; r])
+            | BinOp.Lt -> wrapBoolean (HL.Op(ICmp(W64, Lt), [l; r]))
+            | BinOp.Le -> wrapBoolean (HL.Op(ICmp(W64, Le), [l; r]))
+            | BinOp.Gt -> wrapBoolean (HL.Op(ICmp(W64, Gt), [l; r]))
+            | BinOp.Ge -> wrapBoolean (HL.Op(ICmp(W64, Ge), [l; r]))
+            | BinOp.Eq -> wrapBoolean (HL.Op(ICmp(W64, Eq), [l; r]))  // TODO: type coercion
+            | BinOp.Ne -> wrapBoolean (HL.Op(ICmp(W64, Ne), [l; r]))  // TODO: type coercion
+            // Strict equality handled below with extra prefix
+            | BinOp.StrictEq | BinOp.StrictNe -> HL.Const 0L  // placeholder
             | BinOp.And -> HL.Op(IAnd W64, [l; r])
             | BinOp.Or -> HL.Op(IOr W64, [l; r])
             // Bitwise operators - operands need to be untagged for bit ops
@@ -1002,7 +1020,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let untagR = HL.Op(IShr W64, [r; HL.Const 1L])
                 HL.Op(IShl W64, [HL.Op(IShr W64, [untagL; untagR]); HL.Const 1L])
 
-        (result, lPre @ rPre)
+        // Handle strict equality specially (needs extra prefix statements)
+        match op with
+        | BinOp.StrictEq ->
+            let (eqExpr, eqPre) = emitStrictEq ctx l r
+            (eqExpr, lPre @ rPre @ eqPre)
+        | BinOp.StrictNe ->
+            let (eqExpr, eqPre) = emitStrictEq ctx l r
+            let neExpr = HL.Op(ISub W64, [HL.Const 1L; eqExpr])
+            (neExpr, lPre @ rPre @ eqPre)
+        | _ ->
+            (result, lPre @ rPre)
 
     | EUnary(UnaryOp.Neg, operand) ->
         let (e, pre) = compileExpr ctx operand
