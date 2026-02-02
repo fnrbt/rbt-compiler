@@ -17,6 +17,10 @@ open Js.Asm.Jit
 
 /// Alias for HighLang to avoid conflicts with Quotations.Expr
 module HL = Js.IR.HighLang
+module ANF = Js.IR.ANF
+module CpsConvert = Js.IR.CpsConvert
+module Linearity = Js.IR.Linearity
+module LowerToLowIR = Js.IR.LowerToLowIR
 
 // ============================================================================
 // Marker functions (System F# function signatures)
@@ -46,11 +50,27 @@ let rec methodInfoOf (expr: Expr) : MethodInfo =
     | Call(_, mi, _) -> mi
     | _ -> failwithf "Cannot extract MethodInfo from: %A" expr
 
+/// Transform a single expression through the full pipeline
+let transformExprToLowIR (expr: HL.Expr) : Js.IR.LowIR.Expr =
+    // Wrap in a module with no functions
+    let hlModule: HL.Module = { Functions = []; Main = expr }
+    let anfModule = ANF.anfModule hlModule
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule
+    lowModule.Main
+
+/// Transform a program through the full pipeline
+let transformProgramToLowIR (prog: HL.Module) : Js.IR.LowIR.Program =
+    let anfModule = ANF.anfModule prog
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    LowerToLowIR.lowerProgram linearModule
+
 /// Compile a function body with parameters to a CPS expression
 let transformWithParams (paramNames: string list) (stmt: HL.Expr) : LinearCps.Expr =
-    // Wrap the statement in Let bindings for parameters (they're already in scope from compilation)
-    // Just transform directly - the HighLang transform handles everything
-    HL.transform stmt
+    // This function is no longer used - we go directly to LowIR
+    failwith "transformWithParams is deprecated - use transformExprToLowIR instead"
 
 /// Compile a function with parameters to machine code bytes
 let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.Expr) : byte[] =
@@ -66,7 +86,7 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         let _ = LowCodeGen.allocate ctx i
         ()
 
-    let body = LowCodeGen.compile ctx expr
+    let body = LowCodeGen.compile ctx Types.BuiltinRegistry.empty expr
 
     // Load parameters from stack into their allocated locations
     let loadParams =
@@ -102,10 +122,18 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
 /// Compile a quotation (lambda) to machine code bytes
 let compileQuotation (backend: IBackend) (bodyExpr: Expr) : byte[] =
     let (paramNames, impStmt) = compileFunctionBody bodyExpr
-    let cps = transformWithParams paramNames impStmt
-    let paramVars = paramNames |> List.mapi (fun i name -> (name, i))
-    let lowIR = Js.IR.LowIR.lowerWithVars paramVars cps
-    compileWithParams backend paramNames.Length lowIR
+    // Wrap in a function definition
+    let func: HL.FunDef = {
+        Name = "lambda"
+        Params = paramNames
+        ResultCount = 1
+        Body = impStmt
+    }
+    let hlModule: HL.Module = { Functions = [func]; Main = HL.Return [HL.Const 0L] }
+    let lowProg = transformProgramToLowIR hlModule
+    // Get the function and compile it
+    let lowFun = lowProg.Functions |> List.find (fun f -> f.Name = "lambda")
+    LowCodeGen.compileFunctionToBytes backend Types.BuiltinRegistry.empty lowFun
 
 /// Compile functions and return a dictionary of MethodInfo -> address
 /// Keyed by marker function, not string
@@ -162,56 +190,52 @@ let runDemos() =
     printfn "Test 1: double(21) = 42"
     let doubleAddr = addrOf <@ double @>
     let test1Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 doubleAddr)), [HL.Lit(HL.LInt 21L)])]
-    let test1Cps = HL.transform test1Stmt
-    let test1Low = Js.IR.LowIR.lower test1Cps
-    let test1Code = LowCodeGen.compileToBytes backend test1Low
+    let test1Low = transformExprToLowIR test1Stmt
+    let test1Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test1Low
     let test1Addr = jit.WriteCode(test1Code)
     let test1Func = Marshal.GetDelegateForFunctionPointer<TestFunc>(test1Addr)
     let result1 = test1Func.Invoke()
     printfn "  Result: %d" result1
-    if result1 = 42L then printfn "  ✓ PASS" else printfn "  ✗ FAIL (expected 42)"
+    if result1 = 42L then printfn "  PASS" else printfn "  FAIL (expected 42)"
 
     // Test 2: addTwo(10, 32) = 42
     printfn ""
     printfn "Test 2: addTwo(10, 32) = 42"
     let addTwoAddr = addrOf <@ addTwo @>
     let test2Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 addTwoAddr)), [HL.Lit(HL.LInt 10L); HL.Lit(HL.LInt 32L)])]
-    let test2Cps = HL.transform test2Stmt
-    let test2Low = Js.IR.LowIR.lower test2Cps
-    let test2Code = LowCodeGen.compileToBytes backend test2Low
+    let test2Low = transformExprToLowIR test2Stmt
+    let test2Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test2Low
     let test2Addr = jit.WriteCode(test2Code)
     let test2Func = Marshal.GetDelegateForFunctionPointer<TestFunc>(test2Addr)
     let result2 = test2Func.Invoke()
     printfn "  Result: %d" result2
-    if result2 = 42L then printfn "  ✓ PASS" else printfn "  ✗ FAIL (expected 42)"
+    if result2 = 42L then printfn "  PASS" else printfn "  FAIL (expected 42)"
 
     // Test 3: sub(7, 3) = 4
     printfn ""
     printfn "Test 3: sub(7, 3) = 4"
     let subAddr = addrOf <@ sub @>
     let test3Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 subAddr)), [HL.Lit(HL.LInt 7L); HL.Lit(HL.LInt 3L)])]
-    let test3Cps = HL.transform test3Stmt
-    let test3Low = Js.IR.LowIR.lower test3Cps
-    let test3Code = LowCodeGen.compileToBytes backend test3Low
+    let test3Low = transformExprToLowIR test3Stmt
+    let test3Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test3Low
     let test3Addr = jit.WriteCode(test3Code)
     let test3Func = Marshal.GetDelegateForFunctionPointer<TestFunc>(test3Addr)
     let result3 = test3Func.Invoke()
     printfn "  Result: %d" result3
-    if result3 = 4L then printfn "  ✓ PASS" else printfn "  ✗ FAIL (expected 4)"
+    if result3 = 4L then printfn "  PASS" else printfn "  FAIL (expected 4)"
 
     // Test 4: mul(6, 7) = 42
     printfn ""
     printfn "Test 4: mul(6, 7) = 42"
     let mulAddr = addrOf <@ mul @>
     let test4Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 mulAddr)), [HL.Lit(HL.LInt 6L); HL.Lit(HL.LInt 7L)])]
-    let test4Cps = HL.transform test4Stmt
-    let test4Low = Js.IR.LowIR.lower test4Cps
-    let test4Code = LowCodeGen.compileToBytes backend test4Low
+    let test4Low = transformExprToLowIR test4Stmt
+    let test4Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test4Low
     let test4Addr = jit.WriteCode(test4Code)
     let test4Func = Marshal.GetDelegateForFunctionPointer<TestFunc>(test4Addr)
     let result4 = test4Func.Invoke()
     printfn "  Result: %d" result4
-    if result4 = 42L then printfn "  ✓ PASS" else printfn "  ✗ FAIL (expected 42)"
+    if result4 = 42L then printfn "  PASS" else printfn "  FAIL (expected 42)"
 
     // Test 5: Local function - let helper x = x + 1 in helper 41
     printfn ""
@@ -220,14 +244,13 @@ let runDemos() =
         let helper x = x + 1
         helper 41
     @>
-    let cpsProg5 = HL.transformProgram prog5
-    let lowProg5 = Js.IR.LowIR.lowerProgram cpsProg5
-    let code5 = LowCodeGen.compileProgramToBytes backend lowProg5
+    let lowProg5 = transformProgramToLowIR prog5
+    let code5 = LowCodeGen.compileProgramToBytes backend Types.BuiltinRegistry.empty lowProg5
     let addr5 = jit.WriteCode(code5)
     let func5 = Marshal.GetDelegateForFunctionPointer<TestFunc>(addr5)
     let result5 = func5.Invoke()
     printfn "  Result: %d" result5
-    if result5 = 42L then printfn "  ✓ PASS" else printfn "  ✗ FAIL (expected 42)"
+    if result5 = 42L then printfn "  PASS" else printfn "  FAIL (expected 42)"
 
     // Test 6: Local function with captured variable (lambda lifting)
     printfn ""
@@ -237,14 +260,13 @@ let runDemos() =
         let add x = x + offset
         add 32
     @>
-    let cpsProg6 = HL.transformProgram prog6
-    let lowProg6 = Js.IR.LowIR.lowerProgram cpsProg6
-    let code6 = LowCodeGen.compileProgramToBytes backend lowProg6
+    let lowProg6 = transformProgramToLowIR prog6
+    let code6 = LowCodeGen.compileProgramToBytes backend Types.BuiltinRegistry.empty lowProg6
     let addr6 = jit.WriteCode(code6)
     let func6 = Marshal.GetDelegateForFunctionPointer<TestFunc>(addr6)
     let result6 = func6.Invoke()
     printfn "  Result: %d" result6
-    if result6 = 42L then printfn "  ✓ PASS" else printfn "  ✗ FAIL (expected 42)"
+    if result6 = 42L then printfn "  PASS" else printfn "  FAIL (expected 42)"
 
     printfn ""
     printfn "=========================================="

@@ -16,6 +16,21 @@ open Js.QuoteLang.Compile    // Compiler
 open Js.QuoteLang.TypedPtr
 open Js.IR.Types
 
+module HL = Js.IR.HighLang
+module ANF = Js.IR.ANF
+module CpsConvert = Js.IR.CpsConvert
+module Linearity = Js.IR.Linearity
+module LowerToLowIR = Js.IR.LowerToLowIR
+
+/// Transform HighLang expression through full pipeline to LowIR
+let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
+    let hlModule: HL.Module = { Functions = []; Main = expr }
+    let anfModule = ANF.anfModule hlModule
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule
+    lowModule.Main
+
 // ============================================================================
 // Real Intrinsic Implementations
 // These work with actual JsValue bit patterns
@@ -151,10 +166,25 @@ let getPropertyWithProto (obj: int64) (propHash: int64) (lookupFunc: int64) : in
 /// Compile a quotation to machine code bytes
 let compileQuotation (backend: IBackend) (bodyExpr: Microsoft.FSharp.Quotations.Expr) : byte[] =
     let (paramNames, impStmt) = compileFunctionBody bodyExpr
-    let cps = transform impStmt
-    let paramVars = paramNames |> List.mapi (fun i name -> (name, i))
-    let lowIR = Js.IR.LowIR.lowerWithVars paramVars cps
-    Js.IR.FunctionDemo.compileWithParams backend paramNames.Length lowIR
+    // Wrap in a function definition
+    let func: HL.FunDef = {
+        Name = "compiled_quotation"
+        Params = paramNames
+        ResultCount = 1
+        Body = impStmt
+    }
+    let hlModule: HL.Module = {
+        Functions = [func]
+        Main = HL.Return [HL.Const 0L]  // Dummy main - we only extract the function
+    }
+    // Compile through pipeline
+    let anfModule = ANF.anfModule hlModule
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule
+    // Get the compiled function
+    let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = "compiled_quotation")
+    Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun
 
 // ============================================================================
 // Intrinsics Table
@@ -188,10 +218,25 @@ type IntrinsicsTable = {
 
 /// Compile an Expr program to native code (for complex intrinsics with loops)
 let compileImpProgram (backend: IBackend) (paramNames: string list) (stmt: Expr) : byte[] =
-    let cps = transform stmt
-    let paramVars = paramNames |> List.mapi (fun i name -> (name, i))
-    let lowIR = Js.IR.LowIR.lowerWithVars paramVars cps
-    Js.IR.FunctionDemo.compileWithParams backend paramNames.Length lowIR
+    // Wrap in a function definition
+    let func: HL.FunDef = {
+        Name = "compiled_imp"
+        Params = paramNames
+        ResultCount = 1
+        Body = stmt
+    }
+    let hlModule: HL.Module = {
+        Functions = [func]
+        Main = HL.Return [HL.Const 0L]  // Dummy main - we only extract the function
+    }
+    // Compile through pipeline
+    let anfModule = ANF.anfModule hlModule
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule
+    // Get the compiled function
+    let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = "compiled_imp")
+    Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun
 
 /// Build the createArgumentsObject intrinsic as IR
 /// Parameters: ctxPtr, argCount, argsStackPtr
@@ -492,9 +537,8 @@ type TestFunc = delegate of unit -> int64
 /// Compile a test stub that calls a function with constant arguments
 let compileTestStub (backend: IBackend) (jit: JitCompiler) (funcAddr: nativeint) (args: int64 list) : nativeint =
     let stmt = Return [CallIndirect(Lit(LInt (int64 funcAddr)), args |> List.map Const)]
-    let cps = transform stmt
-    let lowIR = Js.IR.LowIR.lower cps
-    let (code, patches) = Js.IR.LowCodeGen.compileToBytesWithPatches backend lowIR
+    let lowIR = transformToLowIR stmt
+    let (code, patches) = Js.IR.LowCodeGen.compileToBytesWithPatches backend Js.IR.Types.BuiltinRegistry.empty lowIR
     jit.WriteCodeWithPatches(code, patches)
 
 /// Demo: test the real intrinsics

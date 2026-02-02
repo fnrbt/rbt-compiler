@@ -18,6 +18,8 @@ type MicrotaskNode =
 
 let MicrotaskNodeSize = int64 (Marshal.SizeOf<MicrotaskNode>())
 
+/// Queue offsets within HeapState struct (used by JIT)
+/// HeapState layout: [0:8] AllocPtr, [8:8] HeapBase, [16:8] MicrotaskHead, [24:8] MicrotaskTail
 module QueueOffsets =
-    let Head = 120L
-    let Tail = 128L
+    let Head = 16L
+    let Tail = 24L

@@ -50,3 +50,28 @@ type JsOp =
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning
 type Builtin = string
+
+/// Registry of pre-compiled builtin functions
+/// Passed through compilation to resolve builtin calls to addresses
+type BuiltinRegistry = {
+    /// Try to get address of a builtin by name
+    TryGetAddress: string -> int64 option
+}
+
+module BuiltinRegistry =
+    /// Empty registry (no builtins registered)
+    let empty = { TryGetAddress = fun _ -> None }
+
+    /// Create registry from a map
+    let fromMap (m: Map<string, int64>) =
+        { TryGetAddress = fun name -> Map.tryFind name m }
+
+    /// Check if a builtin is registered
+    let isRegistered (reg: BuiltinRegistry) (name: string) =
+        (reg.TryGetAddress name).IsSome
+
+    /// Get address or fail
+    let getAddress (reg: BuiltinRegistry) (name: string) =
+        match reg.TryGetAddress name with
+        | Some addr -> addr
+        | None -> failwithf "Unknown builtin: %s" name

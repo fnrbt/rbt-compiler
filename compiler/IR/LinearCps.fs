@@ -104,7 +104,8 @@ type Expr =
 
     // Async/await
     // Await checks promise state: if resolved, returns value; if pending, suspends
-    | LetAwait of var:string * promise:Value * body:Expr
+    // asyncPromise is the async function's own promise to return when pending
+    | LetAwait of var:string * promise:Value * asyncPromise:string * body:Expr
 
     // Halt (value consumed)
     | Halt of Value
@@ -223,8 +224,8 @@ let rec prettyPrint (expr: Expr) : string =
         let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
         sprintf "let %s = { %s } in\n%s" x propsStr (prettyPrint b)
 
-    | LetAwait(x, promise, b) ->
-        sprintf "let %s = await %s in\n%s" x (prettyValue promise) (prettyPrint b)
+    | LetAwait(x, promise, asyncPromise, b) ->
+        sprintf "let %s = await %s (asyncPromise=%s) in\n%s" x (prettyValue promise) asyncPromise (prettyPrint b)
 
     | _ -> "..."
 
