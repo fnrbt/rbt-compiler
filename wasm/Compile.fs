@@ -12,6 +12,10 @@ module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
 module LowIR = Js.IR.LowIR
 module LowCodeGen = Js.IR.LowCodeGen
+module ANF = Js.IR.ANF
+module CpsConvert = Js.IR.CpsConvert
+module Linearity = Js.IR.Linearity
+module LowerToLowIR = Js.IR.LowerToLowIR
 
 // ============================================================================
 // Compiled Function Types
@@ -60,28 +64,31 @@ let freeRuntime (rt: WasmRuntime) =
 
 /// Compile HighLang Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
-    // HighLang -> LinearCPS
-    let cps = HL.transform ir
+    // Wrap in module
+    let hlModule: HL.Module = { Functions = []; Main = ir }
 
-    // LinearCPS -> LowIR
-    let lowIR = LowIR.lower cps
+    // HighLang -> ANF -> CPS -> Linearity -> LowIR
+    let anfModule = ANF.anfModule hlModule
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule
 
     // LowIR -> machine code bytes
-    let code = LowCodeGen.compileToBytes backend lowIR
+    let code = LowCodeGen.compileToBytes backend lowModule.Main
 
     // Write to executable memory
     jit.WriteCode(code)
 
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    // HighLang Module -> LinearCPS Program
-    let cpsProg = HL.transformProgram prog
-
-    // LinearCPS Program -> LowIR Program
-    let lowProg = LowIR.lowerProgram cpsProg
+    // HighLang -> ANF -> CPS -> Linearity -> LowIR
+    let anfModule = ANF.anfModule prog
+    let cpsModule = CpsConvert.convertModule anfModule
+    let linearModule = Linearity.linearizeProgram cpsModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule
 
     // LowIR Program -> machine code bytes
-    let code = LowCodeGen.compileProgramToBytes backend lowProg
+    let code = LowCodeGen.compileProgramToBytes backend lowModule
 
     // Write to executable memory
     jit.WriteCode(code)
