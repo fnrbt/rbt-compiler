@@ -61,7 +61,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
         Set.union ctorVars argVars
     | EFunction(name, params', body) ->
         // Function expression: free vars are those used but not in params
-        let bodyVars = body |> List.map freeVarsStmt |> Set.unionMany
+        let bodyVars = freeVarsStmts body
         let boundVars =
             match name with
             | Some n -> Set.add n (Set.ofList params')
@@ -70,7 +70,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | EAwait expr -> freeVarsExpr expr
     | EAsyncFunction(name, params', body) ->
         // Async function expression: same as regular function
-        let bodyVars = body |> List.map freeVarsStmt |> Set.unionMany
+        let bodyVars = freeVarsStmts body
         let boundVars =
             match name with
             | Some n -> Set.add n (Set.ofList params')
@@ -115,19 +115,21 @@ and freeVarsStmt (stmt: Stmt) : Set<string> =
     | SReturn expr -> match expr with Some e -> freeVarsExpr e | None -> Set.empty
     | SFunction(name, params', body) ->
         // Function declaration: binds name, params are local
-        let bodyVars = body |> List.map freeVarsStmt |> Set.unionMany
+        // Use freeVarsStmts to properly track local variable declarations
+        let bodyVars = freeVarsStmts body
         let localVars = Set.ofList (name :: params')
         Set.difference bodyVars localVars
     | SAsyncFunction(name, params', body) ->
         // Async function declaration: same as regular function
-        let bodyVars = body |> List.map freeVarsStmt |> Set.unionMany
+        let bodyVars = freeVarsStmts body
         let localVars = Set.ofList (name :: params')
         Set.difference bodyVars localVars
     | SThrow expr -> freeVarsExpr expr
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
-        let tryVars = tryBody |> List.map freeVarsStmt |> Set.unionMany
-        let catchVars = catchBody |> List.map freeVarsStmt |> Set.unionMany
-        let finallyVars = finallyBody |> Option.map (List.map freeVarsStmt >> Set.unionMany) |> Option.defaultValue Set.empty
+        // Use freeVarsStmts to properly track local variable declarations
+        let tryVars = freeVarsStmts tryBody
+        let catchVars = freeVarsStmts catchBody
+        let finallyVars = finallyBody |> Option.map freeVarsStmts |> Option.defaultValue Set.empty
         // exnVar is bound in catch body
         Set.unionMany [tryVars; Set.remove exnVar catchVars; finallyVars]
     | SSwitch(expr, cases) ->
@@ -136,7 +138,7 @@ and freeVarsStmt (stmt: Stmt) : Set<string> =
             cases
             |> List.collect (fun c ->
                 let testVars = c.Test |> Option.map freeVarsExpr |> Option.defaultValue Set.empty
-                let bodyVars = c.Body |> List.map freeVarsStmt |> Set.unionMany
+                let bodyVars = freeVarsStmts c.Body
                 [testVars; bodyVars])
             |> Set.unionMany
         Set.union exprVars caseVars
@@ -1644,7 +1646,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | None -> fresh ctx "anon"
 
         // Calculate captured variables (free vars minus params and function name)
-        let bodyFreeVars = body |> List.map freeVarsStmt |> Set.unionMany
+        // Use freeVarsStmts to properly track local variable declarations
+        let bodyFreeVars = freeVarsStmts body
         let paramSet = Set.ofList parameters
         let captured =
             bodyFreeVars
@@ -1702,32 +1705,71 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EAwait(promise) ->
         // Await expression: lower to promise intrinsic calls
-        // 1. Get promise state
-        // 2. If resolved (0): return value
-        // 3. If pending (1): suspend (TODO: full async)
-        // 4. If rejected (2): propagate error
+        // JavaScript semantics: await on non-promise returns value directly
+        //
+        // Value representation:
+        // - SMI (small integer): LSB=0, actual value in upper bits
+        // - Heap pointer (including promises): LSB=1
+        //
+        // 1. Check if value is SMI (LSB=0) - return directly
+        // 2. If heap pointer (LSB=1), treat as promise:
+        //    - Get promise state
+        //    - If resolved (0): return value
+        //    - If pending (1): suspend (TODO: full async)
+        //    - If rejected (2): propagate error
         let (promiseExpr, promisePre) = compileExpr ctx promise
-        let promiseTmp = fresh ctx "promise"
-        let stateTmp = fresh ctx "state"
+        let valueTmp = fresh ctx "awaitValue"
         let resultTmp = fresh ctx "awaited"
 
-        // Use promise intrinsics to check state and get value
-        // __promise_get_state returns 0=resolved, 1=pending, 2=rejected
-        // __promise_get_value returns the value (only valid if not pending)
-        let getState = HL.Builtin("__promise_get_state", [HL.Var promiseTmp])
-        let getValue = HL.Builtin("__promise_get_value", [HL.Var promiseTmp])
+        // Check if value is SMI (LSB=0)
+        let isSmi = HL.Op(ICmp(W64, Eq), [
+            HL.Op(IAnd(W64), [HL.Var valueTmp; HL.Lit(HL.LInt 1L)])
+            HL.Lit(HL.LInt 0L)
+        ])
 
-        // For now, simple synchronous await: check if resolved, get value
-        // TODO: handle pending case with continuation suspension
+        // For non-SMI (heap pointer), use promise intrinsics:
+        // Look up and inline intrinsics from registry
+        let promiseValue =
+            match ctx.Intrinsics with
+            | Some registry ->
+                let stateTmp = fresh ctx "promiseState"
+                let valueTmpResult = fresh ctx "promiseVal"
+
+                // Inline __promise_get_state
+                let stateIntr = tryFind registry "__promise_get_state"
+                let valueIntr = tryFind registry "__promise_get_value"
+
+                match stateIntr, valueIntr with
+                | Some getStateIntr, Some getValueIntr ->
+                    let (stateExpr, statePre) = inlineIntrinsic ctx getStateIntr [HL.Var valueTmp]
+                    let (valueExpr, valuePre) = inlineIntrinsic ctx getValueIntr [HL.Var valueTmp]
+
+                    // Build: let state = getState; if state == 0 then getValue else 0
+                    HL.seqList (
+                        statePre @
+                        [HL.Set(stateTmp, stateExpr)] @
+                        valuePre @
+                        [HL.Set(valueTmpResult,
+                            HL.If(
+                                HL.Op(ICmp(W64, Eq), [HL.Var stateTmp; HL.Lit(HL.LInt 0L)]),
+                                valueExpr,  // resolved: return value
+                                HL.Lit(HL.LInt 0L)  // TODO: handle pending/rejected
+                            ));
+                         HL.Var valueTmpResult]
+                    )
+                | _ ->
+                    failwith "Promise intrinsics not found in registry"
+            | None ->
+                // No intrinsics available - use simple fallback
+                HL.Lit(HL.LInt 0L)
+
+        // If SMI, return value directly; if heap pointer, treat as promise
         (HL.Var resultTmp, promisePre @ [
-            HL.Set(promiseTmp, promiseExpr)
-            HL.Set(stateTmp, getState)
-            // If state == 0 (resolved), get the value; otherwise return 0 for now
+            HL.Set(valueTmp, promiseExpr)
             HL.Set(resultTmp,
-                HL.If(
-                    HL.Op(ICmp(W64, Eq), [HL.Var stateTmp; HL.Lit(HL.LInt 0L)]),
-                    getValue,
-                    HL.Lit(HL.LInt 0L)  // TODO: handle pending/rejected
+                HL.If(isSmi,
+                    HL.Var valueTmp,  // SMI: return as-is
+                    promiseValue      // Promise: extract resolved value
                 ))
         ])
 
@@ -1742,7 +1784,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | None -> fresh ctx "async_anon"
 
         // Calculate captured variables
-        let bodyFreeVars = body |> List.map freeVarsStmt |> Set.unionMany
+        // Use freeVarsStmts to properly track local variable declarations
+        let bodyFreeVars = freeVarsStmts body
         let paramSet = Set.ofList parameters
         let captured =
             bodyFreeVars
@@ -1778,40 +1821,36 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let bodyStmts = body |> List.map (compileStmt funcCtx)
 
         // Async function body: wrapped in promise creation
-        // The function allocates a promise, executes the body (which may await),
+        // The function allocates a promise using intrinsics, executes the body (which may await),
         // and resolves the promise with the return value
         let promiseTmp = fresh ctx "asyncPromise"
         let resultTmp = fresh ctx "asyncResult"
 
-        // Allocate promise object: { state: 1, value: undefined, callbacks: [] }
-        // state: 0=resolved, 1=pending, 2=rejected
-        let promiseShape = ctx.Shapes.GetOrCreate(Map.ofList [("state", 0); ("value", 1); ("callbacks", 2)])
-        let (promiseAlloc, promiseAllocStmts) = emitObjAlloc ctx 3L promiseShape.Id
+        // Inline __promise_create intrinsic
+        let (promiseCreateExpr, promiseCreatePre) =
+            match funcCtx.Intrinsics with
+            | Some registry ->
+                match tryFind registry "__promise_create" with
+                | Some createIntr ->
+                    inlineIntrinsic funcCtx createIntr []
+                | None ->
+                    failwith "__promise_create intrinsic not found"
+            | None ->
+                // Fallback: use a simple literal (won't work properly but allows compilation)
+                (HL.Lit(HL.LInt 0L), [])
 
-        // Initialize promise fields
-        let (_, stateSetStmts) = emitObjSet ctx (HL.Var promiseTmp) (HL.Const 0L) (HL.Const 2L)  // state=1 (pending), as Smi: 2
-        let (_, valueSetStmts) = emitObjSet ctx (HL.Var promiseTmp) (HL.Const 1L) (HL.Const(SpecialValues.undefinedValue()))
-
-        // Create empty callbacks array
-        let callbacksArrayTmp = fresh ctx "callbacks"
-        let (callbacksAlloc, callbacksAllocStmts) = emitObjAlloc ctx 0L 0L  // empty array
-        let (_, callbacksSetStmts) = emitObjSet ctx (HL.Var promiseTmp) (HL.Const 2L) (HL.Var callbacksArrayTmp)
-
-        // The body: capture loads, then body statements
-        // At return points, we need to resolve the promise instead of returning directly
-        // For now, we wrap the body and resolve at the end
+        // The body: capture loads, create promise, run body, resolve promise
+        // For now, we run body synchronously and resolve with result
+        // TODO: Handle await points that suspend execution
         let asyncBody = HL.seqList (
             captureLoads @
-            promiseAllocStmts @
-            [HL.Set(promiseTmp, promiseAlloc)] @
-            stateSetStmts @
-            valueSetStmts @
-            callbacksAllocStmts @
-            [HL.Set(callbacksArrayTmp, callbacksAlloc)] @
-            callbacksSetStmts @
+            promiseCreatePre @
+            [HL.Set(promiseTmp, promiseCreateExpr)] @
             bodyStmts @
-            // After body completes, the promise should be resolved
-            // Return the promise as the function result
+            // After body completes, resolve the promise with the result
+            // The body's return value is in resultTmp (need to capture it)
+            // For now, just return the promise (which is still pending)
+            // TODO: Hook into return statements to capture value and resolve
             [HL.Return [HL.Var promiseTmp]]
         )
 
@@ -2043,7 +2082,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     | SFunction(name, parameters, body) ->
         // Compute free variables (captured from enclosing scope)
-        let bodyFreeVars = body |> List.map freeVarsStmt |> Set.unionMany
+        // Use freeVarsStmts to properly track local variable declarations
+        let bodyFreeVars = freeVarsStmts body
         let paramSet = Set.ofList parameters
 
         // Free vars are those not bound by parameters and not the function itself
@@ -2133,7 +2173,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     | SAsyncFunction(name, parameters, body) ->
         // Async function declaration: similar to regular function but returns a promise
-        let bodyFreeVars = body |> List.map freeVarsStmt |> Set.unionMany
+        // Use freeVarsStmts to properly track local variable declarations
+        let bodyFreeVars = freeVarsStmts body
         let paramSet = Set.ofList parameters
 
         let captured =
