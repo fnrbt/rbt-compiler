@@ -1411,8 +1411,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> List.unzip
             |> fun (exprs, pres) -> (exprs, List.concat pres)
 
-        let callExpr = HL.JsCallIndirect(closureExpr, HL.Const(SpecialValues.undefinedValue()), argExprs)
-        (callExpr, closurePre @ argPre)
+        // Extract function pointer from closure (closureExpr is the closure pointer)
+        // Bind closure to temp, then load function pointer from it
+        let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var closureTmp)
+
+        // Closure is passed as first argument (functions expect closure as first param)
+        let allStmts = closurePre @ argPre @ [HL.Set(closureTmp, closureExpr)] @ funcPtrStmts
+        (HL.CallIndirect(funcPtr, HL.Var closureTmp :: argExprs), allStmts)
 
     | ECall(_, _) ->
         // Other complex calls not yet supported

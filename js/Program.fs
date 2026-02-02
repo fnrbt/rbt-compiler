@@ -1166,8 +1166,9 @@ let main args =
         runTest "var f = x => x + 1; f(41)" "var f = x => x + 1; f(41)" "42" |> ignore
         runTest "var g = () => 42; g()" "var g = () => 42; g()" "42" |> ignore
         runTest "var h = (a, b) => a + b; h(20, 22)" "var h = (a, b) => a + b; h(20, 22)" "42" |> ignore
-        // IIFE style - currently hangs, needs investigation
-        // runTest "((x) => x + 1)(41)" "((x) => x + 1)(41)" "42" |> ignore
+        // IIFE style
+        printfn "  Testing IIFE..."
+        runTest "((x) => x + 1)(41)" "((x) => x + 1)(41)" "42" |> ignore
         // More tests
         runTest "-42" "-42" "-42" |> ignore
         runTest "var arr = [1, 2, 3]; arr[1]" "var arr = [1, 2, 3]; arr[1]" "2" |> ignore
