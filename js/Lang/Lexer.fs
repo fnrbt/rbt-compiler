@@ -30,7 +30,7 @@ type Token =
     | TPlusPlus | TMinusMinus
     // Punctuation
     | TLParen | TRParen | TLBrace | TRBrace | TLBracket | TRBracket
-    | TComma | TColon | TSemi | TDot | TQuestion
+    | TComma | TColon | TSemi | TDot | TQuestion | TArrow
     // End of file
     | TEof
 
@@ -269,6 +269,8 @@ let nextToken state : TokenInfo =
                     if peek state = '=' then
                         advance state |> ignore; TStrictEq
                     else TEq
+                elif peek state = '>' then
+                    advance state |> ignore; TArrow
                 else TAssign
             | '!' ->
                 advance state |> ignore

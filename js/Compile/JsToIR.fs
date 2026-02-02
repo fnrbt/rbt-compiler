@@ -1399,6 +1399,21 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Call with this=obj using JS calling convention
         (HL.JsCallIndirect(funcPtr, HL.Var objTmp, argExprs), allPre)
 
+    | ECall(EFunction(_, _, _) as funcExpr, args) ->
+        // IIFE: immediately invoked function expression
+        // Compile the function expression, then call it
+        let (closureExpr, closurePre) = compileExpr ctx funcExpr
+        let closureTmp = fresh ctx "iifeClos"
+
+        // Compile arguments
+        let (argExprs, argPre) =
+            args |> List.map (compileExpr ctx)
+            |> List.unzip
+            |> fun (exprs, pres) -> (exprs, List.concat pres)
+
+        let callExpr = HL.JsCallIndirect(closureExpr, HL.Const(SpecialValues.undefinedValue()), argExprs)
+        (callExpr, closurePre @ argPre)
+
     | ECall(_, _) ->
         // Other complex calls not yet supported
         (HL.Const 0L, [])  // TODO

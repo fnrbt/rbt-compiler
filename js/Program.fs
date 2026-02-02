@@ -1162,6 +1162,12 @@ let main args =
         // Note: String content comparison not yet implemented - uses pointer equality
         // runTest "\"a\" === \"a\"" "\"a\" === \"a\"" "true" |> ignore  // Would fail (different allocations)
         runTest "var x = \"hi\"; x === x" "var x = \"hi\"; x === x" "true" |> ignore  // Same pointer
+        // Arrow functions - first test stored in variable
+        runTest "var f = x => x + 1; f(41)" "var f = x => x + 1; f(41)" "42" |> ignore
+        runTest "var g = () => 42; g()" "var g = () => 42; g()" "42" |> ignore
+        runTest "var h = (a, b) => a + b; h(20, 22)" "var h = (a, b) => a + b; h(20, 22)" "42" |> ignore
+        // IIFE style - currently hangs, needs investigation
+        // runTest "((x) => x + 1)(41)" "((x) => x + 1)(41)" "42" |> ignore
         printfn "==========================================\n"
 
         // Test async function

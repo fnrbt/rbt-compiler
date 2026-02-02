@@ -94,22 +94,26 @@ let private postfix state parseBase handlers =
 // ============================================================================
 
 let rec private parsePrimary state =
-    match peek state with
-    | TNumber n -> advance state |> ignore; ENumber n
-    | TString s -> advance state |> ignore; EString s
-    | TTrue -> advance state |> ignore; EBool true
-    | TFalse -> advance state |> ignore; EBool false
-    | TNull -> advance state |> ignore; ENull
-    | TUndefined -> advance state |> ignore; EUndefined
-    | TThis -> advance state |> ignore; EThis
-    | TIdent name -> advance state |> ignore; EVar name
-    | TLParen -> bracketed state TLParen TRParen parseExpr
-    | TLBrace -> parseObjectLiteral state
-    | TLBracket -> parseArrayLiteral state
-    | TFunction -> parseFunctionExpr state
-    | TNew -> parseNewExpr state
-    | TAsync -> parseAsyncFunctionExpr state
-    | _ -> failwithf "Unexpected token %A" (peek state)
+    // Try arrow function first (handles x => and (x) => cases)
+    match tryParseArrowFunction state with
+    | Some arrowFn -> arrowFn
+    | None ->
+        match peek state with
+        | TNumber n -> advance state |> ignore; ENumber n
+        | TString s -> advance state |> ignore; EString s
+        | TTrue -> advance state |> ignore; EBool true
+        | TFalse -> advance state |> ignore; EBool false
+        | TNull -> advance state |> ignore; ENull
+        | TUndefined -> advance state |> ignore; EUndefined
+        | TThis -> advance state |> ignore; EThis
+        | TIdent name -> advance state |> ignore; EVar name
+        | TLParen -> bracketed state TLParen TRParen parseExpr
+        | TLBrace -> parseObjectLiteral state
+        | TLBracket -> parseArrayLiteral state
+        | TFunction -> parseFunctionExpr state
+        | TNew -> parseNewExpr state
+        | TAsync -> parseAsyncFunctionExpr state
+        | _ -> failwithf "Unexpected token %A" (peek state)
 
 and private parseObjectLiteral state =
     bracketed state TLBrace TRBrace (fun state ->
@@ -147,6 +151,61 @@ and private parseAsyncFunctionExpr state =
     let parameters = parseParameters state
     let body = parseBlock state
     EAsyncFunction(name, parameters, body)
+
+/// Try to parse arrow function: (params) => body or ident => body
+and private tryParseArrowFunction state =
+    let startPos = state.Pos
+    match peek state with
+    | TIdent name ->
+        // Single param arrow: x => body
+        advance state |> ignore
+        if peek state = TArrow then
+            advance state |> ignore
+            let body = parseArrowBody state
+            Some (EFunction(None, [name], body))
+        else
+            // Not an arrow function, restore position
+            state.Pos <- startPos
+            None
+    | TLParen ->
+        // Try (params) => body
+        advance state |> ignore  // consume (
+        // Parse comma-separated identifiers
+        let mutable params = []
+        let mutable valid = true
+        while valid && peek state <> TRParen do
+            match peek state with
+            | TIdent name ->
+                advance state |> ignore
+                params <- params @ [name]
+                if peek state = TComma then
+                    advance state |> ignore
+                elif peek state <> TRParen then
+                    valid <- false
+            | TRParen -> ()  // empty params or end
+            | _ -> valid <- false
+        if valid && peek state = TRParen then
+            advance state |> ignore  // consume )
+            if peek state = TArrow then
+                advance state |> ignore
+                let body = parseArrowBody state
+                Some (EFunction(None, params, body))
+            else
+                // Not arrow, restore and return None
+                state.Pos <- startPos
+                None
+        else
+            state.Pos <- startPos
+            None
+    | _ -> None
+
+/// Parse arrow function body: either expression or block
+and private parseArrowBody state =
+    if peek state = TLBrace then
+        parseBlock state  // { statements }
+    else
+        // Single expression - wrap in return
+        [SReturn(Some (parseAssignment state))]
 
 and private parseNewExpr state =
     expect state TNew
