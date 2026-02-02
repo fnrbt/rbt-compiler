@@ -50,6 +50,18 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     | DerivedPatterns.Int32 n -> (HL.Lit (HL.LInt (int64 n)), TInt64, env)
     | DerivedPatterns.Int64 n -> (HL.Lit (HL.LInt n), TInt64, env)
 
+    // Value patterns for literals and constants
+    | Patterns.Value (obj, ty) ->
+        match obj with
+        | null when ty = typeof<unit> -> (HL.Lit(HL.LInt 0L), TInt64, env)
+        | null -> (HL.Lit(HL.LInt 0L), TInt64, env)
+        | :? int64 as n -> (HL.Lit(HL.LInt n), TInt64, env)
+        | :? int32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
+        | :? int as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
+        | :? bool as b -> (HL.Lit(HL.LInt (if b then 1L else 0L)), TInt64, env)
+        | :? unit -> (HL.Lit(HL.LInt 0L), TInt64, env)
+        | _ -> failwithf "Unsupported value: %A (type: %s)" obj (ty.Name)
+
     | Var v ->
         let typ = Map.tryFind v.Name env |> Option.defaultValue TInt64
         (HL.Var v.Name, typ, env)
