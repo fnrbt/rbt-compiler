@@ -6,7 +6,8 @@ module Js.IR.NamedFunctions
 open Microsoft.FSharp.Quotations
 open Microsoft.FSharp.Quotations.Patterns
 open Microsoft.FSharp.Quotations.DerivedPatterns
-open Js.QuoteLang.QuoteLang
+open Js.QuoteLang.QuoteLang  // Markers
+open Js.QuoteLang.Compile    // Compiler
 
 /// Alias for HighLang to avoid conflicts with Quotations.Expr
 module HL = Js.IR.HighLang

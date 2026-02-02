@@ -102,6 +102,10 @@ type Expr =
     | LetJsNewArray of var:string * elems:Value list * body:Expr
     | LetJsNewObject of var:string * props:(string * Value) list * body:Expr
 
+    // Async/await
+    // Await checks promise state: if resolved, returns value; if pending, suspends
+    | LetAwait of var:string * promise:Value * body:Expr
+
     // Halt (value consumed)
     | Halt of Value
 
@@ -218,6 +222,9 @@ let rec prettyPrint (expr: Expr) : string =
     | LetJsNewObject(x, props, b) ->
         let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
         sprintf "let %s = { %s } in\n%s" x propsStr (prettyPrint b)
+
+    | LetAwait(x, promise, b) ->
+        sprintf "let %s = await %s in\n%s" x (prettyValue promise) (prettyPrint b)
 
     | _ -> "..."
 

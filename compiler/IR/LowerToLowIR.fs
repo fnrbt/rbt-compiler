@@ -72,7 +72,7 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
     | LLetThis(_, body) -> containsAppCont contName body
     | LLetFuncAddr(_, _, body) -> containsAppCont contName body
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
-    | LLetCont(_, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
+    | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
     | LIf(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
     | LCall(_, _, _, body) -> containsAppCont contName body
     | LCallIndirect(_, _, _, body) -> containsAppCont contName body
@@ -83,6 +83,7 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
         containsAppCont contName body ||
         catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
         catchAll |> Option.exists (containsAppCont contName)
+    | LAwait _ -> false
     | LThrow _ | LRethrow _ | LHalt _ -> false
 
 let fresh (ctx: LowerCtx) : Low.VReg =
@@ -298,47 +299,56 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         Low.LetICGet(vreg, objAtom, propHash, icDataAddr, lower ctx body)
 
     // Continuations
-    | LLetCont(name, pars, contBody, body) ->
-        // Check if this is a loop continuation (contBody contains AppCont back to itself)
-        if containsAppCont name contBody then
-            // Loop continuation: use Label/Goto
-            // Structure for loop:
-            //   letcont k(params) = loopBody  (loopBody has AppCont(k) to continue)
-            //   in body  (body is AppCont(k, initArgs) to enter loop)
-            //
-            // Becomes:
-            //   init params from initArgs
-            //   Label(loop_k, loweredLoopBody)  // loopBody has Goto back to loop_k
-            //
-            let labelName = sprintf "loop_%s" name
-            // Allocate vregs for params
-            let paramVregs = pars |> List.map (bindVar ctx)
-            ctx.LoopConts.[name] <- (labelName, paramVregs)
+    | LLetCont(name, pars, kind, contBody, body) ->
+        match kind with
+        | Linearity.OneShot ->
+            // OneShot (administrative): inline or stack-allocate, no heap
+            // Check if this is a loop continuation (contBody contains AppCont back to itself)
+            if containsAppCont name contBody then
+                // Loop continuation: use Label/Goto
+                // Structure for loop:
+                //   letcont k(params) = loopBody  (loopBody has AppCont(k) to continue)
+                //   in body  (body is AppCont(k, initArgs) to enter loop)
+                //
+                // Becomes:
+                //   init params from initArgs
+                //   Label(loop_k, loweredLoopBody)  // loopBody has Goto back to loop_k
+                //
+                let labelName = sprintf "loop_%s" name
+                // Allocate vregs for params
+                let paramVregs = pars |> List.map (bindVar ctx)
+                ctx.LoopConts.[name] <- (labelName, paramVregs)
 
-            // Body should be AppCont(name, initArgs) - extract init args
-            match body with
-            | LAppCont(contName, initArgs) when contName = name ->
-                // Initialize params and jump into loop
-                let argAtoms = initArgs |> List.map (lowerValue ctx)
-                let rec initParams vregs atoms cont =
-                    match vregs, atoms with
-                    | [], [] -> cont
-                    | v :: vs, a :: as' ->
-                        Low.LetAtom(v, a, initParams vs as' cont)
-                    | _ -> failwith "Param/arg count mismatch in loop init"
-                // Lower the loop body (this will use Goto for back-edges)
-                let lowLoopBody = lower ctx contBody
-                initParams paramVregs argAtoms (Low.Label(labelName, lowLoopBody))
-            | _ ->
-                // Body is not a simple AppCont - lower normally, label will be used by AppCont
-                let lowLoopBody = lower ctx contBody
-                let lowBody = lower ctx body
-                // Body should eventually jump to the loop label
-                // Combine: lowBody (which ends with init+goto) then the label for the loop
-                // This is tricky - for now just emit body and hope it works
-                lowBody
-        else
-            // Regular continuation: store for inlining at AppCont
+                // Body should be AppCont(name, initArgs) - extract init args
+                match body with
+                | LAppCont(contName, initArgs) when contName = name ->
+                    // Initialize params and jump into loop
+                    let argAtoms = initArgs |> List.map (lowerValue ctx)
+                    let rec initParams vregs atoms cont =
+                        match vregs, atoms with
+                        | [], [] -> cont
+                        | v :: vs, a :: as' ->
+                            Low.LetAtom(v, a, initParams vs as' cont)
+                        | _ -> failwith "Param/arg count mismatch in loop init"
+                    // Lower the loop body (this will use Goto for back-edges)
+                    let lowLoopBody = lower ctx contBody
+                    initParams paramVregs argAtoms (Low.Label(labelName, lowLoopBody))
+                | _ ->
+                    // Body is not a simple AppCont - lower normally, label will be used by AppCont
+                    let lowLoopBody = lower ctx contBody
+                    let lowBody = lower ctx body
+                    // Body should eventually jump to the loop label
+                    // Combine: lowBody (which ends with init+goto) then the label for the loop
+                    // This is tricky - for now just emit body and hope it works
+                    lowBody
+            else
+                // Regular continuation: store for inlining at AppCont
+                ctx.PendingConts.[name] <- (pars, contBody)
+                lower ctx body
+
+        | Linearity.AwaitResume | Linearity.Escaping ->
+            // Closure-converted continuation: store for lookup
+            // The body contains LLetMakeClosure which creates the closure value
             ctx.PendingConts.[name] <- (pars, contBody)
             lower ctx body
 
@@ -453,6 +463,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     | LRethrow depth ->
         Low.ThrowWithUnwind(Low.Lit 0L, Low.Lit 0L)
 
+    | LAwait(promise, resumeCont) ->
+        // Await: save continuation closure to promise
+        // After closure conversion, resumeCont is a variable holding the closure
+        let promiseAtom = lowerValue ctx promise
+        let contAtom = lowerValue ctx (LVar resumeCont)
+        Low.LetPrim(fresh ctx, Low.LowBuiltin "__promise_set_continuation",
+            [promiseAtom; contAtom],
+            Low.Return(Low.Lit 0L))
+
     | LHalt v ->
         let atom = lowerValue ctx v
         Low.Return(atom)
@@ -470,10 +489,8 @@ let lowerProgram (prog: LProgram) : Low.Program =
             PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
             LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
         }
-        // Bind parameters to first N vregs
         f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
         ctx.NextVReg <- List.length f.Params
-
         { Low.Name = f.Name
           Low.Params = List.length f.Params
           Low.Body = lower ctx f.Body }

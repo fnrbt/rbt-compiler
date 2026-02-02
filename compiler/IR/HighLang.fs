@@ -81,6 +81,9 @@ type Expr =
     | FuncAddr of name:string                           // get function address by name
     | ICGet of obj:Expr * propHash:int64 * icDataAddr:int64  // inline cache get
 
+    // Async/await
+    | Await of promise:Expr                             // await a promise-like value
+
 // ============================================================================
 // Module structure
 // ============================================================================
@@ -239,6 +242,8 @@ let rec prettyPrint (expr: Expr) : string =
     | FuncAddr name -> sprintf "&%s" name
     | ICGet(obj, propHash, icDataAddr) ->
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
+    | Await(promise) ->
+        sprintf "await %s" (prettyPrint promise)
 
 // ============================================================================
 // Analysis: find modified variables
@@ -289,6 +294,7 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | This -> Set.empty
     | FuncAddr _ -> Set.empty
     | ICGet(obj, _, _) -> modifiedVars obj
+    | Await(promise) -> modifiedVars promise
 
 // ============================================================================
 // CPS Transformation: HighLang.Expr → LinearCps.Expr
@@ -664,6 +670,13 @@ module CPS =
             tr obj (fun ov st ->
                 let result = fresh.Fresh("r")
                 LC.LetICGet(result, ov, propHash, icDataAddr, k (LC.Var result) st))
+
+        | Await(promise) ->
+            // Transform await to LetAwait node
+            // This suspends at await point and resumes when promise resolves
+            tr promise (fun pv st ->
+                let result = fresh.Fresh("awaited")
+                LC.LetAwait(result, pv, k (LC.Var result) st))
 
     /// Transform a list of arguments left-to-right (with control stack and mutable state)
     and transformArgsWithCtrlAndMut (fresh: FreshGen) (ctrl: CtrlFrame list) (mutState: Map<string, string>) (args: Expr list) (k: LC.Value list -> Map<string, string> -> LC.Expr) : LC.Expr =

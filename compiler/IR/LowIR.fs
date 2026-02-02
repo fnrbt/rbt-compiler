@@ -202,6 +202,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                 | LinearCps.Drop(_, b) -> hasLoopBack b
                 | LinearCps.Call(_, _, _, b) -> hasLoopBack b
                 | LinearCps.CallIndirect(_, _, _, b) -> hasLoopBack b
+                | LinearCps.LetAwait(_, _, b) -> hasLoopBack b
                 | _ -> false
             match kBody, hasLoopBack kCbody with
             | LinearCps.AppCont(kname, initArgs), true when kname = k ->
@@ -410,6 +411,26 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
             vars.[v] <- r
             LetJsNewObject(r, List.map (fun (k, v) -> (k, atomOf v)) props, go body)
 
+        | LinearCps.LetAwait(v, promise, body) ->
+            // Await: check promise state, get value if resolved
+            // Lower to intrinsic calls instead of Await node
+            let promiseReg = fresh()
+            let stateReg = fresh()
+            let r = fresh()
+            vars.[v] <- r
+            // Get promise state: 0=resolved, 1=pending, 2=rejected
+            // If resolved (state == 0), get value and continue
+            // If pending/rejected, fail for now (TODO: implement suspension)
+            LetAtom(promiseReg, atomOf promise,
+                LetPrim(stateReg, LowBuiltin "__promise_get_state", [Vreg promiseReg],
+                    Case(Vreg stateReg,
+                        // state != 0: pending or rejected - fail for now
+                        // TODO: save continuation and suspend
+                        Return(Lit 0L),
+                        // state == 0: resolved - get value and continue
+                        LetPrim(r, LowBuiltin "__promise_get_value", [Vreg promiseReg],
+                            go body))))
+
         | LinearCps.If(cond, thenBranch, elseBranch) ->
             Case(atomOf cond, go thenBranch, go elseBranch)
 
@@ -426,6 +447,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                 | LinearCps.Drop(_, b) -> hasLoopBack b
                 | LinearCps.Call(_, _, _, b) -> hasLoopBack b
                 | LinearCps.CallIndirect(_, _, _, b) -> hasLoopBack b
+                | LinearCps.LetAwait(_, _, b) -> hasLoopBack b
                 | _ -> false
 
             match body, hasLoopBack cbody with
@@ -523,6 +545,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                         | LinearCps.JsArraySet(_, _, _, b) -> containsThrow b
                         | LinearCps.LetJsNewArray(_, _, b) -> containsThrow b
                         | LinearCps.LetJsNewObject(_, _, b) -> containsThrow b
+                        | LinearCps.LetAwait(_, _, b) -> containsThrow b
                         | LinearCps.AppCont _ | LinearCps.Halt _ -> false
 
                     if not (containsThrow body) then

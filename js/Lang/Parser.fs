@@ -108,6 +108,7 @@ let rec private parsePrimary state =
     | TLBracket -> parseArrayLiteral state
     | TFunction -> parseFunctionExpr state
     | TNew -> parseNewExpr state
+    | TAsync -> parseAsyncFunctionExpr state
     | _ -> failwithf "Unexpected token %A" (peek state)
 
 and private parseObjectLiteral state =
@@ -136,6 +137,16 @@ and private parseFunctionExpr state =
     let parameters = parseParameters state
     let body = parseBlock state
     EFunction(name, parameters, body)
+
+and private parseAsyncFunctionExpr state =
+    expect state TAsync
+    expect state TFunction
+    let name = optional state (TIdent "_") (fun () ->
+        match advance state with TIdent n -> n | _ -> failwith "unreachable"
+    )
+    let parameters = parseParameters state
+    let body = parseBlock state
+    EAsyncFunction(name, parameters, body)
 
 and private parseNewExpr state =
     expect state TNew
@@ -169,6 +180,7 @@ and private parseUnary state =
     | TBitNot -> advance state |> ignore; EUnary(BitNot, parseUnary state)
     | TPlusPlus -> advance state |> ignore; EUnary(PreInc, parseUnary state)
     | TMinusMinus -> advance state |> ignore; EUnary(PreDec, parseUnary state)
+    | TAwait -> advance state |> ignore; EAwait(parseUnary state)
     | _ -> parsePostfix state
 
 and private parsePostfix state =
@@ -254,6 +266,7 @@ and private parseStmt state : Stmt =
     | TLet -> parseLetDecl state
     | TConst -> parseConstDecl state
     | TFunction -> parseFunctionDecl state
+    | TAsync -> parseAsyncFunctionDecl state
     | TIf -> parseIf state
     | TWhile -> parseWhile state
     | TDo -> parseDoWhile state
@@ -306,6 +319,16 @@ and private parseFunctionDecl state =
         let parameters = parseParameters state
         let body = parseBlock state
         SFunction(name, parameters, body)
+    | _ -> failwith "Expected function name"
+
+and private parseAsyncFunctionDecl state =
+    expect state TAsync
+    expect state TFunction
+    match advance state with
+    | TIdent name ->
+        let parameters = parseParameters state
+        let body = parseBlock state
+        SAsyncFunction(name, parameters, body)
     | _ -> failwith "Expected function name"
 
 and private parseIf state =

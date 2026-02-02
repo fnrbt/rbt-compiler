@@ -17,9 +17,8 @@
 
     <!-- Runtime context (needed by QuoteLang) -->
     <Compile Include="Runtime\Context.fs" />
-
-    <!-- QuoteLang: F# quotations → HighLang (needed by Intrinsics) -->
-    <Compile Include="Compile\QuoteLang.fs" />
+    <Compile Include="Runtime\Promise.fs" />
+    <Compile Include="Runtime\Microtask.fs" />
 
     <!-- Runtime -->
     <Compile Include="Runtime\Heap.fs" />

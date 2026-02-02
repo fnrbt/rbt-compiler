@@ -102,6 +102,9 @@ and AComplex =
     | CEnvGet of slot: int
     | CClosureCall of closure: Value * args: Value list
 
+    // Async/await
+    | CAwait of promise: Value                          // await a promise
+
 /// Function definition
 type AFunDef = {
     Name: string
@@ -201,6 +204,7 @@ and freeVarsComplex (bound: Set<string>) (c: AComplex) : Set<string> =
     | CEnvGet _ -> Set.empty
     | CClosureCall(clo, args) ->
         Set.union (freeVarsValue bound clo) (args |> List.map (freeVarsValue bound) |> Set.unionMany)
+    | CAwait(promise) -> freeVarsValue bound promise
 
 /// Find mutated variables
 let rec mutatedVarsExpr (e: AExpr) : Set<string> =
@@ -223,6 +227,7 @@ and mutatedVarsComplex (c: AComplex) : Set<string> =
     match c with
     | CSet(name, _) -> Set.singleton name
     | CLambda(_, body) -> mutatedVarsExpr body
+    | CAwait _ -> Set.empty
     | _ -> Set.empty
 
 // ============================================================================
@@ -437,6 +442,12 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
         // LetRec needs special handling - for now just fail
         failwith "LetRec not yet supported in ANF"
 
+    // Async/await
+    | HL.Await(promise) ->
+        anfValue fresh promise (fun pv ->
+            let t = fresh.Fresh "awaited"
+            ALet([t], CAwait(pv), k [VVar t]))
+
 /// Convert single expression to a single Value
 and anfValue (fresh: FreshGen) (e: HL.Expr) (k: Value -> AExpr) : AExpr =
     anf fresh e (fun vs ->
@@ -586,6 +597,7 @@ let rec prettyComplex (c: AComplex) : string =
     | CMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" f (caps |> List.map prettyValue |> String.concat ", ")
     | CEnvGet(slot) -> sprintf "env_get(%d)" slot
     | CClosureCall(clo, args) -> sprintf "closure_call(%s, [%s])" (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ")
+    | CAwait(promise) -> sprintf "await(%s)" (prettyValue promise)
 
 and prettyExpr (e: AExpr) : string =
     let indent s = s |> String.collect (fun c -> if c = '\n' then "\n  " else string c)

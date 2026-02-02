@@ -79,6 +79,9 @@ type RuntimeContext =
     //   [0:8]  = Previous handler frame pointer (or 0 for base)
     //   [8:8]  = Handler address (catch block code)
     //   [16:8] = Saved RBP (frame to restore on catch)
+    // Microtask queue (for promises)
+    val mutable MicrotaskQueueHead: int64     // [120:8] Head of microtask queue (first node)
+    val mutable MicrotaskQueueTail: int64     // [128:8] Tail of microtask queue (last node)
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -99,6 +102,9 @@ module ContextOffsets =
     let OldGenEnd = 104L
     // Exception handling
     let ExceptionHandlerChain = 112L
+    // Microtask queue
+    let MicrotaskQueueHead = 120L
+    let MicrotaskQueueTail = 128L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -195,8 +201,8 @@ type RuntimeContextManager() =
     let cardTableHandle = GCHandle.Alloc(cardTableBuffer, GCHandleType.Pinned)
     let cardTableBase = int64 (cardTableHandle.AddrOfPinnedObject())
 
-    // Allocate and initialize RuntimeContext struct (112 bytes for all fields)
-    let contextBuffer = Array.zeroCreate<byte> 112
+    // Allocate and initialize RuntimeContext struct (136 bytes for all fields)
+    let contextBuffer = Array.zeroCreate<byte> 136
     let contextHandle = GCHandle.Alloc(contextBuffer, GCHandleType.Pinned)
     let contextAddr = contextHandle.AddrOfPinnedObject()
 

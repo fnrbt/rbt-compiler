@@ -53,6 +53,9 @@ type Expr =
     | ETernary of Expr * Expr * Expr     // cond ? then : else
     // Function expression
     | EFunction of string option * string list * Stmt list  // function name(params) { body }
+    // Async/await
+    | EAwait of Expr                     // await expr
+    | EAsyncFunction of string option * string list * Stmt list  // async function name(params) { body }
 
 /// Statement AST
 and Stmt =
@@ -78,6 +81,8 @@ and Stmt =
     | SForOf of ForVarDecl * Expr * Stmt  // for (var/let/const x of iterable) body
     // Function declaration
     | SFunction of string * string list * Stmt list  // function name(params) { body }
+    // Async function declaration
+    | SAsyncFunction of string * string list * Stmt list  // async function name(params) { body }
     // Return
     | SReturn of Expr option             // return [expr];
     // Break/Continue
@@ -138,6 +143,10 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | EFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         Set.difference bodyVars (Set.ofList parameters)
+    | EAwait expr -> exprFreeVars expr
+    | EAsyncFunction(_, parameters, body) ->
+        let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
+        Set.difference bodyVars (Set.ofList parameters)
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with
@@ -174,6 +183,9 @@ and stmtFreeVars (stmt: Stmt) : string list =
         let bodyVars = stmtFreeVars body |> Set.ofList |> Set.remove varName
         Set.union iterVars bodyVars |> Set.toList
     | SFunction(name, parameters, body) ->
+        let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
+        Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList
+    | SAsyncFunction(name, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList
     | SReturn(Some e) -> exprFreeVars e |> Set.toList

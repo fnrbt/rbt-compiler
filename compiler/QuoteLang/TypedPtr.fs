@@ -145,6 +145,33 @@ type RuntimeSlot =
     val mutable Value: int64
 
 // ============================================================================
+// Large Array / Trie Structures
+// ============================================================================
+
+/// Large array header: [tag:4][len:4][depth:4][tailLen:4][root:8][tail:8]
+/// Total: 32 bytes
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type LargeArrayHeader =
+    val mutable Tag: int32        // 1 = large array
+    val mutable Length: int32     // Total element count
+    val mutable Depth: int32      // Trie depth (0 = leaves only)
+    val mutable TailLen: int32    // Elements in tail buffer (0-32)
+    val mutable Root: int64       // Pointer to trie root (or 0 if empty)
+    val mutable Tail: int64       // Pointer to tail buffer
+
+// ============================================================================
+// Array Tag Constants
+// ============================================================================
+
+/// Small array tag (inline storage)
+[<Literal>]
+let SmallArrayTag = 0
+
+/// Large array tag (trie-based)
+[<Literal>]
+let LargeArrayTag = 1
+
+// ============================================================================
 // Size Constants
 // ============================================================================
 
@@ -161,3 +188,8 @@ module Sizes =
     let ArgumentsHeader = 16L  // sizeOf<ArgumentsHeader>()
     let ArgumentsElem = 8L     // sizeOf<ArgumentsElem>()
     let RuntimeSlot = 8L       // sizeOf<RuntimeSlot>()
+    // Large array / trie
+    let LargeArrayHeader = 32L  // 4+4+4+4+8+8
+    let TrieNode = 256L         // 32 * 8 bytes (child pointers)
+    let TrieLeaf = 128L         // 32 * 4 bytes (compressed values)
+    let TailBuffer = 128L       // Same as TrieLeaf

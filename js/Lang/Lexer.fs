@@ -16,6 +16,7 @@ type Token =
     | TTrue | TFalse | TNull | TUndefined | TNew | TThis | TTypeOf
     | TBreak | TContinue | TThrow | TTry | TCatch
     | TSwitch | TCase | TDefault | TFinally
+    | TAsync | TAwait  // async/await
     // Operators
     | TPlus | TMinus | TStar | TSlash | TPercent
     | TLt | TGt | TLe | TGe | TEq | TNe | TStrictEq | TStrictNe
@@ -187,6 +188,8 @@ let private readIdent state =
     | "throw" -> TThrow
     | "try" -> TTry
     | "catch" -> TCatch
+    | "async" -> TAsync
+    | "await" -> TAwait
     | _ -> TIdent ident
 
 /// Get next token

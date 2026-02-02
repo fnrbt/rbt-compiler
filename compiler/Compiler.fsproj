@@ -26,6 +26,7 @@
     <!-- QuoteLang: F# quotations support -->
     <Compile Include="QuoteLang\TypedPtr.fs" />
     <Compile Include="QuoteLang\QuoteLang.fs" />
+    <Compile Include="QuoteLang\Compile.fs" />
     <Compile Include="NamedFunctions.fs" />
     <Compile Include="FunctionDemo.fs" />
   </ItemGroup>

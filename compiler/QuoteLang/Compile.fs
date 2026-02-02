@@ -1,0 +1,732 @@
+/// QuoteLang Compiler: F# quotation to IR compiler
+/// Translates F# quotations (<@ ... @>) to imperative IR (HighLang)
+module Js.QuoteLang.Compile
+
+open System
+open Microsoft.FSharp.Quotations
+open Microsoft.FSharp.Quotations.Patterns
+open Microsoft.FSharp.Quotations.DerivedPatterns
+open Microsoft.FSharp.Reflection
+open Js.IR.Types
+open Js.IR.StructLayout
+
+/// Alias for HighLang to avoid conflicts with Quotations.Expr
+module HL = Js.IR.HighLang
+
+// Markers are defined in QuoteLang.fs - compiler recognizes them by name
+
+// ============================================================================
+// Type tracking during compilation
+// ============================================================================
+
+/// Tracked type information for a variable
+type TrackedType =
+    | TInt64
+    | TInt32
+    | TInt8
+    | TPtr                           // Untyped pointer
+    | TStructPtr of StructLayout     // Pointer to struct
+    | TArrayPtr of LayoutType        // Pointer to array elements (full type info)
+
+/// Type environment
+type TypeEnv = Map<string, TrackedType>
+
+/// Compilation context for tracking local functions
+type CompileCtx = {
+    TypeEnv: TypeEnv
+    LocalFuncs: Set<string>  // Names of lifted local functions
+    FuncFreeVars: Map<string, string list>  // Function name -> extra params (captured vars)
+}
+
+let emptyCtx = { TypeEnv = Map.empty; LocalFuncs = Set.empty; FuncFreeVars = Map.empty }
+
+// ============================================================================
+// Quotation to Expr with type tracking
+// ============================================================================
+
+/// Convert quotation to imperative expression with struct/array support
+let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+    match expr with
+    | DerivedPatterns.Int32 n -> (HL.Lit (HL.LInt (int64 n)), TInt64, env)
+    | DerivedPatterns.Int64 n -> (HL.Lit (HL.LInt n), TInt64, env)
+
+    | Var v ->
+        let typ = Map.tryFind v.Name env |> Option.defaultValue TInt64
+        (HL.Var v.Name, typ, env)
+
+    // fromPtr<T>(ptr) - reinterpret pointer as struct
+    | Call(None, mi, [ptrExpr]) when mi.Name = "fromPtr" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let structType = mi.GetGenericArguments().[0]
+        let layout = getStructLayout structType
+        // fromPtr is a no-op - just pass through the pointer with type info
+        (ptrImp, TStructPtr layout, env')
+
+    // fromPtrArray<T>(ptr, len) - reinterpret pointer as array
+    | Call(None, mi, [ptrExpr; _lenExpr]) when mi.Name = "fromPtrArray" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        (ptrImp, TArrayPtr elemLayout, env')
+
+    // toPtr(value) - extract pointer from typed reference
+    | Call(None, mi, [valueExpr]) when mi.Name = "toPtr" ->
+        let (valueImp, _, env') = quotationToImpTyped env valueExpr
+        (valueImp, TPtr, env')
+
+    // load8/load32/load64
+    | Call(None, mi, [ptrExpr]) when mi.Name = "load8" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        (HL.Load(W8, ptrImp), TInt64, env')
+
+    | Call(None, mi, [ptrExpr]) when mi.Name = "load32" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        (HL.Load(W32, ptrImp), TInt64, env')
+
+    | Call(None, mi, [ptrExpr]) when mi.Name = "load64" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        (HL.Load(W64, ptrImp), TInt64, env')
+
+    // Ignore - evaluate for side effects, return unit (0)
+    | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // Evaluate arg for side effects, result is unit (0)
+        (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), TInt64, env')
+
+    // store8/store32/store64
+    | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store8" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        (HL.Store(W8, ptrImp, valueImp), TInt64, env'')
+
+    | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store32" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        (HL.Store(W32, ptrImp, valueImp), TInt64, env'')
+
+    | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store64" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        (HL.Store(W64, ptrImp, valueImp), TInt64, env'')
+
+    // callIndirect1/2/3 - indirect function calls
+    | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
+        let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr
+        let (arg1Imp, _, env'') = quotationToImpTyped env' arg1Expr
+        (HL.CallIndirect(funcPtrImp, [arg1Imp]), TInt64, env'')
+
+    | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
+        let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr
+        let (arg1Imp, _, env'') = quotationToImpTyped env' arg1Expr
+        let (arg2Imp, _, env''') = quotationToImpTyped env'' arg2Expr
+        (HL.CallIndirect(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
+
+    | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr]) when mi.Name = "callIndirect3" ->
+        let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr
+        let (arg1Imp, _, env'') = quotationToImpTyped env' arg1Expr
+        let (arg2Imp, _, env''') = quotationToImpTyped env'' arg2Expr
+        let (arg3Imp, _, env'''') = quotationToImpTyped env''' arg3Expr
+        (HL.CallIndirect(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
+
+    // sizeOf<T>
+    | Call(None, mi, []) when mi.Name = "sizeOf" ->
+        let elemType = mi.GetGenericArguments().[0]
+        let layout = typeToLayout elemType
+        let size = layoutSize layout
+        (HL.Lit (HL.LInt (int64 size)), TInt64, env)
+
+    // allocPtr() - get current heap allocation pointer
+    | Call(None, mi, []) when mi.Name = "allocPtr" ->
+        (HL.Builtin("AllocPtr", []), TInt64, env)
+
+    // allocPtrSet(value) - set heap allocation pointer, return old value
+    | Call(None, mi, [valueExpr]) when mi.Name = "allocPtrSet" ->
+        let (valueImp, _, env') = quotationToImpTyped env valueExpr
+        (HL.Builtin("AllocPtrSet", [valueImp]), TInt64, env')
+
+    // Static property/module value access (e.g., Sizes.TrieLeaf)
+    | PropertyGet(None, propInfo, []) ->
+        // Try to evaluate at compile time
+        let value = propInfo.GetValue(null)
+        match value with
+        | :? int64 as v -> (HL.Lit (HL.LInt v), TInt64, env)
+        | :? int32 as v -> (HL.Lit (HL.LInt (int64 v)), TInt32, env)
+        | :? int as v -> (HL.Lit (HL.LInt (int64 v)), TInt32, env)
+        | _ -> failwithf "Unsupported static property type: %A = %A" propInfo.PropertyType value
+
+    // Struct field access: obj.Field
+    | PropertyGet(Some objExpr, propInfo, []) ->
+        let (objImp, objType, env') = quotationToImpTyped env objExpr
+        match objType with
+        | TStructPtr layout ->
+            // Known struct type - compute field offset
+            let fieldName = propInfo.Name
+            match findField layout fieldName with
+            | Some field ->
+                let fieldSize = layoutSize field.Type
+                let loadWidth = match fieldSize with
+                                | 1 -> W8
+                                | 2 -> W32  // We don't have 16-bit load yet
+                                | 4 -> W32
+                                | 8 -> W64
+                                | _ -> W64
+                if field.Offset = 0 then
+                    (HL.Load(loadWidth, objImp), TInt64, env')
+                else
+                    let ptrWithOffset = HL.Op(IAdd W64, [objImp; HL.Lit (HL.LInt (int64 field.Offset))])
+                    (HL.Load(loadWidth, ptrWithOffset), TInt64, env')
+            | None ->
+                failwithf "Field '%s' not found in struct '%s'" fieldName layout.Name
+        | _ ->
+            // Fall back to record field access by index
+            let fieldIdx =
+                if propInfo.Name.StartsWith("Item") then
+                    let numStr = propInfo.Name.Substring(4)
+                    (int numStr) - 1
+                else 0
+            (HL.Builtin("FieldGet", [objImp; HL.Lit (HL.LInt (int64 fieldIdx))]), TInt64, env')
+
+    // Array indexing: arr.[i]
+    | Call(None, mi, [arrExpr; idxExpr]) when mi.Name = "GetArray" ->
+        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
+        let (idxImp, _, env'') = quotationToImpTyped env' idxExpr
+        match arrType with
+        | TArrayPtr elemLayout ->
+            // Typed array - compute offset: ptr + idx * elemSize
+            let elemSize = layoutSize elemLayout
+            let loadWidth = match elemSize with
+                            | 1 -> W8
+                            | 4 -> W32
+                            | 8 -> W64
+                            | _ -> W64
+            if elemSize = 1 then
+                // No multiplication needed
+                let addr = HL.Op(IAdd W64, [arrImp; idxImp])
+                (HL.Load(loadWidth, addr), TInt64, env'')
+            else
+                // Multiply index by element size
+                let scaledIdx = HL.Op(IMul W64, [idxImp; HL.Lit (HL.LInt (int64 elemSize))])
+                let addr = HL.Op(IAdd W64, [arrImp; scaledIdx])
+                (HL.Load(loadWidth, addr), TInt64, env'')
+        | _ ->
+            // Fall back to stack-allocated array access
+            (HL.Builtin("ArrayGet", [arrImp; idxImp]), TInt64, env'')
+
+    // Arithmetic: +, -, *, /
+    | SpecificCall <@ (+) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IAdd W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (-) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ISub W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (*) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IMul W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (/) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IDiv W64, [leftImp; rightImp]), TInt64, env'')
+
+    // Comparisons
+    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ICmp(W64, Eq), [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (<>) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ICmp(W64, Ne), [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (<) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ICmp(W64, Lt), [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (<=) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ICmp(W64, Le), [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (>) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ICmp(W64, Gt), [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (>=) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(ICmp(W64, Ge), [leftImp; rightImp]), TInt64, env'')
+
+    // Bitwise operations
+    | SpecificCall <@ (&&&) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IAnd W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (|||) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IOr W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (^^^) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IXor W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (<<<) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IShl W64, [leftImp; rightImp]), TInt64, env'')
+
+    | SpecificCall <@ (>>>) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IShr W64, [leftImp; rightImp]), TInt64, env'')
+
+    // Bitwise NOT (~~~)
+    | SpecificCall <@ (~~~) @> (_, _, [arg]) ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // Implement as XOR with -1 (all bits set)
+        (HL.Op(IXor W64, [argImp; HL.Lit (HL.LInt -1L)]), TInt64, env')
+
+    // ========================================================================
+    // Pipe operator and type conversions
+    // ========================================================================
+
+    // |> (pipe right): x |> f = f x
+    | Call(None, mi, [arg; func]) when mi.Name = "op_PipeRight" ->
+        // Apply the function to the argument
+        match func with
+        | Lambda(param, body) ->
+            // Substitute argument for parameter in body
+            let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
+            quotationToImpTyped env substituted
+        | _ ->
+            // Non-lambda function - compile arg and func, then use CallIndirect
+            let (argImp, argType, env') = quotationToImpTyped env arg
+            let (funcImp, _, env'') = quotationToImpTyped env' func
+            (HL.CallIndirect(funcImp, [argImp]), TInt64, env'')
+
+    // int64: 'T -> int64 (type conversion)
+    | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
+        let (argImp, argType, env') = quotationToImpTyped env arg
+        // If arg is int32, sign-extend by shifting left then right (arithmetic)
+        // Or we can just use the value as-is since Load W32 already sign-extends
+        match argType with
+        | TInt32 ->
+            // Sign extend 32-bit to 64-bit: (x << 32) >> 32 (arithmetic shift)
+            let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
+            let extended = HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)])
+            (extended, TInt64, env')
+        | TInt8 ->
+            // Sign extend 8-bit to 64-bit: (x << 56) >> 56
+            let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 56L)])
+            let extended = HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 56L)])
+            (extended, TInt64, env')
+        | _ -> (argImp, TInt64, env')  // Already 64-bit or unknown
+
+    // int32: 'T -> int32 (type conversion)
+    | Call(None, mi, [arg]) when mi.Name = "ToInt32" ->
+        let (argImp, argType, env') = quotationToImpTyped env arg
+        // Truncate to 32 bits by masking with 0xFFFFFFFF
+        (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)]), TInt32, env')
+
+    // ========================================================================
+    // Typed pointer functions (from TypedPtr module)
+    // ========================================================================
+
+    // deref: Ptr<'T> -> 'T (load through typed pointer)
+    // Also matches: !*p (op_TwiddleBangMultiply)
+    | Call(None, mi, [ptrExpr]) when mi.Name = "deref" || mi.Name = "op_TwiddleBangMultiply" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        // Get element type from generic arg of Ptr<'T>
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let elemSize = layoutSize elemLayout
+        let loadWidth = match elemSize with
+                        | 1 -> W8
+                        | 4 -> W32
+                        | 8 -> W64
+                        | _ -> W64
+        let resultType = match elemSize with
+                         | 1 -> TInt8
+                         | 4 -> TInt32
+                         | _ -> TInt64
+        (HL.Load(loadWidth, ptrImp), resultType, env')
+
+    // fieldPtr: ('T -> 'F) -> Ptr<'T> -> Ptr<'F> (get pointer to struct field)
+    // Also matches: p .*-> (fun x -> x.Field) (op_DotMultiplyMinusGreater)
+    | Call(None, mi, [fieldLambda; ptrExpr]) when mi.Name = "fieldPtr" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        // Extract field name from lambda
+        let fieldName, fieldType =
+            match fieldLambda with
+            | Lambda(_, PropertyGet(_, pi, _)) -> pi.Name, pi.PropertyType
+            | Lambda(_, FieldGet(_, fi)) -> fi.Name, fi.FieldType
+            | _ -> failwithf "Expected field access lambda, got: %A" fieldLambda
+        // Get struct type from first generic arg
+        let structType = mi.GetGenericArguments().[0]
+        let structLayout = getStructLayout structType
+        match findField structLayout fieldName with
+        | Some field ->
+            let offset = field.Offset
+            let ptr = if offset = 0 then ptrImp
+                      else HL.Op(IAdd W64, [ptrImp; HL.Lit (HL.LInt (int64 offset))])
+            // Result type is pointer to field type
+            let resultType = match field.Type with
+                             | Struct s -> TStructPtr s
+                             | _ -> TPtr
+            (ptr, resultType, env')
+        | None -> failwithf "Field '%s' not found in struct '%s'" fieldName structLayout.Name
+
+    // p .*-> f (infix operator version - args are swapped)
+    | Call(None, mi, [ptrExpr; fieldLambda]) when mi.Name = "op_DotMultiplyMinusGreater" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        // Extract field name from lambda
+        let fieldName, fieldType =
+            match fieldLambda with
+            | Lambda(_, PropertyGet(_, pi, _)) -> pi.Name, pi.PropertyType
+            | Lambda(_, FieldGet(_, fi)) -> fi.Name, fi.FieldType
+            | _ -> failwithf "Expected field access lambda, got: %A" fieldLambda
+        // Get struct type from first generic arg
+        let structType = mi.GetGenericArguments().[0]
+        let structLayout = getStructLayout structType
+        match findField structLayout fieldName with
+        | Some field ->
+            let offset = field.Offset
+            let ptr = if offset = 0 then ptrImp
+                      else HL.Op(IAdd W64, [ptrImp; HL.Lit (HL.LInt (int64 offset))])
+            // Result type is pointer to field type
+            let resultType = match field.Type with
+                             | Struct s -> TStructPtr s
+                             | _ -> TPtr
+            (ptr, resultType, env')
+        | None -> failwithf "Field '%s' not found in struct '%s'" fieldName structLayout.Name
+
+    // elemPtr: Arr<'T> -> int64 -> Ptr<'T> (get pointer to array element)
+    // Also matches: arr .@. i (op_DotAtDot)
+    | Call(None, mi, [arrExpr; idxExpr]) when mi.Name = "elemPtr" || mi.Name = "op_DotAtDot" ->
+        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
+        let (idxImp, _, env'') = quotationToImpTyped env' idxExpr
+        // Get element type from generic arg of Arr<'T>
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let elemSize = layoutSize elemLayout
+        // Compute address: base + idx * elemSize
+        let addr = if elemSize = 1 then
+                       HL.Op(IAdd W64, [arrImp; idxImp])
+                   else
+                       let scaledIdx = HL.Op(IMul W64, [idxImp; HL.Lit (HL.LInt (int64 elemSize))])
+                       HL.Op(IAdd W64, [arrImp; scaledIdx])
+        // Result is typed pointer
+        let resultType = match elemLayout with
+                         | Struct s -> TStructPtr s
+                         | _ -> TPtr
+        (addr, resultType, env'')
+
+    // ptrAdd: int64 -> Ptr<'T> -> Ptr<'T> (pointer arithmetic, offset in bytes)
+    | Call(None, mi, [offsetExpr; ptrExpr]) when mi.Name = "ptrAdd" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (offsetImp, _, env'') = quotationToImpTyped env' offsetExpr
+        let addr = HL.Op(IAdd W64, [ptrImp; offsetImp])
+        (addr, ptrType, env'')  // Preserve pointer type
+
+    // p .+. offset (op_DotPlusDot)
+    | Call(None, mi, [ptrExpr; offsetExpr]) when mi.Name = "op_DotPlusDot" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (offsetImp, _, env'') = quotationToImpTyped env' offsetExpr
+        let addr = HL.Op(IAdd W64, [ptrImp; offsetImp])
+        (addr, ptrType, env'')
+
+    // ptr<'T>(addr) - create typed pointer from raw address
+    | Call(None, mi, [addrExpr]) when mi.Name = "ptr" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let resultType = match elemLayout with
+                         | Struct s -> TStructPtr s
+                         | _ -> TPtr
+        (addrImp, resultType, env')
+
+    // arr<'T>(base, len) - create typed array from base + length
+    | Call(None, mi, [baseExpr; _lenExpr]) when mi.Name = "arr" ->
+        let (baseImp, _, env') = quotationToImpTyped env baseExpr
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        (baseImp, TArrayPtr elemLayout, env')
+
+    // raw(ptr) - extract raw address from typed pointer
+    | Call(None, mi, [ptrExpr]) when mi.Name = "raw" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        (ptrImp, TInt64, env')
+
+    // cast<'U>(ptr) - cast pointer type
+    | Call(None, mi, [ptrExpr]) when mi.Name = "cast" ->
+        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let targetType = mi.GetGenericArguments().[0]  // First generic arg is target type
+        let targetLayout = typeToLayout targetType
+        let resultType = match targetLayout with
+                         | Struct s -> TStructPtr s
+                         | _ -> TPtr
+        (ptrImp, resultType, env')
+
+    // basePtr(arr) - get base pointer from array
+    | Call(None, mi, [arrExpr]) when mi.Name = "basePtr" ->
+        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let resultType = match elemLayout with
+                         | Struct s -> TStructPtr s
+                         | _ -> TPtr
+        (arrImp, resultType, env')
+
+    // arrLen(arr) - get array length
+    | Call(None, mi, [arrExpr]) when mi.Name = "arrLen" ->
+        let (arrImp, _, env') = quotationToImpTyped env arrExpr
+        // For Arr struct, length is second field (offset 8)
+        let lenAddr = HL.Op(IAdd W64, [arrImp; HL.Lit (HL.LInt 8L)])
+        (HL.Load(W64, lenAddr), TInt64, env')
+
+    // sizeOf<'T>() - compile-time size
+    | Call(None, mi, []) when mi.Name = "sizeOf" ->
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let size = layoutSize elemLayout
+        (HL.Lit (HL.LInt (int64 size)), TInt64, env)
+
+    | _ -> failwithf "Unsupported expression in typed quotation: %A" expr
+
+// ============================================================================
+// Context-aware compilation (handles local functions)
+// ============================================================================
+
+/// Collect arguments from nested Applications
+let rec collectAppArgs (expr: Expr) : Expr * Expr list =
+    match expr with
+    | Application(f, arg) ->
+        let (func, args) = collectAppArgs f
+        (func, args @ [arg])
+    | _ -> (expr, [])
+
+/// Convert quotation to imperative expression with local function support
+let rec quotationToImpWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedType * CompileCtx =
+    match expr with
+    // Application - check if it's a call to a local function
+    | Application(_, _) ->
+        let (func, args) = collectAppArgs expr
+        match func with
+        | Var v when Set.contains v.Name ctx.LocalFuncs ->
+            // Call to a local function
+            let (argImps, ctx') =
+                args |> List.fold (fun (imps, c) arg ->
+                    let (imp, _, c') = quotationToImpWithCtx c arg
+                    (imps @ [imp], c')
+                ) ([], ctx)
+            // Add captured variables as extra arguments
+            let extraArgs =
+                ctx.FuncFreeVars
+                |> Map.tryFind v.Name
+                |> Option.defaultValue []
+                |> List.map HL.Var
+            (HL.Call(v.Name, argImps @ extraArgs), TInt64, ctx')
+        | _ ->
+            failwithf "Unsupported application: %A" expr
+
+    // Delegate to the basic version for other cases
+    | _ ->
+        let (imp, typ, env') = quotationToImpTyped ctx.TypeEnv expr
+        (imp, typ, { ctx with TypeEnv = env' })
+
+/// Convert quotation statement with local function support
+let rec quotationToStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    match expr with
+    | Let(var, value, body) ->
+        let (valueImp, valueType, ctx') = quotationToImpWithCtx ctx value
+        let ctx'' = { ctx' with TypeEnv = Map.add var.Name valueType ctx'.TypeEnv }
+        let (bodyStmt, ctx''') = quotationToStmtWithCtx ctx'' body
+        (HL.Let([var.Name], valueImp, bodyStmt), ctx''')
+
+    | IfThenElse(cond, thenBranch, elseBranch) ->
+        let (condImp, _, ctx') = quotationToImpWithCtx ctx cond
+        let (thenStmt, _) = quotationToStmtWithCtx ctx' thenBranch
+        let (elseStmt, _) = quotationToStmtWithCtx ctx' elseBranch
+        (HL.If(condImp, thenStmt, elseStmt), ctx')
+
+    | Sequential(first, second) ->
+        let (firstStmt, ctx') = quotationToStmtWithCtx ctx first
+        let (secondStmt, ctx'') = quotationToStmtWithCtx ctx' second
+        (HL.Seq(firstStmt, secondStmt), ctx'')
+
+    | WhileLoop(cond, body) ->
+        let (condImp, _, ctx') = quotationToImpWithCtx ctx cond
+        let (bodyStmt, _) = quotationToStmtWithCtx ctx' body
+        // while cond do body → loop { if cond then { body; continue } else break }
+        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), ctx')
+
+    // Mutable variable assignment: x <- value
+    | VarSet(var, value) ->
+        let (valueImp, _, ctx') = quotationToImpWithCtx ctx value
+        // Set mutates var, returns the assigned value, sequence with unit
+        (HL.Seq(HL.Set(var.Name, valueImp), HL.Lit(HL.LInt 0L)), ctx')
+
+    // Sequential with application - the app is not terminal, discard result
+    | Sequential(Application(_, _) as app, rest) ->
+        let (appImp, _, ctx') = quotationToImpWithCtx ctx app
+        let (restStmt, ctx'') = quotationToStmtWithCtx ctx' rest
+        // Use Let with _ to discard result
+        (HL.Let(["_"], appImp, restStmt), ctx'')
+
+    // Terminal expression (including Application - return the result)
+    | expr ->
+        let (imp, _, ctx') = quotationToImpWithCtx ctx expr
+        (HL.Return [imp], ctx')
+
+/// Convert quotation statement with type tracking
+let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
+    match expr with
+    | Let(var, value, body) ->
+        let (valueImp, valueType, env') = quotationToImpTyped env value
+        let env'' = Map.add var.Name valueType env'
+        let (bodyStmt, env''') = quotationToStmtTyped env'' body
+        (HL.Let([var.Name], valueImp, bodyStmt), env''')
+
+    | IfThenElse(cond, thenBranch, elseBranch) ->
+        let (condImp, _, env') = quotationToImpTyped env cond
+        let (thenStmt, _) = quotationToStmtTyped env' thenBranch
+        let (elseStmt, _) = quotationToStmtTyped env' elseBranch
+        (HL.If(condImp, thenStmt, elseStmt), env')
+
+    | Sequential(first, second) ->
+        let (firstStmt, env') = quotationToStmtTyped env first
+        let (secondStmt, env'') = quotationToStmtTyped env' second
+        (HL.Seq(firstStmt, secondStmt), env'')
+
+    | WhileLoop(cond, body) ->
+        let (condImp, _, env') = quotationToImpTyped env cond
+        let (bodyStmt, _) = quotationToStmtTyped env' body
+        // while cond do body → loop { if cond then { body; continue } else break }
+        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), env')
+
+    // Mutable variable assignment: x <- value
+    | VarSet(var, value) ->
+        let (valueImp, _, env') = quotationToImpTyped env value
+        // Set mutates var, returns the assigned value, sequence with unit
+        (HL.Seq(HL.Set(var.Name, valueImp), HL.Lit(HL.LInt 0L)), env')
+
+    // Store to struct field: obj.Field <- value
+    | PropertySet(Some objExpr, propInfo, [], valueExpr) ->
+        let (objImp, objType, env') = quotationToImpTyped env objExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        match objType with
+        | TStructPtr layout ->
+            let fieldName = propInfo.Name
+            match findField layout fieldName with
+            | Some field ->
+                let fieldSize = layoutSize field.Type
+                let storeWidth = match fieldSize with
+                                 | 1 -> W8
+                                 | 4 -> W32
+                                 | 8 -> W64
+                                 | _ -> W64
+                let ptr = if field.Offset = 0 then objImp
+                          else HL.Op(IAdd W64, [objImp; HL.Lit (HL.LInt (int64 field.Offset))])
+                // Store expression - bind result to _ to discard
+                let storeExpr = HL.Store(storeWidth, ptr, valueImp)
+                (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+            | None ->
+                failwithf "Field '%s' not found in struct '%s'" fieldName layout.Name
+        | _ ->
+            failwithf "Cannot assign to field on non-struct type"
+
+    // Store to array element: arr.[i] <- value
+    | Call(None, mi, [arrExpr; idxExpr; valueExpr]) when mi.Name = "SetArray" ->
+        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
+        let (idxImp, _, env'') = quotationToImpTyped env' idxExpr
+        let (valueImp, _, env''') = quotationToImpTyped env'' valueExpr
+        match arrType with
+        | TArrayPtr elemLayout ->
+            let elemSize = layoutSize elemLayout
+            let storeWidth = match elemSize with
+                             | 1 -> W8
+                             | 4 -> W32
+                             | 8 -> W64
+                             | _ -> W64
+            let addr = if elemSize = 1 then HL.Op(IAdd W64, [arrImp; idxImp])
+                       else HL.Op(IAdd W64, [arrImp; HL.Op(IMul W64, [idxImp; HL.Lit (HL.LInt (int64 elemSize))])])
+            let storeExpr = HL.Store(storeWidth, addr, valueImp)
+            (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env''')
+        | _ ->
+            failwithf "Cannot index non-array type"
+
+    // ========================================================================
+    // Typed pointer store functions
+    // ========================================================================
+
+    // store: Ptr<'T> -> 'T -> unit (store through pointer)
+    // Also matches: p *<- v (op_MultiplyLessMinus)
+    | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store" || mi.Name = "op_MultiplyLessMinus" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        // Get element type from generic arg
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let elemSize = layoutSize elemLayout
+        let storeWidth = match elemSize with
+                         | 1 -> W8
+                         | 4 -> W32
+                         | 8 -> W64
+                         | _ -> W64
+        let storeExpr = HL.Store(storeWidth, ptrImp, valueImp)
+        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+
+    // modify: Ptr<'T> -> ('T -> 'T) -> unit (load, apply f, store)
+    | Call(None, mi, [ptrExpr; funcExpr]) when mi.Name = "modify" ->
+        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        // Get element type from generic arg
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let elemSize = layoutSize elemLayout
+        let width = match elemSize with
+                    | 1 -> W8
+                    | 4 -> W32
+                    | 8 -> W64
+                    | _ -> W64
+        // Load current value
+        let loadExpr = HL.Load(width, ptrImp)
+        // Apply function (inline the lambda body with substitution)
+        let newValueExpr =
+            match funcExpr with
+            | Lambda(v, body) ->
+                // Compile body with v bound to loaded value
+                let env'' = Map.add v.Name TInt64 env'
+                let (bodyImp, _, _) = quotationToImpTyped env'' body
+                // Substitute the load for the variable reference
+                HL.Let([v.Name], loadExpr, bodyImp)
+            | _ -> failwithf "Expected lambda for modify operator"
+        // Store new value
+        let storeExpr = HL.Let(["_newVal"], newValueExpr,
+                            HL.Store(width, ptrImp, HL.Var "_newVal"))
+        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env')
+
+    // Ignore - side-effect only statement (must NOT wrap in Return!)
+    | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // Evaluate arg for side effects, result is unit (0)
+        (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), env')
+
+    // Terminal expression
+    | expr ->
+        let (imp, _, env') = quotationToImpTyped env expr
+        (HL.Return [imp], env')
+
+/// Top-level: compile typed quotation to imperative statement
+let compileTypedQuotation (expr: Expr) : HL.Expr =
+    let (stmt, _) = quotationToStmtTyped Map.empty expr
+    stmt

@@ -15,6 +15,12 @@ open Js.IR.ANF
 // CPS IR
 // ============================================================================
 
+/// Lambda/continuation classification
+type LambdaKind =
+    | OneShot      // Administrative: join points, loops - stack/inline
+    | AwaitResume  // Await continuation: OneShot semantics, but lifted to function for saving
+    | Escaping     // User lambdas: stored, returned - needs heap closure
+
 /// CPS values (atomic)
 type CpsValue =
     | CpsConst of int64
@@ -62,7 +68,7 @@ type CpsExpr =
     | CpsLetICGet of var: string * obj: CpsValue * propHash: int64 * icDataAddr: int64 * body: CpsExpr
 
     // Continuation definition and application
-    | CpsLetCont of name: string * params: string list * contBody: CpsExpr * body: CpsExpr
+    | CpsLetCont of name: string * params: string list * kind: LambdaKind * contBody: CpsExpr * body: CpsExpr
     | CpsAppCont of cont: string * args: CpsValue list
 
     // Conditional
@@ -81,6 +87,9 @@ type CpsExpr =
              * catchAll: CpsExpr option
     | CpsThrow of tag: int * payload: CpsValue list
     | CpsRethrow of depth: int
+
+    // Async/await
+    | CpsAwait of promise: CpsValue * resumeCont: string
 
     // Halt (function return)
     | CpsHalt of CpsValue
@@ -178,37 +187,37 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
 
     | AIf(c, t, e) ->
         let cv = convertValue ctx c
-        // Create join continuation for the result
+        // Create join continuation for the result (OneShot - administrative)
         let kJoin = ctx.Fresh.FreshCont()
         let result = ctx.Fresh.Fresh "r"
-        CpsLetCont(kJoin, [result],
+        CpsLetCont(kJoin, [result], OneShot,
             k (CpsVar result) ctx,
             CpsIf(cv,
                 cps ctx t (fun tv ctx' -> CpsAppCont(kJoin, [tv])),
                 cps ctx e (fun ev ctx' -> CpsAppCont(kJoin, [ev]))))
 
     | ABlock(body) ->
-        // Create break continuation
+        // Create break continuation (OneShot - administrative)
         let kBreak = ctx.Fresh.FreshCont()
         let result = ctx.Fresh.Fresh "r"
         let frame = { LoopCont = None; BreakCont = kBreak; LiveVars = [] }
         let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
-        CpsLetCont(kBreak, [result],
+        CpsLetCont(kBreak, [result], OneShot,
             k (CpsVar result) ctx,
             cps ctx' body (fun v ctx'' ->
                 // Normal completion: break with value
                 CpsAppCont(kBreak, [v])))
 
     | ALoop(body) ->
-        // Create loop and break continuations
+        // Create loop and break continuations (OneShot - administrative)
         let kLoop = ctx.Fresh.FreshCont()
         let kBreak = ctx.Fresh.FreshCont()
         let result = ctx.Fresh.Fresh "r"
         let frame = { LoopCont = Some kLoop; BreakCont = kBreak; LiveVars = [] }
         let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
-        CpsLetCont(kBreak, [result],
+        CpsLetCont(kBreak, [result], OneShot,
             k (CpsVar result) ctx,
-            CpsLetCont(kLoop, [],
+            CpsLetCont(kLoop, [], OneShot,
                 cps ctx' body (fun _ ctx'' ->
                     // Body completes: loop again
                     CpsAppCont(kLoop, [])),
@@ -405,8 +414,31 @@ and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> Cp
         let result = if names.IsEmpty then ctx.Fresh.Fresh "r" else List.head names
         CpsClosureCall(result, cloVal, argVals, k ctx)
 
-    | CLambda(_, _) ->
-        failwith "Lambda should be closure-converted before CPS"
+    | CLambda(pars, body) ->
+        // User lambda - mark as Escaping, pass through for closure conversion in linearization
+        // Create a continuation that represents the lambda body
+        let kLambda = ctx.Fresh.FreshCont()
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "lam" else List.head names
+        // The lambda body is converted to CPS and wrapped in a continuation
+        // Closure conversion will happen in linearization pass
+        CpsLetCont(kLambda, pars, Escaping,
+            cps ctx body (fun v _ -> CpsHalt v),
+            // The continuation name serves as the lambda result
+            // We need to create a closure from it - but that happens in linearization
+            CpsLetVal(result, CpsVar kLambda, k ctx))
+
+    | CAwait(promise) ->
+        // Await: create an AwaitResume continuation for the code after await
+        // This continuation is lifted to a function so it can be saved to a pending promise
+        let promiseVal = convertValue ctx promise
+        let kResume = ctx.Fresh.FreshCont()
+        let result = if names.IsEmpty then ctx.Fresh.Fresh "awaited" else List.head names
+        // Create AwaitResume continuation - semantically OneShot but lifted to a function
+        // The continuation takes the awaited result as parameter
+        CpsLetCont(kResume, [result], AwaitResume,
+            k ctx,  // After resumption, continue with the rest
+            // CpsAwait: runtime checks promise state, calls kResume when resolved
+            CpsAwait(promiseVal, kResume))
 
 // ============================================================================
 // Entry points
@@ -459,9 +491,10 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
                       | CpsIntrinsic i -> sprintf "%A" i
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = %s(%s)\n%s" indent x primStr argsStr (prettyExpr indent body)
-    | CpsLetCont(name, params, contBody, body) ->
+    | CpsLetCont(name, params, kind, contBody, body) ->
+        let kindStr = match kind with OneShot -> "oneshot" | AwaitResume -> "await-resume" | Escaping -> "escaping"
         let paramsStr = String.concat ", " params
-        sprintf "%sletcont %s(%s) =\n%s%sin\n%s" indent name paramsStr (prettyExpr i contBody) indent (prettyExpr indent body)
+        sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr name paramsStr (prettyExpr i contBody) indent (prettyExpr indent body)
     | CpsAppCont(cont, args) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%s%s(%s)" indent cont argsStr
@@ -480,6 +513,8 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%stry {\n%s%s} %s%s" indent (prettyExpr i body) indent (String.concat "" catchStr) catchAllStr
     | CpsThrow(tag, payload) ->
         sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
+    | CpsAwait(promise, resumeCont) ->
+        sprintf "%sawait %s then %s" indent (prettyValue promise) resumeCont
     | _ -> sprintf "%s..." indent
 
 let prettyProgram (p: CpsProgram) : string =

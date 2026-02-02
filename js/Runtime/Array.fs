@@ -4,20 +4,7 @@
 /// - Tail buffer for O(1) amortized push
 module Js.Runtime.Array
 
-open System.Runtime.InteropServices
 open Js.QuoteLang.TypedPtr
-
-// ============================================================================
-// Array Tag Constants
-// ============================================================================
-
-/// Small array tag (inline storage)
-[<Literal>]
-let SmallArrayTag = 0
-
-/// Large array tag (trie-based)
-[<Literal>]
-let LargeArrayTag = 1
 
 // ============================================================================
 // Trie Constants
@@ -52,108 +39,17 @@ let MaxTailLen = 32
 // Large Array Header Structure
 // ============================================================================
 
-/// Large array header: [tag:4][len:4][depth:4][tailLen:4][root:8][tail:8]
-/// Total: 32 bytes
-[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
-type LargeArrayHeader =
-    val mutable Tag: int32        // 1 = large array
-    val mutable Length: int32     // Total element count
-    val mutable Depth: int32      // Trie depth (0 = leaves only)
-    val mutable TailLen: int32    // Elements in tail buffer (0-32)
-    val mutable Root: int64       // Pointer to trie root (or 0 if empty)
-    val mutable Tail: int64       // Pointer to tail buffer
+// LargeArrayHeader is defined in TypedPtr.fs:
+// [tag:4][len:4][depth:4][tailLen:4][root:8][tail:8]
+// Total: 32 bytes
 
 // ============================================================================
-// Trie Internal Node (32 children)
+// Trie Node Structures (for reference)
 // ============================================================================
 
-/// Trie internal node: 32 children (pointers to child nodes or leaves)
-/// Total: 256 bytes (32 x 8)
-[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
-type TrieNode =
-    val mutable C0: int64
-    val mutable C1: int64
-    val mutable C2: int64
-    val mutable C3: int64
-    val mutable C4: int64
-    val mutable C5: int64
-    val mutable C6: int64
-    val mutable C7: int64
-    val mutable C8: int64
-    val mutable C9: int64
-    val mutable C10: int64
-    val mutable C11: int64
-    val mutable C12: int64
-    val mutable C13: int64
-    val mutable C14: int64
-    val mutable C15: int64
-    val mutable C16: int64
-    val mutable C17: int64
-    val mutable C18: int64
-    val mutable C19: int64
-    val mutable C20: int64
-    val mutable C21: int64
-    val mutable C22: int64
-    val mutable C23: int64
-    val mutable C24: int64
-    val mutable C25: int64
-    val mutable C26: int64
-    val mutable C27: int64
-    val mutable C28: int64
-    val mutable C29: int64
-    val mutable C30: int64
-    val mutable C31: int64
-
-// ============================================================================
-// Trie Leaf Node / Tail Buffer (32 compressed values)
-// ============================================================================
-
-/// Leaf node / Tail buffer: 32 compressed values
-/// Total: 128 bytes (32 x 4)
-[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
-type TrieLeaf =
-    val mutable V0: int32
-    val mutable V1: int32
-    val mutable V2: int32
-    val mutable V3: int32
-    val mutable V4: int32
-    val mutable V5: int32
-    val mutable V6: int32
-    val mutable V7: int32
-    val mutable V8: int32
-    val mutable V9: int32
-    val mutable V10: int32
-    val mutable V11: int32
-    val mutable V12: int32
-    val mutable V13: int32
-    val mutable V14: int32
-    val mutable V15: int32
-    val mutable V16: int32
-    val mutable V17: int32
-    val mutable V18: int32
-    val mutable V19: int32
-    val mutable V20: int32
-    val mutable V21: int32
-    val mutable V22: int32
-    val mutable V23: int32
-    val mutable V24: int32
-    val mutable V25: int32
-    val mutable V26: int32
-    val mutable V27: int32
-    val mutable V28: int32
-    val mutable V29: int32
-    val mutable V30: int32
-    val mutable V31: int32
-
-// ============================================================================
-// Size Constants
-// ============================================================================
-
-module Sizes =
-    let LargeArrayHeader = 32L  // 4+4+4+4+8+8
-    let TrieNode = 256L         // 32 * 8 bytes
-    let TrieLeaf = 128L         // 32 * 4 bytes
-    let TailBuffer = 128L       // Same as TrieLeaf
+// TrieNode: 32 x 8-byte child pointers = 256 bytes
+// TrieLeaf: 32 x 4-byte compressed values = 128 bytes
+// These are accessed via pointer arithmetic in intrinsics
 
 // ============================================================================
 // Index Calculation Helpers

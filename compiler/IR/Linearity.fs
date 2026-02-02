@@ -12,6 +12,12 @@ open Js.IR.CpsConvert
 // Linear CPS IR (CpsExpr + linearity nodes)
 // ============================================================================
 
+/// Lambda/continuation classification (mirrored from CpsConvert)
+type LambdaKind =
+    | OneShot      // Administrative: join points, loops - stack/inline
+    | AwaitResume  // Await continuation: OneShot semantics, but lifted to function for saving
+    | Escaping     // User lambdas: stored, returned - needs heap closure
+
 /// Linear CPS values
 type LValue =
     | LConst of int64
@@ -63,7 +69,7 @@ type LExpr =
     | LLetICGet of var: string * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
 
     // Continuation definition and application
-    | LLetCont of name: string * params: string list * contBody: LExpr * body: LExpr
+    | LLetCont of name: string * params: string list * kind: LambdaKind * contBody: LExpr * body: LExpr
     | LAppCont of cont: string * args: LValue list
 
     // Conditional
@@ -83,6 +89,9 @@ type LExpr =
     | LThrow of tag: int * payload: LValue list
     | LRethrow of depth: int
 
+    // Async/await
+    | LAwait of promise: LValue * resumeCont: string
+
     // Halt
     | LHalt of LValue
 
@@ -98,6 +107,133 @@ type LProgram = {
     Functions: LFunDef list
     Main: LExpr
 }
+
+// ============================================================================
+// Free variable collection for LExpr (syntactic - no analysis needed)
+// ============================================================================
+
+/// Collect free variables in an LExpr
+let rec freeVarsL (e: LExpr) : Set<string> =
+    let freeValue v =
+        match v with
+        | LVar x -> Set.singleton x
+        | LConst _ -> Set.empty
+
+    let freeValues vs = vs |> List.map freeValue |> Set.unionMany
+
+    match e with
+    | LLetVal(var, value, body) ->
+        Set.union (freeValue value) (Set.remove var (freeVarsL body))
+
+    | LLetPrim(var, _, args, body) ->
+        Set.union (freeValues args) (Set.remove var (freeVarsL body))
+
+    | LLetDup(var1, var2, src, body) ->
+        let bodyFv = freeVarsL body
+        Set.union (freeValue src) (bodyFv |> Set.remove var1 |> Set.remove var2)
+
+    | LDrop(var, body) ->
+        Set.add var (freeVarsL body)
+
+    | LLetLoad(var, _, ptr, body) ->
+        Set.union (freeValue ptr) (Set.remove var (freeVarsL body))
+
+    | LStore(_, ptr, value, body) ->
+        Set.unionMany [freeValue ptr; freeValue value; freeVarsL body]
+
+    | LLetAllocBox(var, initial, body) ->
+        Set.union (freeValue initial) (Set.remove var (freeVarsL body))
+
+    | LLetLoadBox(var, box, body) ->
+        Set.union (freeValue box) (Set.remove var (freeVarsL body))
+
+    | LStoreBox(box, value, body) ->
+        Set.unionMany [freeValue box; freeValue value; freeVarsL body]
+
+    | LLetMakeClosure(var, _, captures, body) ->
+        Set.union (freeValues captures) (Set.remove var (freeVarsL body))
+
+    | LLetEnvGet(var, _, body) ->
+        Set.remove var (freeVarsL body)
+
+    | LLetJsPropGet(var, obj, _, body) ->
+        Set.union (freeValue obj) (Set.remove var (freeVarsL body))
+
+    | LJsPropSet(obj, _, value, body) ->
+        Set.unionMany [freeValue obj; freeValue value; freeVarsL body]
+
+    | LLetJsPropGetDyn(var, obj, key, body) ->
+        Set.unionMany [freeValue obj; freeValue key; Set.remove var (freeVarsL body)]
+
+    | LJsPropSetDyn(obj, key, value, body) ->
+        Set.unionMany [freeValue obj; freeValue key; freeValue value; freeVarsL body]
+
+    | LLetJsArrayGet(var, arr, idx, body) ->
+        Set.unionMany [freeValue arr; freeValue idx; Set.remove var (freeVarsL body)]
+
+    | LJsArraySet(arr, idx, value, body) ->
+        Set.unionMany [freeValue arr; freeValue idx; freeValue value; freeVarsL body]
+
+    | LLetJsNewArray(var, elems, body) ->
+        Set.union (freeValues elems) (Set.remove var (freeVarsL body))
+
+    | LLetJsNewObject(var, props, body) ->
+        let propFvs = props |> List.map (snd >> freeValue) |> Set.unionMany
+        Set.union propFvs (Set.remove var (freeVarsL body))
+
+    | LLetThis(var, body) ->
+        Set.remove var (freeVarsL body)
+
+    | LLetFuncAddr(var, _, body) ->
+        Set.remove var (freeVarsL body)
+
+    | LLetICGet(var, obj, _, _, body) ->
+        Set.union (freeValue obj) (Set.remove var (freeVarsL body))
+
+    | LLetCont(name, pars, _, contBody, body) ->
+        // Free vars of cont body minus params, union with free vars of body
+        let contFv = Set.difference (freeVarsL contBody) (Set.ofList pars)
+        Set.union contFv (freeVarsL body)
+
+    | LAppCont(_, args) ->
+        freeValues args
+
+    | LIf(cond, thn, els) ->
+        Set.unionMany [freeValue cond; freeVarsL thn; freeVarsL els]
+
+    | LCall(var, _, args, body) ->
+        Set.union (freeValues args) (Set.remove var (freeVarsL body))
+
+    | LCallIndirect(var, addr, args, body) ->
+        Set.unionMany [freeValue addr; freeValues args; Set.remove var (freeVarsL body)]
+
+    | LClosureCall(var, closure, args, body) ->
+        Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
+
+    | LJsCall(var, _, thisArg, args, body) ->
+        Set.unionMany [freeValue thisArg; freeValues args; Set.remove var (freeVarsL body)]
+
+    | LJsCallIndirect(var, addr, thisArg, args, body) ->
+        Set.unionMany [freeValue addr; freeValue thisArg; freeValues args; Set.remove var (freeVarsL body)]
+
+    | LTry(body, catches, catchAll) ->
+        let bodyFv = freeVarsL body
+        let catchFvs = catches |> List.map (fun (_, pars, h) ->
+            Set.difference (freeVarsL h) (Set.ofList pars))
+        let catchAllFv = catchAll |> Option.map freeVarsL |> Option.defaultValue Set.empty
+        Set.unionMany (bodyFv :: catchAllFv :: catchFvs)
+
+    | LThrow(_, payload) ->
+        freeValues payload
+
+    | LRethrow _ ->
+        Set.empty
+
+    | LAwait(promise, _) ->
+        freeValue promise
+
+    | LHalt v ->
+        freeValue v
 
 // ============================================================================
 // Use counting
@@ -179,7 +315,7 @@ let rec countUses (e: CpsExpr) : Map<string, int> =
     | CpsLetICGet(_, obj, _, _, body) ->
         countValue obj (countUses body)
 
-    | CpsLetCont(_, _, contBody, body) ->
+    | CpsLetCont(_, _, _, contBody, body) ->
         // Merge counts from both branches
         let contCounts = countUses contBody
         let bodyCounts = countUses body
@@ -235,6 +371,9 @@ let rec countUses (e: CpsExpr) : Map<string, int> =
 
     | CpsRethrow _ ->
         Map.empty
+
+    | CpsAwait(promise, _) ->
+        countValue promise Map.empty
 
     | CpsHalt v ->
         countValue v Map.empty
@@ -435,13 +574,55 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
         wrapper (LLetICGet(var, lobj, propHash, icDataAddr, linearize ctx''' body))
 
-    | CpsLetCont(name, pars, contBody, body) ->
+    | CpsLetCont(name, pars, kind, contBody, body) ->
         // Continuations are tricky - params are bound in contBody
-        // For now, linearize both independently
         let contCtx = { ctx with Copies = Map.empty }
         let lcontBody = linearize contCtx contBody
         let lbody = linearize ctx body
-        LLetCont(name, pars, lcontBody, lbody)
+
+        // Convert CpsConvert.LambdaKind to Linearity.LambdaKind
+        let lkind = match kind with
+                    | CpsConvert.OneShot -> OneShot
+                    | CpsConvert.AwaitResume -> AwaitResume
+                    | CpsConvert.Escaping -> Escaping
+
+        match lkind with
+        | OneShot ->
+            // Administrative continuation: keep as-is, no closure allocation
+            LLetCont(name, pars, OneShot, lcontBody, lbody)
+        | AwaitResume | Escaping ->
+            // User lambda: collect free vars and create closure
+            // Free vars of the body minus the parameters
+            let bodyFreeVars = freeVarsL lcontBody
+            let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
+
+            if List.isEmpty freeVars then
+                // No captures needed - just a regular continuation
+                LLetCont(name, pars, Escaping, lcontBody, lbody)
+            else
+                // Need to create a closure that captures free vars
+                // 1. Wrap contBody to add LLetEnvGet for each captured var
+                // 2. Create LLetMakeClosure with captures
+                // The continuation body needs env parameter (prepended to params)
+                let envParam = ctx.Fresh.Fresh "env"
+                let envParams = envParam :: pars
+
+                // Add LLetEnvGet at start of body for each captured var
+                let rec addEnvGets (slot: int) (fvs: string list) (innerBody: LExpr) : LExpr =
+                    match fvs with
+                    | [] -> innerBody
+                    | fv :: rest ->
+                        LLetEnvGet(fv, slot, addEnvGets (slot + 1) rest innerBody)
+
+                let lcontBodyWithEnv = addEnvGets 0 freeVars lcontBody
+
+                // Convert free vars to LValues for capture
+                let captureVals = freeVars |> List.map (fun fv -> LVar fv)
+
+                // The continuation becomes a closure
+                // LLetCont defines the closure body, then LLetMakeClosure creates the value
+                LLetCont(name, envParams, Escaping, lcontBodyWithEnv,
+                    LLetMakeClosure(name, name, captureVals, lbody))
 
     | CpsAppCont(cont, args) ->
         let largs, _ = linearizeValues ctx args
@@ -507,6 +688,10 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
     | CpsRethrow depth ->
         LRethrow depth
+
+    | CpsAwait(promise, resumeCont) ->
+        let lpromise, _ = linearizeValue ctx promise
+        LAwait(lpromise, resumeCont)
 
     | CpsHalt v ->
         let lv, _ = linearizeValue ctx v
@@ -574,12 +759,15 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%slet (%s, %s) = dup(%s)\n%s" indent x1 x2 (prettyValue src) (prettyExpr indent body)
     | LDrop(x, body) ->
         sprintf "%sdrop %s\n%s" indent x (prettyExpr indent body)
-    | LLetCont(name, pars, contBody, body) ->
-        sprintf "%sletcont %s(%s) =\n%s%sin\n%s" indent name (String.concat ", " pars) (prettyExpr i contBody) indent (prettyExpr indent body)
+    | LLetCont(name, pars, kind, contBody, body) ->
+        let kindStr = match kind with OneShot -> "oneshot" | AwaitResume -> "await-resume" | Escaping -> "escaping"
+        sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr name (String.concat ", " pars) (prettyExpr i contBody) indent (prettyExpr indent body)
     | LAppCont(cont, args) ->
         sprintf "%s%s(%s)" indent cont (args |> List.map prettyValue |> String.concat ", ")
     | LIf(c, t, e) ->
         sprintf "%sif %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
+    | LAwait(promise, resumeCont) ->
+        sprintf "%sawait %s then %s" indent (prettyValue promise) resumeCont
     | LHalt v ->
         sprintf "%shalt %s" indent (prettyValue v)
     | _ -> sprintf "%s..." indent

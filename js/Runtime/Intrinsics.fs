@@ -11,7 +11,8 @@ open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open Js.IR.NamedFunctions
 open Js.IR.HighLang
-open Js.QuoteLang.QuoteLang
+open Js.QuoteLang.QuoteLang  // Markers
+open Js.QuoteLang.Compile    // Compiler
 open Js.QuoteLang.TypedPtr
 open Js.IR.Types
 
@@ -304,8 +305,8 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
         let code = compileImpProgram backend paramNames stmt
         jit.WriteCode(code)
 
-    /// Compile an Intrinsic (from Js.Compile.QuoteLang) to native code
-    let compileIntrinsic (intr: Js.Compile.QuoteLang.Intrinsic) =
+    /// Compile an Intrinsic (from Js.Runtime.Builtins) to native code
+    let compileIntrinsic (intr: Js.Runtime.Builtins.Intrinsic) =
         compileImp intr.Parameters intr.Body
 
     printfn ""
@@ -449,11 +450,11 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
     printfn "Compiling property lookup intrinsics..."
 
     // Compile the direct property lookup (for prototype chain walking)
-    let lookupDirectIntr = Js.Compile.QuoteLang.createLookupPropertyDirectIntrinsic ctxAddr
+    let lookupDirectIntr = Js.Runtime.Builtins.createLookupPropertyDirectIntrinsic ctxAddr
     let lookupDirectAddr = compileIntrinsic lookupDirectIntr
 
     // Compile the hasOwnProperty lookup
-    let hasOwnLookupIntr = Js.Compile.QuoteLang.createHasOwnPropertyLookupIntrinsic ctxAddr
+    let hasOwnLookupIntr = Js.Runtime.Builtins.createHasOwnPropertyLookupIntrinsic ctxAddr
     let hasOwnLookupAddr = compileIntrinsic hasOwnLookupIntr
 
     printfn "  lookupPropertyDirect: 0x%X" lookupDirectAddr
