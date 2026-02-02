@@ -520,6 +520,38 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
     // Return tagged pointer (set LSB)
     (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), allocStmts @ charStmts)
 
+/// Emit IR for heap number allocation (for floats and large integers)
+/// HeapNumber layout: [tag:4][value:8] (tag=0 for HeapNumber)
+/// Returns: (resultExpr, prefixStmts) where result is tagged pointer
+let emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "numptr"
+    let newPtrTmp = fresh ctx "newptr"
+    // Size = 4 (tag) + 4 (padding for alignment) + 8 (float) = 16, or simpler: 4 + 8 = 12 → align to 16
+    let size = 16L
+
+    // Convert double to int64 bits
+    let valueBits = System.BitConverter.DoubleToInt64Bits(value)
+
+    let stmts = [
+        // Capture current alloc pointer
+        HL.Set(ptrTmp, HL.AllocPtr)
+        // Initialize tag field (4 bytes at offset 0, HeapTag.HeapNumber = 0)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const HeapTags.HeapNumber))
+        // Store float value at offset 4 (as 64-bit integer bits)
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const valueBits))
+        // Bump alloc pointer
+        HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
+    ]
+
+    // Return tagged pointer (set LSB)
+    (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), stmts)
+
+/// Check if a number can be represented as a Smi (31-bit signed integer)
+let canBeSmi (n: float) : bool =
+    n = System.Math.Floor(n) &&
+    n >= -1073741824.0 &&  // -2^30
+    n <= 1073741823.0      // 2^30 - 1
+
 /// Emit IR for object allocation (bump pointer)
 /// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed)
 /// Uses AllocPtr/AllocPtrSet which map to R12 at codegen
@@ -896,9 +928,14 @@ let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) :
 let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     match expr with
     | ENumber n ->
-        // Convert to Smi representation (n << 1)
-        let smi = int64 n * 2L
-        (HL.Const smi, [])
+        // Check if it can be represented as Smi (31-bit signed integer)
+        if canBeSmi n then
+            // Convert to Smi representation (n << 1)
+            let smi = int64 n * 2L
+            (HL.Const smi, [])
+        else
+            // Allocate HeapNumber for float or large integer
+            emitHeapNumberAlloc ctx n
 
     | EBool true -> (HL.Const(SpecialValues.trueValue()), [])
     | EBool false -> (HL.Const(SpecialValues.falseValue()), [])

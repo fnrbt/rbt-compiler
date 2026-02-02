@@ -1152,6 +1152,9 @@ let main args =
         runTest "5 + 3" "5 + 3" "8" |> ignore
         runTest "\"hello\"" "\"hello\"" "hello" |> ignore
         runTest "\"world\"" "\"world\"" "world" |> ignore
+        runTest "3.14" "3.14" "3.14" |> ignore
+        runTest "2.5" "2.5" "2.5" |> ignore
+        runTest "0.123" "0.123" "0.123" |> ignore
         printfn "==========================================\n"
 
         // Test async function
