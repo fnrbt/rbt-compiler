@@ -309,6 +309,39 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         (HL.Op(IXor W64, [argImp; HL.Lit (HL.LInt -1L)]), TInt64, env')
 
     // ========================================================================
+    // Conditional expressions (if-then-else, &&, ||)
+    // ========================================================================
+
+    // If-then-else as expression
+    | IfThenElse(cond, thenExpr, elseExpr) ->
+        let (condImp, _, env') = quotationToImpTyped env cond
+        let (thenImp, thenType, env'') = quotationToImpTyped env' thenExpr
+        let (elseImp, _, env''') = quotationToImpTyped env'' elseExpr
+        // HL.If works as expression - returns value from taken branch
+        (HL.If(condImp, thenImp, elseImp), thenType, env''')
+
+    // Boolean && (short-circuit AND) - F# compiles to IfThenElse but we can also match directly
+    | SpecificCall <@ (&&) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        // a && b = if a then b else false (0)
+        (HL.If(leftImp, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
+
+    // Boolean || (short-circuit OR)
+    | SpecificCall <@ (||) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        // a || b = if a then true (1) else b
+        (HL.If(leftImp, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
+
+    // Boolean not
+    | SpecificCall <@ not @> (_, _, [arg]) ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // not x = x == 0 (comparing to 0 gives 1 if false, 0 if true... wait that's backwards)
+        // not x = 1 - x (for boolean 0/1 values)
+        (HL.Op(ISub W64, [HL.Lit (HL.LInt 1L); argImp]), TInt64, env')
+
+    // ========================================================================
     // Pipe operator and type conversions
     // ========================================================================
 

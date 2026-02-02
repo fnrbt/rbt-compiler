@@ -1590,20 +1590,46 @@ let createRegistry () : IntrinsicRegistry =
 
     // =========================================================================
     // String operations
-    // String layout: [length:4][bytes...]
+    // String layout: [tag:4][length:4][bytes...]
+    // tag=1 (HeapTag.String), length is byte count, bytes are UTF-8
     // =========================================================================
 
     // Get string length (untagged number)
     def "__str_len" <@ fun (str: int64) ->
         let ptr = str &&& ~~~1L
-        load32 ptr
+        // Length is at offset 4 (after tag)
+        load32 (ptr + 4L)
     @>
 
     // Get byte at index
     def "__str_byte" <@ fun (str: int64) (idx: int64) ->
         let ptr = str &&& ~~~1L
-        let addr = ptr + 4L + idx
+        // Bytes start at offset 8 (after tag + length)
+        let addr = ptr + 8L + idx
         load32 addr &&& 0xFFL
+    @>
+
+    // Compare two strings for equality (returns 1 if equal, 0 otherwise)
+    def "__str_eq" <@ fun (a: int64) (b: int64) ->
+        // Quick pointer equality check
+        if a = b then 1L
+        else
+            let ptrA = a &&& ~~~1L
+            let ptrB = b &&& ~~~1L
+            let lenA = load32 (ptrA + 4L)
+            let lenB = load32 (ptrB + 4L)
+            // If lengths differ, not equal
+            if lenA <> lenB then 0L
+            else
+                // Compare bytes
+                let mutable i = 0L
+                let mutable equal = 1L
+                while i < lenA && equal = 1L do
+                    let byteA = load32 (ptrA + 8L + i) &&& 0xFFL
+                    let byteB = load32 (ptrB + 8L + i) &&& 0xFFL
+                    if byteA <> byteB then equal <- 0L
+                    i <- i + 1L
+                equal
     @>
 
     // =========================================================================
