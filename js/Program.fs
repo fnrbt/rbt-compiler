@@ -1150,6 +1150,8 @@ let main args =
         runTest "undefined" "undefined" "undefined" |> ignore
         runTest "42" "42" "42" |> ignore
         runTest "5 + 3" "5 + 3" "8" |> ignore
+        runTest "\"hello\"" "\"hello\"" "hello" |> ignore
+        runTest "\"world\"" "\"world\"" "world" |> ignore
         printfn "==========================================\n"
 
         // Test async function

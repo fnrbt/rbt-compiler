@@ -72,14 +72,17 @@ type Heap(size: int) =
         let ptr = this.AllocObject(initialSlots)
         ofObject ptr
 
-    /// Allocate a string (stores length + UTF-8 bytes)
+    /// Allocate a string (stores [tag:4][length:4][bytes...])
+    /// Layout matches JsStringHeader: tag=1 (HeapTag.String), length, then UTF-8 bytes
     member this.AllocString(s: string) : nativeint =
         let bytes = System.Text.Encoding.UTF8.GetBytes(s)
-        let ptr = this.AllocRaw(4 + bytes.Length)
-        // Write length
-        Marshal.WriteInt32(ptr, bytes.Length)
-        // Write bytes
-        Marshal.Copy(bytes, 0, ptr + nativeint 4, bytes.Length)
+        let ptr = this.AllocRaw(8 + bytes.Length)  // 4 (tag) + 4 (length) + bytes
+        // Write tag (HeapTag.String = 1)
+        Marshal.WriteInt32(ptr, 1)
+        // Write length at offset 4
+        Marshal.WriteInt32(ptr + nativeint 4, bytes.Length)
+        // Write bytes at offset 8
+        Marshal.Copy(bytes, 0, ptr + nativeint 8, bytes.Length)
         ptr
 
     /// Allocate a string and return as JsValue
@@ -88,10 +91,13 @@ type Heap(size: int) =
         ofString ptr
 
     /// Read a string from a string pointer
+    /// Layout: [tag:4][length:4][bytes...]
     member _.ReadString(ptr: nativeint) : string =
-        let length = Marshal.ReadInt32(ptr)
+        // Skip tag (4 bytes), read length at offset 4
+        let length = Marshal.ReadInt32(ptr + nativeint 4)
         let bytes = Array.zeroCreate<byte> length
-        Marshal.Copy(ptr + nativeint 4, bytes, 0, length)
+        // Read bytes starting at offset 8
+        Marshal.Copy(ptr + nativeint 8, bytes, 0, length)
         System.Text.Encoding.UTF8.GetString(bytes)
 
     /// Get used memory

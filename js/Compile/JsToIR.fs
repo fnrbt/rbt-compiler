@@ -471,9 +471,54 @@ let makeCtx (intrinsics: IntrinsicRegistry option) (escaping: Set<string>) =
       AsyncPromiseVar = None }
 
 // ============================================================================
+// Heap Object Tag Constants
+// ============================================================================
+
+// Match HeapTag values from Tagged.fs
+module HeapTags =
+    let HeapNumber = 0L  // boxed double
+    let String = 1L      // string
+    let Object = 2L      // object
+    let Function = 3L    // function/closure
+
+// ============================================================================
 // Inlined Object Operations (always available, not user-exposed)
 // These emit IR directly without going through the intrinsic mechanism
 // ============================================================================
+
+/// Emit IR for string allocation (bump pointer)
+/// String layout: [tag:4][len:4][char0:1][char1:1]...
+/// Returns: (resultExpr, prefixStmts) where result is tagged pointer
+let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "strptr"
+    let newPtrTmp = fresh ctx "newptr"
+    let numChars = int64 str.Length
+    // Size = 8 (header: tag + len) + numChars, rounded up to 8-byte alignment
+    let rawSize = 8L + numChars
+    let size = (rawSize + 7L) &&& ~~~7L
+
+    // Build statements to allocate and initialize
+    let allocStmts = [
+        // Capture current alloc pointer
+        HL.Set(ptrTmp, HL.AllocPtr)
+        // Initialize tag field (4 bytes at offset 0)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const HeapTags.String))
+        // Initialize length field (4 bytes at offset 4)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const numChars))
+        // Bump alloc pointer
+        HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
+    ]
+
+    // Generate stores for each character (1 byte each starting at offset 8)
+    let charStmts =
+        str.ToCharArray()
+        |> Array.mapi (fun i ch ->
+            let offset = 8L + int64 i
+            HL.Set(fresh ctx "_", HL.Store(W8, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (byte ch)))))
+        |> Array.toList
+
+    // Return tagged pointer (set LSB)
+    (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), allocStmts @ charStmts)
 
 /// Emit IR for object allocation (bump pointer)
 /// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed)
@@ -860,9 +905,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ENull -> (HL.Const(SpecialValues.nullValue()), [])
     | EUndefined -> (HL.Const(SpecialValues.undefinedValue()), [])
 
-    | EString _ ->
-        // TODO: string allocation
-        (HL.Const 0L, [])
+    | EString str ->
+        // Allocate string on heap with [tag:4][len:4][chars...]
+        emitStringAlloc ctx str
 
     | EVar name ->
         (HL.Var name, [])
