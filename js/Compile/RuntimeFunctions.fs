@@ -79,13 +79,13 @@ let propSet (obj: int64) (propHash: int64) (value: int64) : int64 =
             match currentShape.PropertyMap.TryGetValue(propName) with
             | true, slotIndex ->
                 // Property exists - update slot
-                writeSlot ptr slotIndex (JsValue.FromBits(uint64 value))
+                writeSlot ptr slotIndex (JsValue.FromBits(value))
                 value
             | false, _ ->
                 // Property doesn't exist - add it
                 let newShape = addProperty currentShape propName
                 writeShapeId ptr newShape.Id
-                writeSlot ptr newShape.PropertyIndex (JsValue.FromBits(uint64 value))
+                writeSlot ptr newShape.PropertyIndex (JsValue.FromBits(value))
                 value
         | None ->
             value

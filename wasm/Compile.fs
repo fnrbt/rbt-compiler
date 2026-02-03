@@ -8,6 +8,7 @@ open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open WasmEngine.Parser
 open WasmEngine.ToIR
+open Js.IR.Types
 module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
 module LowIR = Js.IR.LowIR
@@ -74,7 +75,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
     let lowModule = LowerToLowIR.lowerProgram linearModule
 
     // LowIR -> machine code bytes
-    let code = LowCodeGen.compileToBytes backend lowModule.Main
+    let code = LowCodeGen.compileToBytes backend BuiltinRegistry.empty lowModule.Main
 
     // Write to executable memory
     jit.WriteCode(code)
@@ -88,7 +89,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     let lowModule = LowerToLowIR.lowerProgram linearModule
 
     // LowIR Program -> machine code bytes
-    let code = LowCodeGen.compileProgramToBytes backend lowModule
+    let code = LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule
 
     // Write to executable memory
     jit.WriteCode(code)

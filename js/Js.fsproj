@@ -23,6 +23,7 @@
     <!-- Runtime -->
     <Compile Include="Runtime\Heap.fs" />
     <Compile Include="Runtime\BuiltinRegistry.fs" />
+    <Compile Include="Runtime\SpecBuiltins.fs" />
     <Compile Include="Runtime\Builtins.fs" />
     <Compile Include="Runtime\Globals.fs" />
     <Compile Include="Runtime\Intrinsics.fs" />

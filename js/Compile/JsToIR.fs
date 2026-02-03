@@ -13,23 +13,19 @@ open Js.IR.Types
 // Alias for HighLang to avoid conflicts with Js.Lang.Ast.Expr
 module HL = Js.IR.HighLang
 
-// Special value offsets from heap base (reserved at heap[0..7])
-// Value = heapBase + offset + 1 (tagged as heap pointer with LSB=1)
-// IMPORTANT: Heap must be initialized before compiling code that uses these!
+// Special values using 3-bit tagging scheme
+// No longer stored in heap - these are immediate values encoded in the tag bits
 module SpecialValues =
-    let nullOffset = 0L
-    let undefinedOffset = 2L
-    let trueOffset = 4L
-    let falseOffset = 6L
+    open Js.Value.Tagged
 
-    /// Get the 64-bit tagged value for null (heapBase + 0 + 1)
-    let nullValue () = int64 Js.Value.Tagged.heapBase + nullOffset + 1L
-    /// Get the 64-bit tagged value for undefined (heapBase + 2 + 1)
-    let undefinedValue () = int64 Js.Value.Tagged.heapBase + undefinedOffset + 1L
-    /// Get the 64-bit tagged value for true (heapBase + 4 + 1)
-    let trueValue () = int64 Js.Value.Tagged.heapBase + trueOffset + 1L
-    /// Get the 64-bit tagged value for false (heapBase + 6 + 1)
-    let falseValue () = int64 Js.Value.Tagged.heapBase + falseOffset + 1L
+    /// Get the 64-bit tagged value for null (tag = 010)
+    let nullValue () = Tag.Null
+    /// Get the 64-bit tagged value for undefined (tag = 011)
+    let undefinedValue () = Tag.Undefined
+    /// Get the 64-bit tagged value for true (tag = 101)
+    let trueValue () = Tag.True
+    /// Get the 64-bit tagged value for false (tag = 100)
+    let falseValue () = Tag.False
 
 // ============================================================================
 // Free Variable Analysis
@@ -517,8 +513,8 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
             HL.Set(fresh ctx "_", HL.Store(W8, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (byte ch)))))
         |> Array.toList
 
-    // Return tagged pointer (set LSB)
-    (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), allocStmts @ charStmts)
+    // Return heap pointer (already has tag=000 due to 8-byte alignment)
+    (HL.Var ptrTmp, allocStmts @ charStmts)
 
 /// Emit IR for heap number allocation (for floats and large integers)
 /// HeapNumber layout: [tag:4][value:8] (tag=0 for HeapNumber)
@@ -543,14 +539,14 @@ let emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr lis
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
 
-    // Return tagged pointer (set LSB)
-    (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), stmts)
+    // Return heap pointer (already has tag=000 due to 8-byte alignment)
+    (HL.Var ptrTmp, stmts)
 
-/// Check if a number can be represented as a Smi (31-bit signed integer)
+/// Check if a number can be represented as a Smi (29-bit signed integer with 3-bit tag)
 let canBeSmi (n: float) : bool =
     n = System.Math.Floor(n) &&
-    n >= -1073741824.0 &&  // -2^30
-    n <= 1073741823.0      // 2^30 - 1
+    n >= -268435456.0 &&  // -2^28
+    n <= 268435455.0      // 2^28 - 1
 
 /// Convert a comparison result (0/1) to proper JS boolean (true/false heap values)
 /// ICmp returns 0 or 1, but JS needs the special true/false heap pointers
@@ -561,11 +557,14 @@ let wrapBoolean (cmpResult: HL.Expr) : HL.Expr =
           HL.Const(SpecialValues.falseValue()))
 
 /// Emit IR for strict equality comparison (===)
-/// Uses pointer equality. String content comparison requires calling __strict_eq intrinsic.
+/// Calls __strict_eq builtin which handles string content comparison.
 let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * HL.Expr list =
-    // For string content comparison, need to call __strict_eq intrinsic at call site
-    // Here we just do pointer equality which handles Smis, same-ref strings, specials
-    (wrapBoolean (HL.Op(ICmp(W64, Eq), [left; right])), [])
+    // Call the __strict_eq builtin which:
+    // 1. Checks reference equality (fast path)
+    // 2. If both are strings, compares content
+    // 3. Otherwise returns 0 (not equal)
+    // Builtin returns 0/1, wrap to JS true/false
+    (wrapBoolean (HL.Builtin("__strict_eq", [left; right])), [])
 
 /// Emit IR for object allocation (bump pointer)
 /// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed)
@@ -585,8 +584,8 @@ let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.E
         // Bump alloc pointer for next allocation (writes R12)
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
-    // Return tagged pointer (set LSB)
-    (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), stmts)
+    // Return heap pointer (already has tag=000 due to 8-byte alignment)
+    (HL.Var ptrTmp, stmts)
 
 /// Emit IR for object slot read (32-bit compressed, decompress to 64-bit)
 /// obj: tagged pointer, slotIdx: slot index
@@ -599,7 +598,8 @@ let emitObjGet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) : HL.
     let resultTmp = fresh ctx "result"
     let stmts = [
         // Untag: ptr = obj & ~1
-        HL.Set(ptrTmp, HL.Op(IAnd W64, [objExpr; HL.Const -2L]))
+        // With 3-bit tagging, heap pointers have tag=000 (8-byte aligned), no untagging needed
+        HL.Set(ptrTmp, objExpr)
         // addr = ptr + 4 + slotIdx * 4 (4-byte header, 4-byte slots)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
         // Load 32-bit compressed value
@@ -624,7 +624,8 @@ let emitObjSet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valu
         // Capture value first (in case valueExpr has side effects)
         HL.Set(valTmp, valueExpr)
         // Untag: ptr = obj & ~1
-        HL.Set(ptrTmp, HL.Op(IAnd W64, [objExpr; HL.Const -2L]))
+        // With 3-bit tagging, heap pointers have tag=000 (8-byte aligned), no untagging needed
+        HL.Set(ptrTmp, objExpr)
         // addr = ptr + 4 + slotIdx * 4 (4-byte header, 4-byte slots)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
         // Store truncated to 32-bit
@@ -657,15 +658,16 @@ let emitClosureAlloc (ctx: CompileCtx) (numCaptures: int) : HL.Expr * HL.Expr li
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
-    // Return tagged pointer (set LSB to 1)
-    (HL.Op(IOr W64, [HL.Var ptrTmp; HL.Const 1L]), stmts)
+    // Return heap pointer (already has tag=000 due to 8-byte alignment)
+    (HL.Var ptrTmp, stmts)
 
 /// Emit IR to set closure function pointer (at offset 8, 64-bit)
 let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcAddrExpr: HL.Expr) : HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "faddr"
     [
-        HL.Set(ptrTmp, HL.Op(IAnd W64, [closureExpr; HL.Const -2L]))  // Untag
+        // With 3-bit tagging, heap pointers have tag=000, so no untagging needed
+        HL.Set(ptrTmp, closureExpr)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))   // Skip shape+padding, point to funcPtr
         HL.Set(fresh ctx "_", HL.Store(W64, HL.Var addrTmp, funcAddrExpr))
     ]
@@ -676,7 +678,8 @@ let emitClosureSetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: 
     let addrTmp = fresh ctx "caddr"
     let offset = 16L + (int64 captureIdx) * 4L  // shape + pad + funcPtr (8) + captureIdx * 4
     [
-        HL.Set(ptrTmp, HL.Op(IAnd W64, [closureExpr; HL.Const -2L]))
+        // With 3-bit tagging, heap pointers have tag=000, no untagging needed
+        HL.Set(ptrTmp, closureExpr)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]))
         HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, valueExpr))
     ]
@@ -687,7 +690,8 @@ let emitClosureGetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) : HL.Expr * HL.E
     let addrTmp = fresh ctx "faddr"
     let resultTmp = fresh ctx "funcptr"
     let stmts = [
-        HL.Set(ptrTmp, HL.Op(IAnd W64, [closureExpr; HL.Const -2L]))
+        // With 3-bit tagging, heap pointers have tag=000, no untagging needed
+        HL.Set(ptrTmp, closureExpr)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))
         // Load 64-bit function pointer
         HL.Set(resultTmp, HL.Load(W64, HL.Var addrTmp))
@@ -702,7 +706,8 @@ let emitClosureGetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: 
     let signbitTmp = fresh ctx "signbit"
     let offset = 16L + (int64 captureIdx) * 4L  // shape+pad+funcPtr(8) = 16, then captures
     let stmts = [
-        HL.Set(ptrTmp, HL.Op(IAnd W64, [closureExpr; HL.Const -2L]))
+        // With 3-bit tagging, heap pointers have tag=000, no untagging needed
+        HL.Set(ptrTmp, closureExpr)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]))
         HL.Set(compressedTmp, HL.Load(W32, HL.Var addrTmp))
         HL.Set(signbitTmp, HL.Op(IAnd W64, [HL.Var compressedTmp; HL.Const 0x80000000L]))
@@ -957,10 +962,10 @@ let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) :
 let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     match expr with
     | ENumber n ->
-        // Check if it can be represented as Smi (31-bit signed integer)
+        // Check if it can be represented as Smi (29-bit signed integer with 3-bit tag)
         if canBeSmi n then
-            // Convert to Smi representation (n << 1)
-            let smi = int64 n * 2L
+            // Convert to Smi representation: (n << 3) | 1 (tag = 001)
+            let smi = (int64 n <<< 3) ||| Js.Value.Tagged.Tag.Smi
             (HL.Const smi, [])
         else
             // Allocate HeapNumber for float or large integer
@@ -982,23 +987,40 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (l, lPre) = compileExpr ctx left
         let (r, rPre) = compileExpr ctx right
 
-        // Smi arithmetic handling:
-        // - Add/Sub: Smis are n<<1, so (a<<1) + (b<<1) = (a+b)<<1 - works directly
-        // - Mul: (a<<1) * (b<<1) = (a*b)<<2, need to >>1 to get (a*b)<<1
-        // - Div: (a<<1) / (b<<1) = a/b (unshifted!), need to <<1 to get (a/b)<<1
+        // Smi arithmetic with 3-bit tagging (tag = 001):
+        // Smi value = (n << 3) | 1
+        // - Add: ((a>>3) + (b>>3)) << 3 | 1 = untag, add, retag
+        // - Sub: ((a>>3) - (b>>3)) << 3 | 1 = untag, sub, retag
+        // - Mul: ((a>>3) * (b>>3)) << 3 | 1 = untag both, mul, retag
+        // - Div: ((a>>3) / (b>>3)) << 3 | 1 = untag both, div, retag
+        // Optimization: (a-1) + (b-1) + 2 = a + b simplifies add/sub
+        // Actually for add: (a<<3|1) + (b<<3|1) - 1 = ((a+b)<<3|1)
         let result =
             match op with
-            | BinOp.Add -> HL.Op(IAdd W64, [l; r])
-            | BinOp.Sub -> HL.Op(ISub W64, [l; r])
+            | BinOp.Add ->
+                // (a + b - 1) gives correct Smi result
+                HL.Op(ISub W64, [HL.Op(IAdd W64, [l; r]); HL.Const 1L])
+            | BinOp.Sub ->
+                // (a - b + 1) gives correct Smi result
+                HL.Op(IAdd W64, [HL.Op(ISub W64, [l; r]); HL.Const 1L])
             | BinOp.Mul ->
-                // (a * b) >> 1 to maintain Smi encoding
-                HL.Op(IShr W64, [HL.Op(IMul W64, [l; r]); HL.Const 1L])
+                // Untag both, multiply, retag: ((a>>3) * (b>>3)) << 3 | 1
+                let aVal = HL.Op(IShr W64, [l; HL.Const 3L])
+                let bVal = HL.Op(IShr W64, [r; HL.Const 3L])
+                let product = HL.Op(IMul W64, [aVal; bVal])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [product; HL.Const 3L]); HL.Const 1L])
             | BinOp.Div ->
-                // (a / b) << 1 to maintain Smi encoding
-                HL.Op(IShl W64, [HL.Op(IDiv W64, [l; r]); HL.Const 1L])
+                // Untag both, divide, retag: ((a>>3) / (b>>3)) << 3 | 1
+                let aVal = HL.Op(IShr W64, [l; HL.Const 3L])
+                let bVal = HL.Op(IShr W64, [r; HL.Const 3L])
+                let quotient = HL.Op(IDiv W64, [aVal; bVal])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [quotient; HL.Const 3L]); HL.Const 1L])
             | BinOp.Mod ->
-                // (a % b) works correctly for Smis since tag bit is same
-                HL.JsOp(JsMod, [l; r])
+                // Untag both, mod, retag: ((a>>3) % (b>>3)) << 3 | 1
+                let aVal = HL.Op(IShr W64, [l; HL.Const 3L])
+                let bVal = HL.Op(IShr W64, [r; HL.Const 3L])
+                let remainder = HL.JsOp(JsMod, [aVal; bVal])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [remainder; HL.Const 3L]); HL.Const 1L])
             | BinOp.Lt -> wrapBoolean (HL.Op(ICmp(W64, Lt), [l; r]))
             | BinOp.Le -> wrapBoolean (HL.Op(ICmp(W64, Le), [l; r]))
             | BinOp.Gt -> wrapBoolean (HL.Op(ICmp(W64, Gt), [l; r]))
@@ -1009,29 +1031,38 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | BinOp.StrictEq | BinOp.StrictNe -> HL.Const 0L  // placeholder
             | BinOp.And -> HL.Op(IAnd W64, [l; r])
             | BinOp.Or -> HL.Op(IOr W64, [l; r])
-            // Bitwise operators - operands need to be untagged for bit ops
-            // For Smi values: x >> 1 gives the actual integer, then we retag after
+            // Bitwise operators with 3-bit tagging (Smi = (n << 3) | 1)
+            // Need to untag, perform operation, retag
             | BinOp.BitAnd ->
-                // (l >> 1) & (r >> 1) << 1, but since tag bit is 0, this simplifies
-                // Actually for bitwise AND, (a*2) & (b*2) = (a&b)*2, so it works directly
-                HL.Op(IAnd W64, [l; r])
+                // Untag both, AND, retag
+                let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+                let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+                let result = HL.Op(IAnd W64, [untagL; untagR])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
             | BinOp.BitOr ->
-                // Same logic - works directly for Smis
-                HL.Op(IOr W64, [l; r])
+                // Untag both, OR, retag
+                let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+                let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+                let result = HL.Op(IOr W64, [untagL; untagR])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
             | BinOp.BitXor ->
-                // (a*2) ^ (b*2) = (a^b)*2, works directly
-                HL.Op(IXor W64, [l; r])
+                // Untag both, XOR, retag
+                let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+                let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+                let result = HL.Op(IXor W64, [untagL; untagR])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
             | BinOp.Shl ->
-                // (a << 1) << (b >> 1) then retag: result is (a << b) << 1
-                // Simpler: untag both, shift, retag
-                let untagL = HL.Op(IShr W64, [l; HL.Const 1L])
-                let untagR = HL.Op(IShr W64, [r; HL.Const 1L])
-                HL.Op(IShl W64, [HL.Op(IShl W64, [untagL; untagR]); HL.Const 1L])
+                // Untag both, shift left, retag
+                let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+                let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+                let result = HL.Op(IShl W64, [untagL; untagR])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
             | BinOp.Shr ->
-                // (a >> 1) >> (b >> 1) then retag
-                let untagL = HL.Op(IShr W64, [l; HL.Const 1L])
-                let untagR = HL.Op(IShr W64, [r; HL.Const 1L])
-                HL.Op(IShl W64, [HL.Op(IShr W64, [untagL; untagR]); HL.Const 1L])
+                // Untag both, shift right, retag
+                let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+                let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+                let result = HL.Op(IShr W64, [untagL; untagR])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
 
         // Handle strict equality - pointer equality for now
         // TODO: String content comparison requires compiled function call
@@ -1058,96 +1089,100 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Var tmp, pre @ [stmt])
 
     | EUnary(UnaryOp.TypeOf, operand) ->
-        // typeof returns a type indicator
-        // For now, return type codes as Smis:
-        // 0 = "undefined", 2 = "boolean", 4 = "number", 6 = "string", 8 = "object", 10 = "function"
-        // (Multiplied by 2 because Smis are shifted left by 1)
+        // typeof returns a type indicator using new 3-bit tagging
+        // Type codes as Smis (shifted left by 3, tag = 001):
+        // "undefined" = (0 << 3) | 1 = 1
+        // "boolean"   = (1 << 3) | 1 = 9
+        // "number"    = (2 << 3) | 1 = 17
+        // "string"    = (3 << 3) | 1 = 25
+        // "object"    = (4 << 3) | 1 = 33
+        // "function"  = (5 << 3) | 1 = 41
         let (e, pre) = compileExpr ctx operand
-        let result = fresh ctx "typeof"
-
-        // Check if Smi (number)
-        let isSmi = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [e; HL.Const 1L]); HL.Const 0L])
-
-        // For heap objects, read the tag byte from the object header
-        // Tag is at byte 0 of the heap object (after untagging pointer)
-        let ptr = HL.Op(IAnd W64, [e; HL.Const ~~~1L])  // untag
-        let tag = HL.Load(W8, ptr)  // read tag byte
-
-        // Type codes (from Tagged.fs):
-        // HeapNumber=0, String=1, Object=2, Function=3, Null=4, Undefined=5, True=6, False=7
-        // Map to typeof result codes (as Smis, so *2):
-        // Smi → "number" (4*2=8)
-        // HeapNumber(0) → "number" (8)
-        // String(1) → "string" (6*2=12)
-        // Object(2) → "object" (8*2=16)
-        // Function(3) → "function" (10*2=20)
-        // Null(4) → "object" (16) -- JS quirk
-        // Undefined(5) → "undefined" (0*2=0)
-        // True(6), False(7) → "boolean" (2*2=4)
-
-        // Simplified: check for common cases
-        // If Smi: return "number"
-        // If heap: switch on tag
         let typeofResult = fresh ctx "typeofval"
+
+        // Extract 3-bit tag: tag = e & 7
+        let valueTag = HL.Op(IAnd W64, [e; HL.Const Js.Value.Tagged.Tag.Mask])
+
+        // With 3-bit tagging:
+        // 000 = Heap pointer
+        // 001 = Smi (number)
+        // 010 = null
+        // 011 = undefined
+        // 100 = false (boolean)
+        // 101 = true (boolean)
         let stmts = [
-            // Default to "undefined" (0)
-            HL.Set(typeofResult, HL.Const 0L)
-            // Check Smi first
-            HL.If(isSmi,
-                HL.Set(typeofResult, HL.Const 8L),  // "number"
-                // Heap object - check tag
+            // Default to "undefined"
+            HL.Set(typeofResult, HL.Const 1L)
+
+            // Check for Smi (tag = 001) -> "number"
+            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Smi]),
+                HL.Set(typeofResult, HL.Const 17L),
+                HL.Lit(HL.LInt 0L))
+
+            // Check for null (tag = 010) -> "object" (JS quirk)
+            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Null]),
+                HL.Set(typeofResult, HL.Const 33L),
+                HL.Lit(HL.LInt 0L))
+
+            // Check for undefined (tag = 011) -> "undefined"
+            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Undefined]),
+                HL.Set(typeofResult, HL.Const 1L),
+                HL.Lit(HL.LInt 0L))
+
+            // Check for boolean (tag = 10x) -> "boolean"
+            // (tag & 0b110) == 0b100 means tag is 100 or 101
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [valueTag; HL.Const 0b110L]); HL.Const 0b100L]),
+                HL.Set(typeofResult, HL.Const 9L),
+                HL.Lit(HL.LInt 0L))
+
+            // Check for heap (tag = 000 and value != 0) -> check heap tag
+            HL.If(HL.Op(IAnd W64, [
+                    HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Heap]);
+                    HL.Op(ICmp(W64, Ne), [e; HL.Const 0L])]),
                 HL.seqList [
-                    // tag == 0 (HeapNumber) -> "number"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 0L]),
-                        HL.Set(typeofResult, HL.Const 8L),
+                    // Load heap object tag byte
+                    let heapTag = HL.Load(W8, e)
+                    // HeapNumber(0) -> "number"
+                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 0L]),
+                        HL.Set(typeofResult, HL.Const 17L),
                         HL.Lit(HL.LInt 0L))
-                    // tag == 1 (String) -> "string"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 1L]),
-                        HL.Set(typeofResult, HL.Const 12L),
+                    // String(1) -> "string"
+                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L]),
+                        HL.Set(typeofResult, HL.Const 25L),
                         HL.Lit(HL.LInt 0L))
-                    // tag == 2 (Object) -> "object"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 2L]),
-                        HL.Set(typeofResult, HL.Const 16L),
+                    // Object(2) -> "object"
+                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 2L]),
+                        HL.Set(typeofResult, HL.Const 33L),
                         HL.Lit(HL.LInt 0L))
-                    // tag == 3 (Function) -> "function"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 3L]),
-                        HL.Set(typeofResult, HL.Const 20L),
+                    // Function(3) -> "function"
+                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 3L]),
+                        HL.Set(typeofResult, HL.Const 41L),
                         HL.Lit(HL.LInt 0L))
-                    // tag == 4 (Null) -> "object"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 4L]),
-                        HL.Set(typeofResult, HL.Const 16L),
+                    // Array(4) -> "object"
+                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 4L]),
+                        HL.Set(typeofResult, HL.Const 33L),
                         HL.Lit(HL.LInt 0L))
-                    // tag == 5 (Undefined) -> "undefined"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 5L]),
-                        HL.Set(typeofResult, HL.Const 0L),
-                        HL.Lit(HL.LInt 0L))
-                    // tag == 6 or 7 (True/False) -> "boolean"
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 6L]),
-                        HL.Set(typeofResult, HL.Const 4L),
-                        HL.Lit(HL.LInt 0L))
-                    HL.If(HL.Op(ICmp(W64, Eq), [tag; HL.Const 7L]),
-                        HL.Set(typeofResult, HL.Const 4L),
-                        HL.Lit(HL.LInt 0L))
-                ])
+                ],
+                HL.Lit(HL.LInt 0L))
         ]
         (HL.Var typeofResult, pre @ stmts)
 
     | EUnary(UnaryOp.BitNot, operand) ->
         let (e, pre) = compileExpr ctx operand
-        // ~x for Smi: untag, bitwise not, retag
-        // ~(x >> 1) << 1, but we also need to mask because ~0 = -1 (all bits set)
-        let untagged = HL.Op(IShr W64, [e; HL.Const 1L])
+        // ~x for Smi with 3-bit tag: untag (>>3), bitwise not, retag (<<3 | 1)
+        let untagged = HL.Op(IShr W64, [e; HL.Const 3L])
         let notted = HL.Op(IXor W64, [untagged; HL.Const -1L])  // XOR with -1 is bitwise NOT
-        (HL.Op(IShl W64, [notted; HL.Const 1L]), pre)
+        let retagged = HL.Op(IOr W64, [HL.Op(IShl W64, [notted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
+        (retagged, pre)
 
     | EUnary(UnaryOp.PreInc, operand) ->
         // ++x: x = x + 1; return x
-        // For Smi, +1 means +2 (because values are shifted)
+        // For Smi with 3-bit tag, +1 means +8 (because values are shifted by 3)
         match operand with
         | EVar name ->
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
-            let incr = HL.Op(IAdd W64, [HL.Var name; HL.Const 2L])
+            let incr = HL.Op(IAdd W64, [HL.Var name; HL.Const 8L])
             (incr, [HL.Set(name, incr)])
         | EProperty(EVar objName, prop) ->
             // ++obj.prop with known layout
@@ -1161,7 +1196,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let (getExpr, getStmts) = emitObjGet ctx (HL.Var objName) slotConst
                     let (_, setStmts) = emitObjSet ctx (HL.Var objName) slotConst (HL.Var newVal)
                     (HL.Var newVal, getStmts @
-                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 2L]))] @
+                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 8L]))] @
                         setStmts)
                 | None -> (HL.Const 0L, [])
             | None -> (HL.Const 0L, [])
@@ -1175,15 +1210,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let newVal = fresh ctx "newval"
 
             // For array access, use direct slot operations
-            // Index needs to be converted: Smi idx >> 1, then +1 for slot offset (slot 0 is length)
-            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 1L]); HL.Const 1L])
+            // Index needs to be converted: Smi idx >> 3 (untag), then +1 for slot offset (slot 0 is length)
+            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]); HL.Const 1L])
 
             let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) slotIdx
             let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) slotIdx (HL.Var newVal)
 
             (HL.Var newVal, arrPre @ idxPre @
                 [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @
-                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 2L]))] @
+                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 8L]))] @
                 setStmts)
         | _ ->
             (HL.Const 0L, [])
@@ -1194,7 +1229,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar name ->
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
-            let decr = HL.Op(ISub W64, [HL.Var name; HL.Const 2L])
+            let decr = HL.Op(ISub W64, [HL.Var name; HL.Const 8L])
             (decr, [HL.Set(name, decr)])
         | EProperty(EVar objName, prop) ->
             // --obj.prop with known layout
@@ -1208,7 +1243,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let (getExpr, getStmts) = emitObjGet ctx (HL.Var objName) slotConst
                     let (_, setStmts) = emitObjSet ctx (HL.Var objName) slotConst (HL.Var newVal)
                     (HL.Var newVal, getStmts @
-                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 2L]))] @
+                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 8L]))] @
                         setStmts)
                 | None -> (HL.Const 0L, [])
             | None -> (HL.Const 0L, [])
@@ -1220,12 +1255,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let idxTmp = fresh ctx "idx"
             let oldVal = fresh ctx "oldval"
             let newVal = fresh ctx "newval"
-            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 1L]); HL.Const 1L])
+            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]); HL.Const 1L])
             let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) slotIdx
             let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) slotIdx (HL.Var newVal)
             (HL.Var newVal, arrPre @ idxPre @
                 [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @
-                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 2L]))] @
+                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 8L]))] @
                 setStmts)
         | _ ->
             (HL.Const 0L, [])
@@ -1237,7 +1272,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
             let tmp = fresh ctx "postinc"
-            let incr = HL.Op(IAdd W64, [HL.Var name; HL.Const 2L])
+            let incr = HL.Op(IAdd W64, [HL.Var name; HL.Const 8L])
             (HL.Var tmp, [HL.Set(tmp, HL.Var name); HL.Set(name, incr)])
         | EProperty(EVar objName, prop) ->
             // obj.prop++ with known layout: return old value, store new value
@@ -1251,7 +1286,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let (getExpr, getStmts) = emitObjGet ctx (HL.Var objName) slotConst
                     let (_, setStmts) = emitObjSet ctx (HL.Var objName) slotConst (HL.Var newVal)
                     (HL.Var oldVal, getStmts @
-                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 2L]))] @
+                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 8L]))] @
                         setStmts)
                 | None -> (HL.Const 0L, [])
             | None -> (HL.Const 0L, [])
@@ -1263,12 +1298,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let idxTmp = fresh ctx "idx"
             let oldVal = fresh ctx "oldval"
             let newVal = fresh ctx "newval"
-            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 1L]); HL.Const 1L])
+            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]); HL.Const 1L])
             let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) slotIdx
             let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) slotIdx (HL.Var newVal)
             (HL.Var oldVal, arrPre @ idxPre @
                 [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @
-                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 2L]))] @
+                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 8L]))] @
                 setStmts)
         | _ ->
             (HL.Const 0L, [])
@@ -1280,7 +1315,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
             let tmp = fresh ctx "postdec"
-            let decr = HL.Op(ISub W64, [HL.Var name; HL.Const 2L])
+            let decr = HL.Op(ISub W64, [HL.Var name; HL.Const 8L])
             (HL.Var tmp, [HL.Set(tmp, HL.Var name); HL.Set(name, decr)])
         | EProperty(EVar objName, prop) ->
             // obj.prop-- with known layout: return old value, store new value
@@ -1294,7 +1329,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let (getExpr, getStmts) = emitObjGet ctx (HL.Var objName) slotConst
                     let (_, setStmts) = emitObjSet ctx (HL.Var objName) slotConst (HL.Var newVal)
                     (HL.Var oldVal, getStmts @
-                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 2L]))] @
+                        [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 8L]))] @
                         setStmts)
                 | None -> (HL.Const 0L, [])
             | None -> (HL.Const 0L, [])
@@ -1306,12 +1341,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let idxTmp = fresh ctx "idx"
             let oldVal = fresh ctx "oldval"
             let newVal = fresh ctx "newval"
-            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 1L]); HL.Const 1L])
+            let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]); HL.Const 1L])
             let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) slotIdx
             let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) slotIdx (HL.Var newVal)
             (HL.Var oldVal, arrPre @ idxPre @
                 [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @
-                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 2L]))] @
+                getStmts @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 8L]))] @
                 setStmts)
         | _ ->
             (HL.Const 0L, [])
@@ -1601,7 +1636,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let idxTmp = fresh ctx "idx"
         let oldVal = fresh ctx "oldval"
         let newVal = fresh ctx "newval"
-        let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 1L]); HL.Const 1L])
+        let slotIdx = HL.Op(IAdd W64, [HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]); HL.Const 1L])
 
         let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) slotIdx
 
@@ -1694,11 +1729,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EIndex(arr, idx) ->
         // Array access: arr[idx]
-        // Index is a Smi, convert to slot index: idx >> 1
+        // Index is a Smi with 3-bit tag, convert to slot index: idx >> 3
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
         let slotIdxTmp = fresh ctx "slotIdx"
-        let slotIdxStmt = HL.Set(slotIdxTmp, HL.Op(IShr W64, [idxExpr; HL.Const 1L]))
+        let slotIdxStmt = HL.Set(slotIdxTmp, HL.Op(IShr W64, [idxExpr; HL.Const 3L]))
         let (getExpr, getStmts) = emitObjGet ctx arrExpr (HL.Var slotIdxTmp)
         (getExpr, arrPre @ idxPre @ [slotIdxStmt] @ getStmts)
 
@@ -2179,10 +2214,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let lenIcAddr = ctx.ICData.Allocate(lenShapeId, lenSlotOffset)
         let lenPropHash = Intrinsics.hashPropertyName "length"
 
-        // Initialize: arr = iterable, idx = 0 (Smi), len = arr.length
+        // Initialize: arr = iterable, idx = 0 (Smi with 3-bit tag), len = arr.length
         let initStmts = arrPre @ [
             HL.Set(arrTmp, arrExpr)
-            HL.Set(idxTmp, HL.Const 0L)  // Smi 0 = 0 << 1 = 0
+            HL.Set(idxTmp, HL.Const Js.Value.Tagged.Tag.Smi)  // Smi 0 = (0 << 3) | 1 = 1
             HL.Set(lenTmp, HL.ICGet(HL.Var arrTmp, lenPropHash, int64 lenIcAddr))
         ]
 
@@ -2190,23 +2225,23 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // Smi comparison: a < b when a < b (shift doesn't matter for <)
         let condExpr = HL.Op(ICmp(W64, Lt), [HL.Var idxTmp; HL.Var lenTmp])
 
-        // Body: var x = arr[idx]; original body; idx = idx + 2 (Smi increment)
-        // Array index: slot = idx >> 1, but we store Smi directly so: arr[idx >> 1]
+        // Body: var x = arr[idx]; original body; idx = idx + 8 (Smi increment with 3-bit tag)
+        // Array index: slot = idx >> 3 (untag Smi)
         let slotIdxTmp = fresh ctx "slotIdx"
         let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) (HL.Var slotIdxTmp)
 
         let bodyStmt = compileStmt ctx body
         let loopBody = HL.seqList [
-            // slotIdx = idx >> 1 (convert Smi to integer index)
-            HL.Set(slotIdxTmp, HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 1L]))
+            // slotIdx = idx >> 3 (convert Smi to integer index with 3-bit untagging)
+            HL.Set(slotIdxTmp, HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]))
             // Get stmts set up the value
             HL.seqList getStmts
             // x = arr[slotIdx]
             HL.Set(varName, getExpr)
             // Original body
             bodyStmt
-            // idx += 2 (Smi increment by 1 = add 2 to raw value)
-            HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; HL.Const 2L]))
+            // idx += 8 (Smi increment by 1 = add 8 to raw value with 3-bit tag)
+            HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; HL.Const 8L]))
         ]
 
         HL.seqList(initStmts @ [HL.While(condExpr, loopBody)])
@@ -2229,7 +2264,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 // Capture value first
                 HL.Set(valTmp, valueExpr)
                 // Untag promise pointer: ptr = promise & ~1
-                HL.Set(ptrTmp, HL.Op(IAnd W64, [HL.Var promiseVar; HL.Const -2L]))
+                // With 3-bit tagging, heap pointers have tag=000, no untagging needed
+                HL.Set(ptrTmp, HL.Var promiseVar)
                 // Store state=0 (resolved) at offset 0
                 HL.Store(W32, HL.Var ptrTmp, HL.Const 0L)
                 // Store compressed value at offset 4 (ptr + 4)

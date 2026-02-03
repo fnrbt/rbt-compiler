@@ -20,9 +20,9 @@ type Heap(size: int) =
 
     // Current semispace (0 or 1)
     let mutable currentSpace = 0
-    // Start at offset 8 to reserve first 8 bytes for special values
-    // (null at 0, undefined at 2, true at 4, false at 6)
-    let mutable nextFree = 8
+    // Start at offset 0 - special values (null, undefined, true, false) are now
+    // immediate tagged values, not heap-allocated
+    let mutable nextFree = 0
 
     /// Get base of current from-space
     member _.FromSpaceBase() =
@@ -108,8 +108,8 @@ type Heap(size: int) =
 
     /// Reset heap (for testing/GC)
     member _.Reset() =
-        // Start at 8 to preserve reserved special value slots
-        nextFree <- 8
+        // Start at 0 - no reserved slots needed (special values are immediate)
+        nextFree <- 0
 
     interface IDisposable with
         member _.Dispose() =
@@ -127,8 +127,8 @@ let init (size: int) =
     globalHeap <- Some heap
 
     // Set heap base for pointer compression
-    // Special values (null, undefined, true, false) are at reserved offsets 0, 2, 4, 6
-    // They don't need actual allocation - they're identified purely by their address
+    // Note: With 3-bit tagging, special values (null, undefined, true, false)
+    // are immediate tagged values, not heap addresses
     Tagged.initHeapBase (heap.FromSpaceBase())
 
 /// Initialize with default size

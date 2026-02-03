@@ -23,7 +23,7 @@ type GlobalsTable = {
 
 /// Create a builtin function value from a BuiltinId
 let private ofBuiltin (builtinId: Js.Runtime.Builtins.BuiltinId) : JsValue =
-    ofFunction (int32 builtinId)
+    ofFunctionId (int32 builtinId)
 
 /// Set prototype of an object (write to slot 0)
 let setPrototype (objPtr: nativeint) (protoPtr: nativeint) =
