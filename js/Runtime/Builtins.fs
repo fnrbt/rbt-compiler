@@ -1602,6 +1602,10 @@ let createRegistry () : IntrinsicRegistry =
     def "__smi_add"   <@ fun (a: Value) (b: Value) -> a + b - 1L @>
     def "__smi_sub"   <@ fun (a: Value) (b: Value) -> a - b + 1L @>
     def "__smi_neg"   <@ fun (x: Value) -> 2L - x @>  // 0 - (x-1) + 1 = 2 - x
+    def "__smi_abs"   <@ fun (x: Value) -> if x < 1L then 2L - x else x @>  // if negative (value < tag), negate
+    def "__smi_min"   <@ fun (a: Value) (b: Value) -> if a < b then a else b @>
+    def "__smi_max"   <@ fun (a: Value) (b: Value) -> if a > b then a else b @>
+    def "__smi_floor" <@ fun (x: Value) -> x @>  // for Smi, floor is identity
     def "__smi_lt"    <@ fun (a: Value) (b: Value) -> if a < b then 1L else 0L @>
     def "__smi_le"    <@ fun (a: Value) (b: Value) -> if a <= b then 1L else 0L @>
     def "__smi_eq"    <@ fun (a: Value) (b: Value) -> if a = b then 1L else 0L @>
@@ -2309,8 +2313,8 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
             if found = 1L then
                 // Update IC data: icData.CachedShapeId = shapeId (still 64-bit for fast path cmp)
                 let _ = store64 (icDataAddr + icShapeIdOffset) shapeId
-                // icData.ByteOffset = 4 + slot * 4 (32-bit slots)
-                let byteOffset = 4L + foundSlot * 4L
+                // icData.ByteOffset = 8 + slot * 4 (8-byte header, then 32-bit slots)
+                let byteOffset = 8L + foundSlot * 4L
                 let _ = store32 (icDataAddr + icByteOffsetOffset) byteOffset
 
                 // Load 32-bit compressed property value and sign-extend to 64-bit
@@ -2380,7 +2384,7 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                 i <- i + 1L
 
             if found = 1L then
-                let byteOffset = 4L + foundSlot * 4L
+                let byteOffset = 8L + foundSlot * 4L
 
                 // Read current entry count
                 let entryCount = load32 (icDataAddr + entryCountOffset)
@@ -3086,7 +3090,7 @@ let createLookupPropertyDirectIntrinsic (ctxAddr: int64) : Intrinsic =
 
             if found = 1L then
                 // Load 32-bit compressed property value and sign-extend
-                let byteOffset = 4L + foundSlot * 4L
+                let byteOffset = 8L + foundSlot * 4L
                 let valueAddr = ptr + byteOffset
                 let compressed = load32 valueAddr
                 let signbit = compressed &&& 0x80000000L

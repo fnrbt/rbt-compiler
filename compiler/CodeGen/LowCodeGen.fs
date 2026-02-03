@@ -72,6 +72,20 @@ let storeContextField (offset: int) (src: Reg) : S =
     else
         Instr(movMemDisp32Reg Reg.R13 offset src)
 
+/// Emit instructions to decompress a heap pointer in RAX
+/// Heap pointers (tag=000, non-zero) need heapBase added back
+/// Other values (Smis, booleans, null, undefined) are used as-is
+/// Returns a list of structured assembly instructions
+let decompressHeapPtr () : S list =
+    [
+        Instr [| 0x48uy; 0x89uy; 0xC1uy |]              // mov rcx, rax
+        Instr [| 0x48uy; 0x83uy; 0xE1uy; 0x07uy |]      // and rcx, 7
+        Instr [| 0x75uy; 0x09uy |]                      // jnz +9 (skip if not heap ptr)
+        Instr [| 0x48uy; 0x85uy; 0xC0uy |]              // test rax, rax
+        Instr [| 0x74uy; 0x04uy |]                      // jz +4 (skip if null)
+        Instr [| 0x49uy; 0x03uy; 0x45uy; 0x08uy |]      // add rax, [r13+8] (heapBase at offset 8 in HeapState)
+    ]
+
 /// IC slow path function address (compiled native code) - monomorphic
 /// Set by calling setICSlowPath after compiling the slow path intrinsic
 /// Signature: (obj: int64, propHash: int64, icDataAddr: int64) -> int64
@@ -96,7 +110,8 @@ let setPolyICSlowPath (addr: int64) =
 let getPolyICSlowPath () = polyICSlowPathAddr
 
 /// Whether to use polymorphic IC (default: true)
-let mutable usePolymorphicIC = true
+/// DISABLED for debugging Math.min crash
+let mutable usePolymorphicIC = false
 
 /// Get or allocate location for a vreg
 let allocate (ctx: AllocCtx) (vr: VReg) : Location =
@@ -434,7 +449,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.movRegReg allocPtrReg Reg.RAX)
         ]
 
-    // Heap base address (from context at offset 8)
+    // Heap base address (from context at offset 8 in HeapState)
     | LowBuiltin("HeapBase"), [] ->
         // Load heap base from ctx: RAX = [R13 + 8]
         Instr(movRegMemDisp8 Reg.RAX Reg.R13 8y)
@@ -798,36 +813,48 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             let loc = allocate ctx vr
             if not usePolymorphicIC then
                 // Monomorphic IC
+                // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)]
                 acc.Add(LabelBlock [
                     ("ic_start", seqList [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                        Instr [| 0x8Buy; 0x08uy |]
-                        Instr(X64.movImm64 Reg.RDX (uint64 icDataAddr))
-                        Instr [| 0x8Buy; 0x12uy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]  // and rax, 0xFFFFFFF8 (mask tags)
+                        Instr [| 0x8Buy; 0x08uy |]                                  // mov ecx, [rax] (obj's shape ID)
+                        Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))      // RDX = &IC.ShapeId
+                        Instr [| 0x8Buy; 0x12uy |]                                  // mov edx, [rdx] (expected shape)
                         Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), "ic_miss", "ic_hit")
                     ])
-                    ("ic_hit", seqList [
-                        Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                        Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 8L)))
-                        Instr [| 0x45uy; 0x8Buy; 0x00uy |]
-                        Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x00uy |]
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "ic_done"
-                    ])
-                    ("ic_miss", seqList [
-                        Instr(X64.pop Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX (uint64 propHash))
-                        Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
-                        Instr(X64.subImm32 Reg.RSP 32)
-                        if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                        else Instr(X64.movImm64 Reg.RAX 0UL)
-                        Instr(X64.addImm32 Reg.RSP 32)
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "ic_done"
-                    ])
+                    ("ic_hit", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)
+                            Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]  // and rax, 0xFFFFFFF8 (mask tags)
+                            // IC data layout: [0:EntryCount][4:State][8:ShapeId][16:ByteOffset]
+                            Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))      // R8 = byte offset addr
+                            Instr [| 0x45uy; 0x8Buy; 0x00uy |]                          // mov r8d, [r8]
+                            Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x00uy |]                  // movsxd rax, dword [rax + r8]
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "ic_done"
+                        ]))
+                    ("ic_miss", seqList (
+                        [
+                            // Use stack-based calling convention for slow path
+                            // At entry: [rsp] = obj (pushed at IC start)
+                            // Need to push args in reverse order: icDataAddr, propHash, obj
+                            Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
+                            // Now push in reverse order (last arg first)
+                            Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+                            Instr(X64.push Reg.RAX)  // push icDataAddr
+                            Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+                            Instr(X64.push Reg.RAX)  // push propHash
+                            Instr(X64.push Reg.RCX)  // push obj (first arg)
+                            if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                            else Instr(X64.movImm64 Reg.RAX 0UL)
+                            Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "ic_done"
+                        ]))
                     ("ic_done", compile ctx builtins body)
                 ])
             else
@@ -847,14 +874,16 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit0", "pic_check1")
                     ])
-                    ("pic_hit0", seqList [
-                        Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                        Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x10uy |]
-                        Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "pic_done"
-                    ])
+                    ("pic_hit0", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)
+                            Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                            Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x10uy |]
+                            Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "pic_done"
+                        ]))
                     ("pic_check1", seqList [
                         Instr(X64.movImm64 Reg.RDX 2UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -865,14 +894,16 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit1", "pic_check2")
                     ])
-                    ("pic_hit1", seqList [
-                        Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                        Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x20uy |]
-                        Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "pic_done"
-                    ])
+                    ("pic_hit1", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)
+                            Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                            Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x20uy |]
+                            Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "pic_done"
+                        ]))
                     ("pic_check2", seqList [
                         Instr(X64.movImm64 Reg.RDX 3UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -883,14 +914,16 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit2", "pic_check3")
                     ])
-                    ("pic_hit2", seqList [
-                        Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                        Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x30uy |]
-                        Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "pic_done"
-                    ])
+                    ("pic_hit2", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)
+                            Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                            Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x30uy |]
+                            Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "pic_done"
+                        ]))
                     ("pic_check3", seqList [
                         Instr(X64.movImm64 Reg.RDX 4UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -901,26 +934,36 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit3", "pic_miss")
                     ])
-                    ("pic_hit3", seqList [
-                        Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                        Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x40uy |]
-                        Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "pic_done"
-                    ])
-                    ("pic_miss", seqList [
-                        Instr(X64.pop Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX (uint64 propHash))
-                        Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
-                        Instr(X64.subImm32 Reg.RSP 32)
-                        if polyICSlowPathAddr <> 0L then CallAddr polyICSlowPathAddr
-                        elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                        else Instr(X64.movImm64 Reg.RAX 0UL)
-                        Instr(X64.addImm32 Reg.RSP 32)
-                        storeTo ctx loc
-                        Js.Asm.StructuredAsm.Goto "pic_done"
-                    ])
+                    ("pic_hit3", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)
+                            Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                            Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x40uy |]
+                            Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "pic_done"
+                        ]))
+                    ("pic_miss", seqList (
+                        [
+                            // Use stack-based calling convention for slow path
+                            // At entry: [rsp] = obj (pushed at PIC start)
+                            // Need to push args in reverse order: icDataAddr, propHash, obj
+                            Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
+                            // Now push in reverse order (last arg first)
+                            Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+                            Instr(X64.push Reg.RAX)  // push icDataAddr
+                            Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+                            Instr(X64.push Reg.RAX)  // push propHash
+                            Instr(X64.push Reg.RCX)  // push obj (first arg)
+                            if polyICSlowPathAddr <> 0L then CallAddr polyICSlowPathAddr
+                            elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                            else Instr(X64.movImm64 Reg.RAX 0UL)
+                            Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
+                        ] @ decompressHeapPtr() @ [
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "pic_done"
+                        ]))
                     ("pic_done", compile ctx builtins body)
                 ])
             running <- false
@@ -1123,5 +1166,13 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
     for (name, _) in funcBlocks do
         printfn "  - %s" name
+
+    // DEBUG: Dump each function individually to see compiled bytes
+    for (name, body) in funcBlocks do
+        if name = "mathMin" || name = "mathFloor" || name = "myMin" then
+            let funcCode = Js.Asm.StructuredAsm.compile backend name body
+            printfn "  DEBUG %s code (%d bytes):" name funcCode.Length
+            let hexDump = funcCode |> Array.mapi (fun i b -> if i % 8 = 0 then sprintf "\n    +%03d: %02X" i b else sprintf " %02X" b) |> String.concat ""
+            printfn "%s" hexDump
 
     Js.Asm.StructuredAsm.compile backend "main" full

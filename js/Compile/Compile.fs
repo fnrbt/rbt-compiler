@@ -54,6 +54,9 @@ type HeapState =
 /// Global heap state (mutable, updated by JIT code)
 let mutable private heapState = HeapState(AllocPtr = 0n, HeapBase = 0n, MicrotaskHead = 0n, MicrotaskTail = 0n)
 
+/// Get heap base from heap state (for diagnostics)
+let getHeapStateBase () = heapState.HeapBase
+
 /// Get pointer to heap state
 let private getHeapStatePtr () =
     // Pin the struct and get its address
@@ -111,17 +114,69 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     // ANF → CPS
     let cpsProg = CpsConvert.convertModule anfProg
 
+    // DEBUG: Print CPS for main
+    let cpsStr = CpsConvert.prettyExpr "  " cpsProg.Main
+    // Check if this looks like the prelude (has closure for mathAbs)
+    let hasFunctions = cpsProg.Functions.Length > 0
+    let funcNames = cpsProg.Functions |> List.map (fun f -> f.Name) |> String.concat ", "
+    printfn "  DEBUG compileProgramToMachineCode: %d functions [%s]" cpsProg.Functions.Length funcNames
+    if funcNames.Contains("mathAbs") then
+        printfn "  PRELUDE CPS Main:"
+        printfn "%s" cpsStr
+
     // CPS → Linear (with closure conversion)
     let linearProg = Linearity.linearizeProgram cpsProg
+
+    // DEBUG: Print Linear for specific functions we're debugging
+    for f in linearProg.Functions do
+        if f.Name = "mathMin" || f.Name = "mathFloor" || f.Name = "myMin" then
+            let linStr = Linearity.prettyExpr "    " f.Body
+            printfn "  Linear for %s (body length=%d):" f.Name linStr.Length
+            printfn "    params: %A" f.Params
+            printfn "%s" linStr
+
+    // DEBUG: Print Linear for main
+    let linStr = Linearity.prettyExpr "  " linearProg.Main
+    if linStr.Contains("mathAbs") then
+        printfn "  Linear Main (first 6000 chars):"
+        printfn "%s" (if linStr.Length > 6000 then linStr.Substring(0, 6000) + "..." else linStr)
 
     // Linear → LowIR
     let lowProg = LowerToLowIR.lowerProgram linearProg
 
+    // DEBUG: Print LowIR for functions (using %A)
+    for f in lowProg.Functions do
+        if f.Name = "mathMin" || f.Name = "mathFloor" || f.Name = "myMin" then
+            printfn "  LowIR for %s:" f.Name
+            printfn "    %A" f.Body
+    if funcNames.Contains("mathMin") || funcNames.Contains("myMin") then
+        printfn "  DEBUG: Starting code generation..."
+
     // LowIR Program → machine code bytes (with builtin registry)
+    printfn "  DEBUG: About to call compileProgramToBytes..."
+    // DEBUG: Dump main LowIR if it contains CallIndirect or ICGet
+    let mainStr = sprintf "%A" lowProg.Main
+    if mainStr.Contains("CallIndirect") || mainStr.Contains("ICGet") then
+        printfn "  DEBUG LowIR Main (CallIndirect/ICGet found):"
+        printfn "    %A" lowProg.Main
+    // Also dump if we have functions with CallIndirect in main (like user-myMin test)
+    if lowProg.Functions.Length > 0 && mainStr.Contains("CallIndirect") then
+        printfn "  DEBUG: Program has %d functions with CallIndirect in main" lowProg.Functions.Length
     let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
+    printfn "  DEBUG: Code generated, %d bytes" code.Length
+    // If this is a CallIndirect caller without functions, dump the code bytes
+    if lowProg.Functions.Length = 0 && mainStr.Contains("CallIndirect") && code.Length < 700 then
+        printfn "  DEBUG: Caller code bytes (CallIndirect):"
+        for i in 0 .. (min 400 (code.Length - 1)) / 8 do
+            let start = i * 8
+            let len = min 8 (code.Length - start)
+            let bytes = code.[start .. start + len - 1]
+            printfn "    +%03d: %s" start (bytes |> Array.map (sprintf "%02X") |> String.concat " ")
 
     // Write to executable memory
-    jit.WriteCode(code)
+    let addr = jit.WriteCode(code)
+    printfn "  DEBUG: Code written to 0x%X" addr
+    addr
 
 /// Compile JS source to executable function (with heap state)
 let compileWithHeap (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (source: string) : CompiledFuncWithHeap =
@@ -147,14 +202,6 @@ let compile (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (source: s
     let addr = compileIRToMachineCode backend jit ir
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// Compile prelude (intrinsics allowed)
-let compilePreludeSource (jit: JitCompiler) (registry: IntrinsicRegistry) (source: string) : CompiledFuncWithHeap =
-    compileWithHeap jit (Some registry) source
-
-/// Compile user code (no intrinsics)
-let compileUserSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    compileWithHeap jit None source
-
 /// Compile JS source with functions to executable
 let compileWithFunctions (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
@@ -170,6 +217,14 @@ let compileWithFunctions (jit: JitCompiler) (intrinsics: IntrinsicRegistry optio
 
     // Create callable delegate
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
+/// Compile prelude (intrinsics allowed, with function support)
+let compilePreludeSource (jit: JitCompiler) (registry: IntrinsicRegistry) (source: string) : CompiledFuncWithHeap =
+    compileWithFunctions jit (Some registry) source
+
+/// Compile user code (no intrinsics)
+let compileUserSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    compileWithHeap jit None source
 
 /// Compile user code with functions (no intrinsics)
 let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
@@ -198,35 +253,38 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
         Body = intrinsic.Body
     }
 
-    // Create module with just this function
+    // Compile through pipeline: HL → ANF → CPS → Linearity → LowIR
+    // We create a minimal module with just this function to get LowIR FunDef
     let prog : HL.Module = {
         Functions = [funDef]
         Main = HL.Return [HL.Const 0L]
     }
-
-    // Compile through pipeline: HL → ANF → CPS → Linearity → LowIR
     let anfProg = ANF.anfModule prog
     let cpsProg = CpsConvert.convertModule anfProg
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg
 
-    // Compile to bytes - this will include prologue for the function
-    let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
+    // Get the function definition from lowProg and compile it standalone
+    match lowProg.Functions with
+    | [lowFunc] ->
+        let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
+        let addr = jit.WriteCode(code)
+        let funcAddr = int64 addr
 
-    // Write to executable memory
-    let addr = jit.WriteCode(code)
+        // Register the slow path address
+        Js.IR.LowCodeGen.setICSlowPath funcAddr
 
-    // The function address is the start of the generated code
-    // (the main returns immediately, but the function is at a label)
-    // For now, we return the base address - in a real impl we'd get the function label addr
-    // TODO: Get actual function address from label resolution
-    let funcAddr = int64 addr
+        printfn "IC slow path compiled at 0x%X (standalone function)" funcAddr
+        funcAddr
+    | _ ->
+        failwith "Expected exactly one function in IC slow path program"
 
-    // Register the slow path address
-    Js.IR.LowCodeGen.setICSlowPath funcAddr
-
-    printfn "IC slow path compiled at 0x%X" funcAddr
-    funcAddr
+/// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
+let initializeIC (jit: JitCompiler) =
+    let ctxPtr = getHeapStatePtr()
+    let ctxAddr = int64 ctxPtr
+    printfn "Initializing IC slow path with context at 0x%X" ctxAddr
+    compileICSlowPath jit ctxAddr |> ignore
 
 // ============================================================================
 // Demo
@@ -238,9 +296,12 @@ let initHeapState () =
     if Js.Runtime.Heap.globalHeap.IsNone then
         Js.Runtime.Heap.initDefault()
     let heap = Js.Runtime.Heap.get()
+    let allocPtr = heap.FreePtr()
+    let heapBase = heap.FromSpaceBase()
+    printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X" allocPtr heapBase
     heapState <- HeapState(
-        AllocPtr = heap.FreePtr(),
-        HeapBase = heap.FromSpaceBase(),
+        AllocPtr = allocPtr,
+        HeapBase = heapBase,
         MicrotaskHead = 0n,  // Empty queue
         MicrotaskTail = 0n)
 
@@ -249,7 +310,13 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // Get pinned pointer to heap state
     use handle = fixed &heapState
     let ptr = NativeInterop.NativePtr.toNativeInt handle
+    printfn "    DEBUG runWithHeap: heapState ptr = 0x%X" (int64 ptr)
+    System.Console.Out.Flush()
+    printfn "    DEBUG runWithHeap: calling func.Invoke..."
+    System.Console.Out.Flush()
     let result = func.Invoke(ptr)
+    printfn "    DEBUG runWithHeap: func.Invoke returned 0x%X" result
+    System.Console.Out.Flush()
 
     // Process microtask queue (promise continuations)
     // Queue node layout: [callback:8][arg:8][next:8]
@@ -401,13 +468,9 @@ let demo () =
     printfn "Test 9: Object allocation with R12 heap pointer"
     printfn "  Source: var p = {x: 1, y: 2}; p.x"
     let source9 = "var p = {x: 1, y: 2}; p.x"
-    let ast9 = parse source9
-    printfn "  AST: %A" ast9
-    let ir9 = compileUser ast9
-    printfn "  IR: %A" ir9
     printfn "  AllocPtr before: 0x%X" heapState.AllocPtr
     try
-        let func9 = compileUserSource jit source9
+        let func9 = compileUserWithFunctions jit source9
         let result9 = runWithHeap func9
         printfn "  AllocPtr after: 0x%X" heapState.AllocPtr
         printfn "  Result (raw): %d" result9
@@ -437,20 +500,76 @@ let demo () =
     printfn "  Source: var add = function(a, b) { return a + b; }; add(20, 22)"
     let source11 = "var add = function(a, b) { return a + b; }; add(20, 22)"
     try
+        // Debug: trace through compilation
+        let ast11 = parse source11
+        let prog11 = Js.Compile.JsToIR.compileProgramToIR None ast11
+        printfn "  Functions: %A" (prog11.Functions |> List.map (fun f -> f.Name))
+        let anfProg11 = ANF.anfModule prog11
+        printfn "  ANF Main (first 1000 chars): %s"
+            (ANF.prettyExpr anfProg11.Main |> fun s -> if s.Length > 1000 then s.Substring(0, 1000) + "..." else s)
         let func11 = compileUserWithFunctions jit source11
         let result11 = runWithHeap func11
         // add(20, 22) = 42
         printfn "  Result (raw): %d" result11
-        printfn "  Result (decoded): %d" (result11 >>> 1)
+        printfn "  Result (decoded): %d" (result11 >>> 3)
         printfn "  Expected: 42"
     with ex ->
         printfn "  Error: %s" ex.Message
         printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
     printfn ""
 
-    printfn "Test 12: Function expression with closure"
-    printfn "  Source: var x = 10; var addX = function(n) { return n + x; }; addX(32)"
-    printfn "  [SKIPPED - closure call causes segfault, investigating]"
+    printfn "Test 12: Function in object property"
+    printfn "  Source: function f(x) { return x + 1; } var obj = {fn: f}; obj.fn"
+    let source12 = "function f(x) { return x + 1; } var obj = {fn: f}; obj.fn"
+    try
+        let func12 = compileUserWithFunctions jit source12
+        let result12 = runWithHeap func12
+        printfn "  Result (raw): 0x%X (tag=%d)" result12 (result12 &&& 7L)
+        printfn "  Expected: heap pointer to closure"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
+    printfn ""
+
+    // Minimal test: assign function closure to variable and return it directly
+    printfn "Test 12c: Just return the function variable"
+    printfn "  Source: function f(x) { return x; } f"
+    let source12c = "function f(x) { return x; } f"
+    try
+        let func12c = compileUserWithFunctions jit source12c
+        let result12c = runWithHeap func12c
+        printfn "  Result (raw): 0x%X (tag=%d)" result12c (result12c &&& 7L)
+        printfn "  Expected: heap pointer to closure"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
+    printfn ""
+
+    printfn "Test 12b: Nested object with function (SKIPPED - HeapBase fix needs more work)"
+    // Temporarily skipped while investigating HeapBase compression fix
+    (*
+    printfn "  Source: function f(x) { return x; } var outer = { inner: { fn: f } }; outer.inner.fn"
+    let source12b = "function f(x) { return x; } var outer = { inner: { fn: f } }; outer.inner.fn"
+    try
+        let ast12b = parse source12b
+        let prog12b = Js.Compile.JsToIR.compileProgramToIR None ast12b
+        printfn "  Functions: %A" (prog12b.Functions |> List.map (fun f -> f.Name))
+
+        // Debug: trace through ANF/CPS
+        let anfProg = ANF.anfModule prog12b
+        printfn "  ANF Main (first 1500 chars): %s"
+            (ANF.prettyExpr anfProg.Main |> fun s -> if s.Length > 1500 then s.Substring(0, 1500) + "..." else s)
+
+        // Skip detailed CPS debug for now
+
+        let func12b = compileUserWithFunctions jit source12b
+        let result12b = runWithHeap func12b
+        printfn "  Result (raw): 0x%X (tag=%d)" result12b (result12b &&& 7L)
+        printfn "  Expected: heap pointer to closure"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
+    *)
     printfn ""
     // Temporarily skipped to test array intrinsics
     //let source12 = "var x = 10; var addX = function(n) { return n + x; }; addX(32)"

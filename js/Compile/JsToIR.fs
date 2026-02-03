@@ -39,7 +39,11 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | EBinary(_, left, right) -> Set.union (freeVarsExpr left) (freeVarsExpr right)
     | EUnary(_, operand) -> freeVarsExpr operand
     | ECall(callee, args) ->
-        let calleeVars = freeVarsExpr callee
+        // Don't count intrinsic names (starting with __) as free variables
+        let calleeVars =
+            match callee with
+            | EVar name when name.StartsWith("__") -> Set.empty
+            | _ -> freeVarsExpr callee
         let argVars = args |> List.map freeVarsExpr |> Set.unionMany
         Set.union calleeVars argVars
     | EProperty(obj, _) -> freeVarsExpr obj
@@ -184,13 +188,21 @@ type EscapeCtx = {
 let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
     match expr with
     | ENumber _ | EBool _ | ENull | EUndefined | EString _ | EThis -> ()
-    | EVar _ -> ()
+    | EVar name ->
+        // If a variable name is used as a value (not just called), and it's a function,
+        // it should be marked as escaping. We mark all variable references conservatively.
+        // Non-function names will simply be ignored during compilation.
+        ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
     | EBinary(_, left, right) ->
         escapeAnalysisExpr ctx left
         escapeAnalysisExpr ctx right
     | EUnary(_, operand) -> escapeAnalysisExpr ctx operand
     | ECall(callee, args) ->
-        escapeAnalysisExpr ctx callee
+        // Don't mark the callee as escaping if it's a direct function call (EVar)
+        // Direct calls like f() don't require f to escape, only value uses do
+        match callee with
+        | EVar _ -> ()  // Direct call - callee doesn't escape
+        | _ -> escapeAnalysisExpr ctx callee
         // Arguments passed to function calls might escape (conservative)
         for arg in args do
             match arg with
@@ -236,6 +248,9 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         for (_, v) in props do
             match v with
             | EFunction(Some name, _, _) ->
+                ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
+            | EVar name ->
+                // Variable reference in object property - if it's a function, it escapes
                 ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
             | _ -> ()
             escapeAnalysisExpr ctx v
@@ -368,8 +383,10 @@ type ShapeRegistryAdapter() =
 
     /// Get all shapes from global registry
     member _.All() : Shape list =
-        // Can't enumerate global registry easily, return empty for now
-        []
+        Js.Object.Shape.registry.AllShapes()
+        |> List.map (fun gs ->
+            let slots = gs.PropertyMap |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+            { Id = gs.Id; Slots = slots })
 
 /// Alias for backward compatibility
 type ShapeRegistry = ShapeRegistryAdapter
@@ -408,7 +425,8 @@ type ICDataAllocator() =
         // Entry0.ShapeId at offset 8 (8 bytes)
         System.Runtime.InteropServices.Marshal.WriteInt64(addr + 8n, expectedShapeId)
         // Entry0.ByteOffset at offset 16 (4 bytes) - 32-bit slot layout
-        let byteOffset = 4 + expectedSlotIndex * 4
+        // Object layout: [0:header(8B)][8:slot0(4B)][12:slot1(4B)]...
+        let byteOffset = 8 + expectedSlotIndex * 4
         System.Runtime.InteropServices.Marshal.WriteInt32(addr + 16n, byteOffset)
 
         addr
@@ -584,6 +602,20 @@ let wrapBoolean (cmpResult: HL.Expr) : HL.Expr =
     HL.If(cmpResult,
           HL.Const(SpecialValues.trueValue()),
           HL.Const(SpecialValues.falseValue()))
+
+/// Unwrap a wrapBoolean pattern to get the raw comparison result.
+/// If expr is If(cmp, TRUE, FALSE), return cmp. Otherwise return expr.
+/// This is needed because wrapBoolean returns 5 (TRUE) or 4 (FALSE),
+/// but both are non-zero, so using a wrapped boolean directly as a condition fails.
+let unwrapBoolean (expr: HL.Expr) : HL.Expr =
+    match expr with
+    | HL.If(cmp, HL.Lit(HL.LInt thenVal), HL.Lit(HL.LInt elseVal)) ->
+        // Check if this matches the wrapBoolean pattern (If(cmp, TRUE=5, FALSE=4))
+        if thenVal = SpecialValues.trueValue() && elseVal = SpecialValues.falseValue() then
+            cmp
+        else
+            expr
+    | _ -> expr
 
 /// Emit IR for strict equality comparison (===)
 /// Calls __strict_eq builtin which handles string content comparison.
@@ -1140,7 +1172,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EUnary(UnaryOp.Neg, operand) ->
         let (e, pre) = compileExpr ctx operand
-        (HL.Op(ISub W64, [HL.Const 0L; e]), pre)
+        // Smi negation: -(n<<3|1) + 2 = (-n<<3)|1
+        // Formula: 0 - e + 2
+        (HL.Op(IAdd W64, [HL.Op(ISub W64, [HL.Const 0L; e]); HL.Const 2L]), pre)
 
     | EUnary(UnaryOp.Not, operand) ->
         let (e, pre) = compileExpr ctx operand
@@ -1506,8 +1540,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [getMethodStmt] @
             funcPtrStmts
 
-        // Call with this=obj using JS calling convention
-        (HL.JsCallIndirect(funcPtr, HL.Var objTmp, argExprs), allPre)
+        // Call with closure as first argument (functions expect closure as first param)
+        (HL.CallIndirect(funcPtr, HL.Var methodTmp :: argExprs), allPre)
 
     | ECall(EFunction(_, _, _) as funcExpr, args) ->
         // IIFE: immediately invoked function expression
@@ -1756,7 +1790,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (t, tPre) = compileExpr ctx thenE
         let (e, ePre) = compileExpr ctx elseE
         let tmp = fresh ctx "tern"
-        let stmt = HL.If(c,
+        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
+        let stmt = HL.If(unwrapBoolean c,
             HL.seqList(tPre @ [HL.Set(tmp, t)]),
             HL.seqList(ePre @ [HL.Set(tmp, e)]))
         (HL.Var tmp, cPre @ [stmt])
@@ -2212,20 +2247,24 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (c, cPre) = compileExpr ctx cond
         let thenStmt = compileStmt ctx thenBr
         let elseStmt = match elseBr with Some s -> compileStmt ctx s | None -> HL.seqList []
-        HL.seqList(cPre @ [HL.If(c, thenStmt, elseStmt)])
+        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
+        HL.seqList(cPre @ [HL.If(unwrapBoolean c, thenStmt, elseStmt)])
 
     | SWhile(cond, body) ->
         let (c, cPre) = compileExpr ctx cond
         let bodyStmt = compileStmt ctx body
         // For while, condition prefix needs to be inside loop
-        HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])
+        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
+        HL.While(unwrapBoolean c, HL.seqList [bodyStmt; HL.seqList cPre])
 
     | SDoWhile(body, cond) ->
         // do { body } while (cond)  →  body; while(cond) { body }
         let (c, cPre) = compileExpr ctx cond
         let bodyStmt = compileStmt ctx body
         // Execute body once, then loop
-        HL.seqList [bodyStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])]
+        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
+        let unwrappedC = unwrapBoolean c
+        HL.seqList [bodyStmt; HL.seqList cPre; HL.While(unwrappedC, HL.seqList [bodyStmt; HL.seqList cPre])]
 
     | SFor(init, cond, incr, body) ->
         // Desugar: init; while(cond) { body; incr }
@@ -2235,7 +2274,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let incrStmt = match incr with
                        | Some e -> let (_, pre) = compileExpr ctx e in HL.seqList pre
                        | None -> HL.seqList []
-        HL.seqList [initStmt; HL.While(c, HL.seqList [bodyStmt; incrStmt])]
+        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
+        HL.seqList [initStmt; HL.While(unwrapBoolean c, HL.seqList [bodyStmt; incrStmt])]
 
     | SForIn(varDecl, obj, body) ->
         // for-in: iterate over property names
@@ -2386,8 +2426,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // Check if this function escapes
         let escapes = Set.contains name ctx.EscapingFunctions
 
-        if escapes && not (List.isEmpty captured) then
-            // Escaping function with captures: create closure object at runtime
+        if escapes then
+            // Escaping function: create closure object at runtime (even without captures)
             // The function itself takes closure as first parameter
             let closureParam = "__closure"
             let liftedParams = closureParam :: parameters
@@ -2722,8 +2762,8 @@ let compileProgramToIR (intrinsics: IntrinsicRegistry option) (program: Js.Lang.
     let ctx = { ctx with KnownFunctions = funcNames }
 
     // Compile function declarations (adds to ctx.Functions with lambda lifting)
-    for stmt in funcStmts do
-        compileStmt ctx stmt |> ignore
+    // For escaping functions, this returns closure allocation code that must run
+    let funcInitCode = funcStmts |> List.map (compileStmt ctx)
 
     // Compile main code - last expression becomes return value
     let compileMainStmts stmts =
@@ -2740,7 +2780,8 @@ let compileProgramToIR (intrinsics: IntrinsicRegistry option) (program: Js.Lang.
                     HL.seqList(pre @ [HL.Return [e]])
                 | other -> compileStmt ctx other
             HL.seqList(restCompiled @ [lastCompiled])
-    let mainBody = compileMainStmts mainStmts
+    // Prepend function initialization (closure allocation) to main body
+    let mainBody = HL.seqList (funcInitCode @ [compileMainStmts mainStmts])
 
     { Functions = List.rev ctx.Functions  // Reverse to preserve order
       Main = mainBody }

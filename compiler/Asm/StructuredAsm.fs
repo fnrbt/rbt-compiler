@@ -480,11 +480,14 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 callPatches.Add({ Pos = patchPos; TargetLabel = label })
                 code.AddRange([| 0uy; 0uy; 0uy; 0uy |])  // Placeholder offset
             | CCallAddr addr ->
-                // Emit call rel32 with placeholder - will be patched by caller
-                code.Add(0xE8uy)  // call opcode
-                let patchPos = code.Count
-                addrPatches.Add({ Pos = patchPos; TargetAddr = addr })
-                code.AddRange([| 0uy; 0uy; 0uy; 0uy |])  // Placeholder offset
+                // Use indirect call to avoid patching: mov rax, imm64; call rax
+                // This is larger but doesn't require post-load patching
+                code.Add(0x48uy)  // REX.W
+                code.Add(0xB8uy)  // mov rax, imm64
+                let addrBytes = System.BitConverter.GetBytes(addr)
+                code.AddRange(addrBytes)
+                code.Add(0xFFuy)  // call r/m64
+                code.Add(0xD0uy)  // ModRM: call rax
             | CLeaLabel(reg, label) ->
                 // LEA reg, [RIP + disp32]
                 // Encoding: REX.W + 8D /r (ModRM with RIP-relative)
@@ -576,7 +579,7 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 failwith "Jump too far for rel8"
             code.[patch.Pos] <- byte offset
 
-    // Patch calls
+    // Patch calls (and LEA labels)
     for patch in callPatches do
         // Resolve label to block index
         match func.LabelMap.TryFind patch.TargetLabel with

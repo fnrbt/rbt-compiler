@@ -107,6 +107,10 @@ type ShapeRegistry() =
             current <- this.Transition(current, name)
         current
 
+    /// Get all registered shapes
+    member _.AllShapes() : Shape list =
+        shapes.Values |> Seq.toList
+
 /// Global shape registry
 let registry = ShapeRegistry()
 

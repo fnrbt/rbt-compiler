@@ -537,49 +537,49 @@ with
 let movRegMemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
     encode<MovRegMemDisp8> {
         Dst = uint64 dst; Src = uint64 src; Disp = uint64 (byte disp)
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let movRegMemDisp32 (dst: Reg) (src: Reg) (disp: int32) =
     encode<MovRegMemDisp32> {
         Dst = uint64 dst; Src = uint64 src; Disp = uint64 (uint32 disp)
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let movMemDisp8Reg (dst: Reg) (disp: int8) (src: Reg) =
     encode<MovMemDisp8Reg> {
         Dst = uint64 dst; Src = uint64 src; Disp = uint64 (byte disp)
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let movMemDisp32Reg (dst: Reg) (disp: int32) (src: Reg) =
     encode<MovMemDisp32Reg> {
         Dst = uint64 dst; Src = uint64 src; Disp = uint64 (uint32 disp)
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let movRegMem (dst: Reg) (baseReg: Reg) =
     encode<MovRegMem> {
         Dst = uint64 dst; Src = uint64 baseReg
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let movMemReg (baseReg: Reg) (src: Reg) =
     encode<MovMemReg> {
         Dst = uint64 baseReg; Src = uint64 src
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let subRegReg (dst: Reg) (src: Reg) =
     encode<SubRegReg> {
         Dst = uint64 dst; Src = uint64 src
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let imulRegReg (dst: Reg) (src: Reg) =
     encode<ImulRegReg> {
         Dst = uint64 dst; Src = uint64 src
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode0F = 0UL; Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let cqo () =
@@ -588,13 +588,13 @@ let cqo () =
 let idivReg (divisor: Reg) =
     encode<IdivReg> {
         Divisor = uint64 divisor
-        RexPfx = 0UL; RexW = 0UL; RexRX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexRX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let movzxRegByte (dst: Reg) (src: Reg) =
     encode<MovzxRegByte> {
         Dst = uint64 dst; Src = uint64 src
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode0F = 0UL; Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
 
 let leaRegSib (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) =
@@ -603,6 +603,6 @@ let leaRegSib (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) =
                    | _ -> failwithf "Invalid scale %d" scale
     encode<LeaRegSib> {
         Dst = uint64 dst; Base = uint64 baseReg; Index = uint64 index; Scale = scaleVal
-        RexPfx = 0UL; RexW = 0UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL
         ScaleBits = 0UL; IndexBits = 0UL; BaseBits = 0UL }

@@ -20,9 +20,10 @@ type Heap(size: int) =
 
     // Current semispace (0 or 1)
     let mutable currentSpace = 0
-    // Start at offset 0 - special values (null, undefined, true, false) are now
-    // immediate tagged values, not heap-allocated
-    let mutable nextFree = 0
+    // Start at offset 8 - reserve offset 0 for pointer compression
+    // With compressed pointers, offset 0 would compress to 0 which looks like null
+    // Starting at 8 ensures all valid objects have non-zero compressed offsets
+    let mutable nextFree = 8
 
     /// Get base of current from-space
     member _.FromSpaceBase() =

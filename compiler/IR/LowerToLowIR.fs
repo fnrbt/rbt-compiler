@@ -101,6 +101,9 @@ let getVar (ctx: LowerCtx) (name: string) : Low.VReg =
     match ctx.Vars.TryGetValue(name) with
     | true, v -> v
     | false, _ ->
+        // Variable not found - this indicates a bug in linearization
+        // (variable used before being defined)
+        printfn "WARNING: Variable '%s' used but not defined (allocating VReg %d)" name ctx.NextVReg
         let v = fresh ctx
         ctx.Vars.[name] <- v
         v

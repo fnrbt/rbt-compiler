@@ -536,7 +536,24 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%stry {\n%s%s} %s%s" indent (prettyExpr i body) indent (String.concat "" catchStr) catchAllStr
     | CpsThrow(tag, payload) ->
         sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
-    | _ -> sprintf "%s..." indent
+    | CpsLetLoad(x, w, ptr, body) ->
+        sprintf "%slet %s = load[%A] %s\n%s" indent x w (prettyValue ptr) (prettyExpr indent body)
+    | CpsStore(w, ptr, v, body) ->
+        sprintf "%sstore[%A] %s <- %s\n%s" indent w (prettyValue ptr) (prettyValue v) (prettyExpr indent body)
+    | CpsLetMakeClosure(x, funcName, caps, body) ->
+        sprintf "%slet %s = closure(%s, [%s])\n%s" indent x funcName (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | CpsLetFuncAddr(x, funcName, body) ->
+        sprintf "%slet %s = &%s\n%s" indent x funcName (prettyExpr indent body)
+    | CpsLetJsNewObject(x, props, body) ->
+        let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
+        sprintf "%slet %s = { %s }\n%s" indent x propsStr (prettyExpr indent body)
+    | CpsJsPropSet(obj, prop, v, body) ->
+        sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
+    | CpsCallIndirect(x, addr, args, body) ->
+        sprintf "%slet %s = call_indirect %s(%s)\n%s" indent x (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | CpsClosureCall(x, clo, args, body) ->
+        sprintf "%slet %s = closure_call %s(%s)\n%s" indent x (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | _ -> sprintf "%s<unhandled>" indent
 
 let prettyProgram (p: CpsProgram) : string =
     let funcs = p.Functions |> List.map (fun f ->
