@@ -8,6 +8,7 @@ open Js.Object.JsObject
 open Js.Runtime.Heap
 open Js.Runtime.Builtins
 open Js.Runtime.BuiltinRegistry
+open Js.Runtime.SpecBuiltins
 open Js.Lang.Parser
 open Js.Compile.Compile
 open Js.IC.PropertyIC
@@ -30,6 +31,9 @@ let private ensureJitInitialized() =
         // Initialize builtin registry (compiled promise operations, etc.)
         Js.Runtime.BuiltinRegistry.initialize jit
 
+        // Register spec-like builtins (strictEqual, typeof, etc.)
+        Js.Runtime.SpecBuiltins.register()
+
         let registry = Js.Runtime.Builtins.createRegistry()
         globalTestJit <- Some jit
         globalRegistry <- Some registry
@@ -41,7 +45,7 @@ let run (code: string) : JsValue =
     let jit = ensureJitInitialized()
     let func = compileWithFunctions jit globalRegistry code
     let result = runWithHeap func
-    JsValue.FromBits(uint64 result)
+    JsValue.FromBits(result)
 
 /// Demo: NaN-boxing value representation
 let demoTaggedValues() =
@@ -1156,6 +1160,11 @@ let main args =
         runTest "2.5" "2.5" "2.5" |> ignore
         runTest "0.123" "0.123" "0.123" |> ignore
         runTest "42 === 42" "42 === 42" "true" |> ignore
+        // Debug: print IR for 42 === 43
+        printfn "  DEBUG: IR for '42 === 43':"
+        let ast43 = Js.Lang.Parser.parse "42 === 43"
+        let ir43 = Js.Compile.JsToIR.compileUser ast43
+        printfn "    %A" ir43
         runTest "42 === 43" "42 === 43" "false" |> ignore
         runTest "5 < 10" "5 < 10" "true" |> ignore
         runTest "10 > 5" "10 > 5" "true" |> ignore
@@ -1197,7 +1206,7 @@ let main args =
             let asyncResult2 = run "async function test() { return 42; } test()"
             printfn "    Result: %O" asyncResult2
             printfn "    Result bits: 0x%016X" asyncResult2.Bits
-            printfn "    Is heap pointer: %b" (asyncResult2.Bits &&& 1UL = 1UL)
+            printfn "    Is heap pointer: %b" (asyncResult2.Bits &&& 1L = 1L)
 
             // Test await on synchronous value (SMI)
             // await on non-promise should return the value directly
@@ -1206,16 +1215,17 @@ let main args =
             printfn "    Result: %O" awaitSyncResult
             // Read promise state and value
             let promiseBits = awaitSyncResult.Bits
-            if promiseBits &&& 1UL = 1UL then
+            // With 3-bit tagging, heap pointers have tag=000 (low 3 bits = 0)
+            if (promiseBits &&& 0b111L) = 0L && promiseBits <> 0L then
                 // It's a heap pointer (promise)
-                let promisePtr = int64 (promiseBits &&& ~~~1UL)
+                let promisePtr = int64 promiseBits
                 let statePtr = promisePtr
                 let valuePtr = promisePtr + 4L
                 let state = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint statePtr)
                 let value = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint valuePtr)
                 printfn "    Promise state: %d (0=resolved, 1=pending)" state
                 printfn "    Promise value: %d (SMI encoded)" value
-                if state = 0 && value = 84 then  // 84 = 42 << 1 (SMI encoded)
+                if state = 0 && value = 337 then  // 337 = (42 << 3) | 1 (SMI with 3-bit tag)
                     printfn "    PASS: Promise resolved with 42"
                 else
                     printfn "    Note: State=%d, Value=%d" state value

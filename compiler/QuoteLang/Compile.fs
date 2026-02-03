@@ -3,6 +3,8 @@
 module Js.QuoteLang.Compile
 
 open System
+open System.Reflection
+open System.Collections.Generic
 open Microsoft.FSharp.Quotations
 open Microsoft.FSharp.Quotations.Patterns
 open Microsoft.FSharp.Quotations.DerivedPatterns
@@ -12,6 +14,22 @@ open Js.IR.StructLayout
 
 /// Alias for HighLang to avoid conflicts with Quotations.Expr
 module HL = Js.IR.HighLang
+
+// ============================================================================
+// Builtin Registry Integration
+// ============================================================================
+
+/// HashSet of registered builtin MethodInfos (uses reference equality)
+/// This is populated by BuiltinRegistry when builtins are registered
+let private registeredBuiltins = HashSet<MethodInfo>()
+
+/// Check if a MethodInfo is a registered builtin
+let isRegisteredBuiltin (mi: MethodInfo) : bool =
+    registeredBuiltins.Contains(mi)
+
+/// Register a MethodInfo as a builtin (called by BuiltinRegistry)
+let registerBuiltinMethod (mi: MethodInfo) : unit =
+    registeredBuiltins.Add(mi) |> ignore
 
 // Markers are defined in QuoteLang.fs - compiler recognizes them by name
 
@@ -27,6 +45,8 @@ type TrackedType =
     | TPtr                           // Untyped pointer
     | TStructPtr of StructLayout     // Pointer to struct
     | TArrayPtr of LayoutType        // Pointer to array elements (full type info)
+    | TJsVal                         // JsVal discriminated union
+    | THeapVal                       // HeapVal discriminated union
 
 /// Type environment
 type TypeEnv = Map<string, TrackedType>
@@ -86,7 +106,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (valueImp, _, env') = quotationToImpTyped env valueExpr
         (valueImp, TPtr, env')
 
-    // load8/load32/load64
+    // load8/load32/load64 (nativeint address)
     | Call(None, mi, [ptrExpr]) when mi.Name = "load8" ->
         let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
         (HL.Load(W8, ptrImp), TInt64, env')
@@ -98,6 +118,19 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load64" ->
         let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
         (HL.Load(W64, ptrImp), TInt64, env')
+
+    // load8i/load32i/load64i (int64 address)
+    | Call(None, mi, [addrExpr]) when mi.Name = "load8i" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (HL.Load(W8, addrImp), TInt64, env')
+
+    | Call(None, mi, [addrExpr]) when mi.Name = "load32i" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (HL.Load(W32, addrImp), TInt64, env')
+
+    | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (HL.Load(W64, addrImp), TInt64, env')
 
     // Ignore - evaluate for side effects, return unit (0)
     | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
@@ -120,6 +153,22 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
         let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
         (HL.Store(W64, ptrImp, valueImp), TInt64, env'')
+
+    // store8i/store32i/store64i (int64 address)
+    | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store8i" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        (HL.Store(W8, addrImp, valueImp), TInt64, env'')
+
+    | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store32i" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        (HL.Store(W32, addrImp, valueImp), TInt64, env'')
+
+    | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store64i" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        (HL.Store(W64, addrImp, valueImp), TInt64, env'')
 
     // callIndirect1/2/3 - indirect function calls
     | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
@@ -546,6 +595,82 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let size = layoutSize elemLayout
         (HL.Lit (HL.LInt (int64 size)), TInt64, env)
 
+    // ========================================================================
+    // JsVal/HeapVal discriminator intrinsics
+    // ========================================================================
+
+    // jsVal: int64 -> JsVal (discriminate by 3 low tag bits)
+    | Call(None, mi, [arg]) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // The discriminator returns the raw value - pattern matching extracts the DU case
+        (argImp, TJsVal, env')
+
+    // heapVal: int64 -> HeapVal (discriminate by header tag byte)
+    | Call(None, mi, [arg]) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        // The discriminator returns the raw pointer - pattern matching extracts the DU case
+        (argImp, THeapVal, env')
+
+    // toRaw: JsVal -> int64 (convert DU back to raw)
+    | Call(None, mi, [arg]) when mi.Name = "toRaw" && mi.DeclaringType.Name = "JsTypes" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        (argImp, TInt64, env')
+
+    // ========================================================================
+    // Builtin call recognition (MethodInfo-based)
+    // ========================================================================
+
+    // Check if this is a call to a registered builtin marker function
+    | Call(None, mi, args) when isRegisteredBuiltin mi ->
+        let compiledArgs = args |> List.map (fun a ->
+            let (imp, _, _) = quotationToImpTyped env a
+            imp)
+        (HL.Builtin(mi.Name, compiledArgs), TInt64, env)
+
+    // UnionCaseTest - for pattern matching on DUs
+    // Returns comparison result (used in If condition)
+    | UnionCaseTest(target, unionCase) ->
+        let (targetImp, _, _) = quotationToImpTyped env target
+        // JsVal tag constants: Heap=0, Smi=1, Null=2, Undefined=3, False=4, True=5
+        // HeapVal tag constants (header byte): Number=0, String=1, Object=2, Function=3, Array=4
+        match unionCase.Name with
+        | "Null" ->
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 2L)]), TInt64, env)
+        | "Undefined" ->
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 3L)]), TInt64, env)
+        | "Bool" ->
+            // Bool is 100 or 101, so (tag &&& 6) = 4
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
+            let maskedTag = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 0b110L)])
+            (HL.Op(ICmp(W64, Eq), [maskedTag; HL.Lit (HL.LInt 0b100L)]), TInt64, env)
+        | "Smi" ->
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 1L)]), TInt64, env)
+        | "Heap" ->
+            // Heap is tag = 0 and value != 0
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
+            let isTagZero = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 0L)])
+            (isTagZero, TInt64, env)
+        // HeapVal cases (header byte)
+        | "Number" ->
+            let loadTag = HL.Load(W8, targetImp)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 0L)]), TInt64, env)
+        | "String" ->
+            let loadTag = HL.Load(W8, targetImp)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 1L)]), TInt64, env)
+        | "Object" ->
+            let loadTag = HL.Load(W8, targetImp)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 2L)]), TInt64, env)
+        | "Function" ->
+            let loadTag = HL.Load(W8, targetImp)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 3L)]), TInt64, env)
+        | "Array" ->
+            let loadTag = HL.Load(W8, targetImp)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 4L)]), TInt64, env)
+        | other -> failwithf "Unsupported union case: %s" other
+
     | _ -> failwithf "Unsupported expression in typed quotation: %A" expr
 
 // ============================================================================
@@ -633,7 +758,75 @@ let rec quotationToStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * Compil
         let (imp, _, ctx') = quotationToImpWithCtx ctx expr
         (HL.Return [imp], ctx')
 
+// ============================================================================
+// JsVal/HeapVal Pattern Matching Compilation
+// ============================================================================
+
+// Tag constants for JsVal (3 low bits)
+module JsValTag =
+    let Heap      = 0b000L
+    let Smi       = 0b001L
+    let Null      = 0b010L
+    let Undefined = 0b011L
+    let False     = 0b100L
+    let True      = 0b101L
+    let Mask      = 0b111L
+
+// Tag constants for HeapVal (header byte)
+module HeapObjTag =
+    let Number   = 0L
+    let String   = 1L
+    let Object   = 2L
+    let Function = 3L
+    let Array    = 4L
+
+/// Check if an expression is a JsVal match (contains jsVal discriminator call)
+let rec isJsValMatch (expr: Expr) : bool =
+    match expr with
+    | IfThenElse(cond, _, elseExpr) ->
+        containsJsValCall cond || isJsValMatch elseExpr
+    | _ -> false
+
+and containsJsValCall (expr: Expr) : bool =
+    match expr with
+    | Call(None, mi, _) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" -> true
+    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
+        containsJsValCall left || containsJsValCall right
+    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+        containsJsValCall left || containsJsValCall right
+    | _ -> false
+
+/// Check if an expression is a HeapVal match
+let rec isHeapValMatch (expr: Expr) : bool =
+    match expr with
+    | IfThenElse(cond, _, elseExpr) ->
+        containsHeapValCall cond || isHeapValMatch elseExpr
+    | _ -> false
+
+and containsHeapValCall (expr: Expr) : bool =
+    match expr with
+    | Call(None, mi, _) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" -> true
+    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
+        containsHeapValCall left || containsHeapValCall right
+    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+        containsHeapValCall left || containsHeapValCall right
+    | _ -> false
+
+/// Extract the discriminated variable from a match expression
+let rec extractMatchTarget (expr: Expr) : Expr option =
+    match expr with
+    | IfThenElse(cond, _, _) -> extractTargetFromCond cond
+    | _ -> None
+
+and extractTargetFromCond (expr: Expr) : Expr option =
+    match expr with
+    | Call(None, mi, [arg]) when mi.Name = "jsVal" || mi.Name = "heapVal" -> Some arg
+    | SpecificCall <@ (=) @> (_, _, [left; _]) -> extractTargetFromCond left
+    | Call(None, mi, [left; _]) when mi.Name = "op_Equality" -> extractTargetFromCond left
+    | _ -> None
+
 /// Convert quotation statement with type tracking
+/// NOTE: This function and the JsVal/HeapVal match compilers are mutually recursive
 let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
     match expr with
     | Let(var, value, body) ->
@@ -643,10 +836,16 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
         (HL.Let([var.Name], valueImp, bodyStmt), env''')
 
     | IfThenElse(cond, thenBranch, elseBranch) ->
-        let (condImp, _, env') = quotationToImpTyped env cond
-        let (thenStmt, _) = quotationToStmtTyped env' thenBranch
-        let (elseStmt, _) = quotationToStmtTyped env' elseBranch
-        (HL.If(condImp, thenStmt, elseStmt), env')
+        // Check if this is a JsVal or HeapVal match expression
+        if isJsValMatch expr then
+            compileJsValMatch env expr
+        elif isHeapValMatch expr then
+            compileHeapValMatch env expr
+        else
+            let (condImp, _, env') = quotationToImpTyped env cond
+            let (thenStmt, _) = quotationToStmtTyped env' thenBranch
+            let (elseStmt, _) = quotationToStmtTyped env' elseBranch
+            (HL.If(condImp, thenStmt, elseStmt), env')
 
     | Sequential(first, second) ->
         let (firstStmt, env') = quotationToStmtTyped env first
@@ -770,6 +969,204 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
     | expr ->
         let (imp, _, env') = quotationToImpTyped env expr
         (HL.Return [imp], env')
+
+/// Compile a JsVal match expression
+/// Converts: match jsVal x with | Null -> e1 | Undefined -> e2 | Bool b -> e3 | Smi n -> e4 | Heap p -> e5
+/// To: let tag = x &&& 7 in if tag = 2 then e1 elif tag = 3 then e2 elif (tag &&& 6) = 4 then e3 elif tag = 1 then e4 else e5
+and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
+    // First, extract the target variable from the match
+    let targetVar =
+        match extractMatchTarget expr with
+        | Some (Var v) -> v.Name
+        | Some e -> failwithf "JsVal match target must be a variable, got: %A" e
+        | None -> failwith "Could not extract JsVal match target"
+
+    // Now compile the cascading if-else to a tag-based switch
+    let tagExpr = HL.Op(IAnd W64, [HL.Var targetVar; HL.Lit (HL.LInt JsValTag.Mask)])
+    compileJsValCases env targetVar tagExpr expr
+
+and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TypeEnv =
+    match expr with
+    | IfThenElse(cond, thenBranch, elseBranch) ->
+        // Check what case this condition represents
+        match detectJsValCase cond with
+        | Some "Null" ->
+            let (thenImp, env') = quotationToStmtTyped env thenBranch
+            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            // tag = 2 (Null)
+            let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Null)])
+            (HL.If(cmp, thenImp, elseImp), env')
+        | Some "Undefined" ->
+            let (thenImp, env') = quotationToStmtTyped env thenBranch
+            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            // tag = 3 (Undefined)
+            let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Undefined)])
+            (HL.If(cmp, thenImp, elseImp), env')
+        | Some "Bool" ->
+            // Extract bound variable for boolean value
+            let boolVar = extractBoundVar cond "Bool"
+            // Bool case: tag is 4 (false) or 5 (true), check (tag &&& 6) = 4
+            let isBool = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 0b110L)]); HL.Lit (HL.LInt 0b100L)])
+            // Bind bool value: (tag &&& 1) = 1 means true
+            let boolValue = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 1L)])
+            let env' = Map.add boolVar TInt64 env
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            (HL.If(isBool, HL.Let([boolVar], boolValue, thenImp), elseImp), env'')
+        | Some "Smi" ->
+            // Extract bound variable for Smi value
+            let smiVar = extractBoundVar cond "Smi"
+            // Smi case: tag = 1
+            let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Smi)])
+            // Bind Smi value: value >>> 3
+            let smiValue = HL.Op(IShr W64, [HL.Var targetVar; HL.Lit (HL.LInt 3L)])
+            let env' = Map.add smiVar TInt32 env
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            (HL.If(isSmi, HL.Let([smiVar], smiValue, thenImp), elseImp), env'')
+        | Some "Heap" ->
+            // Extract bound variable for heap pointer
+            let heapVar = extractBoundVar cond "Heap"
+            // Heap case: tag = 0 and value != 0
+            let isHeap = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Heap)])
+            let notZero = HL.Op(ICmp(W64, Ne), [HL.Var targetVar; HL.Lit (HL.LInt 0L)])
+            let isValidHeap = HL.Op(IAnd W64, [isHeap; notZero])
+            // Bind heap pointer (it's already the raw value)
+            let env' = Map.add heapVar TInt64 env
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            (HL.If(isValidHeap, HL.Let([heapVar], HL.Var targetVar, thenImp), elseImp), env'')
+        | _ ->
+            // Unknown case - treat as default
+            quotationToStmtTyped env thenBranch
+    | _ ->
+        // Default case (or non-matching expression)
+        quotationToStmtTyped env expr
+
+and detectJsValCase (cond: Expr) : string option =
+    // Look for patterns like: jsVal x = Null, jsVal x = Bool b, etc.
+    match cond with
+    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+        detectCaseFromUnion right
+    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
+        detectCaseFromUnion right
+    | _ -> None
+
+and detectCaseFromUnion (expr: Expr) : string option =
+    match expr with
+    | NewUnionCase(uci, _) -> Some uci.Name
+    | _ -> None
+
+and extractBoundVar (cond: Expr) (caseName: string) : string =
+    match cond with
+    | SpecificCall <@ (=) @> (_, _, [_; right]) ->
+        extractVarFromUnion right caseName
+    | Call(None, mi, [_; right]) when mi.Name = "op_Equality" ->
+        extractVarFromUnion right caseName
+    | _ -> "_"
+
+and extractVarFromUnion (expr: Expr) (caseName: string) : string =
+    match expr with
+    | NewUnionCase(uci, [Var v]) when uci.Name = caseName -> v.Name
+    | NewUnionCase(uci, []) when uci.Name = caseName -> "_"  // No bound variable
+    | _ -> "_"
+
+/// Compile a HeapVal match expression
+/// Converts: match heapVal p with | Number n -> e1 | String(len, s) -> e2 | ...
+/// To: let tag = load8(p) in if tag = 0 then e1 elif tag = 1 then e2 ...
+and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
+    // Extract the target pointer variable
+    let targetVar =
+        match extractMatchTarget expr with
+        | Some (Var v) -> v.Name
+        | Some e -> failwithf "HeapVal match target must be a variable, got: %A" e
+        | None -> failwith "Could not extract HeapVal match target"
+
+    // Load the header tag byte
+    let tagExpr = HL.Load(W8, HL.Var targetVar)
+    compileHeapValCases env targetVar tagExpr expr
+
+and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TypeEnv =
+    match expr with
+    | IfThenElse(cond, thenBranch, elseBranch) ->
+        match detectHeapValCase cond with
+        | Some "Number" ->
+            let ptrVar = extractHeapValVar cond "Number" 0
+            let isNumber = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Number)])
+            let env' = Map.add ptrVar TPtr env
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isNumber, HL.Let([ptrVar], HL.Var targetVar, thenImp), elseImp), env'')
+        | Some "String" ->
+            let lenVar = extractHeapValVar cond "String" 0
+            let ptrVar = extractHeapValVar cond "String" 1
+            let isString = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.String)])
+            // Load length from header (offset 4, 32-bit)
+            let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
+            let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isString, HL.Let([lenVar], lenExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+        | Some "Object" ->
+            let shapeVar = extractHeapValVar cond "Object" 0
+            let ptrVar = extractHeapValVar cond "Object" 1
+            let isObject = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Object)])
+            // Load shapeId from header (offset 4, 32-bit)
+            let shapeExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
+            let env' = Map.add shapeVar TInt32 (Map.add ptrVar TPtr env)
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isObject, HL.Let([shapeVar], shapeExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+        | Some "Function" ->
+            let funcIdVar = extractHeapValVar cond "Function" 0
+            let ptrVar = extractHeapValVar cond "Function" 1
+            let isFunction = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Function)])
+            // Load funcId from header (offset 4, 32-bit)
+            let funcIdExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
+            let env' = Map.add funcIdVar TInt32 (Map.add ptrVar TPtr env)
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isFunction, HL.Let([funcIdVar], funcIdExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+        | Some "Array" ->
+            let lenVar = extractHeapValVar cond "Array" 0
+            let ptrVar = extractHeapValVar cond "Array" 1
+            let isArray = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Array)])
+            // Load length from header (offset 4, 32-bit)
+            let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
+            let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
+            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
+            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isArray, HL.Let([lenVar], lenExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+        | _ ->
+            quotationToStmtTyped env thenBranch
+    | _ ->
+        quotationToStmtTyped env expr
+
+and detectHeapValCase (cond: Expr) : string option =
+    match cond with
+    | SpecificCall <@ (=) @> (_, _, [_; right]) ->
+        detectCaseFromUnion right
+    | Call(None, mi, [_; right]) when mi.Name = "op_Equality" ->
+        detectCaseFromUnion right
+    | _ -> None
+
+and extractHeapValVar (cond: Expr) (caseName: string) (idx: int) : string =
+    match cond with
+    | SpecificCall <@ (=) @> (_, _, [_; right]) ->
+        extractVarFromHeapValUnion right caseName idx
+    | Call(None, mi, [_; right]) when mi.Name = "op_Equality" ->
+        extractVarFromHeapValUnion right caseName idx
+    | _ -> "_"
+
+and extractVarFromHeapValUnion (expr: Expr) (caseName: string) (idx: int) : string =
+    match expr with
+    | NewUnionCase(uci, args) when uci.Name = caseName ->
+        if idx < args.Length then
+            match args.[idx] with
+            | Var v -> v.Name
+            | _ -> "_"
+        else "_"
+    | _ -> "_"
 
 /// Top-level: compile typed quotation to imperative statement
 let compileTypedQuotation (expr: Expr) : HL.Expr =

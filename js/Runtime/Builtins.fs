@@ -11,7 +11,7 @@ open Microsoft.FSharp.Quotations.DerivedPatterns
 open Microsoft.FSharp.Reflection
 open Js.IR.Types
 open Js.Value.Tagged
-open Js.Value.JsTypes
+module JsTypes = Js.Value.JsTypes
 open Js.Object.JsObject
 open Js.Runtime.Context
 open Js.Runtime.Heap
@@ -27,6 +27,11 @@ module QLang = Js.QuoteLang.Compile
 
 /// Markers module
 module QMarkers = Js.QuoteLang.QuoteLang
+
+// Shadow int64 versions with JsValue versions for convenience
+let inline toNumber (v: JsValue) : float = Js.Value.Tagged.toNumber v.Bits
+let inline toBool (v: JsValue) : bool = Js.Value.Tagged.toBool v.Bits
+let inline toInt32 (v: JsValue) : int32 = Js.Value.Tagged.toInt32 v.Bits
 
 /// Convert JsValue to display string
 let valueToString (v: JsValue) : string =
@@ -1235,13 +1240,13 @@ let rec quotationToExpr (expr: Expr) : HL.Expr =
     // =========================================================================
 
     // UnionCaseTest for JsVal.Smi -> test LSB = 0
-    | UnionCaseTest(valueExpr, uci) when uci.DeclaringType = typeof<JsVal> && uci.Name = "Smi" ->
+    | UnionCaseTest(valueExpr, uci) when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Smi" ->
         let v = quotationToExpr valueExpr
         // (v & 1) == 0 -> returns 1 if Smi, 0 if Heap
         HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [v; HL.Lit(HL.LInt 1L)]); HL.Lit(HL.LInt 0L)])
 
     // UnionCaseTest for JsVal.Heap -> test LSB = 1
-    | UnionCaseTest(valueExpr, uci) when uci.DeclaringType = typeof<JsVal> && uci.Name = "Heap" ->
+    | UnionCaseTest(valueExpr, uci) when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Heap" ->
         let v = quotationToExpr valueExpr
         // (v & 1) == 1 -> returns 1 if Heap, 0 if Smi
         HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [v; HL.Lit(HL.LInt 1L)]); HL.Lit(HL.LInt 1L)])
@@ -1251,7 +1256,7 @@ let rec quotationToExpr (expr: Expr) : HL.Expr =
     // For Heap: value & ~1 (clear LSB to get pointer)
     | PropertyGet(Some valueExpr, propInfo, []) when propInfo.Name = "Item" ->
         let exprType = valueExpr.Type
-        if exprType = typeof<JsVal> then
+        if exprType = typeof<JsTypes.JsVal> then
             // We need context to know which case we're in
             // In a match, we're always extracting after the case test
             // For now, we'll detect based on what the result is used for
@@ -1353,7 +1358,7 @@ let rec quotationToStmt (expr: Expr) : HL.Expr =
         UnionCaseTest(matchedExpr, uci),
         Let(heapVar, PropertyGet(Some _, propInfo1, []), heapBody),
         Let(smiVar, PropertyGet(Some _, propInfo2, []), smiBody))
-        when uci.DeclaringType = typeof<JsVal> && uci.Name = "Heap"
+        when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Heap"
              && propInfo1.Name = "Item" && propInfo2.Name = "Item" ->
         // Test: (x & 1) = 1 for Heap
         let x = quotationToExpr matchedExpr
@@ -1371,7 +1376,7 @@ let rec quotationToStmt (expr: Expr) : HL.Expr =
         UnionCaseTest(matchedExpr, uci),
         Let(smiVar, PropertyGet(Some _, propInfo1, []), smiBody),
         Let(heapVar, PropertyGet(Some _, propInfo2, []), heapBody))
-        when uci.DeclaringType = typeof<JsVal> && uci.Name = "Smi"
+        when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Smi"
              && propInfo1.Name = "Item" && propInfo2.Name = "Item" ->
         // Test: (x & 1) = 0 for Smi
         let x = quotationToExpr matchedExpr
@@ -1389,7 +1394,7 @@ let rec quotationToStmt (expr: Expr) : HL.Expr =
         UnionCaseTest(matchedExpr, uci),
         heapBody,  // Heap case with wildcard (no Let binding)
         Let(smiVar, PropertyGet(Some _, propInfo, []), smiBody))
-        when uci.DeclaringType = typeof<JsVal> && uci.Name = "Heap"
+        when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Heap"
              && propInfo.Name = "Item" ->
         // Test: (x & 1) = 1 for Heap
         let x = quotationToExpr matchedExpr
@@ -1406,7 +1411,7 @@ let rec quotationToStmt (expr: Expr) : HL.Expr =
         UnionCaseTest(matchedExpr, uci),
         Let(heapVar, PropertyGet(Some _, propInfo, []), heapBody),
         smiBody)  // Smi case with wildcard (no Let binding)
-        when uci.DeclaringType = typeof<JsVal> && uci.Name = "Heap"
+        when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Heap"
              && propInfo.Name = "Item" ->
         // Test: (x & 1) = 1 for Heap
         let x = quotationToExpr matchedExpr
@@ -1423,7 +1428,7 @@ let rec quotationToStmt (expr: Expr) : HL.Expr =
         UnionCaseTest(matchedExpr, uci),
         heapBody,
         smiBody)
-        when uci.DeclaringType = typeof<JsVal> && uci.Name = "Heap" ->
+        when uci.DeclaringType = typeof<JsTypes.JsVal> && uci.Name = "Heap" ->
         // Test: (x & 1) = 1 for Heap
         let x = quotationToExpr matchedExpr
         let cond = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [x; HL.Lit(HL.LInt 1L)]); HL.Lit(HL.LInt 1L)])
@@ -1523,27 +1528,32 @@ let createRegistry () : IntrinsicRegistry =
 
     // =========================================================================
     // Type checking (Value -> bool as 1/0)
+    // 3-bit tagging: Smi=001, Heap=000, Null=010, Undefined=011, etc.
     // =========================================================================
-    def "__is_smi"    <@ fun (x: Value) -> 1L - (x &&& 1L) @>
-    def "__is_heap"   <@ fun (x: Value) -> x &&& 1L @>
+    def "__is_smi"    <@ fun (x: Value) -> if (x &&& 7L) = 1L then 1L else 0L @>
+    def "__is_heap"   <@ fun (x: Value) -> if (x &&& 7L) = 0L && x <> 0L then 1L else 0L @>
 
     // =========================================================================
-    // Smi operations (63-bit signed integers, LSB=0)
+    // Smi operations (29-bit signed integers with 3-bit tag)
+    // Smi layout: [value:61][001]
     // =========================================================================
-    def "__smi_val"   <@ fun (x: Value) -> x >>> 1 @>           // extract integer
-    def "__mk_smi"    <@ fun (n: Value) -> n <<< 1 @>           // create Smi
-    def "__smi_add"   <@ fun (a: Value) (b: Value) -> a + b @>  // already shifted
-    def "__smi_sub"   <@ fun (a: Value) (b: Value) -> a - b @>
-    def "__smi_neg"   <@ fun (x: Value) -> 0L - x @>
+    def "__smi_val"   <@ fun (x: Value) -> x >>> 3 @>           // extract integer (arithmetic shift)
+    def "__mk_smi"    <@ fun (n: Value) -> (n <<< 3) ||| 1L @>  // create Smi (tag=001)
+    // Smi arithmetic operates on full tagged values:
+    // (a<<3|1) + (b<<3|1) - 1 = ((a+b)<<3|1)
+    def "__smi_add"   <@ fun (a: Value) (b: Value) -> a + b - 1L @>
+    def "__smi_sub"   <@ fun (a: Value) (b: Value) -> a - b + 1L @>
+    def "__smi_neg"   <@ fun (x: Value) -> 2L - x @>  // 0 - (x-1) + 1 = 2 - x
     def "__smi_lt"    <@ fun (a: Value) (b: Value) -> if a < b then 1L else 0L @>
     def "__smi_le"    <@ fun (a: Value) (b: Value) -> if a <= b then 1L else 0L @>
     def "__smi_eq"    <@ fun (a: Value) (b: Value) -> if a = b then 1L else 0L @>
 
     // =========================================================================
     // Pointer operations (Value <-> Ptr)
+    // With 3-bit tagging, heap pointers have tag=000, so no masking needed
     // =========================================================================
-    def "__untag"     <@ fun (x: Value) -> x &&& ~~~1L @>  // Value -> Ptr
-    def "__tag"       <@ fun (p: Ptr) -> p ||| 1L @>       // Ptr -> Value
+    def "__untag"     <@ fun (x: Value) -> x @>  // Value -> Ptr (heap already has tag=000)
+    def "__tag"       <@ fun (p: Ptr) -> p @>    // Ptr -> Value (already tagged)
 
     // =========================================================================
     // Pointer Compression (64-bit values ↔ 32-bit heap slots)
@@ -1563,8 +1573,9 @@ let createRegistry () : IntrinsicRegistry =
     // =========================================================================
 
     // Load 32-bit compressed shape, decompress to 64-bit (no control flow)
+    // With 3-bit tagging, heap ptr has tag=000, so ptr = obj directly
     def "__get_shape" <@ fun (obj: int64) ->
-        let ptr = obj &&& ~~~1L
+        let ptr = obj  // No untagging needed (tag=000)
         let compressed = load32 ptr
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
@@ -1572,7 +1583,7 @@ let createRegistry () : IntrinsicRegistry =
 
     // Load 32-bit compressed slot value, decompress to 64-bit (no control flow)
     def "__get_slot" <@ fun (obj: int64) (slot: int64) ->
-        let ptr = obj &&& ~~~1L
+        let ptr = obj  // No untagging needed (tag=000)
         let addr = ptr + 4L + slot * 4L
         let compressed = load32 addr
         let signbit = (compressed >>> 31) &&& 1L
@@ -1581,7 +1592,7 @@ let createRegistry () : IntrinsicRegistry =
 
     // Compress 64-bit value to 32-bit, store to slot, return original
     def "__set_slot" <@ fun (obj: int64) (slot: int64) (value: int64) ->
-        let ptr = obj &&& ~~~1L
+        let ptr = obj  // No untagging needed (tag=000)
         let addr = ptr + 4L + slot * 4L
         let compressed = value &&& 0xFFFFFFFFL
         ignore (store32 addr compressed)
@@ -1595,15 +1606,16 @@ let createRegistry () : IntrinsicRegistry =
     // =========================================================================
 
     // Get string length (untagged number)
+    // With 3-bit tagging, heap ptr has tag=000, so ptr = str directly
     def "__str_len" <@ fun (str: int64) ->
-        let ptr = str &&& ~~~1L
+        let ptr = str  // No untagging needed (tag=000)
         // Length is at offset 4 (after tag)
         load32 (ptr + 4L)
     @>
 
     // Get byte at index
     def "__str_byte" <@ fun (str: int64) (idx: int64) ->
-        let ptr = str &&& ~~~1L
+        let ptr = str  // No untagging needed (tag=000)
         // Bytes start at offset 8 (after tag + length)
         let addr = ptr + 8L + idx
         load32 addr &&& 0xFFL
@@ -1614,8 +1626,8 @@ let createRegistry () : IntrinsicRegistry =
         // Quick pointer equality check
         if a = b then 1L
         else
-            let ptrA = a &&& ~~~1L
-            let ptrB = b &&& ~~~1L
+            let ptrA = a  // No untagging needed (tag=000)
+            let ptrB = b
             let lenA = load32 (ptrA + 4L)
             let lenB = load32 (ptrB + 4L)
             // If lengths differ, not equal
@@ -2201,7 +2213,7 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             // Get shape ID from object header (32-bit, sign-extend)
-            let ptr = obj &&& ~~~1L
+            let ptr = obj
             let shapeIdRaw = load32 ptr
             let shapeSignBit = shapeIdRaw &&& 0x80000000L
             let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
@@ -2277,7 +2289,7 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             // Get shape ID from object header (32-bit, sign-extend)
-            let ptr = obj &&& ~~~1L
+            let ptr = obj
             let shapeIdRaw = load32 ptr
             let shapeSignBit = shapeIdRaw &&& 0x80000000L
             let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
@@ -2554,7 +2566,7 @@ let createObjSetWithBarrierIntrinsic (ctxAddr: int64) : Intrinsic =
     let quot = <@
         fun (obj: int64) (slot_idx: int64) (value: int64) ->
             // Untag object and write slot
-            let objPtr = obj &&& ~~~1L
+            let objPtr = obj
             let slotAddr = objPtr + 4L + slot_idx * 4L
             let compressed = value &&& 0xFFFFFFFFL
             let _ = store32 slotAddr compressed
@@ -2573,8 +2585,7 @@ let createObjSetWithBarrierIntrinsic (ctxAddr: int64) : Intrinsic =
             // Write barrier: only if value is heap pointer AND old→new
             let isHeapPtr = value &&& 1L
             if isHeapPtr = 1L then
-                let valuePtr = value &&& ~~~1L
-                // Check old→new condition
+                let valuePtr = value                // Check old→new condition
                 if objPtr >= oldGenBase && objPtr < oldGenEnd then
                     if valuePtr >= youngFromBase && valuePtr < youngEnd then
                         let _ = store32 cardAddr 1L
@@ -2620,7 +2631,7 @@ let createCopyObjectIntrinsic (shapeDescSize: int64) (objectSizeFieldOffset: int
                 // Pack: freePtr << 32 | taggedPtr (but taggedPtr is small smi, fits in 32 bits)
                 (freePtr <<< 32) ||| (taggedPtr &&& 0xFFFFFFFFL)
             else
-                let ptr = taggedPtr &&& ~~~1L
+                let ptr = taggedPtr
                 let youngFromEnd = youngFromBase + youngSize
 
                 // Check if in young from-space
@@ -2755,7 +2766,7 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                 newTagged <- taggedPtr
 
                 if (taggedPtr &&& 1L) = 1L then
-                    ptr <- taggedPtr &&& ~~~1L
+                    ptr <- taggedPtr
                     if ptr >= youngFromBase && ptr < youngFromEnd then
                         shapeRaw <- load32 ptr
                         shapeSignBit <- shapeRaw &&& 0x80000000L
@@ -2822,7 +2833,7 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                     newSlotVal <- slotVal
 
                     if (slotVal &&& 1L) = 1L then
-                        slotPtr <- slotVal &&& ~~~1L
+                        slotPtr <- slotVal
                         if slotPtr >= youngFromBase && slotPtr < youngFromEnd then
                             slotShapeRaw <- load32 slotPtr
                             slotShapeSignBit <- slotShapeRaw &&& 0x80000000L
@@ -2912,7 +2923,7 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                                 newCardSlotVal <- cardSlotVal
 
                                 if (cardSlotVal &&& 1L) = 1L then
-                                    cardSlotPtr <- cardSlotVal &&& ~~~1L
+                                    cardSlotPtr <- cardSlotVal
                                     if cardSlotPtr >= youngFromBase && cardSlotPtr < youngFromEnd then
                                         csShapeRaw <- load32 cardSlotPtr
                                         csShapeSignBit <- csShapeRaw &&& 0x80000000L
@@ -2983,7 +2994,7 @@ let createLookupPropertyDirectIntrinsic (ctxAddr: int64) : Intrinsic =
     let quot = <@
         fun (obj: int64) (propHash: int64) ->
             // Get shape ID from object header (32-bit, sign-extend)
-            let ptr = obj &&& ~~~1L
+            let ptr = obj
             let shapeIdRaw = load32 ptr
             let shapeSignBit = shapeIdRaw &&& 0x80000000L
             let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
@@ -3042,7 +3053,7 @@ let createHasOwnPropertyLookupIntrinsic (ctxAddr: int64) : Intrinsic =
     let quot = <@
         fun (obj: int64) (propHash: int64) ->
             // Get shape ID from object header
-            let ptr = obj &&& ~~~1L
+            let ptr = obj
             let shapeIdRaw = load32 ptr
             let shapeSignBit = shapeIdRaw &&& 0x80000000L
             let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw

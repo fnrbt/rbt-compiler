@@ -1,15 +1,17 @@
-/// BuiltinRegistry: Pre-compiled runtime functions
-/// Builtins are implemented in QuoteLang, compiled once, and called by name
+/// BuiltinRegistry: Pre-compiled runtime functions with MethodInfo-based registration
+/// Builtins are implemented in QuoteLang, compiled once, and called by MethodInfo
 module Js.Runtime.BuiltinRegistry
 
 open System
+open System.Reflection
 open System.Collections.Generic
 open Microsoft.FSharp.Quotations
+open Microsoft.FSharp.Quotations.Patterns
 open Js.Asm.Jit
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.QuoteLang.TypedPtr
-open Js.QuoteLang.QuoteLang  // For allocPtr, allocPtrSet
+open Js.QuoteLang.QuoteLang  // For allocPtr, allocPtrSet, load32i, load8i
 open Js.Runtime.Promise
 open Js.Runtime.Microtask
 
@@ -30,12 +32,34 @@ type CompiledBuiltin = {
     Name: string
     Address: int64
     ParamCount: int
+    MethodInfo: MethodInfo option
 }
 
-/// Global registry state
-let mutable private builtins: Map<string, CompiledBuiltin> = Map.empty
+/// Global registry state - now indexed by MethodInfo
+/// Using Dictionary instead of Map because MethodInfo doesn't support comparison
+let private builtinsByMethod = Dictionary<MethodInfo, CompiledBuiltin>()
+let mutable private builtinsByName: Map<string, CompiledBuiltin> = Map.empty
 let mutable private jit: JitCompiler option = None
+let mutable private backend: IBackend option = None
 let mutable private initialized = false
+
+// ============================================================================
+// MethodInfo Extraction
+// ============================================================================
+
+/// Extract MethodInfo from a quotation containing a method call
+let getMethodInfo (expr: Expr) : MethodInfo =
+    let rec extract e =
+        match e with
+        | Call(_, mi, _) -> mi
+        | Lambda(_, body) -> extract body
+        | Let(_, _, body) -> extract body
+        | _ -> failwithf "Expected method call in quotation, got: %A" e
+    extract expr
+
+/// Extract MethodInfo from a typed quotation
+let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
+    getMethodInfo expr.Raw
 
 // ============================================================================
 // Compilation Pipeline
@@ -69,7 +93,9 @@ let private compileBuiltin (jitCompiler: JitCompiler) (backend: IBackend) (name:
 
     // Find the function in the compiled module
     let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = name)
-    let code = Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun
+    // Use current builtins registry so one builtin can call another
+    let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
+    let code = Js.IR.LowCodeGen.compileFunctionToBytes backend registry lowFun
 
     // Write to executable memory and return address
     int64 (jitCompiler.WriteCode(code))
@@ -78,13 +104,69 @@ let private compileBuiltin (jitCompiler: JitCompiler) (backend: IBackend) (name:
 let private extractParams (expr: Expr) : string list * Expr =
     let rec go acc e =
         match e with
-        | Patterns.Lambda(v, body) -> go (v.Name :: acc) body
+        | Lambda(v, body) -> go (v.Name :: acc) body
         | _ -> (List.rev acc, e)
     go [] expr
 
 // ============================================================================
-// Public API
+// Public API - MethodInfo-based Registration
 // ============================================================================
+
+/// Register a builtin by its marker function quotation and implementation quotation
+/// The marker is the function signature, the impl is the actual code
+let registerBuiltin (marker: Expr) (impl: Expr) =
+    match jit, backend with
+    | Some jitCompiler, Some be ->
+        let mi = getMethodInfo marker
+        let name = mi.Name
+        let (parameters, body) = extractParams impl
+        let hlBody = QLang.compileTypedQuotation body
+        let addr = compileBuiltin jitCompiler be name parameters hlBody
+        let builtin = { Name = name; Address = addr; ParamCount = parameters.Length; MethodInfo = Some mi }
+        builtinsByMethod.[mi] <- builtin
+        builtinsByName <- Map.add name builtin builtinsByName
+        // Register with QuoteLang compiler for builtin call recognition
+        QLang.registerBuiltinMethod mi
+        printfn "  compiled %s(%d params) @ 0x%X" name parameters.Length addr
+    | _ ->
+        failwith "BuiltinRegistry not initialized - call initialize first"
+
+/// Register a builtin with typed marker
+let registerBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
+    registerBuiltin marker.Raw impl
+
+/// Check if a MethodInfo is a registered builtin
+let isBuiltinMethod (mi: MethodInfo) : bool =
+    builtinsByMethod.ContainsKey(mi)
+
+/// Get builtin by MethodInfo
+let tryGetByMethod (mi: MethodInfo) : CompiledBuiltin option =
+    match builtinsByMethod.TryGetValue(mi) with
+    | true, b -> Some b
+    | false, _ -> None
+
+/// Get address of a builtin by MethodInfo
+let getAddressByMethod (mi: MethodInfo) : int64 =
+    match builtinsByMethod.TryGetValue(mi) with
+    | true, b -> b.Address
+    | false, _ -> failwithf "Unknown builtin method: %s.%s" mi.DeclaringType.Name mi.Name
+
+// ============================================================================
+// Legacy API - Name-based (for backward compatibility)
+// ============================================================================
+
+/// Define a builtin by name (legacy API)
+let private define (name: string) (quotation: Expr<_>) =
+    match jit, backend with
+    | Some jitCompiler, Some be ->
+        let (parameters, body) = extractParams quotation.Raw
+        let hlBody = QLang.compileTypedQuotation body
+        let addr = compileBuiltin jitCompiler be name parameters hlBody
+        let builtin = { Name = name; Address = addr; ParamCount = parameters.Length; MethodInfo = None }
+        builtinsByName <- Map.add name builtin builtinsByName
+        printfn "  compiled %s(%d params) @ 0x%X" name parameters.Length addr
+    | _ ->
+        failwith "BuiltinRegistry not initialized"
 
 /// Initialize the builtin registry
 /// Must be called before any builtin lookup
@@ -92,17 +174,9 @@ let initialize (jitCompiler: JitCompiler) =
     if initialized then ()
     else
         jit <- Some jitCompiler
-        let backend = X64Backend() :> IBackend
+        backend <- Some (X64Backend() :> IBackend)
 
         printfn "Compiling builtins..."
-
-        let define name (quotation: Expr<_>) =
-            let (parameters, body) = extractParams quotation.Raw
-            let hlBody = QLang.compileTypedQuotation body
-            let addr = compileBuiltin jitCompiler backend name parameters hlBody
-            let builtin = { Name = name; Address = addr; ParamCount = parameters.Length }
-            builtins <- Map.add name builtin builtins
-            printfn "  compiled %s(%d params) @ 0x%X" name parameters.Length addr
 
         // =========================================================================
         // Promise builtins
@@ -141,25 +215,43 @@ let initialize (jitCompiler: JitCompiler) =
             (p .*-> fun h -> h.Continuation) |> deref
         @>
 
-        printfn "Compiled %d builtins" builtins.Count
+        // =========================================================================
+        // Strict equality builtin (for string content comparison)
+        // =========================================================================
+
+        // Reference equality for now (string content comparison TODO)
+        // The trick is using simple if-else with direct value returns
+        define "__strict_eq" <@ fun (a: int64) (b: int64) ->
+            // Simple if-else: equal refs means equal, else not equal
+            // TODO: Add string content comparison for heap pointers
+            if a = b then 1L else 0L
+        @>
+
+        printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 
-/// Get address of a builtin by name
+/// Get address of a builtin by name (legacy API)
 let getAddress (name: string) : int64 =
     if not initialized then
         failwith "BuiltinRegistry not initialized - call initialize first"
-    match Map.tryFind name builtins with
+    match Map.tryFind name builtinsByName with
     | Some b -> b.Address
     | None -> failwithf "Unknown builtin: %s" name
 
-/// Try to get a builtin by name
+/// Try to get a builtin by name (legacy API)
 let tryGet (name: string) : CompiledBuiltin option =
-    Map.tryFind name builtins
+    Map.tryFind name builtinsByName
 
-/// Check if a name is a builtin
+/// Check if a name is a builtin (legacy API)
 let isBuiltin (name: string) : bool =
-    Map.containsKey name builtins
+    Map.containsKey name builtinsByName
 
 /// Get all builtin names
 let getAllNames () : string list =
-    builtins |> Map.toList |> List.map fst
+    builtinsByName |> Map.toList |> List.map fst
+
+/// Get JIT compiler (for spec builtins registration)
+let getJit () : JitCompiler option = jit
+
+/// Get backend (for spec builtins registration)
+let getBackend () : IBackend option = backend
