@@ -7,6 +7,7 @@ open Js.IR.LinearCps
 open Js.Asm.Encoding
 open Js.Asm.StructuredAsm
 open Js.Asm.BackendInterface
+open Js.Asm.X64Codec
 
 /// Physical registers (simplified - use x64 regs)
 /// Map virtual reg IDs to physical x64 registers
@@ -75,15 +76,11 @@ let loadValue (ctx: Context) (value: Value) : S =
             let phys = physicalReg r
             Instr(X64.movRegReg Reg.RAX phys)
         | true, Stack offset ->
-            // Load from stack
+            // Load from stack: mov rax, [rbp+offset]
             if offset >= -128 && offset <= 127 then
-                Instr [| 0x48uy; 0x8Buy; 0x45uy; byte offset |]
+                Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
             else
-                Instr [|
-                    0x48uy; 0x8Buy; 0x85uy
-                    byte offset; byte (offset >>> 8)
-                    byte (offset >>> 16); byte (offset >>> 24)
-                |]
+                Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
         | false, _ ->
             failwithf "Variable %s not allocated" x
 
@@ -95,14 +92,11 @@ let storeToLoc (ctx: Context) (loc: Location) : S =
         Instr(X64.movRegReg phys Reg.RAX)
 
     | Stack offset ->
+        // mov [rbp+offset], rax
         if offset >= -128 && offset <= 127 then
-            Instr [| 0x48uy; 0x89uy; 0x45uy; byte offset |]
+            Instr(movMemDisp8Reg Reg.RBP (int8 offset) Reg.RAX)
         else
-            Instr [|
-                0x48uy; 0x89uy; 0x85uy
-                byte offset; byte (offset >>> 8)
-                byte (offset >>> 16); byte (offset >>> 24)
-            |]
+            Instr(movMemDisp32Reg Reg.RBP offset Reg.RAX)
 
 /// Load a value to a specific register
 let loadToReg (ctx: Context) (value: Value) (dest: Reg) : S =
@@ -119,15 +113,11 @@ let loadToReg (ctx: Context) (value: Value) (dest: Reg) : S =
             else
                 Instr(X64.movRegReg dest src)
         | true, Stack offset ->
-            // Load from stack
+            // Load from stack: mov dest, [rbp+offset]
             if offset >= -128 && offset <= 127 then
-                Instr [| 0x48uy; 0x8Buy; byte (0x40 + (Reg.low3 dest <<< 3) + 5); byte offset |]
+                Instr(movRegMemDisp8 dest Reg.RBP (int8 offset))
             else
-                Instr [|
-                    0x48uy; 0x8Buy; byte (0x80 + (Reg.low3 dest <<< 3) + 5)
-                    byte offset; byte (offset >>> 8)
-                    byte (offset >>> 16); byte (offset >>> 24)
-                |]
+                Instr(movRegMemDisp32 dest Reg.RBP offset)
         | false, _ ->
             failwithf "Variable %s not allocated" x
 
@@ -152,7 +142,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0x29uy; 0xC8uy |]  // sub rax, rcx
+            Instr(subRegReg Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
@@ -168,8 +158,8 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0x99uy |]  // cqo
-            Instr [| 0x48uy; 0xF7uy; 0xF9uy |]  // idiv rcx
+            Instr(cqo())
+            Instr(idivReg Reg.RCX)
         ]
         freeArgs args; result
 
@@ -178,7 +168,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0x21uy; 0xC8uy |]  // and rax, rcx
+            Instr(andRegReg Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
@@ -186,7 +176,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0x09uy; 0xC8uy |]  // or rax, rcx
+            Instr(orRegReg Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
@@ -194,7 +184,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0x31uy; 0xC8uy |]  // xor rax, rcx
+            Instr(xorRegReg Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
@@ -202,7 +192,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0xD3uy; 0xE0uy |]  // shl rax, cl
+            Instr(shlRegCl Reg.RAX)
         ]
         freeArgs args; result
 
@@ -210,25 +200,26 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr [| 0x48uy; 0xD3uy; 0xE8uy |]  // shr rax, cl
+            Instr(shrRegCl Reg.RAX)
         ]
         freeArgs args; result
 
     // Comparison operations
     | POp(ICmp(_, cmpOp)), [a; b] ->
-        let setcc = match cmpOp with
-                    | Eq -> [| 0x0Fuy; 0x94uy; 0xC0uy |]  // sete al
-                    | Ne -> [| 0x0Fuy; 0x95uy; 0xC0uy |]  // setne al
-                    | Lt -> [| 0x0Fuy; 0x9Cuy; 0xC0uy |]  // setl al
-                    | Le -> [| 0x0Fuy; 0x9Euy; 0xC0uy |]  // setle al
-                    | Gt -> [| 0x0Fuy; 0x9Fuy; 0xC0uy |]  // setg al
-                    | Ge -> [| 0x0Fuy; 0x9Duy; 0xC0uy |]  // setge al
+        let setccBytes =
+            match cmpOp with
+            | Eq -> sete Reg.RAX
+            | Ne -> setne Reg.RAX
+            | Lt -> setl Reg.RAX
+            | Le -> setle Reg.RAX
+            | Gt -> setg Reg.RAX
+            | Ge -> setge Reg.RAX
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
             Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-            Instr setcc
-            Instr [| 0x48uy; 0x0Fuy; 0xB6uy; 0xC0uy |]  // movzx rax, al
+            Instr setccBytes
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
         freeArgs args; result
 
@@ -238,7 +229,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
             loadToReg ctx ptr Reg.RAX
             loadToReg ctx offset Reg.RCX
             Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr [| 0x48uy; 0x8Buy; 0x00uy |]  // mov rax, [rax]
+            Instr(movRegMem Reg.RAX Reg.RAX)
         ]
         freeArgs args; result
 
@@ -248,22 +239,22 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
             loadToReg ctx offset Reg.RCX
             loadToReg ctx value Reg.RDX
             Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr [| 0x48uy; 0x89uy; 0x10uy |]  // mov [rax], rdx
-            Instr [| 0x48uy; 0x31uy; 0xC0uy |]  // xor rax, rax
+            Instr(movMemReg Reg.RAX Reg.RDX)
+            Instr(xorRegReg Reg.RAX Reg.RAX)
         ]
         freeArgs args; result
 
     | PIntrinsic(MemBarrier), [] ->
-        Instr [| 0x0Fuy; 0xAEuy; 0xF0uy |]  // mfence
+        Instr(mfence())
 
     // Builtins (runtime calls)
     | PBuiltin("NewArray"), [size; init] ->
         let result = seqList [
             loadToReg ctx size Reg.RCX
             loadToReg ctx init Reg.RDX
-            Instr [| 0x48uy; 0xC1uy; 0xE1uy; 0x03uy |]  // shl rcx, 3
+            Instr(shlRegImm8 Reg.RCX 3uy)
             Instr(X64.movRegReg Reg.RAX Reg.RSP)
-            Instr [| 0x48uy; 0x29uy; 0xCCuy |]  // sub rsp, rcx
+            Instr(subRegReg Reg.RSP Reg.RCX)
         ]
         freeArgs args; result
 
@@ -271,9 +262,9 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx arr Reg.RAX
             loadToReg ctx idx Reg.RCX
-            Instr [| 0x48uy; 0xC1uy; 0xE1uy; 0x03uy |]  // shl rcx, 3
+            Instr(shlRegImm8 Reg.RCX 3uy)
             Instr(X64.addRegReg Reg.RCX Reg.RAX)
-            Instr [| 0x48uy; 0x8Buy; 0x01uy |]  // mov rax, [rcx]
+            Instr(movRegMem Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
@@ -284,13 +275,13 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
                 seqList [
                     loadToReg ctx field Reg.RCX
                     if i = 0 then
-                        Instr [| 0x48uy; 0x89uy; 0x08uy |]  // mov [rax], rcx
+                        Instr(movMemReg Reg.RAX Reg.RCX)
                     else
                         let offset = i * 8
                         if offset <= 127 then
-                            Instr [| 0x48uy; 0x89uy; 0x48uy; byte offset |]
+                            Instr(movMemDisp8Reg Reg.RAX (int8 offset) Reg.RCX)
                         else
-                            Instr [| 0x48uy; 0x89uy; 0x88uy; byte offset; byte (offset >>> 8); byte (offset >>> 16); byte (offset >>> 24) |]
+                            Instr(movMemDisp32Reg Reg.RAX offset Reg.RCX)
                 ])
         let result = seqList [
             Instr(X64.subImm32 Reg.RSP (fieldCount * 8))
@@ -304,11 +295,11 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx record Reg.RAX
             if offset = 0 then
-                Instr [| 0x48uy; 0x8Buy; 0x00uy |]  // mov rax, [rax]
+                Instr(movRegMem Reg.RAX Reg.RAX)
             elif offset <= 127 then
-                Instr [| 0x48uy; 0x8Buy; 0x40uy; byte offset |]
+                Instr(movRegMemDisp8 Reg.RAX Reg.RAX (int8 offset))
             else
-                Instr [| 0x48uy; 0x8Buy; 0x80uy; byte offset; byte (offset >>> 8); byte (offset >>> 16); byte (offset >>> 24) |]
+                Instr(movRegMemDisp32 Reg.RAX Reg.RAX offset)
         ]
         freeArgs args; result
 
@@ -316,9 +307,9 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx record Reg.RAX
             loadToReg ctx fieldIdx Reg.RCX
-            Instr [| 0x48uy; 0xC1uy; 0xE1uy; 0x03uy |]  // shl rcx, 3
+            Instr(shlRegImm8 Reg.RCX 3uy)
             Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr [| 0x48uy; 0x8Buy; 0x00uy |]  // mov rax, [rax]
+            Instr(movRegMem Reg.RAX Reg.RAX)
         ]
         freeArgs args; result
 
@@ -328,12 +319,12 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
             loadToReg ctx record Reg.RAX
             loadToReg ctx value Reg.RCX
             if offset = 0 then
-                Instr [| 0x48uy; 0x89uy; 0x08uy |]  // mov [rax], rcx
+                Instr(movMemReg Reg.RAX Reg.RCX)
             elif offset <= 127 then
-                Instr [| 0x48uy; 0x89uy; 0x48uy; byte offset |]
+                Instr(movMemDisp8Reg Reg.RAX (int8 offset) Reg.RCX)
             else
-                Instr [| 0x48uy; 0x89uy; 0x88uy; byte offset; byte (offset >>> 8); byte (offset >>> 16); byte (offset >>> 24) |]
-            Instr [| 0x48uy; 0x31uy; 0xC0uy |]  // xor rax, rax
+                Instr(movMemDisp32Reg Reg.RAX offset Reg.RCX)
+            Instr(xorRegReg Reg.RAX Reg.RAX)
         ]
         freeArgs args; result
 
@@ -342,10 +333,10 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
             loadToReg ctx array Reg.RAX
             loadToReg ctx index Reg.RCX
             loadToReg ctx value Reg.RDX
-            Instr [| 0x48uy; 0xC1uy; 0xE1uy; 0x03uy |]  // shl rcx, 3
+            Instr(shlRegImm8 Reg.RCX 3uy)
             Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr [| 0x48uy; 0x89uy; 0x10uy |]  // mov [rax], rdx
-            Instr [| 0x48uy; 0x31uy; 0xC0uy |]  // xor rax, rax
+            Instr(movMemReg Reg.RAX Reg.RDX)
+            Instr(xorRegReg Reg.RAX Reg.RAX)
         ]
         freeArgs args; result
 

@@ -606,3 +606,505 @@ let leaRegSib (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) =
         RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
         Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL
         ScaleBits = 0UL; IndexBits = 0UL; BaseBits = 0UL }
+
+// ============================================================================
+// Bitwise operations
+// ============================================================================
+
+/// AND r64, r64
+[<Format("and r64, r64")>]
+type AndRegReg = {
+    [<Virtual>] Dst: uint64
+    [<Virtual>] Src: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(1)>] RexR: uint64
+    [<Bits(1); Lit(0UL)>] RexX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0x21UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3)>] Reg: uint64
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexR @> <@ fun v -> v.Src >>> 3 @>
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Reg @> <@ fun v -> v.Src &&& 7UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Src @> <@ fun v -> (v.RexR <<< 3) ||| v.Reg @>
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+/// OR r64, r64
+[<Format("or r64, r64")>]
+type OrRegReg = {
+    [<Virtual>] Dst: uint64
+    [<Virtual>] Src: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(1)>] RexR: uint64
+    [<Bits(1); Lit(0UL)>] RexX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0x09UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3)>] Reg: uint64
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexR @> <@ fun v -> v.Src >>> 3 @>
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Reg @> <@ fun v -> v.Src &&& 7UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Src @> <@ fun v -> (v.RexR <<< 3) ||| v.Reg @>
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+/// XOR r64, r64
+[<Format("xor r64, r64")>]
+type XorRegReg = {
+    [<Virtual>] Dst: uint64
+    [<Virtual>] Src: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(1)>] RexR: uint64
+    [<Bits(1); Lit(0UL)>] RexX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0x31UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3)>] Reg: uint64
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexR @> <@ fun v -> v.Src >>> 3 @>
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Reg @> <@ fun v -> v.Src &&& 7UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Src @> <@ fun v -> (v.RexR <<< 3) ||| v.Reg @>
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+/// AND r64, imm32 (sign-extended)
+[<Format("and r64, imm32")>]
+type AndImm32 = {
+    [<Virtual>] Dst: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0x81UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(4UL)>] Reg: uint64  // opcode extension = 4 for AND
+    [<Bits(3)>] Rm: uint64
+    [<BytesLE(4)>] Imm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+// ============================================================================
+// Shift operations
+// ============================================================================
+
+/// SHL r64, CL
+[<Format("shl r64, cl")>]
+type ShlRegCl = {
+    [<Virtual>] Dst: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0xD3UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(4UL)>] Reg: uint64  // opcode extension = 4 for SHL
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+/// SHR r64, CL
+[<Format("shr r64, cl")>]
+type ShrRegCl = {
+    [<Virtual>] Dst: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0xD3UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(5UL)>] Reg: uint64  // opcode extension = 5 for SHR
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+/// SHL r64, imm8
+[<Format("shl r64, imm8")>]
+type ShlRegImm8 = {
+    [<Virtual>] Dst: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0xC1UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(4UL)>] Reg: uint64  // opcode extension = 4 for SHL
+    [<Bits(3)>] Rm: uint64
+    [<Bits(8)>] Imm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+/// SHR r64, imm8
+[<Format("shr r64, imm8")>]
+type ShrRegImm8 = {
+    [<Virtual>] Dst: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0xC1UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(5UL)>] Reg: uint64  // opcode extension = 5 for SHR
+    [<Bits(3)>] Rm: uint64
+    [<Bits(8)>] Imm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Dst >>> 3 @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Dst &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Dst @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+// ============================================================================
+// Test instruction
+// ============================================================================
+
+/// TEST r64, r64
+[<Format("test r64, r64")>]
+type TestRegReg = {
+    [<Virtual>] Left: uint64
+    [<Virtual>] Right: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(1); Lit(1UL)>] RexW: uint64
+    [<Bits(1)>] RexR: uint64
+    [<Bits(1); Lit(0UL)>] RexX: uint64
+    [<Bits(1)>] RexB: uint64
+    [<Bits(8); Lit(0x85UL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3)>] Reg: uint64
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexR @> <@ fun v -> v.Right >>> 3 @>
+        compute <@ fun v -> v.RexB @> <@ fun v -> v.Left >>> 3 @>
+        compute <@ fun v -> v.Reg @> <@ fun v -> v.Right &&& 7UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Left &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Right @> <@ fun v -> (v.RexR <<< 3) ||| v.Reg @>
+        compute <@ fun v -> v.Left @> <@ fun v -> (v.RexB <<< 3) ||| v.Rm @>
+    ]
+
+// ============================================================================
+// Call and Jump instructions
+// ============================================================================
+
+/// CALL r64
+[<Format("call r64")>]
+type CallReg = {
+    [<Virtual>] Target: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(4); Lit(0UL)>] RexBits: uint64  // REX.W=0 for CALL but we need REX.B
+    [<Bits(8); Lit(0xFFUL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(2UL)>] Reg: uint64  // opcode extension = 2 for CALL
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexBits @> <@ fun v -> if v.Target >= 8UL then 1UL else 0UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Target &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Target @> <@ fun v -> ((v.RexBits &&& 1UL) <<< 3) ||| v.Rm @>
+    ]
+
+/// CALL r64 (without REX for r0-r7)
+let callReg (target: Reg) =
+    if int target >= 8 then
+        encode<CallReg> {
+            Target = uint64 target
+            RexPfx = 0UL; RexBits = 0UL
+            Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+    else
+        // No REX prefix needed for r0-r7
+        [| 0xFFuy; 0xD0uy + byte target |]
+
+/// JMP r64
+[<Format("jmp r64")>]
+type JmpReg = {
+    [<Virtual>] Target: uint64
+    [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
+    [<Bits(4); Lit(0UL)>] RexBits: uint64
+    [<Bits(8); Lit(0xFFUL)>] Opcode: uint64
+    [<Bits(2); Lit(0b11UL)>] Mod: uint64
+    [<Bits(3); Lit(4UL)>] Reg: uint64  // opcode extension = 4 for JMP
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.RexBits @> <@ fun v -> if v.Target >= 8UL then 1UL else 0UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Target &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Target @> <@ fun v -> ((v.RexBits &&& 1UL) <<< 3) ||| v.Rm @>
+    ]
+
+/// JMP r64 (without REX for r0-r7)
+let jmpReg (target: Reg) =
+    if int target >= 8 then
+        encode<JmpReg> {
+            Target = uint64 target
+            RexPfx = 0UL; RexBits = 0UL
+            Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+    else
+        // No REX prefix needed for r0-r7
+        [| 0xFFuy; 0xE0uy + byte target |]
+
+// ============================================================================
+// Memory access with 32-bit operand size
+// ============================================================================
+
+/// MOV r32, [r64] (load dword, zero-extends to r64)
+[<Format("mov r32, [r64]")>]
+type MovReg32Mem = {
+    [<Virtual>] Dst: uint64
+    [<Virtual>] Src: uint64
+    [<Bits(1)>] Rex: uint64  // optional REX for extended regs
+    [<Bits(7); Lit(0x8BUL >>> 1)>] OpcodeHigh: uint64
+    [<Bits(1)>] OpcodeLow: uint64
+    [<Bits(2); Lit(0b00UL)>] Mod: uint64
+    [<Bits(3)>] Reg: uint64
+    [<Bits(3)>] Rm: uint64
+}
+with
+    static member Encode = [
+        compute <@ fun v -> v.Rex @> <@ fun v -> if v.Dst >= 8UL || v.Src >= 8UL then 1UL else 0UL @>
+        compute <@ fun v -> v.OpcodeLow @> <@ fun v -> 1UL @>  // 0x8B
+        compute <@ fun v -> v.Reg @> <@ fun v -> v.Dst &&& 7UL @>
+        compute <@ fun v -> v.Rm @> <@ fun v -> v.Src &&& 7UL @>
+    ]
+    static member Decode = [
+        compute <@ fun v -> v.Dst @> <@ fun v -> ((v.Rex &&& 1UL) <<< 3) ||| v.Reg @>
+        compute <@ fun v -> v.Src @> <@ fun v -> v.Rm @>  // simplified
+    ]
+
+/// MOV r32, [r64] - load dword from memory
+let movReg32Mem (dst: Reg) (src: Reg) =
+    let needsRex = int dst >= 8 || int src >= 8
+    if needsRex then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+        [| rex; 0x8Buy; 0x00uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]
+    else
+        [| 0x8Buy; ((byte dst &&& 7uy) <<< 3) + (byte src) |]
+
+/// MOV r32, [r64+disp8] - load dword with displacement
+let movReg32MemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
+    let needsRex = int dst >= 8 || int src >= 8
+    if needsRex then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+        [| rex; 0x8Buy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy); byte disp |]
+    else
+        [| 0x8Buy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src); byte disp |]
+
+/// MOV [r64], r8 - store byte
+let movMemReg8 (dst: Reg) (src: Reg) =
+    let needsRex = int dst >= 8 || int src >= 4  // r8 needs REX for SPL, BPL, SIL, DIL access
+    if needsRex then
+        let rex = 0x40uy ||| (if int src >= 8 then 0x04uy else 0uy) ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x88uy; ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]
+    else
+        [| 0x88uy; ((byte src &&& 7uy) <<< 3) + (byte dst) |]
+
+/// MOV [r64], r32 - store dword
+let movMemReg32 (dst: Reg) (src: Reg) =
+    let needsRex = int dst >= 8 || int src >= 8
+    if needsRex then
+        let rex = 0x40uy ||| (if int src >= 8 then 0x04uy else 0uy) ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x89uy; ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]
+    else
+        [| 0x89uy; ((byte src &&& 7uy) <<< 3) + (byte dst) |]
+
+/// MOVZX r64, byte [r64] - load byte, zero-extend to 64-bit
+let movzxRegMemByte (dst: Reg) (src: Reg) =
+    let rex = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+    [| rex; 0x0Fuy; 0xB6uy; ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]
+
+// ============================================================================
+// ADD with memory operand
+// ============================================================================
+
+/// ADD r64, [r64+disp8]
+let addRegMemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
+    let rex = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+    [| rex; 0x03uy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy); byte disp |]
+
+// ============================================================================
+// SETcc instructions
+// ============================================================================
+
+/// SETE r8 - set byte if equal (ZF=1)
+let sete (dst: Reg) =
+    if int dst >= 4 then  // Need REX for access to SPL, BPL, SIL, DIL or extended regs
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x0Fuy; 0x94uy; 0xC0uy + (byte dst &&& 7uy) |]
+    else
+        [| 0x0Fuy; 0x94uy; 0xC0uy + byte dst |]
+
+/// SETNE r8 - set byte if not equal (ZF=0)
+let setne (dst: Reg) =
+    if int dst >= 4 then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x0Fuy; 0x95uy; 0xC0uy + (byte dst &&& 7uy) |]
+    else
+        [| 0x0Fuy; 0x95uy; 0xC0uy + byte dst |]
+
+/// SETL r8 - set byte if less (SF!=OF)
+let setl (dst: Reg) =
+    if int dst >= 4 then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x0Fuy; 0x9Cuy; 0xC0uy + (byte dst &&& 7uy) |]
+    else
+        [| 0x0Fuy; 0x9Cuy; 0xC0uy + byte dst |]
+
+/// SETLE r8 - set byte if less or equal (ZF=1 or SF!=OF)
+let setle (dst: Reg) =
+    if int dst >= 4 then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x0Fuy; 0x9Euy; 0xC0uy + (byte dst &&& 7uy) |]
+    else
+        [| 0x0Fuy; 0x9Euy; 0xC0uy + byte dst |]
+
+/// SETG r8 - set byte if greater (ZF=0 and SF=OF)
+let setg (dst: Reg) =
+    if int dst >= 4 then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x0Fuy; 0x9Fuy; 0xC0uy + (byte dst &&& 7uy) |]
+    else
+        [| 0x0Fuy; 0x9Fuy; 0xC0uy + byte dst |]
+
+/// SETGE r8 - set byte if greater or equal (SF=OF)
+let setge (dst: Reg) =
+    if int dst >= 4 then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x01uy else 0uy)
+        [| rex; 0x0Fuy; 0x9Duy; 0xC0uy + (byte dst &&& 7uy) |]
+    else
+        [| 0x0Fuy; 0x9Duy; 0xC0uy + byte dst |]
+
+// ============================================================================
+// Miscellaneous instructions
+// ============================================================================
+
+/// MFENCE - memory fence
+let mfence () = [| 0x0Fuy; 0xAEuy; 0xF0uy |]
+
+/// MOVSXD r64, [r64+r64] - sign-extend dword from memory with SIB addressing
+let movsxdRegMemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
+    let rex = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy)
+              ||| (if int index >= 8 then 0x02uy else 0uy)
+              ||| (if int baseReg >= 8 then 0x01uy else 0uy)
+    [| rex; 0x63uy; 0x04uy + ((byte dst &&& 7uy) <<< 3);
+       ((byte index &&& 7uy) <<< 3) + (byte baseReg &&& 7uy) |]
+
+// ============================================================================
+// Helper functions for bitwise operations
+// ============================================================================
+
+let andRegReg (dst: Reg) (src: Reg) =
+    encode<AndRegReg> {
+        Dst = uint64 dst; Src = uint64 src
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let orRegReg (dst: Reg) (src: Reg) =
+    encode<OrRegReg> {
+        Dst = uint64 dst; Src = uint64 src
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let xorRegReg (dst: Reg) (src: Reg) =
+    encode<XorRegReg> {
+        Dst = uint64 dst; Src = uint64 src
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let andImm32 (dst: Reg) (imm: int32) =
+    encode<AndImm32> {
+        Dst = uint64 dst; Imm = uint64 (uint32 imm)
+        RexPfx = 0UL; RexW = 1UL; RexRX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let shlRegCl (dst: Reg) =
+    encode<ShlRegCl> {
+        Dst = uint64 dst
+        RexPfx = 0UL; RexW = 1UL; RexRX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let shrRegCl (dst: Reg) =
+    encode<ShrRegCl> {
+        Dst = uint64 dst
+        RexPfx = 0UL; RexW = 1UL; RexRX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let shlRegImm8 (dst: Reg) (imm: byte) =
+    encode<ShlRegImm8> {
+        Dst = uint64 dst; Imm = uint64 imm
+        RexPfx = 0UL; RexW = 1UL; RexRX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let shrRegImm8 (dst: Reg) (imm: byte) =
+    encode<ShrRegImm8> {
+        Dst = uint64 dst; Imm = uint64 imm
+        RexPfx = 0UL; RexW = 1UL; RexRX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+
+let testRegReg (left: Reg) (right: Reg) =
+    encode<TestRegReg> {
+        Left = uint64 left; Right = uint64 right
+        RexPfx = 0UL; RexW = 1UL; RexR = 0UL; RexX = 0UL; RexB = 0UL
+        Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
