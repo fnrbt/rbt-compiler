@@ -140,7 +140,7 @@ let register () =
     printfn "Registering spec builtins..."
 
     // =========================================================================
-    // String equality (byte-by-byte comparison)
+    // String equality (byte-by-byte comparison using accessor modules)
     // =========================================================================
     registerBuiltin
         <@ stringEqual @>
@@ -148,13 +148,15 @@ let register () =
             if lenA <> lenB then
                 Tag.False  // Different lengths, not equal
             else
-                // Compare bytes starting at offset 8 (after header)
-                let dataA = ptrA + 8L
-                let dataB = ptrB + 8L
+                // Compare bytes using typed arrays
+                let charsA = JsString.charsN (JsString.header ptrA) (int64 lenA)
+                let charsB = JsString.charsN (JsString.header ptrB) (int64 lenB)
                 let mutable i = 0L
                 let mutable equal = 1L
                 while equal = 1L && i < int64 lenA do
-                    if load8i (dataA + i) <> load8i (dataB + i) then
+                    let byteA = int64 ((charsA .@. i) |> deref).Char
+                    let byteB = int64 ((charsB .@. i) |> deref).Char
+                    if byteA <> byteB then
                         equal <- 0L
                     i <- i + 1L
                 if equal = 1L then Tag.True else Tag.False
@@ -182,9 +184,10 @@ let register () =
                 // But need to check for NaN === NaN case (should be false)
                 let tagA = a &&& Tag.Mask
                 if tagA = Tag.Heap then
-                    let objTag = load8i a
+                    // Use JsString.tag to read heap type (all heap objects have same tag layout)
+                    let objTag = int64 (JsString.tag (JsString.header a))
                     if objTag = HeapTagI64.Number then
-                        let bits = load64i (a + 8L)
+                        let bits = JsNumber.bits (JsNumber.header a)
                         // NaN: exponent=0x7FF and mantissa!=0
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& Float64.MantissaMask
@@ -205,19 +208,21 @@ let register () =
                     // Both Smis but different values (already checked a = b)
                     Tag.False
                 elif tagA = Tag.Heap then
-                    let objTagA = load8i a
-                    let objTagB = load8i b
+                    let hdrA = JsString.header a
+                    let hdrB = JsString.header b
+                    let objTagA = int64 (JsString.tag hdrA)
+                    let objTagB = int64 (JsString.tag hdrB)
                     if objTagA <> objTagB then
                         Tag.False  // Different heap types
                     elif objTagA = HeapTagI64.String then
                         // String: content comparison
-                        let lenA = load32i (a + 4L)
-                        let lenB = load32i (b + 4L)
+                        let lenA = int64 (JsString.length hdrA)
+                        let lenB = int64 (JsString.length hdrB)
                         stringEqual (int32 lenA) a (int32 lenB) b
                     elif objTagA = HeapTagI64.Number then
                         // Number: check for NaN, then compare
-                        let bitsA = load64i (a + 8L)
-                        let bitsB = load64i (b + 8L)
+                        let bitsA = JsNumber.bits (JsNumber.header a)
+                        let bitsB = JsNumber.bits (JsNumber.header b)
                         // NaN !== anything (including NaN)
                         let expA = (bitsA >>> 52) &&& 0x7FFL
                         let manA = bitsA &&& Float64.MantissaMask
@@ -242,7 +247,7 @@ let register () =
         @>
 
     // =========================================================================
-    // typeof operator
+    // typeof operator (accessor modules)
     // Returns a string representing the type of the operand
     // =========================================================================
     registerBuiltin
@@ -260,8 +265,8 @@ let register () =
             elif tag = Tag.Smi then
                 TypeofStrings.numberPtr
             elif tag = Tag.Heap then
-                // Heap object - check header tag
-                let objTag = load8i x
+                // Heap object - check header tag via accessor
+                let objTag = int64 (JsString.tag (JsString.header x))
                 if objTag = HeapTagI64.Number then
                     TypeofStrings.numberPtr
                 elif objTag = HeapTagI64.String then
@@ -277,7 +282,7 @@ let register () =
         @>
 
     // =========================================================================
-    // ToBoolean abstract operation (old-style, overridden by DU version below)
+    // ToBoolean abstract operation (accessor modules)
     // JavaScript truthiness: false, null, undefined, 0, NaN, "" are falsy
     // Everything else is truthy
     // =========================================================================
@@ -294,17 +299,18 @@ let register () =
             elif tag = Tag.Smi then
                 if (x >>> 3) = 0L then Tag.False else Tag.True
             elif tag = Tag.Heap then
-                let objTag = load8i x
+                let hdr = JsString.header x
+                let objTag = int64 (JsString.tag hdr)
                 if objTag = HeapTagI64.Number then
                     // Number: +0, -0, and NaN are falsy
-                    let bits = load64i (x + 8L)
+                    let bits = JsNumber.bits (JsNumber.header x)
                     let IsZero = (bits &&& Float64.AbsMask) = 0L
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& Float64.MantissaMask
                     let IsNaN = exp = 0x7FFL && man <> 0L
                     if IsZero || IsNaN then Tag.False else Tag.True
                 elif objTag = HeapTagI64.String then
-                    let len = load32i (x + 4L)
+                    let len = int64 (JsString.length hdr)
                     if len = 0L then Tag.False else Tag.True
                 else
                     Tag.True  // Objects always truthy
@@ -366,7 +372,7 @@ let register () =
         @>
 
     // =========================================================================
-    // ToBoolean (ECMAScript 7.1.2)
+    // ToBoolean (ECMAScript 7.1.2) - accessor module version with DU pattern matching
     // https://tc39.es/ecma262/#sec-toboolean
     //
     // | Argument Type | Result |
@@ -387,10 +393,11 @@ let register () =
             | Bool b -> if b then Tag.True else Tag.False
             | Smi n -> if n = 0 then Tag.False else Tag.True
             | Heap p ->
-                let objTag = load8i p
+                let hdr = JsString.header p
+                let objTag = int64 (JsString.tag hdr)
                 if objTag = HeapTagI64.Number then
                     // Number: false if +0, -0, or NaN
-                    let bits = load64i (p + 8L)
+                    let bits = JsNumber.bits (JsNumber.header p)
                     let IsZero = (bits &&& Float64.AbsMask) = 0L
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& Float64.MantissaMask
@@ -398,7 +405,7 @@ let register () =
                     if IsZero || IsNaN then Tag.False else Tag.True
                 elif objTag = HeapTagI64.String then
                     // String: false if empty
-                    let len = load32i (p + 4L)
+                    let len = int64 (JsString.length hdr)
                     if len = 0L then Tag.False else Tag.True
                 else
                     // Object, Function, Array: always truthy
@@ -406,23 +413,25 @@ let register () =
         @>
 
     // =========================================================================
-    // allocNumber - Allocate a HeapNumber
-    // Layout: [tag:1][flags:1][reserved:2][padding:4][float64:8] = 16 bytes
+    // allocNumber - Allocate a HeapNumber (accessor modules)
+    // Layout: [tag:4][padding:4][float64:8] = 16 bytes
     // =========================================================================
     registerBuiltin
         <@ allocNumber @>
         <@ fun (bits: int64) ->
-            let ptr = allocPtr()
-            ignore (allocPtrSet (ptr + 16L))  // Advance alloc pointer by 16 bytes
-            // Write header as 64-bit: tag=0, rest zeros
-            ignore (store64i ptr 0L)
-            // Write float64 bits at offset 8
-            ignore (store64i (ptr + 8L) bits)
-            ptr  // Return heap pointer (tag=000)
+            let addr = allocPtr()
+            allocPtrSet (addr + Sizes.NumberHeader + Sizes.NumberValue) |> ignore  // Advance alloc pointer
+            // Write header via accessor module: tag=0, padding=0
+            let hdr = JsNumber.header addr
+            (hdr .*-> fun h -> h.Tag) *<- 0
+            (hdr .*-> fun h -> h.Padding) *<- 0
+            // Write float64 bits
+            JsNumber.setBits hdr bits
+            addr  // Return heap pointer (tag=000)
         @>
 
     // =========================================================================
-    // ToNumber (ECMAScript 7.1.4)
+    // ToNumber (ECMAScript 7.1.4) - accessor module version
     // https://tc39.es/ecma262/#sec-tonumber
     //
     // | Argument Type | Result |
@@ -450,12 +459,13 @@ let register () =
                 // Already a number (small integer)
                 x
             | Heap p ->
-                let objTag = load8i p
+                let hdr = JsString.header p
+                let objTag = int64 (JsString.tag hdr)
                 if objTag = HeapTagI64.Number then
                     x  // Already a HeapNumber
                 elif objTag = HeapTagI64.String then
                     // String → Number (simplified: 0 for empty, NaN for non-numeric)
-                    let len = load32i (p + 4L)
+                    let len = int64 (JsString.length hdr)
                     if len = 0L then 1L  // 0 as Smi
                     else allocNumber Float64.QuietNaN
                 else

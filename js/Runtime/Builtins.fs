@@ -1645,42 +1645,35 @@ let createRegistry () : IntrinsicRegistry =
 
     // Load 32-bit compressed slot value, decompress to 64-bit (no control flow)
     def "__get_slot" <@ fun (obj: int64) (slot: int64) ->
-        let ptr = obj  // No untagging needed (tag=000)
-        let addr = ptr + 4L + slot * 4L
-        let compressed = load32 addr
+        let hdr = JsObject.header obj
+        let compressed = int64 ((JsObject.slots hdr (slot + 1L) .@. slot) |> deref).Value
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
     @>
 
     // Compress 64-bit value to 32-bit, store to slot, return original
     def "__set_slot" <@ fun (obj: int64) (slot: int64) (value: int64) ->
-        let ptr = obj  // No untagging needed (tag=000)
-        let addr = ptr + 4L + slot * 4L
-        let compressed = value &&& 0xFFFFFFFFL
-        ignore (store32 addr compressed)
+        let hdr = JsObject.header obj
+        let slotPtr = JsObject.slots hdr (slot + 1L) .@. slot
+        (slotPtr .*-> fun s -> s.Value) *<- int32 value
         value
     @>
 
     // =========================================================================
-    // String operations
+    // String operations (TypedPtr accessor modules)
     // String layout: [tag:4][length:4][bytes...]
     // tag=1 (HeapTag.String), length is byte count, bytes are UTF-8
     // =========================================================================
 
     // Get string length (untagged number)
-    // With 3-bit tagging, heap ptr has tag=000, so ptr = str directly
     def "__str_len" <@ fun (str: int64) ->
-        let ptr = str  // No untagging needed (tag=000)
-        // Length is at offset 4 (after tag)
-        load32 (ptr + 4L)
+        int64 (JsString.length (JsString.header str))
     @>
 
     // Get byte at index
     def "__str_byte" <@ fun (str: int64) (idx: int64) ->
-        let ptr = str  // No untagging needed (tag=000)
-        // Bytes start at offset 8 (after tag + length)
-        let addr = ptr + 8L + idx
-        load32 addr &&& 0xFFL
+        let hdr = JsString.header str
+        int64 ((JsString.charsN hdr (idx + 1L) .@. idx) |> deref).Char
     @>
 
     // Compare two strings for equality (returns 1 if equal, 0 otherwise)
@@ -1688,19 +1681,21 @@ let createRegistry () : IntrinsicRegistry =
         // Quick pointer equality check
         if a = b then 1L
         else
-            let ptrA = a  // No untagging needed (tag=000)
-            let ptrB = b
-            let lenA = load32 (ptrA + 4L)
-            let lenB = load32 (ptrB + 4L)
+            let hdrA = JsString.header a
+            let hdrB = JsString.header b
+            let lenA = int64 (JsString.length hdrA)
+            let lenB = int64 (JsString.length hdrB)
             // If lengths differ, not equal
             if lenA <> lenB then 0L
             else
-                // Compare bytes
+                // Compare bytes using typed arrays
+                let charsA = JsString.charsN hdrA lenA
+                let charsB = JsString.charsN hdrB lenB
                 let mutable i = 0L
                 let mutable equal = 1L
                 while i < lenA && equal = 1L do
-                    let byteA = load32 (ptrA + 8L + i) &&& 0xFFL
-                    let byteB = load32 (ptrB + 8L + i) &&& 0xFFL
+                    let byteA = int64 ((charsA .@. i) |> deref).Char
+                    let byteB = int64 ((charsB .@. i) |> deref).Char
                     if byteA <> byteB then equal <- 0L
                     i <- i + 1L
                 equal
@@ -1732,7 +1727,7 @@ let createRegistry () : IntrinsicRegistry =
     // Size = 4 (shape) + num_slots * 4, rounded up to 8-byte alignment
     def "__obj_alloc" <@ fun (alloc_ptr: Ptr) (num_slots: SlotIndex) ->
         // Initialize shape to 0 (empty) - 32-bit
-        ignore (store32 alloc_ptr 0L)
+        store32 alloc_ptr 0L |> ignore
         // Return tagged pointer (set LSB)
         alloc_ptr ||| 1L
     @>
@@ -1742,9 +1737,8 @@ let createRegistry () : IntrinsicRegistry =
     // slot_idx: SlotIndex - which slot to read
     // Returns: Value - the slot contents (decompressed, no control flow)
     def "__obj_get" <@ fun (obj: Value) (slot_idx: SlotIndex) ->
-        let ptr = obj &&& ~~~1L  // untag
-        let addr = ptr + 4L + slot_idx * 4L  // 4-byte shape header, 4-byte slots
-        let compressed = load32 addr
+        let hdr = JsObject.header (obj &&& ~~~1L)  // untag
+        let compressed = int64 ((JsObject.slots hdr (slot_idx + 1L) .@. slot_idx) |> deref).Value
         // Sign-extend 32-bit to 64-bit
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
@@ -1756,32 +1750,27 @@ let createRegistry () : IntrinsicRegistry =
     // value: Value - value to store (will be compressed)
     // Returns: Value - the original value (for chaining)
     def "__obj_set" <@ fun (obj: Value) (slot_idx: SlotIndex) (value: Value) ->
-        let ptr = obj &&& ~~~1L  // untag
-        let addr = ptr + 4L + slot_idx * 4L
-        let compressed = value &&& 0xFFFFFFFFL
-        ignore (store32 addr compressed)
+        let hdr = JsObject.header (obj &&& ~~~1L)  // untag
+        let slotPtr = JsObject.slots hdr (slot_idx + 1L) .@. slot_idx
+        (slotPtr .*-> fun s -> s.Value) *<- int32 value
         value
     @>
 
     // =========================================================================
-    // Array operations (TypedPtr style)
+    // Array operations (TypedPtr accessor modules)
     // Small array (≤32): [Tag:4][Length:4][elem0:4]...[elemN:4]
-    // Uses JsArrayHeader and JsArrayElem from TypedPtr module
     // Tag: 0 = small array, 1 = large array
     // =========================================================================
 
     // Get array tag (to distinguish small vs large)
-    // With 3-bit tagging, heap pointers have tag=000, so arr is the raw address
     def "__arr_shape" <@ fun (arr: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr arr
-        int64 ((hdr .*-> fun h -> h.Tag) |> deref)
+        int64 (JsArray.tag (JsArray.header arr))
     @>
 
     // Get array length (works for both small and large)
     // Returns raw length (not Smi-encoded)
     def "__arr_len" <@ fun (arr: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr arr
-        int64 ((hdr .*-> fun h -> h.Length) |> deref)
+        int64 (JsArray.length (JsArray.header arr))
     @>
 
     // -------------------------------------------------------------------------
@@ -1795,15 +1784,14 @@ let createRegistry () : IntrinsicRegistry =
     def "__small_arr_alloc" <@ fun (len: int64) ->
         let rawLen = len >>> 3  // Smi to raw integer (3-bit tag)
         let addr = allocPtr()
-        // Size = 8 (header) + rawLen * 4 (elements), aligned to 8
-        let rawSize = 8L + rawLen * 4L
+        // Size = header + rawLen * element size, aligned to 8
+        let rawSize = Sizes.ArrayHeader + rawLen * Sizes.ArrayElem
         let alignedSize = (rawSize + 7L) &&& ~~~7L
-        ignore (allocPtrSet (addr + alignedSize))
-        // Initialize header via TypedPtr
-        let hdr: Ptr<JsArrayHeader> = ptr addr
+        allocPtrSet (addr + alignedSize) |> ignore
+        // Initialize header via accessor module
+        let hdr = JsArray.header addr
         (hdr .*-> fun h -> h.Tag) *<- 0  // Tag = 0 (small array)
-        (hdr .*-> fun h -> h.Length) *<- int32 rawLen
-        // Return heap pointer (tag=000, already 8-byte aligned)
+        JsArray.setLength hdr (int32 rawLen)
         addr
     @>
 
@@ -1811,9 +1799,8 @@ let createRegistry () : IntrinsicRegistry =
     // idx is Smi-encoded (3-bit tag), convert to raw
     def "__small_arr_get" <@ fun (arr: int64) (idx: int64) ->
         let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
-        let baseAddr = arr + 8L  // Skip 8-byte header (arr is raw address with tag=000)
-        let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
-        let compressed = int64 ((elemPtr .*-> fun e -> e.Value) |> deref)
+        let hdr = JsArray.header arr
+        let compressed = int64 ((JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx) |> deref).Value
         // Sign-extend: signbit * mask gives 0 or 0xFFFFFFFF00000000L
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
@@ -1823,21 +1810,20 @@ let createRegistry () : IntrinsicRegistry =
     // idx is Smi-encoded (3-bit tag), convert to raw
     def "__small_arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
         let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
-        let baseAddr = arr + 8L  // Skip 8-byte header (arr is raw address with tag=000)
-        let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
+        let hdr = JsArray.header arr
+        let elemPtr = JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx
         (elemPtr .*-> fun e -> e.Value) *<- int32 value
         value
     @>
 
     // Set length of small array (for push)
     def "__small_arr_set_len" <@ fun (arr: int64) (len: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr arr  // arr is raw address with tag=000
-        (hdr .*-> fun h -> h.Length) *<- int32 len
+        JsArray.setLength (JsArray.header arr) (int32 len)
         len
     @>
 
     // -------------------------------------------------------------------------
-    // High-level array operations (dispatch based on size)
+    // High-level array operations (accessor module style)
     // For now, only small arrays are supported (≤32 elements)
     // With 3-bit tagging: heap pointers have tag=000, Smis use >>> 3
     // -------------------------------------------------------------------------
@@ -1847,62 +1833,58 @@ let createRegistry () : IntrinsicRegistry =
     def "__arr_alloc" <@ fun (len: int64) ->
         let rawLen = len >>> 3  // Smi to raw integer (3-bit tag)
         let addr = allocPtr()
-        let rawSize = 8L + rawLen * 4L
+        let rawSize = Sizes.ArrayHeader + rawLen * Sizes.ArrayElem
         let alignedSize = (rawSize + 7L) &&& ~~~7L
-        ignore (allocPtrSet (addr + alignedSize))
-        let hdr: Ptr<JsArrayHeader> = ptr addr
+        allocPtrSet (addr + alignedSize) |> ignore
+        let hdr = JsArray.header addr
         (hdr .*-> fun h -> h.Tag) *<- 0
-        (hdr .*-> fun h -> h.Length) *<- int32 rawLen
-        addr  // Return heap pointer (tag=000, 8-byte aligned)
+        JsArray.setLength hdr (int32 rawLen)
+        addr
     @>
 
-    // Get element from array (TypedPtr style with sign extension)
+    // Get element from array (accessor module style with sign extension)
     // idx is Smi-encoded (3-bit tag), convert to raw
     def "__arr_get" <@ fun (arr: int64) (idx: int64) ->
         let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
-        let baseAddr = arr + 8L  // arr is raw address with tag=000
-        let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
-        let compressed = int64 ((elemPtr .*-> fun e -> e.Value) |> deref)
+        let hdr = JsArray.header arr
+        let compressed = int64 ((JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx) |> deref).Value
         // Sign extend using arithmetic
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
     @>
 
-    // Set element in array (TypedPtr style)
+    // Set element in array (accessor module style)
     // idx is Smi-encoded (3-bit tag), convert to raw
     def "__arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
         let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
-        let baseAddr = arr + 8L  // arr is raw address with tag=000
-        let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
+        let hdr = JsArray.header arr
+        let elemPtr = JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx
         (elemPtr .*-> fun e -> e.Value) *<- int32 value
         value
     @>
 
-    // Push element to array (mutating)
+    // Push element to array (accessor module style, mutating)
     // Returns the value pushed
     def "__arr_push" <@ fun (arr: int64) (value: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr arr  // arr is raw address with tag=000
-        let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
+        let hdr = JsArray.header arr
+        let len = int64 (JsArray.length hdr)
         // Set element at current length position
-        let baseAddr = arr + 8L
-        let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + len * 4L)
+        let elemPtr = JsArray.elemsN hdr (len + 1L) .@. len
         (elemPtr .*-> fun e -> e.Value) *<- int32 value
         // Increment length
-        (hdr .*-> fun h -> h.Length) *<- int32 (len + 1L)
+        JsArray.setLength hdr (int32 (len + 1L))
         value
     @>
 
-    // Pop element from array (mutating)
+    // Pop element from array (accessor module style, mutating)
     def "__arr_pop" <@ fun (arr: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr arr  // arr is raw address with tag=000
-        let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
+        let hdr = JsArray.header arr
+        let len = int64 (JsArray.length hdr)
         let newLen = len - 1L
         // Decrement length
-        (hdr .*-> fun h -> h.Length) *<- int32 newLen
+        JsArray.setLength hdr (int32 newLen)
         // Get element at new length position
-        let baseAddr = arr + 8L
-        let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + newLen * 4L)
-        let compressed = int64 ((elemPtr .*-> fun e -> e.Value) |> deref)
+        let compressed = int64 ((JsArray.elemsN hdr len .@. newLen) |> deref).Value
         // Sign-extend
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
@@ -1922,7 +1904,7 @@ let createRegistry () : IntrinsicRegistry =
     def "__trie_leaf_alloc" <@ fun () ->
         let baseAddr = allocPtr()
         let newPtr = baseAddr + Sizes.TrieLeaf
-        ignore (allocPtrSet newPtr)
+        allocPtrSet newPtr |> ignore
         baseAddr
     @>
 
@@ -1931,7 +1913,7 @@ let createRegistry () : IntrinsicRegistry =
     def "__trie_node_alloc" <@ fun () ->
         let baseAddr = allocPtr()
         let newPtr = baseAddr + Sizes.TrieNode
-        ignore (allocPtrSet newPtr)
+        allocPtrSet newPtr |> ignore
         baseAddr
     @>
 
@@ -1941,7 +1923,7 @@ let createRegistry () : IntrinsicRegistry =
         let headerAddr = allocPtr()
         let tailAddr = headerAddr + Sizes.LargeArrayHeader  // Header is 32 bytes
         let newPtr = tailAddr + Sizes.TailBuffer            // Tail buffer is 128 bytes
-        ignore (allocPtrSet newPtr)
+        allocPtrSet newPtr |> ignore
         // Initialize header using TypedPtr
         let hdr: Ptr<LargeArrayHeader> = ptr headerAddr
         (hdr .*-> fun h -> h.Tag) *<- int32 LargeArrayTag
@@ -2094,7 +2076,7 @@ let createRegistry () : IntrinsicRegistry =
     def "__promise_create" <@ fun () ->
         let baseAddr = allocPtr()
         let newPtr = baseAddr + PromiseSize
-        ignore (allocPtrSet newPtr)
+        allocPtrSet newPtr |> ignore
         let p: Ptr<PromiseHeader> = ptr baseAddr
         (p .*-> fun h -> h.State) *<- StatePending
         (p .*-> fun h -> h.Value) *<- 0
@@ -2148,19 +2130,19 @@ let createRegistry () : IntrinsicRegistry =
                 let headPtr = ctxPtr + QueueOffsets.Head
                 let tailPtr = ctxPtr + QueueOffsets.Tail
                 let nodeAddr = allocPtr()
-                ignore (allocPtrSet (nodeAddr + MicrotaskNodeSize))
+                allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
                 let node: Ptr<MicrotaskNode> = ptr nodeAddr
                 (node .*-> fun n -> n.Callback) *<- cont
                 (node .*-> fun n -> n.Arg) *<- value
                 (node .*-> fun n -> n.Next) *<- 0L
                 let tail = load64 tailPtr
                 if tail = 0L then
-                    ignore (store64 headPtr nodeAddr)
-                    ignore (store64 tailPtr nodeAddr)
+                    store64 headPtr nodeAddr |> ignore
+                    store64 tailPtr nodeAddr |> ignore
                 else
                     let tailNode: Ptr<MicrotaskNode> = ptr tail
                     (tailNode .*-> fun n -> n.Next) *<- nodeAddr
-                    ignore (store64 tailPtr nodeAddr)
+                    store64 tailPtr nodeAddr |> ignore
             1L
         else
             0L
@@ -2172,32 +2154,32 @@ let createRegistry () : IntrinsicRegistry =
 
     def "__microtask_enqueue" <@ fun (headPtr: int64) (tailPtr: int64) (callback: int64) (arg: int64) ->
         let nodeAddr = allocPtr()
-        ignore (allocPtrSet (nodeAddr + MicrotaskNodeSize))
+        allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
         let node: Ptr<MicrotaskNode> = ptr nodeAddr
         (node .*-> fun n -> n.Callback) *<- callback
         (node .*-> fun n -> n.Arg) *<- arg
         (node .*-> fun n -> n.Next) *<- 0L
         let tail = load64 tailPtr
         if tail = 0L then
-            ignore (store64 headPtr nodeAddr)
-            ignore (store64 tailPtr nodeAddr)
+            store64 headPtr nodeAddr |> ignore
+            store64 tailPtr nodeAddr |> ignore
         else
             let tailNode: Ptr<MicrotaskNode> = ptr tail
             (tailNode .*-> fun n -> n.Next) *<- nodeAddr
-            ignore (store64 tailPtr nodeAddr)
+            store64 tailPtr nodeAddr |> ignore
         0L
     @>
 
     def "__microtask_process_all" <@ fun (headPtr: int64) (tailPtr: int64) ->
         let mutable current = load64 headPtr
-        ignore (store64 headPtr 0L)
-        ignore (store64 tailPtr 0L)
+        store64 headPtr 0L |> ignore
+        store64 tailPtr 0L |> ignore
         while current <> 0L do
             let node: Ptr<MicrotaskNode> = ptr current
             let callback = (node .*-> fun n -> n.Callback) |> deref
             let arg = (node .*-> fun n -> n.Arg) |> deref
             let next = (node .*-> fun n -> n.Next) |> deref
-            ignore (QMarkers.callIndirect1 callback arg)
+            QMarkers.callIndirect1 callback arg |> ignore
             current <- next
         0L
     @>
@@ -2540,9 +2522,9 @@ let createAllocateICIntrinsic (ctxAddr: int64) : Intrinsic =
             // Initialize: CachedShapeId (64-bit for fast path comparison)
             let _ = store64 icAddr shapeId
 
-            // Initialize: ByteOffset = 4 + slotIndex * 4 (32-bit slots)
-            let byteOffset = 4L + slotIndex * 4L
-            let _ = store32 (icAddr + 8L) byteOffset
+            // Initialize: ByteOffset (at offset 8 after 64-bit shapeId) = object header + slotIndex * slot size
+            let byteOffset = Offsets.ObjectSlots + slotIndex * Sizes.ObjectSlot
+            let _ = store32 (icAddr + 8L) byteOffset  // 8L = sizeof(CachedShapeId)
 
             icAddr
     @>
@@ -2585,7 +2567,7 @@ let createAllocatePolyICIntrinsic (ctxAddr: int64) : Intrinsic =
             // Initialize first entry
             let entry0Addr = icAddr + entry0Offset
             let _ = store64 (entry0Addr + entryShapeIdOffset) shapeId
-            let byteOffset = 4L + slotIndex * 4L
+            let byteOffset = Offsets.ObjectSlots + slotIndex * Sizes.ObjectSlot
             let _ = store32 (entry0Addr + entryByteOffsetOffset) byteOffset
 
             icAddr
@@ -2634,7 +2616,7 @@ let createObjSetWithBarrierIntrinsic (ctxAddr: int64) : Intrinsic =
         fun (obj: int64) (slot_idx: int64) (value: int64) ->
             // Untag object and write slot
             let objPtr = obj
-            let slotAddr = objPtr + 4L + slot_idx * 4L
+            let slotAddr = objPtr + Offsets.ObjectSlots + slot_idx * Sizes.ObjectSlot
             let compressed = value &&& 0xFFFFFFFFL
             let _ = store32 slotAddr compressed
 
@@ -2672,8 +2654,8 @@ let writePolyICData (icAddr: int64) (shapeId: int64) (slotIndex: int) =
     Marshal.WriteInt32(addrPtr + 4n, 1)
     // Entry0.ShapeId
     Marshal.WriteInt64(addrPtr + 8n, shapeId)
-    // Entry0.ByteOffset = 4 + slotIndex * 4
-    Marshal.WriteInt32(addrPtr + 16n, 4 + slotIndex * 4)
+    // Entry0.ByteOffset = ObjectSlots + slotIndex * ObjectSlot
+    Marshal.WriteInt32(addrPtr + 16n, int Offsets.ObjectSlots + slotIndex * int Sizes.ObjectSlot)
 
 // ============================================================================
 // Generational Cheney Garbage Collector (System F#)
@@ -2714,7 +2696,7 @@ let createCopyObjectIntrinsic (shapeDescSize: int64) (objectSizeFieldOffset: int
                     // Check for forwarding pointer (shape = 0x7FFFFFFF)
                     if shapeId = 0x7FFFFFFFL then
                         // Already copied - forwarding pointer is in slot 0
-                        let fwdRaw = load32 (ptr + 4L)
+                        let fwdRaw = load32 (ptr + Offsets.ObjectSlots)
                         let fwdSignBit = fwdRaw &&& 0x80000000L
                         let fwdPtr = if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                         // Return tagged forwarding pointer, freePtr unchanged
@@ -2733,14 +2715,14 @@ let createCopyObjectIntrinsic (shapeDescSize: int64) (objectSizeFieldOffset: int
                         while offset < objSize do
                             w <- load32 (ptr + offset)
                             let _ = store32 (newPtr + offset) w
-                            offset <- offset + 4L
+                            offset <- offset + Sizes.ObjectSlot
 
                         // New free pointer
                         let newFreePtr = freePtr + objSize
 
                         // Install forwarding pointer in old location
                         let _ = store32 ptr 0x7FFFFFFFL  // ForwardingMarker
-                        let _ = store32 (ptr + 4L) (newPtr &&& 0xFFFFFFFFL)
+                        let _ = store32 (ptr + Offsets.ObjectSlots) (newPtr &&& 0xFFFFFFFFL)
 
                         // Return new tagged pointer and new freePtr
                         let newTagged = newPtr ||| 1L
@@ -2840,7 +2822,8 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                         shapeId <- if shapeSignBit > 0L then shapeRaw ||| 0xFFFFFFFF00000000L else shapeRaw
 
                         if shapeId = fwdMarker then
-                            fwdRaw <- load32 (ptr + 4L)
+                            // Forwarding pointer is stored in slot 0 (after header)
+                            fwdRaw <- load32 (ptr + Sizes.ObjectHeader)
                             fwdSignBit <- fwdRaw &&& 0x80000000L
                             fwdPtrVal <- if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                             newTagged <- fwdPtrVal ||| 1L
@@ -2852,10 +2835,11 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                             while copyOff < objSize do
                                 copyWord <- load32 (ptr + copyOff)
                                 let _ = store32 (newPtr + copyOff) copyWord
-                                copyOff <- copyOff + 4L
+                                copyOff <- copyOff + Sizes.ObjectSlot  // Copy 4 bytes at a time
                             freePtr <- freePtr + objSize
+                            // Install forwarding pointer: marker in header, new address in slot 0
                             let _ = store32 ptr fwdMarker
-                            let _ = store32 (ptr + 4L) (newPtr &&& 0xFFFFFFFFL)
+                            let _ = store32 (ptr + Sizes.ObjectHeader) (newPtr &&& 0xFFFFFFFFL)
                             newTagged <- newPtr ||| 1L
 
                 let _ = store64 rootAddr newTagged
@@ -2893,7 +2877,8 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
 
                 slotIdx <- 0L
                 while slotIdx < scanPropCount do
-                    slotAddr <- scanPtr + 4L + slotIdx * 4L
+                    // Slot address = object base + header + slot index * slot size
+                    slotAddr <- scanPtr + Sizes.ObjectHeader + slotIdx * Sizes.ObjectSlot
                     slotRaw <- load32 slotAddr
                     slotSignBit <- slotRaw &&& 0x80000000L
                     slotVal <- if slotSignBit > 0L then slotRaw ||| 0xFFFFFFFF00000000L else slotRaw
@@ -2907,7 +2892,8 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                             slotShapeId <- if slotShapeSignBit > 0L then slotShapeRaw ||| 0xFFFFFFFF00000000L else slotShapeRaw
 
                             if slotShapeId = fwdMarker then
-                                fwdRaw <- load32 (slotPtr + 4L)
+                                // Follow forwarding pointer in slot 0
+                                fwdRaw <- load32 (slotPtr + Sizes.ObjectHeader)
                                 fwdSignBit <- fwdRaw &&& 0x80000000L
                                 fwdPtrVal <- if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                                 newSlotVal <- fwdPtrVal ||| 1L
@@ -2919,10 +2905,10 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                                 while copyOff < slotObjSize do
                                     copyWord <- load32 (slotPtr + copyOff)
                                     let _ = store32 (newPtr + copyOff) copyWord
-                                    copyOff <- copyOff + 4L
+                                    copyOff <- copyOff + Sizes.ObjectSlot
                                 freePtr <- freePtr + slotObjSize
                                 let _ = store32 slotPtr fwdMarker
-                                let _ = store32 (slotPtr + 4L) (newPtr &&& 0xFFFFFFFFL)
+                                let _ = store32 (slotPtr + Sizes.ObjectHeader) (newPtr &&& 0xFFFFFFFFL)
                                 newSlotVal <- newPtr ||| 1L
 
                     let _ = store32 slotAddr (newSlotVal &&& 0xFFFFFFFFL)
@@ -2983,7 +2969,8 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                             cardSlotIdx <- 0L
 
                             while cardSlotIdx < cardPropCount do
-                                cardSlotAddr <- objPtr + 4L + cardSlotIdx * 4L
+                                // Slot address = object base + header + slot index * slot size
+                                cardSlotAddr <- objPtr + Sizes.ObjectHeader + cardSlotIdx * Sizes.ObjectSlot
                                 cardSlotRaw <- load32 cardSlotAddr
                                 cardSlotSignBit <- cardSlotRaw &&& 0x80000000L
                                 cardSlotVal <- if cardSlotSignBit > 0L then cardSlotRaw ||| 0xFFFFFFFF00000000L else cardSlotRaw
@@ -2997,7 +2984,8 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                                         csShapeId <- if csShapeSignBit > 0L then csShapeRaw ||| 0xFFFFFFFF00000000L else csShapeRaw
 
                                         if csShapeId = fwdMarker then
-                                            fwdRaw <- load32 (cardSlotPtr + 4L)
+                                            // Follow forwarding pointer in slot 0
+                                            fwdRaw <- load32 (cardSlotPtr + Sizes.ObjectHeader)
                                             fwdSignBit <- fwdRaw &&& 0x80000000L
                                             fwdPtrVal <- if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                                             newCardSlotVal <- fwdPtrVal ||| 1L
@@ -3009,19 +2997,20 @@ let createCheneyGCIntrinsic (ctxAddr: int64) : Intrinsic =
                                             while copyOff < csObjSize do
                                                 copyWord <- load32 (cardSlotPtr + copyOff)
                                                 let _ = store32 (newPtr + copyOff) copyWord
-                                                copyOff <- copyOff + 4L
+                                                copyOff <- copyOff + Sizes.ObjectSlot
                                             freePtr <- freePtr + csObjSize
                                             let _ = store32 cardSlotPtr fwdMarker
-                                            let _ = store32 (cardSlotPtr + 4L) (newPtr &&& 0xFFFFFFFFL)
+                                            let _ = store32 (cardSlotPtr + Sizes.ObjectHeader) (newPtr &&& 0xFFFFFFFFL)
                                             newCardSlotVal <- newPtr ||| 1L
 
                                 let _ = store32 cardSlotAddr (newCardSlotVal &&& 0xFFFFFFFFL)
                                 cardSlotIdx <- cardSlotIdx + 1L
 
-                            advance <- if cardObjSize < 8L then 8L else cardObjSize
+                            advance <- if cardObjSize < Sizes.ArrayHeader then Sizes.ArrayHeader else cardObjSize
                             objPtr <- objPtr + advance
                         else
-                            objPtr <- objPtr + 8L
+                            // Skip 8 bytes (minimum object alignment) when shape is invalid
+                            objPtr <- objPtr + Sizes.ArrayHeader
 
                 cardIdx <- cardIdx + 1L
 
