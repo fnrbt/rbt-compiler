@@ -307,13 +307,16 @@ let register () =
         @>
 
     // =========================================================================
-    // JavaScript < operator (less than)
-    // Assumes both operands are Smis (type checked by caller)
+    // Abstract Relational Comparison (ECMAScript 7.2.14) - Simplified
+    // https://tc39.es/ecma262/#sec-abstract-relational-comparison
+    //
+    // For now: only handles Smi < Smi (most common case)
+    // TODO: Handle HeapNumber comparisons
     // =========================================================================
     registerBuiltin
         <@ jsLessThan @>
         <@ fun (a: int64) (b: int64) ->
-            // For Smis, direct comparison works because encoding preserves order
+            // Smi encoding preserves order, so direct comparison works
             if a < b then Tag.True else Tag.False
         @>
 
