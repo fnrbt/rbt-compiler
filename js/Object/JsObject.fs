@@ -2,8 +2,8 @@
 ///
 /// Object memory layout:
 ///   +0:  shape ID (int64)
-///   +8:  slot 0 (JsValue, 8 bytes)
-///   +16: slot 1
+///   +8:  slot 0 (compressed 32-bit value)
+///   +12: slot 1
 ///   ...
 ///
 /// The shape tells us which property maps to which slot.

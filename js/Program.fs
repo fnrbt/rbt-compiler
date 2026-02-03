@@ -34,7 +34,13 @@ let private ensureJitInitialized() =
         // Register spec-like builtins (strictEqual, typeof, etc.)
         Js.Runtime.SpecBuiltins.register()
 
+        // Create intrinsic registry (for prelude compilation)
         let registry = Js.Runtime.Builtins.createRegistry()
+
+        // Initialize globalThis and load prelude (defines Array, Math, Promise)
+        Js.Runtime.Builtins.initGlobalThis() |> ignore
+        Js.Runtime.Prelude.load jit registry
+
         globalTestJit <- Some jit
         globalRegistry <- Some registry
         jit
@@ -373,6 +379,9 @@ let testLevel8() =
     test "Multiple properties" "var obj = {}; obj.a = 1; obj.b = 2; obj.a + obj.b" "3"
     test "Nested objects" "var obj = { inner: { x: 42 } }; obj.inner.x" "42"
     test "Object in function" "function make(v) { var o = {}; o.val = v; return o; } make(42).val" "42"
+
+    // Global objects from prelude
+    test "Math.PI" "Math.PI" "3"
 
     printfn "  Level 8: %d/%d passed" passed total
     (passed, total)
@@ -1181,6 +1190,8 @@ let main args =
         // More tests
         runTest "-42" "-42" "-42" |> ignore
         runTest "var arr = [1, 2, 3]; arr[1]" "var arr = [1, 2, 3]; arr[1]" "2" |> ignore
+        // Global objects from prelude
+        runTest "Math.PI" "Math.PI" "3" |> ignore
         printfn "==========================================\n"
 
         // Test async function

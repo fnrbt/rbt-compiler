@@ -28,6 +28,64 @@ module QLang = Js.QuoteLang.Compile
 /// Markers module
 module QMarkers = Js.QuoteLang.QuoteLang
 
+// ============================================================================
+// Global Object (globalThis)
+// ============================================================================
+
+/// Address of the global object (globalThis)
+/// This is set once during prelude loading and holds Array, Math, Promise, etc.
+let mutable private globalThisAddress: int64 = 0L
+
+/// Initialize the global object (must be called after heap is initialized)
+let initGlobalThis () : int64 =
+    if globalThisAddress = 0L then
+        let objPtr = allocObject()
+        // With 3-bit tagging, heap pointers have tag=000 (no tagging needed)
+        globalThisAddress <- int64 objPtr
+        printfn "  globalThis allocated at 0x%X" globalThisAddress
+    globalThisAddress
+
+/// Get the global object address
+let getGlobalThis () : int64 = globalThisAddress
+
+/// Set a property on globalThis (called from F# during prelude setup)
+let setGlobalProperty (name: string) (value: int64) : unit =
+    if globalThisAddress <> 0L then
+        let objPtr = nativeint globalThisAddress
+        setProperty objPtr name (JsValue.FromBits(value)) |> ignore
+
+/// Get a property from globalThis (called from F# for global lookup)
+let getGlobalProperty (name: string) : int64 =
+    if globalThisAddress <> 0L then
+        let objPtr = nativeint globalThisAddress
+        (getProperty objPtr name).Bits
+    else
+        Tag.Undefined
+
+// ============================================================================
+// Global Store (for compiler access to prelude globals)
+// ============================================================================
+
+/// Fast map-based global store for compiler
+/// Maps global name -> 64-bit tagged value
+let mutable private globalStore : Map<string, int64> = Map.empty
+
+/// Store a global value (called during prelude loading)
+let setGlobal (name: string) (value: int64) : unit =
+    globalStore <- Map.add name value globalStore
+
+/// Get a global value (returns None if not found)
+let tryGetGlobal (name: string) : int64 option =
+    Map.tryFind name globalStore
+
+/// Check if a global exists
+let hasGlobal (name: string) : bool =
+    Map.containsKey name globalStore
+
+/// Get all global names
+let getGlobalNames () : string list =
+    globalStore |> Map.toList |> List.map fst
+
 // Shadow int64 versions with JsValue versions for convenience
 let inline toNumber (v: JsValue) : float = Js.Value.Tagged.toNumber v.Bits
 let inline toBool (v: JsValue) : bool = Js.Value.Tagged.toBool v.Bits

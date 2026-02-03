@@ -339,28 +339,40 @@ type Shape = {
     Slots: Map<string, int>  // property name -> slot index
 }
 
-/// Global shape registry
-type ShapeRegistry() =
-    let mutable nextId = 1L
-    let shapes = System.Collections.Generic.Dictionary<Map<string, int>, Shape>()
-
-    /// Get or create a shape for a given slot mapping
+/// Shape registry adapter - uses global Js.Object.Shape.registry
+/// but provides GetOrCreate interface for compiler use
+type ShapeRegistryAdapter() =
+    /// Get or create a shape for a given property list
+    /// Returns the global Shape with proper ID
     member _.GetOrCreate(slots: Map<string, int>) : Shape =
-        match shapes.TryGetValue(slots) with
-        | true, shape -> shape
-        | false, _ ->
-            let shape = { Id = nextId; Slots = slots }
-            nextId <- nextId + 1L
-            shapes.[slots] <- shape
-            shape
+        // Convert map to ordered property list (sorted by slot index)
+        let propNames =
+            slots
+            |> Map.toList
+            |> List.sortBy snd  // Sort by slot index
+            |> List.map fst     // Get property names in order
+        // Use global registry to create/get shape
+        let globalShape = Js.Object.Shape.registry.GetOrCreateShape(propNames)
+        // Convert to local Shape type
+        { Id = globalShape.Id
+          Slots = slots }
 
-    /// Look up shape by ID
+    /// Look up shape by ID in global registry
     member _.TryGetById(id: int64) : Shape option =
-        shapes.Values |> Seq.tryFind (fun s -> s.Id = id)
+        match Js.Object.Shape.registry.GetShape(id) with
+        | Some gs ->
+            // Convert from global Shape to local Shape
+            let slots = gs.PropertyMap |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+            Some { Id = gs.Id; Slots = slots }
+        | None -> None
 
-    /// Get all shapes
+    /// Get all shapes from global registry
     member _.All() : Shape list =
-        shapes.Values |> Seq.toList
+        // Can't enumerate global registry easily, return empty for now
+        []
+
+/// Alias for backward compatibility
+type ShapeRegistry = ShapeRegistryAdapter
 
 /// Polymorphic IC data entry layout (72 bytes, pinned in memory):
 /// [0:4]  = entryCount (int32)
@@ -443,11 +455,27 @@ type CompileCtx = {
     mutable ClosureVars: Set<string>
     /// In async function context: Some(promiseVar) means return should resolve the promise
     AsyncPromiseVar: string option
+    /// Global values from prelude (Array, Math, Promise, etc.)
+    /// Maps global name -> int64 value (heap pointer or immediate)
+    Globals: Map<string, int64>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
     ctx.FreshCounter <- ctx.FreshCounter + 1
     sprintf "%s_%d" prefix ctx.FreshCounter
+
+/// Get current globals from prelude store
+/// Returns a map of global name -> int64 value
+let private getPreludeGlobals () : Map<string, int64> =
+    // Try to get globals from the runtime builtins store
+    // TODO: Add Array and Promise when prelude supports them
+    let globalNames = ["Math"]
+    globalNames
+    |> List.choose (fun name ->
+        match Js.Runtime.Builtins.tryGetGlobal name with
+        | Some value -> Some (name, value)
+        | None -> None)
+    |> Map.ofList
 
 let makeCtx (intrinsics: IntrinsicRegistry option) (escaping: Set<string>) =
     { Intrinsics = intrinsics
@@ -464,7 +492,8 @@ let makeCtx (intrinsics: IntrinsicRegistry option) (escaping: Set<string>) =
       ClosureLayouts = Map.empty
       ConstVars = Set.empty
       ClosureVars = Set.empty
-      AsyncPromiseVar = None }
+      AsyncPromiseVar = None
+      Globals = getPreludeGlobals() }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -567,20 +596,20 @@ let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * 
     (wrapBoolean (HL.Builtin("__strict_eq", [left; right])), [])
 
 /// Emit IR for object allocation (bump pointer)
-/// Object layout: [shape:4][slot0:4][slot1:4]... (32-bit compressed)
+/// Object layout: [shape:8][slot0:4][slot1:4]... (64-bit shape, 32-bit compressed slots)
 /// Uses AllocPtr/AllocPtrSet which map to R12 at codegen
 /// Returns: (resultExpr, prefixStmts) where result is tagged pointer
 let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let newPtrTmp = fresh ctx "newptr"
-    // Size = 4 (shape) + numSlots * 4, rounded up to 8-byte alignment
-    let rawSize = 4L + numSlots * 4L
+    // Size = 8 (shape) + numSlots * 4, rounded up to 8-byte alignment
+    let rawSize = 8L + numSlots * 4L
     let size = (rawSize + 7L) &&& ~~~7L  // Round up to 8
     let stmts = [
         // Capture current alloc pointer (reads R12)
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize shape with the shape ID (32-bit)
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const shapeId))
+        // Initialize shape with the shape ID (64-bit to match JsObject.readShapeId)
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var ptrTmp, HL.Const shapeId))
         // Bump alloc pointer for next allocation (writes R12)
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
@@ -589,47 +618,72 @@ let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.E
 
 /// Emit IR for object slot read (32-bit compressed, decompress to 64-bit)
 /// obj: tagged pointer, slotIdx: slot index
-/// Returns: value from slot (decompressed/sign-extended)
+/// Compression: heap pointers (tag=000, non-zero) have heapBase subtracted; add it back
+/// Other values (Smi, null, undefined, true, false) are sign-extended
+/// Returns: value from slot (decompressed)
 let emitObjGet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let addrTmp = fresh ctx "addr"
     let compressedTmp = fresh ctx "compressed"
     let signbitTmp = fresh ctx "signbit"
-    let resultTmp = fresh ctx "result"
+    let signExtended = fresh ctx "signext"
+    let tagTmp = fresh ctx "tag"
+    let isHeapPtr = fresh ctx "isheap"
     let stmts = [
-        // Untag: ptr = obj & ~1
         // With 3-bit tagging, heap pointers have tag=000 (8-byte aligned), no untagging needed
         HL.Set(ptrTmp, objExpr)
-        // addr = ptr + 4 + slotIdx * 4 (4-byte header, 4-byte slots)
-        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+        // addr = ptr + 8 + slotIdx * 4 (8-byte header, 4-byte slots)
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
         // Load 32-bit compressed value
         HL.Set(compressedTmp, HL.Load(W32, HL.Var addrTmp))
         // Sign-extend: check bit 31
         HL.Set(signbitTmp, HL.Op(IAnd W64, [HL.Var compressedTmp; HL.Const 0x80000000L]))
+        // Sign-extended value
+        HL.Set(signExtended, HL.Op(IOr W64, [HL.Var compressedTmp;
+            HL.Op(IMul W64, [HL.Op(ICmp(W64, Gt), [HL.Var signbitTmp; HL.Const 0L]); HL.Const 0xFFFFFFFF00000000L])]))
+        // Check if heap pointer: tag=000 and non-zero
+        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var signExtended; HL.Const 7L]))
+        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
+            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
+            HL.Op(ICmp (W64, Ne), [HL.Var signExtended; HL.Const 0L])
+        ]))
     ]
-    // Result: if signbit set, OR with 0xFFFFFFFF00000000, else just the value
-    // This is a conditional - we'll use the If construct
-    let result = HL.Op(IOr W64, [HL.Var compressedTmp;
-        HL.Op(IMul W64, [HL.Op(ICmp(W64, Gt), [HL.Var signbitTmp; HL.Const 0L]); HL.Const 0xFFFFFFFF00000000L])])
+    // Result: if heap pointer, add heapBase; else use sign-extended value
+    // heapBase is added only when isHeapPtr is true (1)
+    let result = HL.Op(IAdd W64, [HL.Var signExtended;
+        HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])])
     (result, stmts)
 
 /// Emit IR for object slot write (compress 64-bit to 32-bit)
 /// obj: tagged pointer, slotIdx: slot index, value: value to write
+/// Compression: heap pointers (tag=000, non-zero) have heapBase subtracted
 /// Returns: the original value (for chaining)
 let emitObjSet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valueExpr: HL.Expr) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let addrTmp = fresh ctx "addr"
     let valTmp = fresh ctx "val"
+    let tagTmp = fresh ctx "tag"
+    let isHeapPtr = fresh ctx "isheap"
+    let compressedTmp = fresh ctx "comp"
     let stmts = [
         // Capture value first (in case valueExpr has side effects)
         HL.Set(valTmp, valueExpr)
-        // Untag: ptr = obj & ~1
         // With 3-bit tagging, heap pointers have tag=000 (8-byte aligned), no untagging needed
         HL.Set(ptrTmp, objExpr)
-        // addr = ptr + 4 + slotIdx * 4 (4-byte header, 4-byte slots)
-        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-        // Store truncated to 32-bit
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 0xFFFFFFFFL])))
+        // addr = ptr + 8 + slotIdx * 4 (8-byte header, 4-byte slots)
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+        // Check if heap pointer: tag=000 and non-zero
+        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 7L]))
+        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
+            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
+            HL.Op(ICmp (W64, Ne), [HL.Var valTmp; HL.Const 0L])
+        ]))
+        // Compress: if heap pointer, subtract heapBase; else use as-is
+        // compressed = val - (heapBase * isHeapPtr)
+        HL.Set(compressedTmp, HL.Op(ISub W64, [HL.Var valTmp;
+            HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])]))
+        // Store 32-bit compressed value
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var compressedTmp))
     ]
     (HL.Var valTmp, stmts)
 
@@ -981,7 +1035,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         emitStringAlloc ctx str
 
     | EVar name ->
-        (HL.Var name, [])
+        // Check if it's a global from prelude (Array, Math, Promise, etc.)
+        match Map.tryFind name ctx.Globals with
+        | Some value ->
+            // Global found - return as constant (baked into code)
+            (HL.Const value, [])
+        | None ->
+            // Regular variable
+            (HL.Var name, [])
 
     | EBinary(op, left, right) ->
         let (l, lPre) = compileExpr ctx left
@@ -1485,31 +1546,54 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | None ->
                 failwithf "Property '%s' not found on object '%s'" prop objName
         | None ->
-            // Unknown layout (e.g., function parameter) - use inline cache
-            // Try to find a shape that has this property
-            let expectedShape =
-                ctx.Shapes.All()
-                |> List.tryPick (fun shape ->
-                    match Map.tryFind prop shape.Slots with
-                    | Some slotIdx -> Some (shape.Id, slotIdx)
-                    | None -> None)
-
-            let (shapeId, slotOffset) =
-                match expectedShape with
-                | Some (id, slot) -> (id, slot)
+            // Check if this is a global from prelude (Math, Array, etc.)
+            match Map.tryFind objName ctx.Globals with
+            | Some globalAddr ->
+                // Global object - query shape from global registry at compile time
+                // and emit direct slot read for efficiency
+                let objPtr = nativeint globalAddr
+                let shapeId = Js.Object.JsObject.readShapeId objPtr
+                match Js.Object.Shape.registry.GetShape(shapeId) with
+                | Some shape ->
+                    match shape.PropertyMap.TryGetValue(prop) with
+                    | true, slotIdx ->
+                        // Direct slot read: header(8) + slot*4
+                        let slotConst = HL.Const (int64 slotIdx)
+                        let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalAddr) slotConst
+                        (getExpr, getStmts)
+                    | false, _ ->
+                        // Property not found on global - return undefined
+                        (HL.Const Js.Value.Tagged.jsUndefined, [])
                 | None ->
-                    // Create a shape for this property at slot 0
-                    let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(prop, 0)])
-                    (newShape.Id, 0)
+                    // Shape not found - shouldn't happen
+                    failwithf "Global '%s' has unknown shape %d" objName shapeId
 
-            // Allocate IC data and pre-initialize with expected shape
-            let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
+            | None ->
+                // Unknown layout (e.g., function parameter) - use inline cache
+                // Try to find a shape that has this property
+                let expectedShape =
+                    ctx.Shapes.All()
+                    |> List.tryPick (fun shape ->
+                        match Map.tryFind prop shape.Slots with
+                        | Some slotIdx -> Some (shape.Id, slotIdx)
+                        | None -> None)
 
-            // Hash the property name for slow path lookup
-            let propHash = Intrinsics.hashPropertyName prop
+                let (shapeId, slotOffset) =
+                    match expectedShape with
+                    | Some (id, slot) -> (id, slot)
+                    | None ->
+                        // Create a shape for this property at slot 0
+                        let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(prop, 0)])
+                        (newShape.Id, 0)
 
-            // Use ICGet for inline cache property access
-            (HL.ICGet(HL.Var objName, propHash, int64 icAddr), [])
+                // Allocate IC data and pre-initialize with expected shape
+                let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
+
+                // Hash the property name for slow path lookup
+                let propHash = Intrinsics.hashPropertyName prop
+
+                // Use ICGet for inline cache property access
+                (HL.ICGet(HL.Var objName, propHash, int64 icAddr), [])
 
     | EProperty(obj, prop) ->
         // Dynamic property access on computed expression - use inline cache

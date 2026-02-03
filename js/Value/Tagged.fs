@@ -352,16 +352,33 @@ let inline isUndefinedV (v: JsValue) : bool = isUndefined v.Bits
 let inline isBoolV (v: JsValue) : bool = isBool v.Bits
 
 // ============================================================================
-// ValueBits marshaling (for compressed slot storage)
+// ValueBits marshaling (for compressed 32-bit slot storage)
 // ============================================================================
 
 module ValueBitsMarshaling =
     /// Read 32-bit compressed value and decompress to 64-bit ValueBits
-    /// For now: store full 64-bit values, compression TBD
+    /// Compression scheme:
+    /// - Smi: stored as-is (tag in low 3 bits, value in upper 29 bits)
+    /// - null/undefined/true/false: stored as-is (just the tag value)
+    /// - Heap pointer: stored as 32-bit offset from heapBase, tag=000
     let inline read (ptr: nativeint) : int64 =
-        Marshal.ReadInt64(ptr)
+        let compressed = Marshal.ReadInt32(ptr)
+        let tag = compressed &&& 0b111
+        if tag = 0 && compressed <> 0 then
+            // Heap pointer: decompress by adding heap base
+            int64 heapBase + int64 compressed
+        else
+            // Smi, null, undefined, true, false - sign extend to 64-bit
+            int64 compressed
 
     /// Compress and write 64-bit ValueBits to 32-bit slot
-    /// For now: store full 64-bit values, compression TBD
     let inline write (ptr: nativeint) (value: int64) =
-        Marshal.WriteInt64(ptr, value)
+        let tag = value &&& 0b111L
+        let compressed =
+            if tag = 0L && value <> 0L then
+                // Heap pointer: compress to 32-bit offset from heapBase
+                int32 (value - int64 heapBase)
+            else
+                // Smi, null, undefined, true, false - just truncate
+                int32 value
+        Marshal.WriteInt32(ptr, compressed)

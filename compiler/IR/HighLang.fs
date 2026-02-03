@@ -145,6 +145,9 @@ let AllocPtr = Builtin("AllocPtr", [])
 /// Allocation pointer write with new value (maps to R12 at codegen)
 let AllocPtrSet value = Builtin("AllocPtrSet", [value])
 
+/// Heap base address (for pointer compression)
+let HeapBase = Builtin("HeapBase", [])
+
 /// Context pointer read (first parameter passed to JIT functions, contains heap state)
 let CtxPtr = Builtin("CtxPtr", [])
 

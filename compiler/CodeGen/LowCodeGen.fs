@@ -434,6 +434,11 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.movRegReg allocPtrReg Reg.RAX)
         ]
 
+    // Heap base address (from context at offset 8)
+    | LowBuiltin("HeapBase"), [] ->
+        // Load heap base from ctx: RAX = [R13 + 8]
+        Instr(movRegMemDisp8 Reg.RAX Reg.R13 8y)
+
     // Context pointer read (R13 holds context pointer)
     | LowBuiltin("CtxPtr"), [] ->
         // Return R13 value in RAX
@@ -797,7 +802,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ("ic_start", seqList [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr [| 0x8Buy; 0x08uy |]
                         Instr(X64.movImm64 Reg.RDX (uint64 icDataAddr))
                         Instr [| 0x8Buy; 0x12uy |]
@@ -805,7 +810,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("ic_hit", seqList [
                         Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 8L)))
                         Instr [| 0x45uy; 0x8Buy; 0x00uy |]
                         Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x00uy |]
@@ -831,7 +836,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ("pic_start", seqList [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr [| 0x8Buy; 0x08uy |]
                         Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
                         Instr [| 0x45uy; 0x8Buy; 0x08uy |]
@@ -844,7 +849,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("pic_hit0", seqList [
                         Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x10uy |]
                         Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
                         storeTo ctx loc
@@ -862,7 +867,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("pic_hit1", seqList [
                         Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x20uy |]
                         Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
                         storeTo ctx loc
@@ -880,7 +885,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("pic_hit2", seqList [
                         Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x30uy |]
                         Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
                         storeTo ctx loc
@@ -898,7 +903,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("pic_hit3", seqList [
                         Instr(X64.pop Reg.RAX)
-                        Instr [| 0x48uy; 0x25uy; 0xFEuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                        Instr [| 0x48uy; 0x25uy; 0xF8uy; 0xFFuy; 0xFFuy; 0xFFuy |]
                         Instr [| 0x45uy; 0x8Buy; 0x58uy; 0x40uy |]
                         Instr [| 0x4Auy; 0x63uy; 0x04uy; 0x18uy |]
                         storeTo ctx loc
