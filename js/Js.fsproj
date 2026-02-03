@@ -45,6 +45,9 @@
     <Compile Include="Compile\JsToIR.fs" />
     <Compile Include="Compile\Compile.fs" />
 
+    <!-- Prelude: bootstrap global objects -->
+    <Compile Include="Runtime\Prelude.fs" />
+
     <!-- DOM integration (WIP) -->
     <!-- <Compile Include="Dom\SharedMemory.fs" /> -->
     <!-- <Compile Include="Dom\DomIntrinsics.fs" /> -->
