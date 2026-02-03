@@ -50,6 +50,14 @@ let jsSub (a: int64) (b: int64) : int64 =
 let jsLessThan (a: int64) (b: int64) : int64 =
     failwith "builtin"
 
+/// ToNumber abstract operation (ECMAScript 7.1.4)
+let toNumber (x: int64) : int64 =
+    failwith "builtin"
+
+/// Allocate a HeapNumber on the heap
+let allocNumber (bits: int64) : int64 =
+    failwith "builtin"
+
 // ============================================================================
 // String literal table for typeof results
 // These are pre-allocated at initialization
@@ -106,53 +114,84 @@ let register () =
         @>
 
     // =========================================================================
-    // Strict equality (===)
-    // For primitives: value equality
-    // For objects: reference equality
-    // For strings: content equality
+    // IsStrictlyEqual (ECMAScript 7.2.16)
+    // https://tc39.es/ecma262/#sec-isstrictlyequal
+    //
+    // 1. If Type(x) !== Type(y), return false
+    // 2. If x is a Number, then:
+    //    a. If x is NaN, return false
+    //    b. If y is NaN, return false
+    //    c. If x has same Number value as y, return true
+    //    d. If x is +0 and y is -0, return true
+    //    e. If x is -0 and y is +0, return true
+    //    f. Return false
+    // 3. Return SameValueNonNumber(x, y)
     // =========================================================================
     registerBuiltin
         <@ strictEqual @>
         <@ fun (a: int64) (b: int64) ->
-            // Fast path: reference equality
+            // Fast path: reference/bit equality (handles most primitives)
             if a = b then
-                Tag.True
+                // But need to check for NaN === NaN case (should be false)
+                let tagA = a &&& Tag.Mask
+                if tagA = Tag.Heap then
+                    let objTag = load8i a
+                    if objTag = HeapTagI64.Number then
+                        let bits = load64i (a + 8L)
+                        let exponent = (bits >>> 52) &&& 0x7FFL
+                        let mantissa = bits &&& 0xFFFFFFFFFFFFFL
+                        let isNaN = exponent = 0x7FFL && mantissa <> 0L
+                        if isNaN then Tag.False else Tag.True
+                    else Tag.True
+                else Tag.True
             else
-                // Extract tags
                 let tagA = a &&& Tag.Mask
                 let tagB = b &&& Tag.Mask
-                // Different tags means different types (except Bool variants)
+                // Different tags means different types
                 if tagA <> tagB then
                     // Special case: both could be bools (100 or 101)
                     if (tagA &&& 0b110L) = 0b100L && (tagB &&& 0b110L) = 0b100L then
-                        // Both are bools but different values
-                        Tag.False
+                        Tag.False  // Both bools but different values
                     else
                         Tag.False
                 elif tagA = Tag.Smi then
-                    // Both are Smis - compare values (already checked a = b above)
+                    // Both Smis but different values (already checked a = b)
                     Tag.False
                 elif tagA = Tag.Heap then
-                    // Both are heap pointers - check if same type
                     let objTagA = load8i a
                     let objTagB = load8i b
                     if objTagA <> objTagB then
-                        Tag.False
+                        Tag.False  // Different heap types
                     elif objTagA = HeapTagI64.String then
-                        // String comparison: compare content
+                        // String: content comparison
                         let lenA = load32i (a + 4L)
                         let lenB = load32i (b + 4L)
                         stringEqual (int32 lenA) a (int32 lenB) b
                     elif objTagA = HeapTagI64.Number then
-                        // HeapNumber comparison: compare float64 bits at offset 8
-                        let valA = load64i (a + 8L)
-                        let valB = load64i (b + 8L)
-                        if valA = valB then Tag.True else Tag.False
+                        // Number: check for NaN, then compare
+                        let bitsA = load64i (a + 8L)
+                        let bitsB = load64i (b + 8L)
+                        // Check if either is NaN
+                        let expA = (bitsA >>> 52) &&& 0x7FFL
+                        let manA = bitsA &&& 0xFFFFFFFFFFFFFL
+                        let isNaNA = expA = 0x7FFL && manA <> 0L
+                        let expB = (bitsB >>> 52) &&& 0x7FFL
+                        let manB = bitsB &&& 0xFFFFFFFFFFFFFL
+                        let isNaNB = expB = 0x7FFL && manB <> 0L
+                        if isNaNA then Tag.False
+                        elif isNaNB then Tag.False
+                        // +0 === -0 is true (compare absolute values)
+                        elif (bitsA &&& 0x7FFFFFFFFFFFFFFFL) = (bitsB &&& 0x7FFFFFFFFFFFFFFFL) then
+                            // Both zeros or same non-zero value
+                            if (bitsA &&& 0x7FFFFFFFFFFFFFFFL) = 0L then Tag.True
+                            elif bitsA = bitsB then Tag.True
+                            else Tag.False
+                        else Tag.False
                     else
-                        // Objects, Functions, Arrays: reference equality only
+                        // Object, Function, Array: reference equality only
                         Tag.False
                 else
-                    // Other primitive tags (Null, Undefined) - already checked a = b
+                    // Null, Undefined: already checked a = b
                     Tag.False
         @>
 
@@ -279,12 +318,20 @@ let register () =
         @>
 
     // =========================================================================
-    // TEST: Spec-like toBoolean using DU pattern matching
-    // This uses the JsVal discriminated union with match syntax
+    // ToBoolean (ECMAScript 7.1.2)
+    // https://tc39.es/ecma262/#sec-toboolean
+    //
+    // | Argument Type | Result |
+    // |---------------|--------|
+    // | Undefined     | false  |
+    // | Null          | false  |
+    // | Boolean       | argument unchanged |
+    // | Number        | false if +0, -0, or NaN; otherwise true |
+    // | String        | false if empty string; otherwise true |
+    // | Object        | true |
     // =========================================================================
-    printfn "  Testing DU pattern matching..."
     registerBuiltin
-        <@ toBoolean @>  // Override the previous registration
+        <@ toBoolean @>
         <@ fun (x: int64) ->
             match jsVal x with
             | Null -> Tag.False
@@ -292,9 +339,87 @@ let register () =
             | Bool b -> if b then Tag.True else Tag.False
             | Smi n -> if n = 0 then Tag.False else Tag.True
             | Heap p ->
-                // For heap objects, always truthy for now
-                // Full impl would check for empty string, 0.0, NaN
-                Tag.True
+                // Check heap object type for Number/String special cases
+                let objTag = load8i p
+                if objTag = HeapTagI64.Number then
+                    // Number: false if +0, -0, or NaN
+                    let bits = load64i (p + 8L)
+                    // +0 = 0x0000000000000000, -0 = 0x8000000000000000
+                    // NaN has exponent all 1s (0x7FF...) and non-zero mantissa
+                    let isZero = (bits &&& 0x7FFFFFFFFFFFFFFFL) = 0L  // Ignore sign bit
+                    let exponent = (bits >>> 52) &&& 0x7FFL
+                    let mantissa = bits &&& 0xFFFFFFFFFFFFFL
+                    let isNaN = exponent = 0x7FFL && mantissa <> 0L
+                    if isZero then Tag.False
+                    elif isNaN then Tag.False
+                    else Tag.True
+                elif objTag = HeapTagI64.String then
+                    // String: false if empty
+                    let len = load32i (p + 4L)
+                    if len = 0L then Tag.False else Tag.True
+                else
+                    // Object, Function, Array: always truthy
+                    Tag.True
+        @>
+
+    // =========================================================================
+    // allocNumber - Allocate a HeapNumber
+    // Layout: [tag:1][flags:1][reserved:2][padding:4][float64:8] = 16 bytes
+    // =========================================================================
+    registerBuiltin
+        <@ allocNumber @>
+        <@ fun (bits: int64) ->
+            let ptr = allocPtr()
+            ignore (allocPtrSet (ptr + 16L))  // Advance alloc pointer by 16 bytes
+            // Write header as 64-bit: tag=0, rest zeros
+            store64i ptr 0L
+            // Write float64 bits at offset 8
+            store64i (ptr + 8L) bits
+            ptr  // Return heap pointer (tag=000)
+        @>
+
+    // =========================================================================
+    // ToNumber (ECMAScript 7.1.4)
+    // https://tc39.es/ecma262/#sec-tonumber
+    //
+    // | Argument Type | Result |
+    // |---------------|--------|
+    // | Undefined     | NaN |
+    // | Null          | +0 |
+    // | Boolean       | 1 if true, 0 if false |
+    // | Number        | argument unchanged |
+    // | String        | StringToNumber (simplified: NaN for now) |
+    // | Object        | ToPrimitive then ToNumber |
+    // =========================================================================
+    registerBuiltin
+        <@ toNumber @>
+        <@ fun (x: int64) ->
+            match jsVal x with
+            | Undefined ->
+                // NaN: exponent all 1s, non-zero mantissa
+                allocNumber 0x7FF8000000000000L  // Quiet NaN
+            | Null ->
+                // +0 as Smi: (0 << 3) | 1 = 1
+                1L
+            | Bool b ->
+                // 1 or 0 as Smi
+                if b then 9L else 1L  // (1 << 3) | 1 = 9, (0 << 3) | 1 = 1
+            | Smi n ->
+                // Already a number (small integer)
+                x
+            | Heap p ->
+                let objTag = load8i p
+                if objTag = HeapTagI64.Number then
+                    // Already a HeapNumber
+                    x
+                elif objTag = HeapTagI64.String then
+                    // String → Number (simplified: return NaN for non-empty, 0 for empty)
+                    let len = load32i (p + 4L)
+                    if len = 0L then 1L  // 0 as Smi
+                    else allocNumber 0x7FF8000000000000L  // NaN for non-numeric strings
+                else
+                    // Object → ToPrimitive then ToNumber (simplified: NaN)
+                    allocNumber 0x7FF8000000000000L
         @>
 
     printfn "  registered spec builtins"
