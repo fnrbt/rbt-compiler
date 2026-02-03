@@ -1709,15 +1709,16 @@ let createRegistry () : IntrinsicRegistry =
     // =========================================================================
 
     // Get array tag (to distinguish small vs large)
+    // With 3-bit tagging, heap pointers have tag=000, so arr is the raw address
     def "__arr_shape" <@ fun (arr: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr (arr &&& ~~~1L)
+        let hdr: Ptr<JsArrayHeader> = ptr arr
         int64 ((hdr .*-> fun h -> h.Tag) |> deref)
     @>
 
     // Get array length (works for both small and large)
     // Returns raw length (not Smi-encoded)
     def "__arr_len" <@ fun (arr: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr (arr &&& ~~~1L)
+        let hdr: Ptr<JsArrayHeader> = ptr arr
         int64 ((hdr .*-> fun h -> h.Length) |> deref)
     @>
 
@@ -1727,10 +1728,10 @@ let createRegistry () : IntrinsicRegistry =
     // -------------------------------------------------------------------------
 
     // Allocate small array with given length (0-32)
-    // len is Smi-encoded, convert to raw for storage
-    // Returns tagged heap pointer
+    // len is Smi-encoded (3-bit tag), convert to raw for storage
+    // Returns heap pointer (tag=000, 8-byte aligned)
     def "__small_arr_alloc" <@ fun (len: int64) ->
-        let rawLen = len >>> 1  // Smi to raw integer
+        let rawLen = len >>> 3  // Smi to raw integer (3-bit tag)
         let addr = allocPtr()
         // Size = 8 (header) + rawLen * 4 (elements), aligned to 8
         let rawSize = 8L + rawLen * 4L
@@ -1740,15 +1741,15 @@ let createRegistry () : IntrinsicRegistry =
         let hdr: Ptr<JsArrayHeader> = ptr addr
         (hdr .*-> fun h -> h.Tag) *<- 0  // Tag = 0 (small array)
         (hdr .*-> fun h -> h.Length) *<- int32 rawLen
-        // Return tagged pointer
-        addr ||| 1L
+        // Return heap pointer (tag=000, already 8-byte aligned)
+        addr
     @>
 
     // Get element from small array (no bounds check)
-    // idx is Smi-encoded, convert to raw
+    // idx is Smi-encoded (3-bit tag), convert to raw
     def "__small_arr_get" <@ fun (arr: int64) (idx: int64) ->
-        let rawIdx = idx >>> 1  // Smi to raw
-        let baseAddr = (arr &&& ~~~1L) + 8L  // Skip 8-byte header
+        let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
+        let baseAddr = arr + 8L  // Skip 8-byte header (arr is raw address with tag=000)
         let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
         let compressed = int64 ((elemPtr .*-> fun e -> e.Value) |> deref)
         // Sign-extend: signbit * mask gives 0 or 0xFFFFFFFF00000000L
@@ -1757,10 +1758,10 @@ let createRegistry () : IntrinsicRegistry =
     @>
 
     // Set element in small array (no bounds check)
-    // idx is Smi-encoded, convert to raw
+    // idx is Smi-encoded (3-bit tag), convert to raw
     def "__small_arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
-        let rawIdx = idx >>> 1  // Smi to raw
-        let baseAddr = (arr &&& ~~~1L) + 8L  // Skip 8-byte header
+        let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
+        let baseAddr = arr + 8L  // Skip 8-byte header (arr is raw address with tag=000)
         let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
         (elemPtr .*-> fun e -> e.Value) *<- int32 value
         value
@@ -1768,7 +1769,7 @@ let createRegistry () : IntrinsicRegistry =
 
     // Set length of small array (for push)
     def "__small_arr_set_len" <@ fun (arr: int64) (len: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr (arr &&& ~~~1L)
+        let hdr: Ptr<JsArrayHeader> = ptr arr  // arr is raw address with tag=000
         (hdr .*-> fun h -> h.Length) *<- int32 len
         len
     @>
@@ -1776,12 +1777,13 @@ let createRegistry () : IntrinsicRegistry =
     // -------------------------------------------------------------------------
     // High-level array operations (dispatch based on size)
     // For now, only small arrays are supported (≤32 elements)
+    // With 3-bit tagging: heap pointers have tag=000, Smis use >>> 3
     // -------------------------------------------------------------------------
 
     // Allocate array - currently only small arrays
-    // len is Smi-encoded, convert to raw for storage
+    // len is Smi-encoded (3-bit tag), convert to raw for storage
     def "__arr_alloc" <@ fun (len: int64) ->
-        let rawLen = len >>> 1  // Smi to raw integer
+        let rawLen = len >>> 3  // Smi to raw integer (3-bit tag)
         let addr = allocPtr()
         let rawSize = 8L + rawLen * 4L
         let alignedSize = (rawSize + 7L) &&& ~~~7L
@@ -1789,14 +1791,14 @@ let createRegistry () : IntrinsicRegistry =
         let hdr: Ptr<JsArrayHeader> = ptr addr
         (hdr .*-> fun h -> h.Tag) *<- 0
         (hdr .*-> fun h -> h.Length) *<- int32 rawLen
-        addr ||| 1L
+        addr  // Return heap pointer (tag=000, 8-byte aligned)
     @>
 
     // Get element from array (TypedPtr style with sign extension)
-    // idx is Smi-encoded, convert to raw
+    // idx is Smi-encoded (3-bit tag), convert to raw
     def "__arr_get" <@ fun (arr: int64) (idx: int64) ->
-        let rawIdx = idx >>> 1  // Smi to raw
-        let baseAddr = (arr &&& ~~~1L) + 8L
+        let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
+        let baseAddr = arr + 8L  // arr is raw address with tag=000
         let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
         let compressed = int64 ((elemPtr .*-> fun e -> e.Value) |> deref)
         // Sign extend using arithmetic
@@ -1805,10 +1807,10 @@ let createRegistry () : IntrinsicRegistry =
     @>
 
     // Set element in array (TypedPtr style)
-    // idx is Smi-encoded, convert to raw
+    // idx is Smi-encoded (3-bit tag), convert to raw
     def "__arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
-        let rawIdx = idx >>> 1  // Smi to raw
-        let baseAddr = (arr &&& ~~~1L) + 8L
+        let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
+        let baseAddr = arr + 8L  // arr is raw address with tag=000
         let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + rawIdx * 4L)
         (elemPtr .*-> fun e -> e.Value) *<- int32 value
         value
@@ -1817,10 +1819,10 @@ let createRegistry () : IntrinsicRegistry =
     // Push element to array (mutating)
     // Returns the value pushed
     def "__arr_push" <@ fun (arr: int64) (value: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr (arr &&& ~~~1L)
+        let hdr: Ptr<JsArrayHeader> = ptr arr  // arr is raw address with tag=000
         let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
         // Set element at current length position
-        let baseAddr = (arr &&& ~~~1L) + 8L
+        let baseAddr = arr + 8L
         let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + len * 4L)
         (elemPtr .*-> fun e -> e.Value) *<- int32 value
         // Increment length
@@ -1830,13 +1832,13 @@ let createRegistry () : IntrinsicRegistry =
 
     // Pop element from array (mutating)
     def "__arr_pop" <@ fun (arr: int64) ->
-        let hdr: Ptr<JsArrayHeader> = ptr (arr &&& ~~~1L)
+        let hdr: Ptr<JsArrayHeader> = ptr arr  // arr is raw address with tag=000
         let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
         let newLen = len - 1L
         // Decrement length
         (hdr .*-> fun h -> h.Length) *<- int32 newLen
         // Get element at new length position
-        let baseAddr = (arr &&& ~~~1L) + 8L
+        let baseAddr = arr + 8L
         let elemPtr: Ptr<JsArrayElem> = ptr (baseAddr + newLen * 4L)
         let compressed = int64 ((elemPtr .*-> fun e -> e.Value) |> deref)
         // Sign-extend
@@ -1872,7 +1874,7 @@ let createRegistry () : IntrinsicRegistry =
     @>
 
     // Allocate large array header + tail buffer
-    // Returns tagged pointer to header
+    // Returns heap pointer (tag=000, 8-byte aligned)
     def "__large_arr_alloc" <@ fun (length: int64) (tailLen: int64) ->
         let headerAddr = allocPtr()
         let tailAddr = headerAddr + Sizes.LargeArrayHeader  // Header is 32 bytes
@@ -1886,7 +1888,7 @@ let createRegistry () : IntrinsicRegistry =
         (hdr .*-> fun h -> h.TailLen) *<- int32 tailLen
         (hdr .*-> fun h -> h.Root) *<- 0L
         (hdr .*-> fun h -> h.Tail) *<- tailAddr
-        headerAddr ||| 1L
+        headerAddr  // Return heap pointer (tag=000, 8-byte aligned)
     @>
 
     // Get element from trie leaf by local index (0-31)
@@ -1921,9 +1923,10 @@ let createRegistry () : IntrinsicRegistry =
 
     // Get element from large array by index (handles trie traversal)
     // For now, only supports depth 0 and 1 (up to 1024 elements in trie + tail)
+    // With 3-bit tagging: idx is Smi (>>> 3), arr is heap pointer (tag=000)
     def "__large_arr_get" <@ fun (arr: int64) (idx: int64) ->
-        let rawIdx = idx >>> 1  // Smi to raw
-        let hdr: Ptr<LargeArrayHeader> = ptr (arr &&& ~~~1L)
+        let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
+        let hdr: Ptr<LargeArrayHeader> = ptr arr  // arr is raw address with tag=000
         let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
         let depth = int64 ((hdr .*-> fun h -> h.Depth) |> deref)
         let tailLen = int64 ((hdr .*-> fun h -> h.TailLen) |> deref)
@@ -1963,9 +1966,10 @@ let createRegistry () : IntrinsicRegistry =
     @>
 
     // Set element in large array by index
+    // With 3-bit tagging: idx is Smi (>>> 3), arr is heap pointer (tag=000)
     def "__large_arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
-        let rawIdx = idx >>> 1  // Smi to raw
-        let hdr: Ptr<LargeArrayHeader> = ptr (arr &&& ~~~1L)
+        let rawIdx = idx >>> 3  // Smi to raw (3-bit tag)
+        let hdr: Ptr<LargeArrayHeader> = ptr arr  // arr is raw address with tag=000
         let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
         let depth = int64 ((hdr .*-> fun h -> h.Depth) |> deref)
         let tailLen = int64 ((hdr .*-> fun h -> h.TailLen) |> deref)
@@ -1997,9 +2001,9 @@ let createRegistry () : IntrinsicRegistry =
     @>
 
     // Push to large array (append to tail, flush if full)
-    // Returns the new length as Smi
+    // Returns the new length as Smi (3-bit tag)
     def "__large_arr_push" <@ fun (arr: int64) (value: int64) ->
-        let hdr: Ptr<LargeArrayHeader> = ptr (arr &&& ~~~1L)
+        let hdr: Ptr<LargeArrayHeader> = ptr arr  // arr is raw address with tag=000
         let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
         let tailLen = int64 ((hdr .*-> fun h -> h.TailLen) |> deref)
         let tailAddr = (hdr .*-> fun h -> h.Tail) |> deref
@@ -2017,11 +2021,12 @@ let createRegistry () : IntrinsicRegistry =
         // TODO: Handle tail overflow (flush to trie when tailLen = 32)
         // For now, just leave it - will need to implement flush later
 
-        newLen <<< 1  // Return as Smi
+        (newLen <<< 3) ||| 1L  // Return as Smi (3-bit tag: (val << 3) | 001)
     @>
 
     // =========================================================================
     // Promise operations
+    // With 3-bit tagging: heap pointers have tag=000 (no untagging needed)
     // =========================================================================
 
     def "__promise_create" <@ fun () ->
@@ -2032,34 +2037,34 @@ let createRegistry () : IntrinsicRegistry =
         (p .*-> fun h -> h.State) *<- StatePending
         (p .*-> fun h -> h.Value) *<- 0
         (p .*-> fun h -> h.Continuation) *<- 0L
-        baseAddr ||| 1L
+        baseAddr  // Return heap pointer (tag=000, 8-byte aligned)
     @>
 
     def "__promise_get_state" <@ fun (promise: int64) ->
-        let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
         int64 ((p .*-> fun h -> h.State) |> deref)
     @>
 
     def "__promise_get_value" <@ fun (promise: int64) ->
-        let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
         let compressed = int64 ((p .*-> fun h -> h.Value) |> deref)
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
     @>
 
     def "__promise_set_continuation" <@ fun (promise: int64) (cont: int64) ->
-        let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
         (p .*-> fun h -> h.Continuation) *<- cont
         0L
     @>
 
     def "__promise_get_continuation" <@ fun (promise: int64) ->
-        let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
         (p .*-> fun h -> h.Continuation) |> deref
     @>
 
     def "__promise_reject" <@ fun (promise: int64) (error: int64) ->
-        let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
         let state = (p .*-> fun h -> h.State) |> deref
         if state = StatePending then
             (p .*-> fun h -> h.State) *<- StateRejected
@@ -2071,7 +2076,7 @@ let createRegistry () : IntrinsicRegistry =
 
     // Resolve promise - enqueues continuation to microtask queue
     def "__promise_resolve" <@ fun (ctxPtr: int64) (promise: int64) (value: int64) ->
-        let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
         let state = (p .*-> fun h -> h.State) |> deref
         if state = StatePending then
             (p .*-> fun h -> h.State) *<- StateResolved
