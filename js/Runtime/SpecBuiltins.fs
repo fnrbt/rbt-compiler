@@ -84,6 +84,53 @@ module HeapTagI64 =
     let Array = 4L
 
 // ============================================================================
+// IEEE 754 Float64 Bit Manipulation
+// ============================================================================
+//
+// Float64 layout (64 bits):
+//   [sign:1][exponent:11][mantissa:52]
+//
+// Special values:
+//   +0       = 0x0000000000000000
+//   -0       = 0x8000000000000000
+//   +Inf     = 0x7FF0000000000000
+//   -Inf     = 0xFFF0000000000000
+//   NaN      = 0x7FF[non-zero mantissa] or 0xFFF[non-zero mantissa]
+//   Quiet NaN = 0x7FF8000000000000 (canonical)
+//
+module Float64 =
+    // Bit masks
+    let SignMask     = 0x8000000000000000L
+    let ExponentMask = 0x7FF0000000000000L
+    let MantissaMask = 0x000FFFFFFFFFFFFFL
+    let AbsMask      = 0x7FFFFFFFFFFFFFFFL  // Everything except sign
+
+    // Special values
+    let PositiveZero = 0x0000000000000000L
+    let NegativeZero = 0x8000000000000000L
+    let PositiveInf  = 0x7FF0000000000000L
+    let NegativeInf  = 0xFFF0000000000000L
+    let QuietNaN     = 0x7FF8000000000000L
+
+    // Extract components (inline for use in quotations)
+    let inline exponent (bits: int64) = (bits >>> 52) &&& 0x7FFL
+    let inline mantissa (bits: int64) = bits &&& MantissaMask
+    let inline IsNaN (bits: int64) = exponent bits = 0x7FFL && mantissa bits <> 0L
+    let inline IsInfinity (bits: int64) = exponent bits = 0x7FFL && mantissa bits = 0L
+    let inline isZero (bits: int64) = (bits &&& AbsMask) = 0L
+    let inline isPositive (bits: int64) = (bits &&& SignMask) = 0L
+
+/// Check if float64 bits represent NaN (for use in quotations)
+let float64IsNaN (bits: int64) : int64 =
+    let exp = (bits >>> 52) &&& 0x7FFL
+    let man = bits &&& Float64.MantissaMask
+    if exp = 0x7FFL && man <> 0L then 1L else 0L
+
+/// Check if float64 bits represent zero (+0 or -0)
+let float64IsZero (bits: int64) : int64 =
+    if (bits &&& Float64.AbsMask) = 0L then 1L else 0L
+
+// ============================================================================
 // Registration
 // ============================================================================
 
@@ -138,10 +185,10 @@ let register () =
                     let objTag = load8i a
                     if objTag = HeapTagI64.Number then
                         let bits = load64i (a + 8L)
-                        let exponent = (bits >>> 52) &&& 0x7FFL
-                        let mantissa = bits &&& 0xFFFFFFFFFFFFFL
-                        let isNaN = exponent = 0x7FFL && mantissa <> 0L
-                        if isNaN then Tag.False else Tag.True
+                        // NaN: exponent=0x7FF and mantissa!=0
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& Float64.MantissaMask
+                        if exp = 0x7FFL && man <> 0L then Tag.False else Tag.True
                     else Tag.True
                 else Tag.True
             else
@@ -171,20 +218,19 @@ let register () =
                         // Number: check for NaN, then compare
                         let bitsA = load64i (a + 8L)
                         let bitsB = load64i (b + 8L)
-                        // Check if either is NaN
+                        // NaN !== anything (including NaN)
                         let expA = (bitsA >>> 52) &&& 0x7FFL
-                        let manA = bitsA &&& 0xFFFFFFFFFFFFFL
-                        let isNaNA = expA = 0x7FFL && manA <> 0L
+                        let manA = bitsA &&& Float64.MantissaMask
                         let expB = (bitsB >>> 52) &&& 0x7FFL
-                        let manB = bitsB &&& 0xFFFFFFFFFFFFFL
+                        let manB = bitsB &&& Float64.MantissaMask
+                        let isNaNA = expA = 0x7FFL && manA <> 0L
                         let isNaNB = expB = 0x7FFL && manB <> 0L
-                        if isNaNA then Tag.False
-                        elif isNaNB then Tag.False
+                        if isNaNA || isNaNB then Tag.False
                         // +0 === -0 is true (compare absolute values)
-                        elif (bitsA &&& 0x7FFFFFFFFFFFFFFFL) = (bitsB &&& 0x7FFFFFFFFFFFFFFFL) then
-                            // Both zeros or same non-zero value
-                            if (bitsA &&& 0x7FFFFFFFFFFFFFFFL) = 0L then Tag.True
-                            elif bitsA = bitsB then Tag.True
+                        elif (bitsA &&& Float64.AbsMask) = (bitsB &&& Float64.AbsMask) then
+                            // Both zeros or same absolute value with same sign
+                            if (bitsA &&& Float64.AbsMask) = 0L then Tag.True  // Both zeros
+                            elif bitsA = bitsB then Tag.True  // Same value
                             else Tag.False
                         else Tag.False
                     else
@@ -231,7 +277,7 @@ let register () =
         @>
 
     // =========================================================================
-    // ToBoolean abstract operation
+    // ToBoolean abstract operation (old-style, overridden by DU version below)
     // JavaScript truthiness: false, null, undefined, 0, NaN, "" are falsy
     // Everything else is truthy
     // =========================================================================
@@ -240,31 +286,30 @@ let register () =
         <@ fun (x: int64) ->
             let tag = x &&& Tag.Mask
             if tag = Tag.Null || tag = Tag.Undefined then
-                Tag.False  // null and undefined are falsy
+                Tag.False
             elif tag = Tag.False then
-                Tag.False  // false is falsy
+                Tag.False
             elif tag = Tag.True then
-                Tag.True   // true is truthy
+                Tag.True
             elif tag = Tag.Smi then
-                // 0 is falsy, non-zero is truthy
                 if (x >>> 3) = 0L then Tag.False else Tag.True
             elif tag = Tag.Heap then
-                // Check heap object type
                 let objTag = load8i x
                 if objTag = HeapTagI64.Number then
-                    // Number: 0 and NaN are falsy
+                    // Number: +0, -0, and NaN are falsy
                     let bits = load64i (x + 8L)
-                    // Check for 0.0 or NaN (simplified: just check for 0 bits)
-                    if bits = 0L then Tag.False else Tag.True
+                    let IsZero = (bits &&& Float64.AbsMask) = 0L
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& Float64.MantissaMask
+                    let IsNaN = exp = 0x7FFL && man <> 0L
+                    if IsZero || IsNaN then Tag.False else Tag.True
                 elif objTag = HeapTagI64.String then
-                    // Empty string is falsy
                     let len = load32i (x + 4L)
                     if len = 0L then Tag.False else Tag.True
                 else
-                    // Objects, Functions, Arrays are always truthy
-                    Tag.True
+                    Tag.True  // Objects always truthy
             else
-                Tag.False  // Reserved tags - shouldn't happen
+                Tag.False
         @>
 
     // =========================================================================
@@ -342,20 +387,15 @@ let register () =
             | Bool b -> if b then Tag.True else Tag.False
             | Smi n -> if n = 0 then Tag.False else Tag.True
             | Heap p ->
-                // Check heap object type for Number/String special cases
                 let objTag = load8i p
                 if objTag = HeapTagI64.Number then
                     // Number: false if +0, -0, or NaN
                     let bits = load64i (p + 8L)
-                    // +0 = 0x0000000000000000, -0 = 0x8000000000000000
-                    // NaN has exponent all 1s (0x7FF...) and non-zero mantissa
-                    let isZero = (bits &&& 0x7FFFFFFFFFFFFFFFL) = 0L  // Ignore sign bit
-                    let exponent = (bits >>> 52) &&& 0x7FFL
-                    let mantissa = bits &&& 0xFFFFFFFFFFFFFL
-                    let isNaN = exponent = 0x7FFL && mantissa <> 0L
-                    if isZero then Tag.False
-                    elif isNaN then Tag.False
-                    else Tag.True
+                    let IsZero = (bits &&& Float64.AbsMask) = 0L
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& Float64.MantissaMask
+                    let IsNaN = exp = 0x7FFL && man <> 0L
+                    if IsZero || IsNaN then Tag.False else Tag.True
                 elif objTag = HeapTagI64.String then
                     // String: false if empty
                     let len = load32i (p + 4L)
@@ -375,9 +415,9 @@ let register () =
             let ptr = allocPtr()
             ignore (allocPtrSet (ptr + 16L))  // Advance alloc pointer by 16 bytes
             // Write header as 64-bit: tag=0, rest zeros
-            store64i ptr 0L
+            ignore (store64i ptr 0L)
             // Write float64 bits at offset 8
-            store64i (ptr + 8L) bits
+            ignore (store64i (ptr + 8L) bits)
             ptr  // Return heap pointer (tag=000)
         @>
 
@@ -399,8 +439,7 @@ let register () =
         <@ fun (x: int64) ->
             match jsVal x with
             | Undefined ->
-                // NaN: exponent all 1s, non-zero mantissa
-                allocNumber 0x7FF8000000000000L  // Quiet NaN
+                allocNumber Float64.QuietNaN
             | Null ->
                 // +0 as Smi: (0 << 3) | 1 = 1
                 1L
@@ -413,16 +452,15 @@ let register () =
             | Heap p ->
                 let objTag = load8i p
                 if objTag = HeapTagI64.Number then
-                    // Already a HeapNumber
-                    x
+                    x  // Already a HeapNumber
                 elif objTag = HeapTagI64.String then
-                    // String → Number (simplified: return NaN for non-empty, 0 for empty)
+                    // String → Number (simplified: 0 for empty, NaN for non-numeric)
                     let len = load32i (p + 4L)
                     if len = 0L then 1L  // 0 as Smi
-                    else allocNumber 0x7FF8000000000000L  // NaN for non-numeric strings
+                    else allocNumber Float64.QuietNaN
                 else
                     // Object → ToPrimitive then ToNumber (simplified: NaN)
-                    allocNumber 0x7FF8000000000000L
+                    allocNumber Float64.QuietNaN
         @>
 
     printfn "  registered spec builtins"
