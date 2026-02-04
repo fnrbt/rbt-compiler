@@ -399,9 +399,17 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         // Apply the function to the argument
         match func with
         | Lambda(param, body) ->
-            // Substitute argument for parameter in body
-            let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
-            quotationToImpTyped env substituted
+            // Check if body uses the parameter
+            let usesParam = body.GetFreeVars() |> Seq.exists (fun v -> v = param)
+            if usesParam then
+                // Normal case: substitute argument for parameter in body
+                let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
+                quotationToImpTyped env substituted
+            else
+                // Body doesn't use param (e.g., ignore) - evaluate arg for side effects, then body
+                let (argImp, _, env') = quotationToImpTyped env arg
+                let (bodyImp, bodyType, env'') = quotationToImpTyped env' body
+                (HL.Seq(argImp, bodyImp), bodyType, env'')
         | _ ->
             // Non-lambda function - compile arg and func, then use CallIndirect
             let (argImp, argType, env') = quotationToImpTyped env arg
@@ -1156,10 +1164,45 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
         // Evaluate arg for side effects, result is unit (0)
         (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), env')
 
-    // Terminal expression
+    // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit (statement version)
+    | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "JsArray" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (lenImp, _, env'') = quotationToImpTyped env' lenExpr
+        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
+        let storeExpr = HL.Store(W32, lenAddr, lenImp)
+        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+
+    // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit (statement version)
+    | Call(None, mi, [hdrExpr; bitsExpr]) when mi.Name = "setBits" && mi.DeclaringType.Name = "JsNumber" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (bitsImp, _, env'') = quotationToImpTyped env' bitsExpr
+        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        let storeExpr = HL.Store(W64, bitsAddr, bitsImp)
+        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+
+    // Pipe to ignore: x |> ignore - side-effect only statement
+    | Call(None, mi, [arg; func]) when mi.Name = "op_PipeRight" ->
+        match func with
+        | Lambda(param, body) ->
+            // Check if body uses the parameter
+            let usesParam = body.GetFreeVars() |> Seq.exists (fun v -> v = param)
+            if usesParam then
+                // Normal pipe - substitute and compile as statement
+                let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
+                quotationToStmtTyped env substituted
+            else
+                // Body doesn't use param (e.g., ignore) - evaluate arg for side effects only
+                let (argImp, _, env') = quotationToImpTyped env arg
+                (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), env')
+        | _ ->
+            // Non-lambda function - compile as expression (implicit return)
+            let (imp, _, env') = quotationToImpTyped env expr
+            (imp, env')
+
+    // Terminal expression - no explicit Return needed, ANF/CPS handle implicit returns
     | expr ->
         let (imp, _, env') = quotationToImpTyped env expr
-        (HL.Return [imp], env')
+        (imp, env')
 
 /// Compile a JsVal match expression
 /// Converts: match jsVal x with | Null -> e1 | Undefined -> e2 | Bool b -> e3 | Smi n -> e4 | Heap p -> e5

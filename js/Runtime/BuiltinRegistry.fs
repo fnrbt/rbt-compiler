@@ -184,7 +184,7 @@ let initialize (jitCompiler: JitCompiler) =
 
         define "__promise_create" <@ fun (unitVar0: int64) ->
             let baseAddr = allocPtr()
-            let _newPtr = allocPtrSet (baseAddr + PromiseSize)
+            allocPtrSet (baseAddr + PromiseSize) |> ignore
             let p: Ptr<PromiseHeader> = ptr baseAddr
             (p .*-> fun h -> h.State) *<- StatePending
             (p .*-> fun h -> h.Value) *<- 0
