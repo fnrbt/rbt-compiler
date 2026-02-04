@@ -284,7 +284,7 @@ type IdivReg = {
     [<Virtual>] Divisor: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0xF7UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -306,7 +306,7 @@ type AddImm32 = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0x81UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -329,7 +329,7 @@ type SubImm32 = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0x81UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -698,7 +698,7 @@ type AndImm32 = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0x81UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -725,7 +725,7 @@ type ShlRegCl = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0xD3UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -747,7 +747,7 @@ type ShrRegCl = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0xD3UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -769,7 +769,7 @@ type ShlRegImm8 = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0xC1UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64
@@ -792,7 +792,7 @@ type ShrRegImm8 = {
     [<Virtual>] Dst: uint64
     [<Bits(4); Lit(0b0100UL)>] RexPfx: uint64
     [<Bits(1); Lit(1UL)>] RexW: uint64
-    [<Bits(3); Lit(0UL)>] RexRX: uint64
+    [<Bits(2); Lit(0UL)>] RexRX: uint64
     [<Bits(1)>] RexB: uint64
     [<Bits(8); Lit(0xC1UL)>] Opcode: uint64
     [<Bits(2); Lit(0b11UL)>] Mod: uint64

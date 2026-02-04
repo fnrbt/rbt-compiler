@@ -164,6 +164,11 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         printfn "  DEBUG: Program has %d functions with CallIndirect in main" lowProg.Functions.Length
     let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
     printfn "  DEBUG: Code generated, %d bytes" code.Length
+    // Dump code to file for disassembly (around Test 10 size)
+    if code.Length > 1000 && code.Length < 2000 then
+        let filename = sprintf "C:\\Users\\olivia\\Dev\\browser\\jit_code_%d.bin" code.Length
+        System.IO.File.WriteAllBytes(filename, code)
+        printfn "  DEBUG: Dumped code to %s for disassembly" filename
     // If this is a CallIndirect caller without functions, dump the code bytes
     if lowProg.Functions.Length = 0 && mainStr.Contains("CallIndirect") && code.Length < 700 then
         printfn "  DEBUG: Caller code bytes (CallIndirect):"
