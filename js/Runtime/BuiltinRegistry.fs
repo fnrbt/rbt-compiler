@@ -216,14 +216,15 @@ let initialize (jitCompiler: JitCompiler) =
         @>
 
         // =========================================================================
-        // Strict equality builtin (for string content comparison)
+        // Strict equality builtin (reference equality only for now)
         // =========================================================================
 
-        // Reference equality for now (string content comparison TODO)
-        // The trick is using simple if-else with direct value returns
+        // Strict equality (===):
+        // Currently just reference equality - string content comparison
+        // is handled by the __str_eq intrinsic which uses typed pointers
+        // TODO: Call __str_eq for heap string comparison once builtin-to-intrinsic
+        // calls are supported
         define "__strict_eq" <@ fun (a: int64) (b: int64) ->
-            // Simple if-else: equal refs means equal, else not equal
-            // TODO: Add string content comparison for heap pointers
             if a = b then 1L else 0L
         @>
 

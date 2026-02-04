@@ -647,13 +647,11 @@ let unwrapBoolean (expr: HL.Expr) : HL.Expr =
     | _ -> expr
 
 /// Emit IR for strict equality comparison (===)
-/// Calls __strict_eq builtin which handles string content comparison.
+/// Uses __strict_eq builtin for reference equality.
+/// String content comparison requires the __str_eq intrinsic.
 let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * HL.Expr list =
-    // Call the __strict_eq builtin which:
-    // 1. Checks reference equality (fast path)
-    // 2. If both are strings, compares content
-    // 3. Otherwise returns 0 (not equal)
-    // Builtin returns 0/1, wrap to JS true/false
+    // Call __strict_eq builtin for reference equality (returns 0/1)
+    // Wrap result to JS true/false
     (wrapBoolean (HL.Builtin("__strict_eq", [left; right])), [])
 
 /// Emit IR for object allocation (bump pointer)
