@@ -507,6 +507,79 @@ let demo () =
         printfn "  Expected: 1"
     with ex ->
         printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 9b: Array literal and index access"
+    printfn "  Source: var arr = [10, 20, 30]; arr[1]"
+    let source9b = "var arr = [10, 20, 30]; arr[1]"
+    try
+        let func9b = compileUserWithFunctions jit source9b
+        let result9b = runWithHeap func9b
+        printfn "  Result (raw): %d" result9b
+        printfn "  Result (decoded): %d" (result9b >>> 3)
+        printfn "  Expected: 20"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 9c: If/else statement"
+    printfn "  Source: var x = 10; if (x > 5) { x = 42; } x"
+    let source9c = "var x = 10; if (x > 5) { x = 42; } x"
+    try
+        let func9c = compileUserWithFunctions jit source9c
+        let result9c = runWithHeap func9c
+        printfn "  Result (raw): %d, decoded: %d" result9c (result9c >>> 3)
+        printfn "  Expected: 42"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 9d: While loop"
+    printfn "  Source: var sum = 0; var i = 1; while (i < 5) { sum = sum + i; i = i + 1; } sum"
+    let source9d = "var sum = 0; var i = 1; while (i < 5) { sum = sum + i; i = i + 1; } sum"
+    try
+        let func9d = compileUserWithFunctions jit source9d
+        let result9d = runWithHeap func9d
+        printfn "  Result (raw): %d, decoded: %d" result9d (result9d >>> 3)
+        printfn "  Expected: 10 (1+2+3+4)"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 9e: For loop"
+    printfn "  Source: var sum = 0; for (var i = 1; i <= 5; i = i + 1) { sum = sum + i; } sum"
+    let source9e = "var sum = 0; for (var i = 1; i <= 5; i = i + 1) { sum = sum + i; } sum"
+    try
+        let func9e = compileUserWithFunctions jit source9e
+        let result9e = runWithHeap func9e
+        printfn "  Result (raw): %d, decoded: %d" result9e (result9e >>> 3)
+        printfn "  Expected: 15 (1+2+3+4+5)"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 9f: Logical AND"
+    printfn "  Source: 5 > 3 && 10 > 5"
+    let source9f = "5 > 3 && 10 > 5"
+    try
+        let func9f = compileUserWithFunctions jit source9f
+        let result9f = runWithHeap func9f
+        printfn "  Result (raw): %d (5=true, 4=false)" result9f
+        printfn "  Expected: 5 (true)"
+    with ex ->
+        printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 9g: Logical OR"
+    printfn "  Source: 5 < 3 || 10 > 5"
+    let source9g = "5 < 3 || 10 > 5"
+    try
+        let func9g = compileUserWithFunctions jit source9g
+        let result9g = runWithHeap func9g
+        printfn "  Result (raw): %d (5=true, 4=false)" result9g
+        printfn "  Expected: 5 (true)"
+    with ex ->
+        printfn "  Error: %s" ex.Message
         printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
     printfn ""
 

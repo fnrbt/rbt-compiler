@@ -213,21 +213,61 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
         let kLoop = ctx.Fresh.FreshCont()
         let kBreak = ctx.Fresh.FreshCont()
         let result = ctx.Fresh.Fresh "r"
-        let frame = { LoopCont = Some kLoop; BreakCont = kBreak; LiveVars = [] }
-        let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
-        CpsLetCont(kBreak, [result], OneShot,
-            k (CpsVar result) ctx,
-            CpsLetCont(kLoop, [], OneShot,
-                cps ctx' body (fun _ ctx'' ->
-                    // Body completes: loop again
-                    CpsAppCont(kLoop, [])),
-                CpsAppCont(kLoop, [])))  // Enter loop
+
+        // Find all variables mutated inside the loop - these need to be threaded
+        let mutatedInLoop = ANF.mutatedVarsExpr body
+
+        // Variables to thread: those mutated in the loop that are visible in outer scope
+        // We create fresh parameter names for each, and map the originals to them
+        let mutatedList = Set.toList mutatedInLoop
+        let loopParams = mutatedList |> List.map (fun v -> ctx.Fresh.Fresh ("loop_" + v))
+
+        // Create initial context mapping for the loop: original -> loop param
+        let loopMutState =
+            List.zip mutatedList loopParams
+            |> List.fold (fun m (orig, param) -> Map.add orig param m) ctx.MutState
+
+        // Break continuation: receives result + mutated variable values
+        // After break, context should map originals to fresh params so subsequent code sees updates
+        let breakOutParams = mutatedList |> List.map (fun v -> ctx.Fresh.Fresh ("out_" + v))
+        let breakParams = result :: breakOutParams
+        let outMutState =
+            List.zip mutatedList breakOutParams
+            |> List.fold (fun m (orig, param) -> Map.add orig param m) ctx.MutState
+        let outCtx = { ctx with MutState = outMutState }
+
+        let frame = { LoopCont = Some kLoop; BreakCont = kBreak; LiveVars = mutatedList }
+        let loopCtx = { ctx with CtrlStack = frame :: ctx.CtrlStack; MutState = loopMutState }
+
+        // Get initial values for the loop (from current context)
+        let initialValues = mutatedList |> List.map (fun v ->
+            match Map.tryFind v ctx.MutState with
+            | Some renamed -> CpsVar renamed
+            | None -> CpsVar v)
+
+        let breakBody = k (CpsVar result) outCtx
+        CpsLetCont(kBreak, breakParams, OneShot,
+            breakBody,  // Use updated context after break
+            CpsLetCont(kLoop, loopParams, OneShot,
+                cps loopCtx body (fun _ ctx'' ->
+                    // Body completes: loop again with updated values
+                    let updatedValues = mutatedList |> List.map (fun v ->
+                        match Map.tryFind v ctx''.MutState with
+                        | Some renamed -> CpsVar renamed
+                        | None -> CpsVar v)
+                    CpsAppCont(kLoop, updatedValues)),
+                CpsAppCont(kLoop, initialValues)))  // Enter loop
 
     | ABreak(depth, vs) ->
         if depth < ctx.CtrlStack.Length then
             let frame = ctx.CtrlStack.[depth]
             let v = if List.isEmpty vs then CpsConst 0L else convertValue ctx (List.head vs)
-            CpsAppCont(frame.BreakCont, [v])
+            // Pass break value + current values of all live mutable variables
+            let mutatedValues = frame.LiveVars |> List.map (fun var ->
+                match Map.tryFind var ctx.MutState with
+                | Some renamed -> CpsVar renamed
+                | None -> CpsVar var)
+            CpsAppCont(frame.BreakCont, v :: mutatedValues)
         else
             failwithf "Break depth %d exceeds control stack" depth
 
@@ -235,7 +275,13 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
         if depth < ctx.CtrlStack.Length then
             let frame = ctx.CtrlStack.[depth]
             match frame.LoopCont with
-            | Some loopCont -> CpsAppCont(loopCont, [])
+            | Some loopCont ->
+                // Pass updated values for all live mutable variables
+                let updatedValues = frame.LiveVars |> List.map (fun v ->
+                    match Map.tryFind v ctx.MutState with
+                    | Some renamed -> CpsVar renamed
+                    | None -> CpsVar v)
+                CpsAppCont(loopCont, updatedValues)
             | None -> failwith "Continue targets a Block, not a Loop"
         else
             failwithf "Continue depth %d exceeds control stack" depth
@@ -474,6 +520,14 @@ and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> Cp
                                             CpsAppCont(kResume, [CpsVar valueVar])))),
                                 // Not a heap pointer - treat as immediate value, resume directly
                                 CpsAppCont(kResume, [promiseVal])))))))
+
+    | CLoopEffect(loopExpr) ->
+        // A loop used as an effect (e.g., in Seq(Loop, e2))
+        // loopExpr is already ALoop(...), convert it directly
+        // The loop result (break value) is discarded, and we continue with k
+        cps ctx loopExpr (fun _loopResult ctx' ->
+            // After loop completes (via break), continue with k using updated context
+            k ctx')
 
 // ============================================================================
 // Entry points

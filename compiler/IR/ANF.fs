@@ -105,6 +105,9 @@ and AComplex =
     // Async/await
     | CAwait of promise: Value * asyncPromise: string   // await promise; asyncPromise is the async function's own promise
 
+    // Loop as effect (for sequencing loops followed by expressions)
+    | CLoopEffect of body: AExpr
+
 /// Function definition
 type AFunDef = {
     Name: string
@@ -205,6 +208,7 @@ and freeVarsComplex (bound: Set<string>) (c: AComplex) : Set<string> =
     | CClosureCall(clo, args) ->
         Set.union (freeVarsValue bound clo) (args |> List.map (freeVarsValue bound) |> Set.unionMany)
     | CAwait(promise, _) -> freeVarsValue bound promise
+    | CLoopEffect(body) -> freeVarsExpr bound body
 
 /// Find mutated variables
 let rec mutatedVarsExpr (e: AExpr) : Set<string> =
@@ -227,6 +231,7 @@ and mutatedVarsComplex (c: AComplex) : Set<string> =
     match c with
     | CSet(name, _) -> Set.singleton name
     | CLambda(_, body) -> mutatedVarsExpr body
+    | CLoopEffect(body) -> mutatedVarsExpr body
     | CAwait _ -> Set.empty
     | _ -> Set.empty
 
@@ -273,7 +278,21 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
 
     // Sequence
     | HL.Seq(e1, e2) ->
-        anf fresh e1 (fun _ -> anf fresh e2 k)
+        // Special case: Loop in sequence
+        // Loop body always ends with terminators (Break/Continue) that don't call the continuation
+        // So we need to explicitly sequence using CLoopEffect
+        match e1, e2 with
+        | HL.Loop(loopBody), _ ->
+            // Loop is first in sequence: loop_effect { loop }; e2
+            let loopBodyANF = anf fresh loopBody (fun _ -> AVal VUndefined)
+            ASeq(CLoopEffect(ALoop loopBodyANF), anf fresh e2 k)
+        | _, HL.Loop(loopBody) ->
+            // Loop is second in sequence: e1; loop_effect { loop }; k
+            anf fresh e1 (fun _ ->
+                let loopBodyANF = anf fresh loopBody (fun _ -> AVal VUndefined)
+                ASeq(CLoopEffect(ALoop loopBodyANF), k [VUndefined]))
+        | _ ->
+            anf fresh e1 (fun _ -> anf fresh e2 k)
 
     // If (expression-valued)
     | HL.If(cond, thn, els) ->
@@ -599,6 +618,7 @@ let rec prettyComplex (c: AComplex) : string =
     | CEnvGet(slot) -> sprintf "env_get(%d)" slot
     | CClosureCall(clo, args) -> sprintf "closure_call(%s, [%s])" (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ")
     | CAwait(promise, asyncPromise) -> sprintf "await(%s, %s)" (prettyValue promise) asyncPromise
+    | CLoopEffect(body) -> sprintf "loop_effect {\n  %s\n}" (prettyExpr body |> fun s -> s.Replace("\n", "\n  "))
 
 and prettyExpr (e: AExpr) : string =
     let indent s = s |> String.collect (fun c -> if c = '\n' then "\n  " else string c)

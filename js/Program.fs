@@ -1586,9 +1586,6 @@ let main args =
         runTest "Math.abs(-5)" "Math.abs(-5)" "5" |> ignore
         printfn "==========================================\n"
 
-        // NOTE: While loops currently hang due to CPS conversion issues with mutable variables
-        // TODO: Fix mutable variable handling in CPS conversion for while loops
-
         // Test async function
         printfn "==========================================\nTesting async/await:\n"
         try
