@@ -564,24 +564,53 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
     (HL.Var ptrTmp, allocStmts @ charStmts)
 
 /// Emit IR for heap number allocation (for floats and large integers)
-/// HeapNumber layout: [tag:4][value:8] (tag=0 for HeapNumber)
+/// HeapNumber layout: [header:8][value:8] where header = [tag:8][flags:8][reserved:16][payload:32]
 /// Returns: (resultExpr, prefixStmts) where result is tagged pointer
 let emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "numptr"
     let newPtrTmp = fresh ctx "newptr"
-    // Size = 4 (tag) + 4 (padding for alignment) + 8 (float) = 16, or simpler: 4 + 8 = 12 → align to 16
+    // Size = 8 (header) + 8 (float) = 16 bytes
     let size = 16L
 
     // Convert double to int64 bits
     let valueBits = System.BitConverter.DoubleToInt64Bits(value)
 
+    // Build 64-bit header: [tag:8][flags:8][reserved:16][payload:32]
+    // HeapTag.Number = 0, so header is just 0L for a simple HeapNumber
+    let header = int64 HeapTags.HeapNumber  // tag in lowest byte
+
     let stmts = [
         // Capture current alloc pointer
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize tag field (4 bytes at offset 0, HeapTag.HeapNumber = 0)
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const HeapTags.HeapNumber))
-        // Store float value at offset 4 (as 64-bit integer bits)
-        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const valueBits))
+        // Initialize 64-bit header at offset 0
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var ptrTmp, HL.Const header))
+        // Store float value at offset 8 (as 64-bit integer bits)
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const valueBits))
+        // Bump alloc pointer
+        HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
+    ]
+
+    // Return heap pointer (already has tag=000 due to 8-byte alignment)
+    (HL.Var ptrTmp, stmts)
+
+/// Emit IR for promise allocation
+/// Promise layout: [State:4][Value:4][Continuation:8] = 16 bytes
+/// State: 0=resolved, 1=pending, 2=rejected
+/// Returns: (resultExpr, prefixStmts) where result is heap pointer
+let emitPromiseAlloc (ctx: CompileCtx) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "promptr"
+    let newPtrTmp = fresh ctx "newptr"
+    let size = 16L  // 4 + 4 + 8 = 16 bytes
+
+    let stmts = [
+        // Capture current alloc pointer
+        HL.Set(ptrTmp, HL.AllocPtr)
+        // Initialize State = 1 (pending) at offset 0
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const 1L))
+        // Initialize Value = 0 at offset 4
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const 0L))
+        // Initialize Continuation = 0 at offset 8
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const 0L))
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
@@ -2163,8 +2192,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 | None ->
                     failwith "__promise_create intrinsic not found"
             | None ->
-                // Fallback: use a simple literal (won't work properly but allows compilation)
-                (HL.Lit(HL.LInt 0L), [])
+                // Fallback: emit promise allocation directly
+                emitPromiseAlloc funcCtx
 
         // Compile body statements (which may contain await expressions)
         // The body will use SReturn which will resolve the promise and return it
@@ -2582,8 +2611,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | None ->
                     failwith "__promise_create intrinsic not found"
             | None ->
-                // Fallback: manual allocation (simplified)
-                (HL.Lit(HL.LInt 0L), [])
+                // Fallback: emit promise allocation directly
+                emitPromiseAlloc funcCtx
 
         // Compile body statements - SReturn will handle promise resolution
         let bodyStmts = body |> List.map (compileStmt funcCtx)

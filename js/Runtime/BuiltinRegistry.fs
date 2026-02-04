@@ -184,34 +184,34 @@ let initialize (jitCompiler: JitCompiler) =
 
         define "__promise_create" <@ fun (unitVar0: int64) ->
             let baseAddr = allocPtr()
-            allocPtrSet (baseAddr + PromiseSize) |> ignore
+            let _newPtr = allocPtrSet (baseAddr + PromiseSize)
             let p: Ptr<PromiseHeader> = ptr baseAddr
             (p .*-> fun h -> h.State) *<- StatePending
             (p .*-> fun h -> h.Value) *<- 0
             (p .*-> fun h -> h.Continuation) *<- 0L
-            baseAddr ||| 1L
+            baseAddr  // 3-bit tagging: heap pointers have tag 000 (no bits set)
         @>
 
         define "__promise_get_state" <@ fun (promise: int64) ->
-            let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
             int64 ((p .*-> fun h -> h.State) |> deref)
         @>
 
         define "__promise_get_value" <@ fun (promise: int64) ->
-            let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
             let compressed = int64 ((p .*-> fun h -> h.Value) |> deref)
             let signbit = (compressed >>> 31) &&& 1L
             compressed ||| (signbit * 0xFFFFFFFF00000000L)
         @>
 
         define "__promise_set_continuation" <@ fun (promise: int64) (cont: int64) ->
-            let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
             (p .*-> fun h -> h.Continuation) *<- cont
             0L
         @>
 
         define "__promise_get_continuation" <@ fun (promise: int64) ->
-            let p: Ptr<PromiseHeader> = ptr (promise &&& ~~~1L)
+            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
             (p .*-> fun h -> h.Continuation) |> deref
         @>
 

@@ -2076,7 +2076,7 @@ let createRegistry () : IntrinsicRegistry =
     def "__promise_create" <@ fun () ->
         let baseAddr = allocPtr()
         let newPtr = baseAddr + PromiseSize
-        allocPtrSet newPtr |> ignore
+        let _ignored = allocPtrSet newPtr
         let p: Ptr<PromiseHeader> = ptr baseAddr
         (p .*-> fun h -> h.State) *<- StatePending
         (p .*-> fun h -> h.Value) *<- 0
