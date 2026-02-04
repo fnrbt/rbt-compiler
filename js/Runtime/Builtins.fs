@@ -2306,8 +2306,8 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                 if signbit > 0L then compressed ||| 0xFFFFFFFF00000000L
                 else compressed
             else
-                // Property not found - return undefined (0)
-                0L
+                // Property not found - return undefined (tag 011 = 3)
+                3L
     @>
     defineIntrinsic "__ic_slow_get" quot.Raw
 
@@ -2426,7 +2426,7 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                 if signbit > 0L then compressed ||| 0xFFFFFFFF00000000L
                 else compressed
             else
-                0L  // Property not found
+                3L  // Property not found - return undefined (tag 011 = 3)
     @>
     defineIntrinsic "__poly_ic_slow_get" quot.Raw
 
@@ -3086,8 +3086,8 @@ let createLookupPropertyDirectIntrinsic (ctxAddr: int64) : Intrinsic =
                 if signbit > 0L then compressed ||| 0xFFFFFFFF00000000L
                 else compressed
             else
-                // Property not found - return undefined (0)
-                0L
+                // Property not found - return undefined (tag 011 = 3)
+                3L
     @>
     defineIntrinsic "__lookup_property_direct" quot.Raw
 

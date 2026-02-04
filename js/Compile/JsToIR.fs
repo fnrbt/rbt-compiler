@@ -1492,6 +1492,41 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Add captured variables to call
             (HL.Call(name, argExprs @ capturedArgs), List.concat argPres)
 
+    | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
+        // Method call on known global (Math.min, etc.)
+        // Use direct slot access since we know the shape at compile time
+        let globalAddr = ctx.Globals.[objName]
+        let objPtr = nativeint globalAddr
+        let shapeId = Js.Object.JsObject.readShapeId objPtr
+        match Js.Object.Shape.registry.GetShape(int64 shapeId) with
+        | Some shape ->
+            match shape.PropertyMap.TryGetValue(methodName) with
+            | true, slotIdx ->
+                // Compile arguments
+                let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+
+                // Direct slot read for method
+                let methodTmp = fresh ctx "method"
+                let slotConst = HL.Const (int64 slotIdx)
+                let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalAddr) slotConst
+
+                // Extract function pointer from closure
+                let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var methodTmp)
+
+                let allPre =
+                    List.concat argPres @
+                    getStmts @
+                    [HL.Set(methodTmp, getExpr)] @
+                    funcPtrStmts
+
+                // Call with closure as first argument
+                (HL.CallIndirect(funcPtr, HL.Var methodTmp :: argExprs), allPre)
+            | false, _ ->
+                // Method not found on global - return undefined
+                (HL.Const Js.Value.Tagged.jsUndefined, [])
+        | None ->
+            failwithf "Global '%s' has unknown shape %d" objName shapeId
+
     | ECall(EProperty(obj, methodName), args) ->
         // Method call: obj.method(args)
         // 1. Evaluate obj (becomes 'this')
@@ -1540,7 +1575,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [getMethodStmt] @
             funcPtrStmts
 
-        // Call with closure as first argument (functions expect closure as first param)
+        // Call with closure as first argument (closure-based functions expect it)
         (HL.CallIndirect(funcPtr, HL.Var methodTmp :: argExprs), allPre)
 
     | ECall(EFunction(_, _, _) as funcExpr, args) ->
@@ -1559,7 +1594,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Bind closure to temp, then load function pointer from it
         let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var closureTmp)
 
-        // Closure is passed as first argument (functions expect closure as first param)
+        // Call with closure as first argument (closure-based functions expect it)
         let allStmts = closurePre @ argPre @ [HL.Set(closureTmp, closureExpr)] @ funcPtrStmts
         (HL.CallIndirect(funcPtr, HL.Var closureTmp :: argExprs), allStmts)
 
