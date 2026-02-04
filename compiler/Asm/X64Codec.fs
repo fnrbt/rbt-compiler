@@ -867,10 +867,15 @@ with
 /// CALL r64 (without REX for r0-r7)
 let callReg (target: Reg) =
     if int target >= 8 then
+        // For R8-R15, use the typed encoder with correct Lit values
         encode<CallReg> {
             Target = uint64 target
-            RexPfx = 0UL; RexBits = 0UL
-            Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+            RexPfx = 0b0100UL  // REX prefix
+            RexBits = 1UL     // REX.B bit for R8-R15
+            Opcode = 0xFFUL   // CALL opcode
+            Mod = 0b11UL      // register direct
+            Reg = 2UL         // opcode extension = 2 for CALL
+            Rm = uint64 (int target &&& 7) }
     else
         // No REX prefix needed for r0-r7
         [| 0xFFuy; 0xD0uy + byte target |]
@@ -898,10 +903,15 @@ with
 /// JMP r64 (without REX for r0-r7)
 let jmpReg (target: Reg) =
     if int target >= 8 then
+        // For R8-R15, use the typed encoder with correct Lit values
         encode<JmpReg> {
             Target = uint64 target
-            RexPfx = 0UL; RexBits = 0UL
-            Opcode = 0UL; Mod = 0UL; Reg = 0UL; Rm = 0UL }
+            RexPfx = 0b0100UL  // REX prefix
+            RexBits = 1UL     // REX.B bit for R8-R15
+            Opcode = 0xFFUL   // JMP opcode
+            Mod = 0b11UL      // register direct
+            Reg = 4UL         // opcode extension = 4 for JMP
+            Rm = uint64 (int target &&& 7) }
     else
         // No REX prefix needed for r0-r7
         [| 0xFFuy; 0xE0uy + byte target |]
