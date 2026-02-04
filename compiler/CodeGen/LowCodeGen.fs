@@ -734,7 +734,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 acc.Add(Instr(X64.movRegReg Reg.RCX Reg.RAX))
                 acc.Add(Instr(movMemDisp8Reg Reg.R13 0y Reg.R12))
                 acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RCX))
-                acc.Add(Instr(X64.addImm32 Reg.RSP 248))
+                acc.Add(Instr(X64.addImm32 Reg.RSP 512))
                 acc.Add(Instr(X64.pop Reg.R13))
                 acc.Add(Instr(X64.pop Reg.R12))
                 acc.Add(Instr(X64.pop Reg.RBP))
@@ -1033,7 +1033,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         Instr(X64.push Reg.R12)  // Allocation pointer
         Instr(X64.push Reg.R13)  // Context pointer
         // Allocate stack frame (adjusted for extra push)
-        Instr(X64.subImm32 Reg.RSP 248)
+        Instr(X64.subImm32 Reg.RSP 512)
         // Store context pointer in R13 for fast access
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
@@ -1064,7 +1064,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
         Instr(X64.push Reg.R13)
-        Instr(X64.subImm32 Reg.RSP 248)
+        Instr(X64.subImm32 Reg.RSP 512)
         // Store context pointer in R13
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
@@ -1186,7 +1186,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         // Save callee-saved registers
         Instr(X64.push Reg.R12)  // Allocation pointer
         Instr(X64.push Reg.R13)  // Context pointer
-        Instr(X64.subImm32 Reg.RSP 248)
+        // Allocate generous stack frame (many vregs may be spilled to stack)
+        Instr(X64.subImm32 Reg.RSP 512)
         // Store context pointer in R13 for fast access
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12

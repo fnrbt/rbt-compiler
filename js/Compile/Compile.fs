@@ -146,7 +146,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
 
     // DEBUG: Print LowIR for functions (using %A)
     for f in lowProg.Functions do
-        if f.Name = "mathMin" || f.Name = "mathFloor" || f.Name = "myMin" then
+        if f.Name = "mathMin" || f.Name = "mathFloor" || f.Name = "myMin" || f.Name = "mathAbs" then
             printfn "  LowIR for %s:" f.Name
             printfn "    %A" f.Body
     if funcNames.Contains("mathMin") || funcNames.Contains("myMin") then
@@ -170,9 +170,9 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         System.IO.File.WriteAllBytes(filename, code)
         printfn "  DEBUG: Dumped code to %s for disassembly" filename
     // If this is a CallIndirect caller without functions, dump the code bytes
-    if lowProg.Functions.Length = 0 && mainStr.Contains("CallIndirect") && code.Length < 700 then
+    if lowProg.Functions.Length = 0 && mainStr.Contains("CallIndirect") && code.Length < 800 then
         printfn "  DEBUG: Caller code bytes (CallIndirect):"
-        for i in 0 .. (min 400 (code.Length - 1)) / 8 do
+        for i in 0 .. (min 750 (code.Length - 1)) / 8 do
             let start = i * 8
             let len = min 8 (code.Length - start)
             let bytes = code.[start .. start + len - 1]
