@@ -76,6 +76,9 @@ let store32i (addr: int64) (value: int64) : int64 = 0L
 /// Store 64-bit value to int64 address, returns 0
 let store64i (addr: int64) (value: int64) : int64 = 0L
 
+/// Memory barrier (mfence) - ensures memory ordering for lock-free data structures
+let memBarrier () : unit = ()
+
 // ============================================================================
 // Struct/Array markers
 // ============================================================================

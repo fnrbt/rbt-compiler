@@ -184,14 +184,14 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     addr
 
 /// Compile JS source to executable function (with heap state)
-let compileWithHeap (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (source: string) : CompiledFuncWithHeap =
+let compileWithHeap (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
 
     // Parse JS → Js.Lang.Ast.Program (which is Stmt list)
     let ast = parse source
 
-    // JS AST → Expr (with intrinsic inlining if prelude)
-    let ir = compileProgram intrinsics ast
+    // JS AST → Expr
+    let ir = compileProgram ast
 
     // Expr → machine code
     let addr = compileIRToMachineCode backend jit ir
@@ -200,22 +200,22 @@ let compileWithHeap (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (s
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile JS source to executable function (legacy, no heap support)
-let compile (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (source: string) : CompiledFunc =
+let compile (jit: JitCompiler) (source: string) : CompiledFunc =
     let backend = X64Backend() :> IBackend
     let ast = parse source
-    let ir = compileProgram intrinsics ast
+    let ir = compileProgram ast
     let addr = compileIRToMachineCode backend jit ir
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
 /// Compile JS source with functions to executable
-let compileWithFunctions (jit: JitCompiler) (intrinsics: IntrinsicRegistry option) (source: string) : CompiledFuncWithHeap =
+let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
 
     // Parse JS → Js.Lang.Ast.Program (which is Stmt list)
     let ast = parse source
 
     // JS AST → IR Program (with functions)
-    let prog = compileProgramToIR intrinsics ast
+    let prog = compileProgramToIR ast
 
     // Program → machine code
     let addr = compileProgramToMachineCode backend jit prog
@@ -223,17 +223,13 @@ let compileWithFunctions (jit: JitCompiler) (intrinsics: IntrinsicRegistry optio
     // Create callable delegate
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
-/// Compile prelude (intrinsics allowed, with function support)
-let compilePreludeSource (jit: JitCompiler) (registry: IntrinsicRegistry) (source: string) : CompiledFuncWithHeap =
-    compileWithFunctions jit (Some registry) source
+/// Compile JS source (convenience wrapper)
+let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    compileWithFunctions jit source
 
-/// Compile user code (no intrinsics)
-let compileUserSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    compileWithHeap jit None source
-
-/// Compile user code with functions (no intrinsics)
+/// Compile user code with functions (legacy name, alias for compileWithFunctions)
 let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    compileWithFunctions jit None source
+    compileWithFunctions jit source
 
 // ============================================================================
 // IC Slow Path Compilation
@@ -372,46 +368,74 @@ let demo () =
     let source1 = "21 + 21"
     let ast1 = parse source1
     printfn "  AST: %A" ast1
-    let ir1 = compileUser ast1
+    let ir1 = compileProgram ast1
     printfn "  IR: %A" ir1
-    let func1 = compileUserSource jit source1
+    let func1 = compileWithFunctions jit source1
     let result1 = runWithHeap func1
-    // Result is Smi-encoded: (21+21)<<1 = 84
+    // Result is Smi-encoded with 3-bit tagging: (42<<3)|1 = 337
     printfn "  Result (raw): %d" result1
-    printfn "  Result (decoded): %d" (result1 >>> 1)
+    printfn "  Result (decoded): %d" (result1 >>> 3)
     printfn "  Expected: 42"
     printfn ""
 
-    printfn "Test 2: Intrinsic call (prelude mode)"
-    printfn "  Source: __is_smi(42)"
-    let source2 = "__is_smi(42)"
+    printfn "Test 2: Comparison"
+    printfn "  Source: 21 < 42"
+    let source2 = "21 < 42"
     let ast2 = parse source2
     printfn "  AST: %A" ast2
-    let ir2 = compilePrelude registry ast2
-    printfn "  IR (after inlining): %A" ir2
-    let func2 = compilePreludeSource jit registry source2
+    let ir2 = compileProgram ast2
+    printfn "  IR: %A" ir2
+    let func2 = compileWithFunctions jit source2
     let result2 = runWithHeap func2
-    // 42 is parsed as number, becomes Smi (84), __is_smi returns 1
-    printfn "  Result: %d (expected: 1)" result2
+    // true = 5, false = 4 with 3-bit tagging
+    printfn "  Result (raw): %d (5=true, 4=false)" result2
+    printfn "  Expected: 5 (true)"
     printfn ""
 
-    printfn "Test 3: Smi value extraction"
-    printfn "  Source: __smi_val(42)"
-    let source3 = "__smi_val(42)"
-    let func3 = compilePreludeSource jit registry source3
+    printfn "Test 3: Strict equality"
+    printfn "  Source: 42 === 42"
+    let source3 = "42 === 42"
+    let func3 = compileWithFunctions jit source3
     let result3 = runWithHeap func3
-    // 42 as Smi is 84, __smi_val(84) = 84>>>1 = 42
-    printfn "  Result: %d (expected: 42)" result3
+    // true = 5 with 3-bit tagging
+    printfn "  Result (raw): %d (5=true, 4=false)" result3
+    printfn "  Expected: 5 (true)"
     printfn ""
 
-    printfn "Test 4: Intrinsic NOT allowed in user code"
-    printfn "  Source: __is_smi(42)"
+    printfn "Test 4: Multiplication"
+    printfn "  Source: 6 * 7"
+    let source4 = "6 * 7"
+    let func4 = compileWithFunctions jit source4
+    let result4 = runWithHeap func4
+    printfn "  Result (raw): %d" result4
+    printfn "  Result (decoded): %d" (result4 >>> 3)
+    printfn "  Expected: 42"
+    printfn ""
+
+    printfn "Test 4b: Ternary expression"
+    printfn "  Source: 1 < 2 ? 42 : 0"
+    let source4b = "1 < 2 ? 42 : 0"
     try
-        let func = compileUserSource jit "__is_smi(42)"
-        let _ = runWithHeap func
-        printfn "  ERROR: Should have thrown!"
+        let func4b = compileWithFunctions jit source4b
+        let result4b = runWithHeap func4b
+        printfn "  Result (raw): %d" result4b
+        printfn "  Result (decoded): %d" (result4b >>> 3)
+        printfn "  Expected: 42"
     with ex ->
-        printfn "  Correctly rejected: %s" ex.Message
+        printfn "  Error: %s" ex.Message
+    printfn ""
+
+    printfn "Test 4c: Function with ternary"
+    printfn "  Source: function myAbs(x) { return x < 0 ? -x : x; } myAbs(-21)"
+    let source4c = "function myAbs(x) { return x < 0 ? -x : x; } myAbs(-21)"
+    try
+        let func4c = compileUserWithFunctions jit source4c
+        let result4c = runWithHeap func4c
+        printfn "  Result (raw): %d" result4c
+        printfn "  Result (decoded): %d" (result4c >>> 3)
+        printfn "  Expected: 21"
+    with ex ->
+        printfn "  Error: %s" ex.Message
     printfn ""
 
     printfn "Test 5: Function definition and call"
@@ -422,7 +446,7 @@ let demo () =
         let result5 = runWithHeap func5
         // 21 as Smi is 42, double(42) = 84, which is Smi for 42
         printfn "  Result (raw): %d" result5
-        printfn "  Result (decoded): %d" (result5 >>> 1)
+        printfn "  Result (decoded): %d" (result5 >>> 3)
         printfn "  Expected: 42"
     with ex ->
         printfn "  Error: %s" ex.Message
@@ -436,7 +460,7 @@ let demo () =
         let result6 = runWithHeap func6
         // y=10, addY(32) = 32 + 10 = 42
         printfn "  Result (raw): %d" result6
-        printfn "  Result (decoded): %d" (result6 >>> 1)
+        printfn "  Result (decoded): %d" (result6 >>> 3)
         printfn "  Expected: 42"
     with ex ->
         printfn "  Error: %s" ex.Message
@@ -450,7 +474,7 @@ let demo () =
         let result7 = runWithHeap func7
         // inc(40) = 41, inc(41) = 42
         printfn "  Result (raw): %d" result7
-        printfn "  Result (decoded): %d" (result7 >>> 1)
+        printfn "  Result (decoded): %d" (result7 >>> 3)
         printfn "  Expected: 42"
     with ex ->
         printfn "  Error: %s" ex.Message
@@ -464,7 +488,7 @@ let demo () =
         let result8 = runWithHeap func8
         // mul(6,7) = 42, add(42,0) = 42
         printfn "  Result (raw): %d" result8
-        printfn "  Result (decoded): %d" (result8 >>> 1)
+        printfn "  Result (decoded): %d" (result8 >>> 3)
         printfn "  Expected: 42"
     with ex ->
         printfn "  Error: %s" ex.Message
@@ -479,7 +503,7 @@ let demo () =
         let result9 = runWithHeap func9
         printfn "  AllocPtr after: 0x%X" heapState.AllocPtr
         printfn "  Result (raw): %d" result9
-        printfn "  Result (decoded): %d" (result9 >>> 1)
+        printfn "  Result (decoded): %d" (result9 >>> 3)
         printfn "  Expected: 1"
     with ex ->
         printfn "  Error: %s" ex.Message
@@ -494,7 +518,7 @@ let demo () =
         let result10 = runWithHeap func10
         // getX(p) returns 21 (Smi 42), getX(p) + getX(p) = 21 + 21 = 42
         printfn "  Result (raw): %d" result10
-        printfn "  Result (decoded): %d" (result10 >>> 1)
+        printfn "  Result (decoded): %d" (result10 >>> 3)
         printfn "  Expected: 42"
     with ex ->
         printfn "  Error: %s" ex.Message
@@ -507,7 +531,7 @@ let demo () =
     try
         // Debug: trace through compilation
         let ast11 = parse source11
-        let prog11 = Js.Compile.JsToIR.compileProgramToIR None ast11
+        let prog11 = Js.Compile.JsToIR.compileProgramToIR ast11
         printfn "  Functions: %A" (prog11.Functions |> List.map (fun f -> f.Name))
         let anfProg11 = ANF.anfModule prog11
         printfn "  ANF Main (first 1000 chars): %s"
@@ -557,7 +581,7 @@ let demo () =
     let source12b = "function f(x) { return x; } var outer = { inner: { fn: f } }; outer.inner.fn"
     try
         let ast12b = parse source12b
-        let prog12b = Js.Compile.JsToIR.compileProgramToIR None ast12b
+        let prog12b = Js.Compile.JsToIR.compileProgramToIR ast12b
         printfn "  Functions: %A" (prog12b.Functions |> List.map (fun f -> f.Name))
 
         // Debug: trace through ANF/CPS
@@ -588,7 +612,7 @@ let demo () =
     //    let result12 = runWithHeap func12
     //    // addX(32) = 32 + 10 = 42
     //    printfn "  Result (raw): %d" result12
-    //    printfn "  Result (decoded): %d" (result12 >>> 1)
+    //    printfn "  Result (decoded): %d" (result12 >>> 3)
     //    printfn "  Expected: 42"
     //with ex ->
     //    printfn "  Error: %s" ex.Message
@@ -599,7 +623,7 @@ let demo () =
     printfn "  Source: __small_arr_alloc(5)"
     let source13a = "__small_arr_alloc(5)"
     try
-        let func13a = compilePreludeSource jit registry source13a
+        let func13a = compileWithFunctions jit source13a
         let result13a = runWithHeap func13a
         printfn "  Result: 0x%X (isPointer: %b)" result13a ((result13a &&& 1L) = 1L)
     with ex ->
@@ -610,7 +634,7 @@ let demo () =
     printfn "  Source: __arr_shape(__small_arr_alloc(5))"
     let source13b = "__arr_shape(__small_arr_alloc(5))"
     try
-        let func13b = compilePreludeSource jit registry source13b
+        let func13b = compileWithFunctions jit source13b
         let result13b = runWithHeap func13b
         printfn "  Result: %d (expected: 0 for small array)" result13b
     with ex ->
@@ -621,7 +645,7 @@ let demo () =
     printfn "  Source: __arr_len(__small_arr_alloc(5))"
     let source13c = "__arr_len(__small_arr_alloc(5))"
     try
-        let func13c = compilePreludeSource jit registry source13c
+        let func13c = compileWithFunctions jit source13c
         let result13c = runWithHeap func13c
         printfn "  Result: %d (expected: 5)" result13c
     with ex ->
@@ -634,7 +658,7 @@ let demo () =
     let source13simple = "__arr_get(__arr_alloc(0), 0)"
     printfn "  Testing simpler: __arr_get(__arr_alloc(0), 0)"
     try
-        let func13s = compilePreludeSource jit registry source13simple
+        let func13s = compileWithFunctions jit source13simple
         let result13s = runWithHeap func13s
         printfn "    Result: %d (expected: 0 - uninitialized)" result13s
     with ex ->
@@ -643,18 +667,18 @@ let demo () =
     let source13sg = "var arr = __arr_alloc(2); __arr_set(arr, 0, 42); __arr_get(arr, 0)"
     printfn "  Testing set+get: var arr = __arr_alloc(2); __arr_set(arr, 0, 42); __arr_get(arr, 0)"
     try
-        let func13sg = compilePreludeSource jit registry source13sg
+        let func13sg = compileWithFunctions jit source13sg
         let result13sg = runWithHeap func13sg
-        printfn "    Result: %d (raw), %d (decoded), expected: 42" result13sg (result13sg >>> 1)
+        printfn "    Result: %d (raw), %d (decoded), expected: 42" result13sg (result13sg >>> 3)
     with ex ->
         printfn "    Error: %s" ex.Message
     // Test 13: Full push test
     let source13full = "var arr = __arr_alloc(0); __arr_push(arr, 42); __arr_get(arr, 0)"
     printfn "  Testing full push: var arr = __arr_alloc(0); __arr_push(arr, 42); __arr_get(arr, 0)"
     try
-        let func13full = compilePreludeSource jit registry source13full
+        let func13full = compileWithFunctions jit source13full
         let result13full = runWithHeap func13full
-        printfn "    Result: %d (raw), %d (decoded), expected: 42" result13full (result13full >>> 1)
+        printfn "    Result: %d (raw), %d (decoded), expected: 42" result13full (result13full >>> 3)
     with ex ->
         printfn "    Error: %s" ex.Message
     printfn ""
@@ -663,7 +687,7 @@ let demo () =
     printfn "  Source: var arr = __arr_alloc(0); __arr_push(arr, 10); __arr_push(arr, 20); __arr_len(arr)"
     let source14 = "var arr = __arr_alloc(0); __arr_push(arr, 10); __arr_push(arr, 20); __arr_len(arr)"
     try
-        let func14 = compilePreludeSource jit registry source14
+        let func14 = compileWithFunctions jit source14
         let result14 = runWithHeap func14
         printfn "  Result: %d (expected: 2)" result14
     with ex ->

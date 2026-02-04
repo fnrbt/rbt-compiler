@@ -224,26 +224,6 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         freeArgs args; result
 
     // CPU-level intrinsics
-    | PIntrinsic(MemRead64), [ptr; offset] ->
-        let result = seqList [
-            loadToReg ctx ptr Reg.RAX
-            loadToReg ctx offset Reg.RCX
-            Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr(movRegMem Reg.RAX Reg.RAX)
-        ]
-        freeArgs args; result
-
-    | PIntrinsic(MemWrite64), [ptr; offset; value] ->
-        let result = seqList [
-            loadToReg ctx ptr Reg.RAX
-            loadToReg ctx offset Reg.RCX
-            loadToReg ctx value Reg.RDX
-            Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr(movMemReg Reg.RAX Reg.RDX)
-            Instr(xorRegReg Reg.RAX Reg.RAX)
-        ]
-        freeArgs args; result
-
     | PIntrinsic(MemBarrier), [] ->
         Instr(mfence())
 
@@ -340,8 +320,214 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         ]
         freeArgs args; result
 
-    // JS semantics operations - call runtime
-    | PJsOp(jsOp), args ->
+    // JS semantics operations - Smi fast path (TODO: add type checks and runtime fallback)
+    // 3-bit tagging: Smi has tag 001, value is in upper bits
+    | PJsOp(JsAdd), [a; b] ->
+        // Smi add: (a + b - 1) preserves tag when both are Smi
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.addRegReg Reg.RAX Reg.RCX)
+            Instr(X64.subImm32 Reg.RAX 1)  // adjust for double tag
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsSub), [a; b] ->
+        // Smi sub: (a - b + 1) preserves tag when both are Smi
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(subRegReg Reg.RAX Reg.RCX)
+            Instr(X64.addImm32 Reg.RAX 1)  // adjust for lost tag
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsMul), [a; b] ->
+        // Smi mul: untag both, multiply, retag
+        // ((a >> 3) * (b >> 3)) << 3 | 1
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.shrImm Reg.RAX 3)           // untag a
+            Instr(X64.shrImm Reg.RCX 3)           // untag b
+            Instr(X64.imulRegReg Reg.RAX Reg.RCX) // multiply
+            Instr(X64.shlImm Reg.RAX 3)           // shift left
+            Instr(X64.orImm32 Reg.RAX 1)          // add tag
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsDiv), [a; b] ->
+        // Smi div: untag both, divide, retag
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.shrImm Reg.RAX 3)      // untag a
+            Instr(X64.shrImm Reg.RCX 3)      // untag b
+            Instr(cqo())                     // sign-extend RAX into RDX:RAX
+            Instr(idivReg Reg.RCX)           // RAX = RDX:RAX / RCX
+            Instr(X64.shlImm Reg.RAX 3)      // shift left
+            Instr(X64.orImm32 Reg.RAX 1)     // add tag
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsMod), [a; b] ->
+        // Smi mod: untag both, divide, get remainder, retag
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.shrImm Reg.RAX 3)      // untag a
+            Instr(X64.shrImm Reg.RCX 3)      // untag b
+            Instr(cqo())                     // sign-extend RAX into RDX:RAX
+            Instr(idivReg Reg.RCX)           // RDX = remainder
+            Instr(X64.movRegReg Reg.RAX Reg.RDX)  // move remainder to RAX
+            Instr(X64.shlImm Reg.RAX 3)      // shift left
+            Instr(X64.orImm32 Reg.RAX 1)     // add tag
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsStrictEq), [a; b] ->
+        // Strict equality: compare raw tagged values, return tagged bool
+        // Result: 4 (false) or 5 (true) = 4 + (0 or 1)
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(sete Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)     // 0->4 (false), 1->5 (true)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsStrictNe), [a; b] ->
+        // Strict inequality: compare raw tagged values, return tagged bool
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setne Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)     // 0->4 (false), 1->5 (true)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsEq), [a; b] ->
+        // Loose equality (for now, same as strict - TODO: type coercion)
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(sete Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsNe), [a; b] ->
+        // Loose inequality (for now, same as strict - TODO: type coercion)
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setne Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsLt), [a; b] ->
+        // Less than (Smi comparison works directly since tag is same)
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setl Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)     // 0->4 (false), 1->5 (true)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsLe), [a; b] ->
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setle Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsGt), [a; b] ->
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setg Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsGe), [a; b] ->
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setge Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsNeg), [a] ->
+        // Smi negate: 2 - x (when x has tag 001, result has tag 001)
+        let result = seqList [
+            loadToReg ctx a Reg.RCX
+            Instr(X64.movImm64 Reg.RAX 2UL)
+            Instr(subRegReg Reg.RAX Reg.RCX)
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsNot), [a] ->
+        // Logical not: returns true (5) if falsy, false (4) if truthy
+        // Falsy values: false(4), null(2), undefined(3), Smi 0 (1)
+        // For now, simple: compare to false (4), return inverse
+        // TODO: proper falsy check
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            Instr(X64.cmpImm32 Reg.RAX 4)     // compare to false
+            Instr(sete Reg.RAX)               // 1 if equal to false
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)     // 0->4, 1->5
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsAnd), [a; b] ->
+        // Logical AND: returns a if falsy, else b
+        // For now, simplified: if a is false (4), return a, else return b
+        // TODO: proper falsy check and short-circuit
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            // If a is falsy (=4), keep a; else use b
+            Instr(X64.cmpImm32 Reg.RAX 4)
+            Instr(X64.cmovne Reg.RAX Reg.RCX) // if a != false, use b
+        ]
+        freeArgs args; result
+
+    | PJsOp(JsOr), [a; b] ->
+        // Logical OR: returns a if truthy, else b
+        // For now, simplified: if a is not false (4), return a, else return b
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            // If a is truthy (!= 4), keep a; else use b
+            Instr(X64.cmpImm32 Reg.RAX 4)
+            Instr(X64.cmove Reg.RAX Reg.RCX)  // if a == false, use b
+        ]
+        freeArgs args; result
+
+    | PJsOp(jsOp), _ ->
         failwithf "JsOp %A not yet implemented in LinearCodeGen" jsOp
 
     | _, _ ->
@@ -436,11 +622,14 @@ let rec compile (ctx: Context) (expr: Expr) : S =
             failwith "Multi-arg continuations not yet implemented in codegen"
 
     | If(cond, thn, els) ->
+        // With 3-bit tagging, false=4, true=5
+        // Compare against false (4): if not equal to false, it's truthy
         seqList [
             loadValue ctx cond
             (match cond with Var v -> free ctx v; Nil | _ -> Nil)
+            Instr(X64.movImm64 Reg.RCX 4UL)  // Load false value
             LabelBlock [
-                ("test", Br(CNotZero Reg.RAX, "then", "else"))
+                ("test", Br(CNotEqual(Reg.RAX, Reg.RCX), "then", "else"))
                 ("then", compile ctx thn)
                 ("else", compile ctx els)
             ]

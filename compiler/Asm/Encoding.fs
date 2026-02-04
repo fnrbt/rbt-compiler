@@ -167,6 +167,54 @@ module X64 =
     /// INT3 (breakpoint)
     let int3 () = [| 0xCCuy |]
 
+    /// SHR r64, imm8 (shift right by immediate)
+    let shrImm (dst: Reg) (imm: int) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteByte(0xC1uy)
+            b.WriteByte(modrm 0b11 5 (Reg.low3 dst))  // /5 = SHR
+            b.WriteByte(byte imm))
+
+    /// SHL r64, imm8 (shift left by immediate)
+    let shlImm (dst: Reg) (imm: int) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteByte(0xC1uy)
+            b.WriteByte(modrm 0b11 4 (Reg.low3 dst))  // /4 = SHL
+            b.WriteByte(byte imm))
+
+    /// OR r64, imm32
+    let orImm32 (dst: Reg) (imm: int32) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteByte(0x81uy)
+            b.WriteByte(modrm 0b11 1 (Reg.low3 dst))  // /1 = OR
+            b.WriteInt32LE(imm))
+
+    /// CMP r64, imm32
+    let cmpImm32 (dst: Reg) (imm: int32) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteByte(0x81uy)
+            b.WriteByte(modrm 0b11 7 (Reg.low3 dst))  // /7 = CMP
+            b.WriteInt32LE(imm))
+
+    /// CMOVE r64, r64 (conditional move if equal/zero)
+    let cmove (dst: Reg) (src: Reg) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteByte(0x0Fuy)
+            b.WriteByte(0x44uy)
+            b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
+
+    /// CMOVNE r64, r64 (conditional move if not equal/not zero)
+    let cmovne (dst: Reg) (src: Reg) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteByte(0x0Fuy)
+            b.WriteByte(0x45uy)
+            b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
+
 /// Code buffer for building functions
 type CodeBuffer() =
     let buffer = ResizeArray<byte>()

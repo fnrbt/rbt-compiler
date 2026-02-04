@@ -384,22 +384,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
     // CPU-level intrinsics
-    | LowIntrinsic(MemRead64), [ptr; offset] ->
-        seqList [
-            loadAtomTo ctx ptr Reg.RAX
-            loadAtomTo ctx offset Reg.RCX
-            Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr(movRegMem Reg.RAX Reg.RAX)
-        ]
-    | LowIntrinsic(MemWrite64), [ptr; offset; value] ->
-        seqList [
-            loadAtomTo ctx ptr Reg.RAX
-            loadAtomTo ctx offset Reg.RCX
-            loadAtomTo ctx value Reg.RDX
-            Instr(X64.addRegReg Reg.RAX Reg.RCX)
-            Instr(movMemReg Reg.RAX Reg.RDX)
-            Instr(X64.movImm64 Reg.RAX 0UL)
-        ]
     | LowIntrinsic(MemBarrier), [] ->
         Instr(mfence())
     // Builtins (runtime calls)
@@ -494,9 +478,181 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         // Return R13 value in RAX
         Instr(X64.movRegReg Reg.RAX Reg.R13)
 
-    // JS semantics operations - call runtime helpers
+    // JS semantics operations - Smi fast path (TODO: add type checks and runtime fallback)
+    | LowJsOp(JsAdd), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.addRegReg Reg.RAX Reg.RCX)
+            Instr(X64.subImm32 Reg.RAX 1)
+        ]
+
+    | LowJsOp(JsSub), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(subRegReg Reg.RAX Reg.RCX)
+            Instr(X64.addImm32 Reg.RAX 1)
+        ]
+
+    | LowJsOp(JsMul), [a; b] ->
+        // Smi mul: untag both, multiply, retag
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.shrImm Reg.RAX 3)
+            Instr(X64.shrImm Reg.RCX 3)
+            Instr(X64.imulRegReg Reg.RAX Reg.RCX)
+            Instr(X64.shlImm Reg.RAX 3)
+            Instr(X64.orImm32 Reg.RAX 1)
+        ]
+
+    | LowJsOp(JsDiv), [a; b] ->
+        // Smi div: untag both, divide, retag
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.shrImm Reg.RAX 3)
+            Instr(X64.shrImm Reg.RCX 3)
+            Instr(cqo())
+            Instr(idivReg Reg.RCX)
+            Instr(X64.shlImm Reg.RAX 3)
+            Instr(X64.orImm32 Reg.RAX 1)
+        ]
+
+    | LowJsOp(JsMod), [a; b] ->
+        // Smi mod: untag both, divide, get remainder, retag
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.shrImm Reg.RAX 3)
+            Instr(X64.shrImm Reg.RCX 3)
+            Instr(cqo())
+            Instr(idivReg Reg.RCX)
+            Instr(X64.movRegReg Reg.RAX Reg.RDX)
+            Instr(X64.shlImm Reg.RAX 3)
+            Instr(X64.orImm32 Reg.RAX 1)
+        ]
+
+    | LowJsOp(JsStrictEq), [a; b] ->
+        // Strict equality: compare raw tagged values, return tagged bool (4=false, 5=true)
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(sete Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsStrictNe), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setne Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsEq), [a; b] ->
+        // Loose equality (for now, same as strict - TODO: type coercion)
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(sete Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsNe), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setne Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsLt), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setl Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsLe), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setle Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsGt), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setg Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsGe), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+            Instr(setge Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsNeg), [a] ->
+        // Smi negate: 2 - x
+        seqList [
+            loadAtomTo ctx a Reg.RCX
+            Instr(X64.movImm64 Reg.RAX 2UL)
+            Instr(subRegReg Reg.RAX Reg.RCX)
+        ]
+
+    | LowJsOp(JsNot), [a] ->
+        // Logical not: returns true (5) if falsy, false (4) if truthy
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            Instr(X64.cmpImm32 Reg.RAX 4)
+            Instr(sete Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(X64.addImm32 Reg.RAX 4)
+        ]
+
+    | LowJsOp(JsAnd), [a; b] ->
+        // Logical AND: returns a if falsy, else b
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpImm32 Reg.RAX 4)
+            Instr(X64.cmovne Reg.RAX Reg.RCX)
+        ]
+
+    | LowJsOp(JsOr), [a; b] ->
+        // Logical OR: returns a if truthy, else b
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.cmpImm32 Reg.RAX 4)
+            Instr(X64.cmove Reg.RAX Reg.RCX)
+        ]
+
     | LowJsOp(jsOp), _ ->
-        // For now, just fail - JS ops need runtime support
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
 
     // Pre-compiled builtins - look up address and generate call
@@ -766,6 +922,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
 
         // === Branching cases: compile branches recursively, stop ===
         | Case(cond, thenBranch, elseBranch) ->
+            // With 3-bit tagging, false=4, true=5
+            // Compare against false (4): if equal to false, go to else
             let thenCtx = {
                 FreeRegs = List.ofSeq ctx.FreeRegs
                 VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
@@ -781,7 +939,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             acc.Add(LabelBlock [
                 ("if_check", seqList [
                     loadAtom ctx cond
-                    Br(Cond.CZero Reg.RAX, "if_else", "if_then")
+                    Instr(X64.movImm64 Reg.RCX 4UL)  // Load false value
+                    Br(Cond.CEqual(Reg.RAX, Reg.RCX), "if_else", "if_then")
                 ])
                 ("if_then", compile thenCtx builtins thenBranch)
                 ("if_else", compile elseCtx builtins elseBranch)

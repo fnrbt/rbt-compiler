@@ -170,6 +170,10 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
         (HL.Store(W64, addrImp, valueImp), TInt64, env'')
 
+    // memBarrier - memory fence for lock-free data structures
+    | Call(None, mi, []) when mi.Name = "memBarrier" ->
+        (HL.Intrinsic(MemBarrier, []), TInt64, env)
+
     // callIndirect1/2/3 - indirect function calls
     | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
         let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr

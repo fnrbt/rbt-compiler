@@ -14,15 +14,14 @@ open Js.Compile.Compile
 open Js.IC.PropertyIC
 open Js.Asm.Jit
 
-// Global JIT compiler and intrinsic registry for test runner
+// Global JIT compiler for test runner
 let mutable private globalTestJit: JitCompiler option = None
-let mutable private globalRegistry: IntrinsicRegistry option = None
 
 /// Initialize JIT and heap for tests
 let private ensureJitInitialized() =
-    match globalTestJit, globalRegistry with
-    | Some jit, Some _ -> jit
-    | _ ->
+    match globalTestJit with
+    | Some jit -> jit
+    | None ->
         if Js.Runtime.Heap.globalHeap.IsNone then
             Js.Runtime.Heap.initDefault()
         initHeapState()
@@ -37,22 +36,17 @@ let private ensureJitInitialized() =
         // Register spec-like builtins (strictEqual, typeof, etc.)
         Js.Runtime.SpecBuiltins.register()
 
-        // Create intrinsic registry (for prelude compilation)
-        let registry = Js.Runtime.Builtins.createRegistry()
-
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
         Js.Runtime.Builtins.initGlobalThis() |> ignore
-        Js.Runtime.Prelude.load jit registry
+        Js.Runtime.Prelude.load jit
 
         globalTestJit <- Some jit
-        globalRegistry <- Some registry
         jit
 
 /// Run JavaScript code and return the result as JsValue
-/// Uses intrinsics for async/await support
 let run (code: string) : JsValue =
     let jit = ensureJitInitialized()
-    let func = compileWithFunctions jit globalRegistry code
+    let func = compileWithFunctions jit code
     System.Console.Out.Flush()
     System.Console.Error.Flush()
     printfn "  DEBUG: About to call runWithHeap..."
@@ -1180,7 +1174,7 @@ let main args =
         // Debug: print IR for 42 === 43
         printfn "  DEBUG: IR for '42 === 43':"
         let ast43 = Js.Lang.Parser.parse "42 === 43"
-        let ir43 = Js.Compile.JsToIR.compileUser ast43
+        let ir43 = Js.Compile.JsToIR.compileProgram ast43
         printfn "    %A" ir43
         runTest "42 === 43" "42 === 43" "false" |> ignore
         runTest "5 < 10" "5 < 10" "true" |> ignore
@@ -1243,7 +1237,7 @@ let main args =
         printfn "  Testing user method call: function f(x){return x+1;} var obj={fn:f}; obj.fn(5)"
         // Debug: print IR for user method call
         let userMethodAst = Js.Lang.Parser.parse "function f(x){return x+1;} var obj={fn:f}; obj.fn(5)"
-        let userMethodProg = Js.Compile.JsToIR.compileProgramToIR None userMethodAst
+        let userMethodProg = Js.Compile.JsToIR.compileProgramToIR userMethodAst
         printfn "    User method IR functions:"
         for f in userMethodProg.Functions do
             printfn "      %s: %d params" f.Name (List.length f.Params)
@@ -1264,7 +1258,7 @@ let main args =
         // Debug Math.abs(5) IR
         printfn "  DEBUG: IR for 'Math.abs(5)':"
         let absAst = Js.Lang.Parser.parse "Math.abs(5)"
-        let absProg = Js.Compile.JsToIR.compileProgramToIR None absAst
+        let absProg = Js.Compile.JsToIR.compileProgramToIR absAst
         printfn "    Functions: %A" (absProg.Functions |> List.map (fun f -> f.Name))
         printfn "    Main IR:\n%s" (Js.IR.HighLang.prettyPrint absProg.Main)
 
@@ -1389,7 +1383,7 @@ let main args =
 
             // Parse and compile to IR
             let ast = Js.Lang.Parser.parse "Math.abs(5)"
-            let prog = Js.Compile.JsToIR.compileProgramToIR None ast
+            let prog = Js.Compile.JsToIR.compileProgramToIR ast
             printfn "      Functions: %A" (prog.Functions |> List.map (fun f -> f.Name, f.Params))
             printfn "      Main IR: %s" (Js.IR.HighLang.prettyPrint prog.Main)
 
@@ -1422,7 +1416,7 @@ let main args =
             // Compare: dump user method call code
             printfn "    DEBUG: Dumping generated code for user method call:"
             let userAst = Js.Lang.Parser.parse "function f(x){return x+1;} var obj={fn:f}; obj.fn(5)"
-            let userProg = Js.Compile.JsToIR.compileProgramToIR None userAst
+            let userProg = Js.Compile.JsToIR.compileProgramToIR userAst
             let userAnf = Js.IR.ANF.anfModule userProg
             let userCps = Js.IR.CpsConvert.convertModule userAnf
             let userLinear = Js.IR.Linearity.linearizeProgram userCps
@@ -1448,7 +1442,7 @@ let main args =
         try
             // Debug: compile but don't run, dump code
             let ternAst = Js.Lang.Parser.parse "3 < 7 ? 3 : 7"
-            let ternIR = Js.Compile.JsToIR.compileProgramToIR None ternAst
+            let ternIR = Js.Compile.JsToIR.compileProgramToIR ternAst
             printfn "    Ternary IR:"
             printfn "      %A" ternIR.Main
 
@@ -1579,7 +1573,7 @@ let main args =
         // Debug: dump the compiled code for Math.min(3, 7) call
         printfn "      Compiling Math.min(3, 7) caller code..."
         let minAst = Js.Lang.Parser.parse "Math.min(3, 7)"
-        let minProg = Js.Compile.JsToIR.compileProgramToIR None minAst
+        let minProg = Js.Compile.JsToIR.compileProgramToIR minAst
         printfn "      IR: %s" (Js.IR.HighLang.prettyPrint minProg.Main)
         // Test: call Math.min FIRST (before any Math.floor) to see if order matters
         printfn "      Testing Math.min(3, 7) BEFORE Math.floor..."

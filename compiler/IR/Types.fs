@@ -27,11 +27,9 @@ type Op =
 
 /// CPU-level intrinsics (emitted inline as special instructions)
 /// This is a closed set - only specific CPU operations
-/// Note: Load/Store/PtrAdd are first-class IR nodes, not intrinsics
+/// Note: Load/Store are first-class IR nodes, not intrinsics
 type Intrinsic =
-    | MemRead64          // Read int64 from ptr+offset
-    | MemWrite64         // Write int64 to ptr+offset
-    | MemBarrier         // Memory fence (mfence)
+    | MemBarrier         // Memory fence (mfence) - for lock-free data structures
 
 /// JS semantics operations (call runtime, may specialize later)
 /// This is a closed set - uniform "op + args" pattern

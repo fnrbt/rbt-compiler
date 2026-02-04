@@ -1,14 +1,10 @@
 /// Compile JavaScript AST to Imperative IR
-/// Inlines intrinsics at IR level
 module Js.Compile.JsToIR
 
 open Js.Lang.Ast
 open Js.Runtime.Context
-open Js.Runtime.Builtins
-// Alias the Intrinsic record type before Js.IR.Types shadows it
-type JsIntrinsic = Js.Runtime.Builtins.Intrinsic
-// Alias the module for functions like createICSlowPathIntrinsic
-module Intrinsics = Js.Runtime.Builtins
+// Alias for Builtins module (hashPropertyName, etc.)
+module Builtins = Js.Runtime.Builtins
 open Js.IR.Types
 // Alias for HighLang to avoid conflicts with Js.Lang.Ast.Expr
 module HL = Js.IR.HighLang
@@ -442,8 +438,6 @@ type ICDataAllocator() =
         member this.Dispose() = this.Free()
 
 type CompileCtx = {
-    /// Intrinsic registry (None = user code, intrinsics not allowed)
-    Intrinsics: IntrinsicRegistry option
     /// Local variables in scope (for closure analysis)
     Locals: Set<string>
     /// Parameters of current function
@@ -495,9 +489,8 @@ let private getPreludeGlobals () : Map<string, int64> =
         | None -> None)
     |> Map.ofList
 
-let makeCtx (intrinsics: IntrinsicRegistry option) (escaping: Set<string>) =
-    { Intrinsics = intrinsics
-      Locals = Set.empty
+let makeCtx (escaping: Set<string>) =
+    { Locals = Set.empty
       Params = Set.empty
       KnownFunctions = Set.empty
       FunctionCaptures = Map.empty
@@ -624,35 +617,9 @@ let canBeSmi (n: float) : bool =
     n >= -268435456.0 &&  // -2^28
     n <= 268435455.0      // 2^28 - 1
 
-/// Convert a comparison result (0/1) to proper JS boolean (true/false heap values)
-/// ICmp returns 0 or 1, but JS needs the special true/false heap pointers
-let wrapBoolean (cmpResult: HL.Expr) : HL.Expr =
-    // if cmpResult then trueValue else falseValue
-    HL.If(cmpResult,
-          HL.Const(SpecialValues.trueValue()),
-          HL.Const(SpecialValues.falseValue()))
-
-/// Unwrap a wrapBoolean pattern to get the raw comparison result.
-/// If expr is If(cmp, TRUE, FALSE), return cmp. Otherwise return expr.
-/// This is needed because wrapBoolean returns 5 (TRUE) or 4 (FALSE),
-/// but both are non-zero, so using a wrapped boolean directly as a condition fails.
-let unwrapBoolean (expr: HL.Expr) : HL.Expr =
-    match expr with
-    | HL.If(cmp, HL.Lit(HL.LInt thenVal), HL.Lit(HL.LInt elseVal)) ->
-        // Check if this matches the wrapBoolean pattern (If(cmp, TRUE=5, FALSE=4))
-        if thenVal = SpecialValues.trueValue() && elseVal = SpecialValues.falseValue() then
-            cmp
-        else
-            expr
-    | _ -> expr
-
-/// Emit IR for strict equality comparison (===)
-/// Uses __strict_eq builtin for reference equality.
-/// String content comparison requires the __str_eq intrinsic.
-let emitStrictEq (ctx: CompileCtx) (left: HL.Expr) (right: HL.Expr) : HL.Expr * HL.Expr list =
-    // Call __strict_eq builtin for reference equality (returns 0/1)
-    // Wrap result to JS true/false
-    (wrapBoolean (HL.Builtin("__strict_eq", [left; right])), [])
+// NOTE: wrapBoolean, unwrapBoolean, and emitStrictEq have been removed.
+// With JsOp comparisons flowing through the pipeline, codegen returns tagged
+// booleans (4=false, 5=true) and conditions compare against false (4).
 
 /// Emit IR for object allocation (bump pointer)
 /// Object layout: [shape:8][slot0:4][slot1:4]... (64-bit shape, 32-bit compressed slots)
@@ -831,242 +798,6 @@ let emitClosureGetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: 
     (result, stmts)
 
 // ============================================================================
-// Intrinsic Inlining
-// ============================================================================
-
-/// Substitute variables in Expr
-let rec substExpr (subst: Map<string, HL.Expr>) (expr: HL.Expr) : HL.Expr =
-    match expr with
-    | HL.Lit _ -> expr
-    | HL.Var v ->
-        match Map.tryFind v subst with
-        | Some e -> e
-        | None -> expr
-    | HL.Op(op, args) ->
-        HL.Op(op, List.map (substExpr subst) args)
-    | HL.Intrinsic(intr, args) ->
-        HL.Intrinsic(intr, List.map (substExpr subst) args)
-    | HL.Builtin(name, args) ->
-        HL.Builtin(name, List.map (substExpr subst) args)
-    | HL.JsOp(op, args) ->
-        HL.JsOp(op, List.map (substExpr subst) args)
-    | HL.Load(size, ptr) ->
-        HL.Load(size, substExpr subst ptr)
-    | HL.Store(size, ptr, value) ->
-        HL.Store(size, substExpr subst ptr, substExpr subst value)
-    | HL.Call(name, args) ->
-        HL.Call(name, List.map (substExpr subst) args)
-    | HL.CallIndirect(addr, args) ->
-        HL.CallIndirect(substExpr subst addr, List.map (substExpr subst) args)
-    | HL.Builtin(name, args) ->
-        HL.Builtin(name, List.map (substExpr subst) args)
-    | HL.ICGet(obj, propHash, icDataAddr) ->
-        HL.ICGet(substExpr subst obj, propHash, icDataAddr)
-    | HL.FuncAddr _ -> expr  // Function name is constant
-    | HL.This -> expr  // 'this' is not a variable
-    | HL.JsCall(func, thisArg, args) ->
-        HL.JsCall(func, substExpr subst thisArg, List.map (substExpr subst) args)
-    | HL.JsCallIndirect(addr, thisArg, args) ->
-        HL.JsCallIndirect(substExpr subst addr, substExpr subst thisArg, List.map (substExpr subst) args)
-    // JS structural operations
-    | HL.JsPropGet(obj, prop) ->
-        HL.JsPropGet(substExpr subst obj, prop)
-    | HL.JsPropGetDyn(obj, key) ->
-        HL.JsPropGetDyn(substExpr subst obj, substExpr subst key)
-    | HL.JsPropSet(obj, prop, value) ->
-        HL.JsPropSet(substExpr subst obj, prop, substExpr subst value)
-    | HL.JsPropSetDyn(obj, key, value) ->
-        HL.JsPropSetDyn(substExpr subst obj, substExpr subst key, substExpr subst value)
-    | HL.JsArrayGet(arr, idx) ->
-        HL.JsArrayGet(substExpr subst arr, substExpr subst idx)
-    | HL.JsArraySet(arr, idx, value) ->
-        HL.JsArraySet(substExpr subst arr, substExpr subst idx, substExpr subst value)
-    | HL.JsNewArray(elems) ->
-        HL.JsNewArray(List.map (substExpr subst) elems)
-    | HL.JsNewObject(props) ->
-        HL.JsNewObject(props |> List.map (fun (name, value) -> (name, substExpr subst value)))
-    // Control flow constructs (from TypedPtr intrinsics)
-    | HL.Let(vars, value, body) ->
-        // Remove bound vars from subst for body (shadowing)
-        let subst' = vars |> List.fold (fun s v -> Map.remove v s) subst
-        HL.Let(vars, substExpr subst value, substExpr subst' body)
-    | HL.Seq(a, b) ->
-        HL.Seq(substExpr subst a, substExpr subst b)
-    | HL.If(cond, thenBr, elseBr) ->
-        HL.If(substExpr subst cond, substExpr subst thenBr, substExpr subst elseBr)
-    | HL.Set(v, value) ->
-        // Set doesn't substitute the variable name, just the value
-        HL.Set(v, substExpr subst value)
-    | HL.Loop body ->
-        HL.Loop(substExpr subst body)
-    | HL.Break(level, values) ->
-        HL.Break(level, List.map (substExpr subst) values)
-    | HL.Continue level ->
-        HL.Continue level
-    | HL.Return values ->
-        HL.Return(List.map (substExpr subst) values)
-    | HL.Lambda(paramNames, body) ->
-        // Remove params from subst for body
-        let subst' = paramNames |> List.fold (fun s v -> Map.remove v s) subst
-        HL.Lambda(paramNames, substExpr subst' body)
-    | HL.LetRec(bindings, body) ->
-        // Remove all bound names from subst
-        let names = bindings |> List.map (fun (n, _, _) -> n)
-        let subst' = names |> List.fold (fun s v -> Map.remove v s) subst
-        let bindings' = bindings |> List.map (fun (n, ps, b) ->
-            let subst'' = ps |> List.fold (fun s v -> Map.remove v s) subst'
-            (n, ps, substExpr subst'' b))
-        HL.LetRec(bindings', substExpr subst' body)
-    | HL.Block body ->
-        HL.Block(substExpr subst body)
-    | HL.Await(promise, asyncPromise) ->
-        HL.Await(substExpr subst promise, asyncPromise)
-
-/// Collect all variables assigned (Set) in an expression (local variables)
-let rec collectAssignedVars (expr: HL.Expr) : Set<string> =
-    match expr with
-    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _ -> Set.empty
-    | HL.Set(v, value) -> Set.add v (collectAssignedVars value)
-    | HL.Let(_, value, body) -> Set.union (collectAssignedVars value) (collectAssignedVars body)
-    | HL.LetRec(bindings, body) ->
-        let bindingVars = bindings |> List.map (fun (_, _, b) -> collectAssignedVars b) |> Set.unionMany
-        Set.union bindingVars (collectAssignedVars body)
-    | HL.Lambda(_, body) -> collectAssignedVars body
-    | HL.Seq(a, b) -> Set.union (collectAssignedVars a) (collectAssignedVars b)
-    | HL.If(c, t, e) -> Set.unionMany [collectAssignedVars c; collectAssignedVars t; collectAssignedVars e]
-    | HL.Loop body -> collectAssignedVars body
-    | HL.Break(_, values) -> values |> List.map collectAssignedVars |> Set.unionMany
-    | HL.Continue _ -> Set.empty
-    | HL.Return values -> values |> List.map collectAssignedVars |> Set.unionMany
-    | HL.Op(_, args) -> args |> List.map collectAssignedVars |> Set.unionMany
-    | HL.Load(_, ptr) -> collectAssignedVars ptr
-    | HL.Store(_, ptr, value) -> Set.union (collectAssignedVars ptr) (collectAssignedVars value)
-    | HL.JsOp(_, args) -> args |> List.map collectAssignedVars |> Set.unionMany
-    | HL.JsPropGet(obj, _) -> collectAssignedVars obj
-    | HL.JsPropSet(obj, _, value) -> Set.union (collectAssignedVars obj) (collectAssignedVars value)
-    | HL.JsPropGetDyn(obj, key) -> Set.union (collectAssignedVars obj) (collectAssignedVars key)
-    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [collectAssignedVars obj; collectAssignedVars key; collectAssignedVars value]
-    | HL.JsArrayGet(arr, idx) -> Set.union (collectAssignedVars arr) (collectAssignedVars idx)
-    | HL.JsArraySet(arr, idx, value) -> Set.unionMany [collectAssignedVars arr; collectAssignedVars idx; collectAssignedVars value]
-    | HL.JsNewArray elems -> elems |> List.map collectAssignedVars |> Set.unionMany
-    | HL.JsNewObject props -> props |> List.map (snd >> collectAssignedVars) |> Set.unionMany
-    | HL.Call(_, args) -> args |> List.map collectAssignedVars |> Set.unionMany
-    | HL.CallIndirect(addr, args) -> Set.union (collectAssignedVars addr) (args |> List.map collectAssignedVars |> Set.unionMany)
-    | HL.Builtin(_, args) -> args |> List.map collectAssignedVars |> Set.unionMany
-    | HL.Intrinsic(_, args) -> args |> List.map collectAssignedVars |> Set.unionMany
-    | HL.Throw(_, payload) -> payload |> List.map collectAssignedVars |> Set.unionMany
-    | HL.Try(body, catches, catchAll) ->
-        let bodyVars = collectAssignedVars body
-        let catchVars = catches |> List.map (fun (_, bindings, handler) ->
-            Set.union (Set.ofList bindings) (collectAssignedVars handler)) |> Set.unionMany
-        let catchAllVars = catchAll |> Option.map collectAssignedVars |> Option.defaultValue Set.empty
-        Set.unionMany [bodyVars; catchVars; catchAllVars]
-    | HL.Rethrow _ -> Set.empty
-    | HL.JsCall(_, thisArg, args) -> Set.union (collectAssignedVars thisArg) (args |> List.map collectAssignedVars |> Set.unionMany)
-    | HL.JsCallIndirect(addr, thisArg, args) -> Set.unionMany [collectAssignedVars addr; collectAssignedVars thisArg; args |> List.map collectAssignedVars |> Set.unionMany]
-    | HL.ICGet(obj, _, _) -> collectAssignedVars obj
-    | HL.Await(promise, _) -> collectAssignedVars promise
-
-/// Rename all local variables to fresh names
-let renameLocals (ctx: CompileCtx) (paramNames: string list) (body: HL.Expr) : HL.Expr =
-    let localVars = collectAssignedVars body
-    // Exclude parameters (they're substituted separately)
-    let localsToRename = Set.difference localVars (Set.ofList paramNames)
-    // Build rename map: oldName -> freshName
-    let renameMap =
-        localsToRename
-        |> Set.toList
-        |> List.map (fun v -> (v, fresh ctx v))
-        |> Map.ofList
-    // Rename in body (substitute old names with Var(newName))
-    let renameSubst = renameMap |> Map.map (fun _ newName -> HL.Var newName)
-    // Substitute and also rename LHS of Set
-    let rec renameExpr (expr: HL.Expr) : HL.Expr =
-        match expr with
-        | HL.Set(v, value) ->
-            let newV = Map.tryFind v renameMap |> Option.defaultValue v
-            HL.Set(newV, substExpr renameSubst value)
-        | _ -> substExpr renameSubst expr
-    renameExpr body
-
-/// Inline an intrinsic call, returning Expr
-/// The intrinsic body is an Expr, we need to convert to expression context
-let inlineIntrinsic (ctx: CompileCtx) (intr: JsIntrinsic) (args: HL.Expr list) : HL.Expr * HL.Expr list =
-    // First rename all local variables to fresh names to avoid collisions
-    let renamedBody = renameLocals ctx intr.Parameters intr.Body
-
-    // Build substitution map: param -> arg
-    let subst =
-        List.zip intr.Parameters args
-        |> Map.ofList
-
-    // Substitute parameters in renamed body
-    let body = substExpr subst renamedBody
-
-    // Simple extraction: look for Return at the end of a flat Seq
-    // Or treat the body as an expression if it's a simple operation
-    //
-    // IMPORTANT: We DON'T extract prefix from inside Let bodies because
-    // the prefix might reference variables bound by outer Lets. Instead,
-    // we only extract prefix from top-level Seq chains, and rebuild Lets
-    // around the final result (keeping all statements inside the Let scope).
-    let rec extractReturn (expr: HL.Expr) : HL.Expr option * HL.Expr list =
-        match expr with
-        | HL.Return [e] -> (Some e, [])
-        | HL.Seq(a, b) ->
-            let (result, suffix) = extractReturn b
-            match result with
-            | Some _ -> (result, a :: suffix)
-            | None -> (None, [expr])
-        // Let: recurse into body, but keep ALL statements inside the Let
-        // by wrapping the extracted result expression
-        | HL.Let(vars, value, body) ->
-            let (result, prefix) = extractReturnKeepingScope body
-            match result with
-            | Some e -> (Some (HL.Let(vars, value, e)), prefix)
-            | None -> (None, [expr])
-        // If: recurse into both branches, combine results
-        | HL.If(cond, thenBr, elseBr) ->
-            let (thenResult, _) = extractReturnKeepingScope thenBr
-            let (elseResult, _) = extractReturnKeepingScope elseBr
-            match thenResult, elseResult with
-            | Some thenE, Some elseE -> (Some (HL.If(cond, thenE, elseE)), [])
-            | _ -> (None, [expr])
-        // Simple expression cases - treat as the result directly
-        | HL.Var _ | HL.Lit _ | HL.Op(_, _) | HL.Load(_, _) -> (Some expr, [])
-        | _ -> (None, [expr])
-    // Helper: extract return but DON'T split out prefix statements
-    // This keeps all statements inside their variable scope
-    and extractReturnKeepingScope (expr: HL.Expr) : HL.Expr option * HL.Expr list =
-        match expr with
-        | HL.Return [e] -> (Some e, [])
-        | HL.Seq(a, b) ->
-            let (result, _) = extractReturnKeepingScope b
-            match result with
-            | Some e -> (Some (HL.Seq(a, e)), [])  // Keep 'a' in the Seq, don't extract
-            | None -> (None, [])
-        | HL.Let(vars, value, body) ->
-            let (result, _) = extractReturnKeepingScope body
-            match result with
-            | Some e -> (Some (HL.Let(vars, value, e)), [])
-            | None -> (None, [])
-        // If: recurse into both branches
-        | HL.If(cond, thenBr, elseBr) ->
-            let (thenResult, _) = extractReturnKeepingScope thenBr
-            let (elseResult, _) = extractReturnKeepingScope elseBr
-            match thenResult, elseResult with
-            | Some thenE, Some elseE -> (Some (HL.If(cond, thenE, elseE)), [])
-            | _ -> (None, [])
-        | HL.Var _ | HL.Lit _ | HL.Op(_, _) | HL.Load(_, _) -> (Some expr, [])
-        | _ -> (None, [])
-
-    match extractReturn body with
-    | (Some e, prefix) -> (e, prefix)
-    | (None, _) ->
-        // Complex intrinsic - should be a function call instead
-        failwithf "Intrinsic '%s' has complex control flow - should be compiled as function" intr.Name
-
-// ============================================================================
 // JS AST to Expr/Expr
 // ============================================================================
 
@@ -1107,50 +838,28 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (l, lPre) = compileExpr ctx left
         let (r, rPre) = compileExpr ctx right
 
-        // Smi arithmetic with 3-bit tagging (tag = 001):
-        // Smi value = (n << 3) | 1
-        // - Add: ((a>>3) + (b>>3)) << 3 | 1 = untag, add, retag
-        // - Sub: ((a>>3) - (b>>3)) << 3 | 1 = untag, sub, retag
-        // - Mul: ((a>>3) * (b>>3)) << 3 | 1 = untag both, mul, retag
-        // - Div: ((a>>3) / (b>>3)) << 3 | 1 = untag both, div, retag
-        // Optimization: (a-1) + (b-1) + 2 = a + b simplifies add/sub
-        // Actually for add: (a<<3|1) + (b<<3|1) - 1 = ((a+b)<<3|1)
+        // JS operations flow through the pipeline as JsOp nodes.
+        // Codegen handles the implementation details (Smi fast paths, runtime calls).
         let result =
             match op with
-            | BinOp.Add ->
-                // (a + b - 1) gives correct Smi result
-                HL.Op(ISub W64, [HL.Op(IAdd W64, [l; r]); HL.Const 1L])
-            | BinOp.Sub ->
-                // (a - b + 1) gives correct Smi result
-                HL.Op(IAdd W64, [HL.Op(ISub W64, [l; r]); HL.Const 1L])
-            | BinOp.Mul ->
-                // Untag both, multiply, retag: ((a>>3) * (b>>3)) << 3 | 1
-                let aVal = HL.Op(IShr W64, [l; HL.Const 3L])
-                let bVal = HL.Op(IShr W64, [r; HL.Const 3L])
-                let product = HL.Op(IMul W64, [aVal; bVal])
-                HL.Op(IOr W64, [HL.Op(IShl W64, [product; HL.Const 3L]); HL.Const 1L])
-            | BinOp.Div ->
-                // Untag both, divide, retag: ((a>>3) / (b>>3)) << 3 | 1
-                let aVal = HL.Op(IShr W64, [l; HL.Const 3L])
-                let bVal = HL.Op(IShr W64, [r; HL.Const 3L])
-                let quotient = HL.Op(IDiv W64, [aVal; bVal])
-                HL.Op(IOr W64, [HL.Op(IShl W64, [quotient; HL.Const 3L]); HL.Const 1L])
-            | BinOp.Mod ->
-                // Untag both, mod, retag: ((a>>3) % (b>>3)) << 3 | 1
-                let aVal = HL.Op(IShr W64, [l; HL.Const 3L])
-                let bVal = HL.Op(IShr W64, [r; HL.Const 3L])
-                let remainder = HL.JsOp(JsMod, [aVal; bVal])
-                HL.Op(IOr W64, [HL.Op(IShl W64, [remainder; HL.Const 3L]); HL.Const 1L])
-            | BinOp.Lt -> wrapBoolean (HL.Op(ICmp(W64, Lt), [l; r]))
-            | BinOp.Le -> wrapBoolean (HL.Op(ICmp(W64, Le), [l; r]))
-            | BinOp.Gt -> wrapBoolean (HL.Op(ICmp(W64, Gt), [l; r]))
-            | BinOp.Ge -> wrapBoolean (HL.Op(ICmp(W64, Ge), [l; r]))
-            | BinOp.Eq -> wrapBoolean (HL.Op(ICmp(W64, Eq), [l; r]))  // TODO: type coercion
-            | BinOp.Ne -> wrapBoolean (HL.Op(ICmp(W64, Ne), [l; r]))  // TODO: type coercion
-            // Strict equality handled below with extra prefix
-            | BinOp.StrictEq | BinOp.StrictNe -> HL.Const 0L  // placeholder
-            | BinOp.And -> HL.Op(IAnd W64, [l; r])
-            | BinOp.Or -> HL.Op(IOr W64, [l; r])
+            // Arithmetic - codegen handles Smi fast path
+            | BinOp.Add -> HL.JsOp(JsAdd, [l; r])
+            | BinOp.Sub -> HL.JsOp(JsSub, [l; r])
+            | BinOp.Mul -> HL.JsOp(JsMul, [l; r])
+            | BinOp.Div -> HL.JsOp(JsDiv, [l; r])
+            | BinOp.Mod -> HL.JsOp(JsMod, [l; r])
+            // Comparisons - codegen returns tagged boolean (4=false, 5=true)
+            | BinOp.Lt -> HL.JsOp(JsLt, [l; r])
+            | BinOp.Le -> HL.JsOp(JsLe, [l; r])
+            | BinOp.Gt -> HL.JsOp(JsGt, [l; r])
+            | BinOp.Ge -> HL.JsOp(JsGe, [l; r])
+            | BinOp.Eq -> HL.JsOp(JsEq, [l; r])    // TODO: type coercion
+            | BinOp.Ne -> HL.JsOp(JsNe, [l; r])    // TODO: type coercion
+            | BinOp.StrictEq -> HL.JsOp(JsStrictEq, [l; r])
+            | BinOp.StrictNe -> HL.JsOp(JsStrictNe, [l; r])
+            // Logical operators
+            | BinOp.And -> HL.JsOp(JsAnd, [l; r])
+            | BinOp.Or -> HL.JsOp(JsOr, [l; r])
             // Bitwise operators with 3-bit tagging (Smi = (n << 3) | 1)
             // Need to untag, perform operation, retag
             | BinOp.BitAnd ->
@@ -1184,31 +893,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let result = HL.Op(IShr W64, [untagL; untagR])
                 HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
 
-        // Handle strict equality - pointer equality for now
-        // TODO: String content comparison requires compiled function call
-        match op with
-        | BinOp.StrictEq ->
-            let (eqExpr, eqPre) = emitStrictEq ctx l r
-            (eqExpr, lPre @ rPre @ eqPre)
-        | BinOp.StrictNe ->
-            let (eqExpr, eqPre) = emitStrictEq ctx l r
-            let neExpr = HL.Op(ISub W64, [HL.Const 1L; eqExpr])
-            (neExpr, lPre @ rPre @ eqPre)
-        | _ ->
-            (result, lPre @ rPre)
+        (result, lPre @ rPre)
 
     | EUnary(UnaryOp.Neg, operand) ->
         let (e, pre) = compileExpr ctx operand
-        // Smi negation: -(n<<3|1) + 2 = (-n<<3)|1
-        // Formula: 0 - e + 2
-        (HL.Op(IAdd W64, [HL.Op(ISub W64, [HL.Const 0L; e]); HL.Const 2L]), pre)
+        // Negation - codegen handles Smi fast path
+        (HL.JsOp(JsNeg, [e]), pre)
 
     | EUnary(UnaryOp.Not, operand) ->
         let (e, pre) = compileExpr ctx operand
-        // Logical not: if e then 0 else 1
-        let tmp = fresh ctx "not"
-        let stmt = HL.If(e, HL.Set(tmp, HL.Const 0L), HL.Set(tmp, HL.Const 1L))
-        (HL.Var tmp, pre @ [stmt])
+        // Logical not - codegen handles it (returns tagged true/false)
+        (HL.JsOp(JsNot, [e]), pre)
 
     | EUnary(UnaryOp.TypeOf, operand) ->
         // typeof returns a type indicator using new 3-bit tagging
@@ -1474,25 +1169,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (HL.Const 0L, [])
 
     | ECall(EVar name, args) when name.StartsWith("__") ->
-        // Intrinsic call - inline if in prelude mode
-        match ctx.Intrinsics with
-        | Some registry ->
-            match tryFind registry name with
-            | Some intr ->
-                // Compile arguments
-                let (argExprs, argPres) =
-                    args |> List.map (compileExpr ctx) |> List.unzip
-                let allPre = List.concat argPres
-
-                // Inline the intrinsic
-                let (result, intrPre) = inlineIntrinsic ctx intr argExprs
-
-                (result, allPre @ intrPre)
-
-            | None ->
-                failwithf "Unknown intrinsic: %s" name
-        | None ->
-            failwithf "Intrinsic %s not allowed outside prelude" name
+        // Builtin call - emit HL.Builtin, resolved at codegen time
+        let (argExprs, argPres) =
+            args |> List.map (compileExpr ctx) |> List.unzip
+        let allPre = List.concat argPres
+        (HL.Builtin(name, argExprs), allPre)
 
     | ECall(EVar name, args) ->
         // Check if this might be a closure call (function stored in variable)
@@ -1586,7 +1267,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (newShape.Id, 0)
 
         let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
-        let propHash = Intrinsics.hashPropertyName methodName
+        let propHash = Builtins.hashPropertyName methodName
 
         // Get method value via IC, then extract function pointer
         let methodTmp = fresh ctx "method"
@@ -1686,7 +1367,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
 
                 // Hash the property name for slow path lookup
-                let propHash = Intrinsics.hashPropertyName prop
+                let propHash = Builtins.hashPropertyName prop
 
                 // Use ICGet for inline cache property access
                 (HL.ICGet(HL.Var objName, propHash, int64 icAddr), [])
@@ -1715,7 +1396,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
 
         // Hash the property name for slow path lookup
-        let propHash = Intrinsics.hashPropertyName prop
+        let propHash = Builtins.hashPropertyName prop
 
         // Store obj in temp var, then use ICGet
         let objTmp = fresh ctx "obj"
@@ -1852,8 +1533,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (t, tPre) = compileExpr ctx thenE
         let (e, ePre) = compileExpr ctx elseE
         let tmp = fresh ctx "tern"
-        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
-        let stmt = HL.If(unwrapBoolean c,
+        // JsOp comparisons return tagged bool (4=false, 5=true)
+        // Codegen compares against 4 (false) to determine truthiness
+        let stmt = HL.If(c,
             HL.seqList(tPre @ [HL.Set(tmp, t)]),
             HL.seqList(ePre @ [HL.Set(tmp, e)]))
         (HL.Var tmp, cPre @ [stmt])
@@ -1958,7 +1640,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (newShape.Id, 0)
 
         let protoIcAddr = ctx.ICData.Allocate(protoShapeId, protoSlotOffset)
-        let protoPropHash = Intrinsics.hashPropertyName "prototype"
+        let protoPropHash = Builtins.hashPropertyName "prototype"
 
         let protoTmp = fresh ctx "proto"
         let getProtoStmt = HL.Set(protoTmp, HL.ICGet(HL.Var ctorTmp, protoPropHash, int64 protoIcAddr))
@@ -2098,30 +1780,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
             // For non-SMI, try to get resolved value synchronously
             let promiseValue =
-                match ctx.Intrinsics with
-                | Some registry ->
-                    let stateTmp = fresh ctx "promiseState"
-                    let valueTmpResult = fresh ctx "promiseVal"
-                    let stateIntr = tryFind registry "__promise_get_state"
-                    let valueIntr = tryFind registry "__promise_get_value"
-                    match stateIntr, valueIntr with
-                    | Some getStateIntr, Some getValueIntr ->
-                        let (stateExpr, statePre) = inlineIntrinsic ctx getStateIntr [HL.Var valueTmp]
-                        let (valueExpr, valuePre) = inlineIntrinsic ctx getValueIntr [HL.Var valueTmp]
-                        HL.seqList (
-                            statePre @
-                            [HL.Set(stateTmp, stateExpr)] @
-                            valuePre @
-                            [HL.Set(valueTmpResult,
-                                HL.If(
-                                    HL.Op(ICmp(W64, Eq), [HL.Var stateTmp; HL.Lit(HL.LInt 0L)]),
-                                    valueExpr,
-                                    HL.Lit(HL.LInt 0L)  // Pending/rejected: return 0 (sync fallback)
-                                ));
-                             HL.Var valueTmpResult]
-                        )
-                    | _ -> HL.Lit(HL.LInt 0L)
-                | None -> HL.Lit(HL.LInt 0L)
+                let stateTmp = fresh ctx "promiseState"
+                let valueTmpResult = fresh ctx "promiseVal"
+                let stateExpr = HL.Builtin("__promise_get_state", [HL.Var valueTmp])
+                let valueExpr = HL.Builtin("__promise_get_value", [HL.Var valueTmp])
+                HL.seqList [
+                    HL.Set(stateTmp, stateExpr)
+                    HL.Set(valueTmpResult,
+                        HL.If(
+                            HL.Op(ICmp(W64, Eq), [HL.Var stateTmp; HL.Lit(HL.LInt 0L)]),
+                            valueExpr,
+                            HL.Lit(HL.LInt 0L)  // Pending/rejected: return 0 (sync fallback)
+                        ))
+                    HL.Var valueTmpResult
+                ]
 
             (HL.Var resultTmp, promisePre @ [
                 HL.Set(valueTmp, promiseExpr)
@@ -2179,19 +1851,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 loadStmts @ [HL.Set(capturedVar, loadExpr)]
             ) |> List.concat
 
-        // Inline __promise_create intrinsic
-        // Note: __promise_create takes unit () as parameter, so pass a dummy value
-        let (promiseCreateExpr, promiseCreatePre) =
-            match funcCtx.Intrinsics with
-            | Some registry ->
-                match tryFind registry "__promise_create" with
-                | Some createIntr ->
-                    inlineIntrinsic funcCtx createIntr [HL.Const 0L]  // Unit arg
-                | None ->
-                    failwith "__promise_create intrinsic not found"
-            | None ->
-                // Fallback: emit promise allocation directly
-                emitPromiseAlloc funcCtx
+        // Create promise via builtin call
+        let promiseCreateExpr = HL.Builtin("__promise_create", [HL.Const 0L])
 
         // Compile body statements (which may contain await expressions)
         // The body will use SReturn which will resolve the promise and return it
@@ -2202,7 +1863,6 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Add a fallback return in case there's no explicit return
         let asyncBody = HL.seqList (
             captureLoads @
-            promiseCreatePre @
             [HL.Set(promiseTmp, promiseCreateExpr)] @
             bodyStmts @
             // Fallback: if body falls through without return, return unresolved promise
@@ -2309,24 +1969,22 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (c, cPre) = compileExpr ctx cond
         let thenStmt = compileStmt ctx thenBr
         let elseStmt = match elseBr with Some s -> compileStmt ctx s | None -> HL.seqList []
-        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
-        HL.seqList(cPre @ [HL.If(unwrapBoolean c, thenStmt, elseStmt)])
+        // JsOp comparisons return tagged bool (4=false, 5=true)
+        // Codegen compares against 4 (false) to determine truthiness
+        HL.seqList(cPre @ [HL.If(c, thenStmt, elseStmt)])
 
     | SWhile(cond, body) ->
         let (c, cPre) = compileExpr ctx cond
         let bodyStmt = compileStmt ctx body
         // For while, condition prefix needs to be inside loop
-        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
-        HL.While(unwrapBoolean c, HL.seqList [bodyStmt; HL.seqList cPre])
+        HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])
 
     | SDoWhile(body, cond) ->
         // do { body } while (cond)  →  body; while(cond) { body }
         let (c, cPre) = compileExpr ctx cond
         let bodyStmt = compileStmt ctx body
         // Execute body once, then loop
-        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
-        let unwrappedC = unwrapBoolean c
-        HL.seqList [bodyStmt; HL.seqList cPre; HL.While(unwrappedC, HL.seqList [bodyStmt; HL.seqList cPre])]
+        HL.seqList [bodyStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])]
 
     | SFor(init, cond, incr, body) ->
         // Desugar: init; while(cond) { body; incr }
@@ -2336,8 +1994,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let incrStmt = match incr with
                        | Some e -> let (_, pre) = compileExpr ctx e in HL.seqList pre
                        | None -> HL.seqList []
-        // Use unwrapBoolean to get raw 0/1 comparison if c is a wrapped boolean
-        HL.seqList [initStmt; HL.While(unwrapBoolean c, HL.seqList [bodyStmt; incrStmt])]
+        HL.seqList [initStmt; HL.While(c, HL.seqList [bodyStmt; incrStmt])]
 
     | SForIn(varDecl, obj, body) ->
         // for-in: iterate over property names
@@ -2360,7 +2017,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                         // varName = propName (as string index/hash for now)
                         // In full impl, would be actual string value
                         // For simplicity, use property hash as Smi
-                        let propHash = Intrinsics.hashPropertyName propName
+                        let propHash = Builtins.hashPropertyName propName
                         let bodyCtx = { ctx with ConstVars = if isConst then Set.add varName ctx.ConstVars else ctx.ConstVars }
                         let bodyStmt = compileStmt bodyCtx body
                         [HL.Set(varName, HL.Const(propHash * 2L)); bodyStmt]  // *2 for Smi
@@ -2398,7 +2055,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 let newShape = ctx.Shapes.GetOrCreate(Map.ofList [("length", 0)])
                 (newShape.Id, 0)
         let lenIcAddr = ctx.ICData.Allocate(lenShapeId, lenSlotOffset)
-        let lenPropHash = Intrinsics.hashPropertyName "length"
+        let lenPropHash = Builtins.hashPropertyName "length"
 
         // Initialize: arr = iterable, idx = 0 (Smi with 3-bit tag), len = arr.length
         let initStmts = arrPre @ [
@@ -2598,26 +2255,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 loadStmts @ [HL.Set(capturedVar, loadExpr)]
             ) |> List.concat
 
-        // Inline __promise_create intrinsic
-        // Note: __promise_create takes unit () as parameter, so pass a dummy value
-        let (promiseCreateExpr, promiseCreatePre) =
-            match funcCtx.Intrinsics with
-            | Some registry ->
-                match tryFind registry "__promise_create" with
-                | Some createIntr ->
-                    inlineIntrinsic funcCtx createIntr [HL.Const 0L]  // Unit arg
-                | None ->
-                    failwith "__promise_create intrinsic not found"
-            | None ->
-                // Fallback: emit promise allocation directly
-                emitPromiseAlloc funcCtx
+        // Create promise via builtin call
+        let promiseCreateExpr = HL.Builtin("__promise_create", [HL.Const 0L])
 
         // Compile body statements - SReturn will handle promise resolution
         let bodyStmts = body |> List.map (compileStmt funcCtx)
 
         let asyncBody = HL.seqList (
             captureLoads @
-            promiseCreatePre @
             [HL.Set(promiseTmp, promiseCreateExpr)] @
             bodyStmts @
             // Fallback return if body falls through
@@ -2801,10 +2446,10 @@ and private preRegisterShapesStmt (ctx: CompileCtx) (stmt: Js.Lang.Ast.Stmt) : u
     | Js.Lang.Ast.SBreak | Js.Lang.Ast.SContinue | Js.Lang.Ast.SEmpty -> ()
 
 /// Compile JS program to IR Module (functions + main)
-let compileProgramToIR (intrinsics: IntrinsicRegistry option) (program: Js.Lang.Ast.Program) : HL.Module =
+let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     // Run escape analysis first to determine which functions need closures
     let escaping = analyzeEscaping program
-    let ctx = makeCtx intrinsics escaping
+    let ctx = makeCtx escaping
 
     // Pre-register shapes from all object literals
     // This ensures shapes exist before compiling functions (which are hoisted)
@@ -2849,9 +2494,9 @@ let compileProgramToIR (intrinsics: IntrinsicRegistry option) (program: Js.Lang.
       Main = mainBody }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
-let compileProgram (intrinsics: IntrinsicRegistry option) (program: Js.Lang.Ast.Program) : HL.Expr =
+let compileProgram (program: Js.Lang.Ast.Program) : HL.Expr =
     let escaping = analyzeEscaping program
-    let ctx = makeCtx intrinsics escaping
+    let ctx = makeCtx escaping
     // Compile with last expression as return value
     let compileWithReturn stmts =
         match List.rev stmts with
@@ -2868,18 +2513,10 @@ let compileProgram (intrinsics: IntrinsicRegistry option) (program: Js.Lang.Ast.
             HL.seqList(restCompiled @ [lastCompiled])
     compileWithReturn program
 
-/// Compile with intrinsics (for prelude)
-let compilePrelude (registry: IntrinsicRegistry) (program: Js.Lang.Ast.Program) : HL.Expr =
-    compileProgram (Some registry) program
+/// Compile to expression (legacy API)
+let compileToExpr (program: Js.Lang.Ast.Program) : HL.Expr =
+    compileProgram program
 
-/// Compile without intrinsics (for user code)
-let compileUser (program: Js.Lang.Ast.Program) : HL.Expr =
-    compileProgram None program
-
-/// Compile with intrinsics to full Module
-let compilePreludeToProgram (registry: IntrinsicRegistry) (program: Js.Lang.Ast.Program) : HL.Module =
-    compileProgramToIR (Some registry) program
-
-/// Compile user code to full Module
-let compileUserToProgram (program: Js.Lang.Ast.Program) : HL.Module =
-    compileProgramToIR None program
+/// Compile to full Module
+let compileToModule (program: Js.Lang.Ast.Program) : HL.Module =
+    compileProgramToIR program

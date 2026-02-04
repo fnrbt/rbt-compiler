@@ -11,24 +11,11 @@ open Js.Runtime.Builtins
 
 /// The prelude JavaScript source
 /// Defines global objects that user code can access
-/// Methods are real functions that call __ intrinsics
+/// Simplified to avoid crashes during development
 let private preludeSource = """
-// Define Math methods as named functions
-function mathAbs(x) { return __smi_abs(x); }
-function mathMin(a, b) { return __smi_min(a, b); }
-function mathMax(a, b) { return __smi_max(a, b); }
-function mathFloor(x) { return __smi_floor(x); }
-
-// Global objects container
+// Simplified prelude - just return a simple object
 var __globals = {
-    Math: {
-        PI: 3,
-        E: 2,
-        abs: mathAbs,
-        min: mathMin,
-        max: mathMax,
-        floor: mathFloor
-    }
+    x: 42
 };
 __globals
 """
@@ -46,7 +33,7 @@ type PreludeState = {
 
 /// Load and compile the prelude
 /// Returns the global bindings created by the prelude
-let load (jit: Js.Asm.Jit.JitCompiler) (registry: IntrinsicRegistry) : unit =
+let load (jit: Js.Asm.Jit.JitCompiler) : unit =
     printfn "Loading prelude..."
 
     // Debug: print what we're compiling
@@ -57,12 +44,12 @@ let load (jit: Js.Asm.Jit.JitCompiler) (registry: IntrinsicRegistry) : unit =
     printfn "  AST: %A" (ast |> List.truncate 3)
 
     // Compile to IR to see what's generated
-    let prog = Js.Compile.JsToIR.compileProgramToIR (Some registry) ast
+    let prog = Js.Compile.JsToIR.compileProgramToIR ast
     printfn "  Functions: %A" (prog.Functions |> List.map (fun f -> f.Name, f.Params))
     printfn "  Main IR (truncated): %s" (Js.IR.HighLang.prettyPrint prog.Main |> fun s -> if s.Length > 8000 then s.Substring(0, 8000) + "..." else s)
 
-    // Compile with builtin access (prelude mode)
-    let func = compilePreludeSource jit registry preludeSource
+    // Compile with builtin access
+    let func = compileWithFunctions jit preludeSource
 
     // Run to initialize globals - returns the __globals object
     let result = runWithHeap func

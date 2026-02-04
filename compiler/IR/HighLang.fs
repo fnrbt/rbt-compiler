@@ -65,7 +65,7 @@ type Expr =
     | Call of func:string * args:Expr list
     | CallIndirect of addr:Expr * args:Expr list
     | Builtin of name:string * args:Expr list           // extensible runtime
-    | Intrinsic of Intrinsic * args:Expr list           // fixed set
+    | Intrinsic of Intrinsic * args:Expr list           // CPU-level (MemBarrier)
 
     // Exceptions (WASM-style)
     | Throw of tag:int * payload:Expr list
