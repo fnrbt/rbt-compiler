@@ -18,3 +18,4 @@ engine/build/
 # OS files
 .DS_Store
 Thumbs.db
+jit_code_*.bin
