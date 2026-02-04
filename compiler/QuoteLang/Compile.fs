@@ -671,6 +671,197 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 4L)]), TInt64, env)
         | other -> failwithf "Unsupported union case: %s" other
 
+    // ========================================================================
+    // TypedPtr Accessor Module Functions
+    // F# quotations capture inline functions as calls, so we need explicit handlers
+    // ========================================================================
+
+    // JsObject.header: int64 -> Ptr<JsObjectHeader>
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsObject" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>), env')
+
+    // JsObject.slots: Ptr<JsObjectHeader> -> int64 -> Arr<JsObjectSlot>
+    | Call(None, mi, [hdrExpr; nExpr]) when mi.Name = "slots" && mi.DeclaringType.Name = "JsObject" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (_, _, env'') = quotationToImpTyped env' nExpr  // n is for type info only
+        let slotsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // ObjectHeader = 4 bytes
+        (slotsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)), env'')
+
+    // JsObject.shapeId: Ptr<JsObjectHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "shapeId" && mi.DeclaringType.Name = "JsObject" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        (HL.Load(W32, hdrImp), TInt32, env')  // ShapeId is at offset 0
+
+    // JsArray.header: int64 -> Ptr<JsArrayHeader>
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsArray" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayHeader>), env')
+
+    // JsArray.elems: Ptr<JsArrayHeader> -> Arr<JsArrayElem>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "elems" && mi.DeclaringType.Name = "JsArray" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        // Elements start after 8-byte header (tag:4 + length:4)
+        let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
+
+    // JsArray.elemsN: Ptr<JsArrayHeader> -> int64 -> Arr<JsArrayElem>
+    | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "elemsN" && mi.DeclaringType.Name = "JsArray" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
+
+    // JsArray.tag: Ptr<JsArrayHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsArray" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        (HL.Load(W32, hdrImp), TInt32, env')  // Tag is at offset 0
+
+    // JsArray.length: Ptr<JsArrayHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsArray" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // Length at offset 4
+        (HL.Load(W32, lenAddr), TInt32, env')
+
+    // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit
+    | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "JsArray" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (lenImp, _, env'') = quotationToImpTyped env' lenExpr
+        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
+        (HL.Store(W32, lenAddr, lenImp), TInt64, env'')
+
+    // JsString.header: int64 -> Ptr<JsStringHeader>
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsString" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringHeader>), env')
+
+    // JsString.chars: Ptr<JsStringHeader> -> Arr<JsStringChar>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "chars" && mi.DeclaringType.Name = "JsString" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])  // StringHeader = 8 bytes
+        (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
+
+    // JsString.charsN: Ptr<JsStringHeader> -> int64 -> Arr<JsStringChar>
+    | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "charsN" && mi.DeclaringType.Name = "JsString" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
+
+    // JsString.tag: Ptr<JsStringHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsString" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        (HL.Load(W32, hdrImp), TInt32, env')
+
+    // JsString.length: Ptr<JsStringHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsString" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
+        (HL.Load(W32, lenAddr), TInt32, env')
+
+    // JsNumber.header: int64 -> Ptr<JsNumberHeader>
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsNumber" ->
+        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>), env')
+
+    // JsNumber.valuePtr: Ptr<JsNumberHeader> -> Ptr<JsNumberValue>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "valuePtr" && mi.DeclaringType.Name = "JsNumber" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let valAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])  // NumberHeader = 8 bytes
+        (valAddr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberValue>), env')
+
+    // JsNumber.bits: Ptr<JsNumberHeader> -> int64
+    | Call(None, mi, [hdrExpr]) when mi.Name = "bits" && mi.DeclaringType.Name = "JsNumber" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        (HL.Load(W64, bitsAddr), TInt64, env')
+
+    // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit
+    | Call(None, mi, [hdrExpr; bitsExpr]) when mi.Name = "setBits" && mi.DeclaringType.Name = "JsNumber" ->
+        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (bitsImp, _, env'') = quotationToImpTyped env' bitsExpr
+        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        (HL.Store(W64, bitsAddr, bitsImp), TInt64, env'')
+
+    // ========================================================================
+    // Let expressions (for struct temporaries from deref)
+    // ========================================================================
+
+    // Special case: Let(v, deref(ptr), FieldGet(v, field)) -> load from ptr+offset
+    // This handles F#'s pattern of copying structs before field access
+    | Let(var, value, FieldGet(Some(Var v), fi)) when v = var ->
+        // Check if value is a deref or pipe-to-deref expression
+        let rec extractDerefPtr expr =
+            match expr with
+            // Direct deref call
+            | Call(None, mi, [ptrExpr]) when mi.Name = "deref" ->
+                Some (ptrExpr, mi.GetGenericArguments().[0])
+            // Piped: ptr |> deref
+            | Call(None, mi, [ptrExpr; Lambda(_, Call(None, derefMi, _))])
+                when mi.Name = "op_PipeRight" && derefMi.Name = "deref" ->
+                Some (ptrExpr, derefMi.GetGenericArguments().[0])
+            | _ -> None
+        match extractDerefPtr value with
+        | Some (ptrExpr, structType) ->
+            let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+            let structLayout = getStructLayout structType
+            match findField structLayout fi.Name with
+            | Some field ->
+                let addr = if field.Offset = 0 then ptrImp
+                           else HL.Op(IAdd W64, [ptrImp; HL.Lit (HL.LInt (int64 field.Offset))])
+                let fieldSize = layoutSize field.Type
+                let loadWidth = match fieldSize with
+                                | 1 -> W8
+                                | 4 -> W32
+                                | 8 -> W64
+                                | _ -> W64
+                let resultType = match fieldSize with
+                                 | 1 -> TInt8
+                                 | 4 -> TInt32
+                                 | _ -> TInt64
+                (HL.Load(loadWidth, addr), resultType, env')
+            | None -> failwithf "Field '%s' not found in struct '%s'" fi.Name structLayout.Name
+        | None ->
+            // Not a deref, compile normally with general Let handler
+            let (valueImp, valueType, env') = quotationToImpTyped env value
+            let env'' = Map.add var.Name valueType env'
+            let bodyExpr = Expr.FieldGet(Expr.Var var, fi)
+            let (bodyImp, bodyType, env''') = quotationToImpTyped env'' bodyExpr
+            (HL.Let([var.Name], valueImp, bodyImp), bodyType, env''')
+
+    // General Let expression handler
+    | Let(var, value, body) ->
+        let (valueImp, valueType, env') = quotationToImpTyped env value
+        let env'' = Map.add var.Name valueType env'
+        let (bodyImp, bodyType, env''') = quotationToImpTyped env'' body
+        (HL.Let([var.Name], valueImp, bodyImp), bodyType, env''')
+
+    // FieldGet on a struct variable - load from the struct's address + field offset
+    // This handles accessing fields on struct values stored in variables
+    | FieldGet(Some(Var v), fi) ->
+        match Map.tryFind v.Name env with
+        | Some (TStructPtr structLayout) ->
+            match findField structLayout fi.Name with
+            | Some field ->
+                let varRef = HL.Var v.Name
+                let addr = if field.Offset = 0 then varRef
+                           else HL.Op(IAdd W64, [varRef; HL.Lit (HL.LInt (int64 field.Offset))])
+                let fieldSize = layoutSize field.Type
+                let loadWidth = match fieldSize with
+                                | 1 -> W8
+                                | 4 -> W32
+                                | 8 -> W64
+                                | _ -> W64
+                let resultType = match fieldSize with
+                                 | 1 -> TInt8
+                                 | 4 -> TInt32
+                                 | _ -> TInt64
+                (HL.Load(loadWidth, addr), resultType, env)
+            | None -> failwithf "Field '%s' not found in struct '%s'" fi.Name structLayout.Name
+        | _ ->
+            // Variable not a struct pointer - just load the field value
+            // This happens when the struct is stored as a value
+            let varRef = HL.Var v.Name
+            (varRef, TInt64, env)
+
     | _ -> failwithf "Unsupported expression in typed quotation: %A" expr
 
 // ============================================================================

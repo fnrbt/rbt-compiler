@@ -106,9 +106,13 @@ let private layoutCache = System.Collections.Concurrent.ConcurrentDictionary<Typ
 /// Convert .NET type to LayoutType
 let rec typeToLayout (t: Type) : LayoutType =
     if t = typeof<int8> || t = typeof<sbyte> then Prim Int8
+    elif t = typeof<byte> || t = typeof<uint8> then Prim Int8  // Unsigned byte treated as Int8 for layout
     elif t = typeof<int16> then Prim Int16
+    elif t = typeof<uint16> then Prim Int16  // Unsigned short treated as Int16 for layout
     elif t = typeof<int32> || t = typeof<int> then Prim Int32
+    elif t = typeof<uint32> then Prim Int32  // Unsigned int treated as Int32 for layout
     elif t = typeof<int64> then Prim Int64
+    elif t = typeof<uint64> then Prim Int64  // Unsigned long treated as Int64 for layout
     elif t = typeof<nativeint> then Prim NativeInt
     elif t = typeof<float32> || t = typeof<single> then Prim Float32
     elif t = typeof<float> || t = typeof<double> then Prim Float64
