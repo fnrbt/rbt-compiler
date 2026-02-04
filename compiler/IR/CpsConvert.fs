@@ -443,25 +443,37 @@ and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> Cp
         // The continuation takes the awaited result as parameter
         // Note: Linearization will convert this to a closure if it has free variables.
         // After linearization, kResume will be bound to the closure value.
+        // 3-bit tagging check:
+        // - Heap pointers have tag 000 (low 3 bits = 0)
+        // - SMIs have tag 001 (low 3 bits = 1)
+        // - null=010, undefined=011, false=100, true=101
+        // So heap pointer check: (val & 7) == 0 && val != 0
+        let tagVar = ctx.Fresh.Fresh "tag"
+        let isHeapVar2 = ctx.Fresh.Fresh "is_heap2"
+        let isNonZero = ctx.Fresh.Fresh "is_nonzero"
+
         CpsLetCont(kResume, [result], AwaitResume,
             k ctx,  // After resumption, continue with the rest
             // First check: is the awaited value a heap pointer (potential promise)?
-            // Heap pointers have bit 0 = 1, SMIs have bit 0 = 0
-            CpsLetPrim(isHeapVar, CpsOp (Types.IAnd Types.W64), [promiseVal; CpsConst 1L],
-                CpsIf(CpsVar isHeapVar,
-                    // Is a heap pointer - check promise state
-                    CpsLetPrim(stateVar, CpsBuiltin "__promise_get_state", [promiseVal],
-                        // if state == 0 (resolved)
-                        CpsIf(CpsVar stateVar,
-                            // state != 0 (pending): save continuation and return async promise
-                            CpsLetPrim("_", CpsBuiltin "__promise_set_continuation", [promiseVal; CpsVar kResume],
-                                // Return the async function's own promise
-                                CpsHalt(convertValue ctx (VVar asyncPromise))),
-                            // state == 0 (resolved): get value and call resume continuation
-                            CpsLetPrim(valueVar, CpsBuiltin "__promise_get_value", [promiseVal],
-                                CpsAppCont(kResume, [CpsVar valueVar])))),
-                    // Not a heap pointer - treat as immediate value, resume directly
-                    CpsAppCont(kResume, [promiseVal]))))
+            // With 3-bit tagging: heap pointers have tag=000, so (val & 7) == 0 && val != 0
+            CpsLetPrim(tagVar, CpsOp (Types.IAnd Types.W64), [promiseVal; CpsConst 7L],
+                CpsLetPrim(isHeapVar, CpsOp (Types.ICmp(Types.W64, Types.Eq)), [CpsVar tagVar; CpsConst 0L],
+                    CpsLetPrim(isNonZero, CpsOp (Types.ICmp(Types.W64, Ne)), [promiseVal; CpsConst 0L],
+                        CpsLetPrim(isHeapVar2, CpsOp (Types.IAnd Types.W64), [CpsVar isHeapVar; CpsVar isNonZero],
+                            CpsIf(CpsVar isHeapVar2,
+                                // Is a heap pointer - check promise state
+                                CpsLetPrim(stateVar, CpsBuiltin "__promise_get_state", [promiseVal],
+                                    // if state == 0 (resolved)
+                                    CpsIf(CpsVar stateVar,
+                                        // state != 0 (pending): save continuation and return async promise
+                                        CpsLetPrim("_", CpsBuiltin "__promise_set_continuation", [promiseVal; CpsVar kResume],
+                                            // Return the async function's own promise
+                                            CpsHalt(convertValue ctx (VVar asyncPromise))),
+                                        // state == 0 (resolved): get value and call resume continuation
+                                        CpsLetPrim(valueVar, CpsBuiltin "__promise_get_value", [promiseVal],
+                                            CpsAppCont(kResume, [CpsVar valueVar])))),
+                                // Not a heap pointer - treat as immediate value, resume directly
+                                CpsAppCont(kResume, [promiseVal])))))))
 
 // ============================================================================
 // Entry points
