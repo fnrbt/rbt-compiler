@@ -228,6 +228,102 @@ let initialize (jitCompiler: JitCompiler) =
             if a = b then 1L else 0L
         @>
 
+        // =========================================================================
+        // Array builtins
+        // =========================================================================
+
+        // Allocate small array with given length
+        // len is Smi-encoded (3-bit tag), convert to raw for storage
+        define "__small_arr_alloc" <@ fun (len: int64) ->
+            let rawLen = len >>> 3  // Smi to raw integer (3-bit tag)
+            let addr = allocPtr()
+            let rawSize = Sizes.ArrayHeader + rawLen * Sizes.ArrayElem
+            let alignedSize = (rawSize + 7L) &&& ~~~7L
+            allocPtrSet (addr + alignedSize) |> ignore
+            let hdr = JsArray.header addr
+            (hdr .*-> fun h -> h.Tag) *<- 0  // Tag = 0 (small array)
+            JsArray.setLength hdr (int32 rawLen)
+            addr
+        @>
+
+        // Get array shape (tag)
+        define "__arr_shape" <@ fun (arr: int64) ->
+            int64 (JsArray.tag (JsArray.header arr))
+        @>
+
+        // Get array length
+        define "__arr_len" <@ fun (arr: int64) ->
+            int64 (JsArray.length (JsArray.header arr))
+        @>
+
+        // Allocate array (same as small for now)
+        define "__arr_alloc" <@ fun (len: int64) ->
+            let rawLen = len >>> 3
+            let addr = allocPtr()
+            let rawSize = Sizes.ArrayHeader + rawLen * Sizes.ArrayElem
+            let alignedSize = (rawSize + 7L) &&& ~~~7L
+            allocPtrSet (addr + alignedSize) |> ignore
+            let hdr = JsArray.header addr
+            (hdr .*-> fun h -> h.Tag) *<- 0
+            JsArray.setLength hdr (int32 rawLen)
+            addr
+        @>
+
+        // Get element from array
+        // idx is Smi-encoded (3-bit tag)
+        define "__arr_get" <@ fun (arr: int64) (idx: int64) ->
+            let rawIdx = idx >>> 3
+            let hdr = JsArray.header arr
+            let compressed = int64 ((JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx) |> deref).Value
+            let signbit = (compressed >>> 31) &&& 1L
+            compressed ||| (signbit * 0xFFFFFFFF00000000L)
+        @>
+
+        // Set element in array
+        // idx is Smi-encoded (3-bit tag)
+        define "__arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
+            let rawIdx = idx >>> 3
+            let hdr = JsArray.header arr
+            let elemPtr = JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx
+            (elemPtr .*-> fun e -> e.Value) *<- int32 value
+            value
+        @>
+
+        // Set array length
+        define "__small_arr_set_len" <@ fun (arr: int64) (len: int64) ->
+            JsArray.setLength (JsArray.header arr) (int32 len)
+            len
+        @>
+
+        // Push element to array
+        define "__arr_push" <@ fun (arr: int64) (value: int64) ->
+            let hdr = JsArray.header arr
+            let oldLen = int64 (JsArray.length hdr)
+            // Set element at oldLen position
+            let elemPtr = JsArray.elemsN hdr (oldLen + 1L) .@. oldLen
+            (elemPtr .*-> fun e -> e.Value) *<- int32 value
+            // Increment length
+            JsArray.setLength hdr (int32 (oldLen + 1L))
+            value
+        @>
+
+        // Pop element from array
+        define "__arr_pop" <@ fun (arr: int64) ->
+            let hdr = JsArray.header arr
+            let oldLen = int64 (JsArray.length hdr)
+            if oldLen > 0L then
+                let newLen = oldLen - 1L
+                // Get element at newLen position
+                let compressed = int64 ((JsArray.elemsN hdr oldLen .@. newLen) |> deref).Value
+                let signbit = (compressed >>> 31) &&& 1L
+                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                // Decrement length
+                JsArray.setLength hdr (int32 newLen)
+                value
+            else
+                3L  // undefined (tag 011 = 3)
+        @>
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 
