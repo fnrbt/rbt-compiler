@@ -45,6 +45,38 @@ type JsOp =
     // Type
     | JsTypeOf
 
+/// 3-bit tag values for the tagged value representation.
+/// Must match js/Value/Tagged.fs Tag module.
+module Tag =
+    [<Literal>]
+    let Heap      = 0b000L
+    [<Literal>]
+    let Smi       = 0b001L
+    [<Literal>]
+    let Null      = 0b010L
+    [<Literal>]
+    let Undefined = 0b011L
+    [<Literal>]
+    let False     = 0b100L
+    [<Literal>]
+    let True      = 0b101L
+    [<Literal>]
+    let Mask      = 0b111L
+
+/// Heap object type tags (first byte of heap object header).
+/// Must match js/Value/Tagged.fs HeapTag module.
+module HeapTag =
+    [<Literal>]
+    let Number   = 0L
+    [<Literal>]
+    let String   = 1L
+    [<Literal>]
+    let Object   = 2L
+    [<Literal>]
+    let Function = 3L
+    [<Literal>]
+    let Array    = 4L
+
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning
 type Builtin = string

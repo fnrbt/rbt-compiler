@@ -306,7 +306,7 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
 
     // Loop
     | HL.Loop(body) ->
-        ALoop(anf fresh body k)
+        ASeq(ALoop(anf fresh body (fun _ -> AVal VUndefined)), k [VUndefined])
 
     // Break
     | HL.Break(d, vs) ->

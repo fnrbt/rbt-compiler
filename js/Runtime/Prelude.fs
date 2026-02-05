@@ -13,9 +13,10 @@ open Js.Runtime.Builtins
 /// Defines global objects that user code can access
 /// Simplified to avoid crashes during development
 let private preludeSource = """
-// Simplified prelude - just return a simple object
+// Simplified prelude - return globals object with Math
+var Math = { PI: 3 };
 var __globals = {
-    x: 42
+    Math: Math
 };
 __globals
 """
@@ -56,30 +57,15 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
 
     // Check what we got back
     let tag = result &&& 7L
-    printfn "  DEBUG: Prelude returned 0x%016X (tag=%d)" result tag
 
     if tag = 0L && result <> 0L then
         // Got the globals object
         let globalsPtr = nativeint result
-        printfn "  DEBUG: __globals object at %A" globalsPtr
 
         // Helper to get property value
         let getGlobalProp name =
             let value = Js.Object.JsObject.getProperty globalsPtr name
             value.Bits
-
-        // Debug: Check Math object immediately
-        let mathBits = getGlobalProp "Math"
-        printfn "  DEBUG: Math object bits = 0x%016X (tag=%d)" mathBits (mathBits &&& 7L)
-        if mathBits &&& 7L = 0L && mathBits <> 0L then
-            let mathPtr = nativeint mathBits
-            let mathShape = Js.Object.JsObject.readShapeId mathPtr
-            printfn "  DEBUG: Math at %A, shapeId=%d" mathPtr mathShape
-            // Dump raw bytes for first 24 bytes of Math object
-            for i in 0..5 do
-                let offset = i * 4
-                let raw = System.Runtime.InteropServices.Marshal.ReadInt32(mathPtr + nativeint offset)
-                printfn "  DEBUG: Math[%d] (offset %d) = 0x%08X" i offset raw
 
         // Extract and register each global
         let globalNames = ["Math"; "console"; "Array"; "Object"]

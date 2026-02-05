@@ -344,11 +344,8 @@ let countUses (e: CpsExpr) : Map<string, int> =
             let thnCounts = loop thn [] Map.empty
             let elsCounts = loop els [] Map.empty
             let branchCounts = Map.fold (fun acc k v ->
-                let other = Map.tryFind k elsCounts |> Option.defaultValue 0
+                let other = Map.tryFind k thnCounts |> Option.defaultValue 0
                 Map.add k (max v other) acc) thnCounts elsCounts
-            let branchCounts = Map.fold (fun acc k v ->
-                if Map.containsKey k acc then acc
-                else Map.add k v acc) branchCounts elsCounts
             let withCond = countValue cond branchCounts
             applyPending pending withCond
 

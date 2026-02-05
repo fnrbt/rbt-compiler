@@ -101,6 +101,8 @@ let valueToString (v: JsValue) : string =
             sprintf "%g" d
     elif v.IsInt32 then
         sprintf "%d" (v.ToInt32())
+    elif v.IsFunction then
+        "function"
     elif v.IsObject then
         let objRef = JsObjectRef(v.ToPointer())
         objRef.ToString()
@@ -2201,14 +2203,16 @@ let tryFind (registry: IntrinsicRegistry) (name: string) : Intrinsic option =
 /// Write a shape descriptor directly (compile-time only)
 /// Used during JS compilation to pre-register shapes for IC initialization
 /// ObjectSize uses 32-bit layout: 4 + propCount * 4 (rounded up to 8)
+/// Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
 let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64 * int) list) =
-    let descAddr = nativeint (shapeTableBase + shapeId * int64 ShapeDescriptorSize)
+    let tableIndex = shapeId >>> 8  // Extract counter from packed ID
+    let descAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
     let propCount = List.length props
 
     // Write header
     Marshal.WriteInt32(descAddr, propCount)
-    // Object size: 4-byte header + propCount * 4-byte slots, rounded up to 8
-    let rawSize = 4 + propCount * 4
+    // Object size: 8-byte header + propCount * 4-byte slots, rounded up to 8
+    let rawSize = 8 + propCount * 4
     let objSize = (rawSize + 7) &&& ~~~7
     Marshal.WriteInt32(descAddr + 4n, objSize)
     Marshal.WriteInt64(descAddr + 8n, 0L)  // padding
@@ -2223,11 +2227,11 @@ let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64
 
 /// Write IC data directly (compile-time only)
 /// Used during JS compilation to initialize IC slots
-/// ByteOffset uses 32-bit slot layout: 4 + slotIndex * 4
+/// ByteOffset: 8-byte header + slotIndex * 4 (32-bit slots)
 let writeICData (icAddr: int64) (shapeId: int64) (slotIndex: int) =
     let addrPtr = nativeint icAddr
     Marshal.WriteInt64(addrPtr, shapeId)
-    Marshal.WriteInt32(addrPtr + 8n, 4 + slotIndex * 4)  // 32-bit slots
+    Marshal.WriteInt32(addrPtr + 8n, 8 + slotIndex * 4)  // 8-byte header, 32-bit slots
 
 // ============================================================================
 // IC Slow Path Intrinsic
@@ -2253,8 +2257,10 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let icShapeIdOffset = int64 (Marshal.OffsetOf<ICData>("CachedShapeId"))
-    let icByteOffsetOffset = int64 (Marshal.OffsetOf<ICData>("ByteOffset"))
+    // ICDataAllocator uses PolyICData layout even for monomorphic IC
+    // Entry0.ShapeId is at offset 8, Entry0.ByteOffset is at offset 16
+    let icShapeIdOffset = 8L  // PolyICData.Entry0.ShapeId
+    let icByteOffsetOffset = 16L  // PolyICData.Entry0.ByteOffset
     let shapeDescSize = int64 ShapeDescriptorSize
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -2270,8 +2276,11 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
             // Get shape table base from context: ctx.ShapeTableBase
             let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
 
-            // Calculate shape descriptor address: shapeTable[shapeId]
-            let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
+            // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
+            let tableIndex = shapeId >>> 8
+
+            // Calculate shape descriptor address: shapeTable[tableIndex]
+            let shapeDescAddr = shapeTableBase + tableIndex * shapeDescSize
 
             // Read property count: shape.PropCount
             let propCount = load32 (shapeDescAddr + propCountOffset)
@@ -2346,8 +2355,11 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
             // Get shape table base from context
             let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
 
+            // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
+            let tableIndex = shapeId >>> 8
+
             // Calculate shape descriptor address
-            let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
+            let shapeDescAddr = shapeTableBase + tableIndex * shapeDescSize
 
             // Read property count
             let propCount = load32 (shapeDescAddr + propCountOffset)

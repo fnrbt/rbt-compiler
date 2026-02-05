@@ -34,7 +34,8 @@ let private isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPl
 ///   RCX - scratch for binary ops
 ///   R12 - allocation pointer (callee-saved, pinned)
 ///   R13 - context pointer (callee-saved, pinned)
-let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
+// RDX excluded: cqo/idiv clobber RDX, and some comparison ops use it as scratch
+let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11]
 
 /// Allocation pointer register (pinned)
 let allocPtrReg = Reg.R12
@@ -1006,7 +1007,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         | LetICGet(vr, obj, propHash, icDataAddr, body) ->
             let loc = allocate ctx vr
             if not usePolymorphicIC then
-                // Monomorphic IC
+                // Monomorphic IC (but uses PolyICData format for compatibility)
                 // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)]
                 acc.Add(LabelBlock [
                     ("ic_start", seqList [
@@ -1014,8 +1015,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.push Reg.RAX)
                         Instr(icMaskTags())  // and rax, 0xFFFFFFF8 (mask tags)
                         Instr(icLoadShapeRax())  // mov ecx, [rax] (obj's shape ID)
-                        Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))  // RDX = &IC.ShapeId
-                        Instr(icLoadDwordRdx())  // mov edx, [rdx] (expected shape)
+                        Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))  // RDX = &IC.Entry0.ShapeId
+                        Instr(icLoadDwordRdx())  // mov edx, [rdx] (expected shape, low 32 bits)
                         Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), "ic_miss", "ic_hit")
                     ])
                     ("ic_hit", seqList (
@@ -1023,7 +1024,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(X64.pop Reg.RAX)
                             Instr(icMaskTags())  // and rax, 0xFFFFFFF8 (mask tags)
                             // IC data layout: [0:EntryCount][4:State][8:ShapeId][16:ByteOffset]
-                            Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))  // R8 = byte offset addr
+                            Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))  // R8 = &IC.Entry0.ByteOffset
                             Instr(icLoadDwordR8())  // mov r8d, [r8]
                             Instr(icMovsxdRaxR8())  // movsxd rax, dword [rax + r8]
                         ] @ decompressHeapPtr() @ [
@@ -1032,16 +1033,16 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         ]))
                     ("ic_miss", seqList (
                         [
-                            // Use stack-based calling convention for slow path
+                            // Stack-based calling convention: push args in reverse order
                             // At entry: [rsp] = obj (pushed at IC start)
-                            // Need to push args in reverse order: icDataAddr, propHash, obj
+                            // After call, callee sees: [rbp+16]=obj, [rbp+24]=propHash, [rbp+32]=icDataAddr
                             Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
-                            // Now push in reverse order (last arg first)
+                            // Push in reverse order (last arg first)
                             Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-                            Instr(X64.push Reg.RAX)  // push icDataAddr
+                            Instr(X64.push Reg.RAX)  // push icDataAddr (arg 2)
                             Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-                            Instr(X64.push Reg.RAX)  // push propHash
-                            Instr(X64.push Reg.RCX)  // push obj (first arg)
+                            Instr(X64.push Reg.RAX)  // push propHash (arg 1)
+                            Instr(X64.push Reg.RCX)  // push obj (arg 0)
                             if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
@@ -1140,16 +1141,15 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         ]))
                     ("pic_miss", seqList (
                         [
-                            // Use stack-based calling convention for slow path
+                            // Stack-based calling convention: push args in reverse order
                             // At entry: [rsp] = obj (pushed at PIC start)
-                            // Need to push args in reverse order: icDataAddr, propHash, obj
                             Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
-                            // Now push in reverse order (last arg first)
+                            // Push in reverse order (last arg first)
                             Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-                            Instr(X64.push Reg.RAX)  // push icDataAddr
+                            Instr(X64.push Reg.RAX)  // push icDataAddr (arg 2)
                             Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-                            Instr(X64.push Reg.RAX)  // push propHash
-                            Instr(X64.push Reg.RCX)  // push obj (first arg)
+                            Instr(X64.push Reg.RAX)  // push propHash (arg 1)
+                            Instr(X64.push Reg.RCX)  // push obj (arg 0)
                             if polyICSlowPathAddr <> 0L then CallAddr polyICSlowPathAddr
                             elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
@@ -1324,11 +1324,17 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ) |> seqList
 
             // Function body
+            printfn "    DEBUG: compiling function body '%s'..." func.Name
+            let bodyStr = sprintf "%A" func.Body
+            if bodyStr.Contains("Label") && bodyStr.Length < 2000 then
+                printfn "    DEBUG LowIR for '%s':" func.Name
+                printfn "      %s" bodyStr
             let body =
                 try
                     compile ctx builtins func.Body
                 with ex ->
                     failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
+            printfn "    DEBUG: function body '%s' compiled OK" func.Name
             (func.Name, seqList [prologue; loadParams; body]))
 
     // Compile main (with heap state setup)
@@ -1352,7 +1358,9 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         // Load allocation pointer from context into R12
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
     ]
+    printfn "    DEBUG: compiling main body..."
     let mainBody = compile mainCtx builtins prog.Main
+    printfn "    DEBUG: main body compiled OK"
 
     // Assemble everything: main first, then functions
     let full = LabelBlock (
@@ -1370,4 +1378,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let hexDump = funcCode |> Array.mapi (fun i b -> if i % 8 = 0 then sprintf "\n    +%03d: %02X" i b else sprintf " %02X" b) |> String.concat ""
             printfn "%s" hexDump
 
-    Js.Asm.StructuredAsm.compile backend "main" full
+    printfn "    DEBUG: assembling full program..."
+    let result = Js.Asm.StructuredAsm.compile backend "main" full
+    printfn "    DEBUG: assembly complete, %d bytes" result.Length
+    result

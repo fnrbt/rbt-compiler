@@ -155,6 +155,16 @@ let allocObjectValue() =
 let allocStringValue (s: string) =
     get().AllocStringValue(s)
 
+/// Allocate a HeapNumber: [tag:4][padding:4][float64:8] = 16 bytes
+let allocNumber (d: float) : Js.Value.Tagged.JsValue =
+    let heap = get()
+    let ptr = heap.AllocRaw(16)
+    Marshal.WriteInt32(ptr, 0)  // HeapTag.Number = 0
+    Marshal.WriteInt32(ptr + 4n, 0)  // padding
+    let bits = System.BitConverter.DoubleToInt64Bits(d)
+    Marshal.WriteInt64(ptr + 8n, bits)
+    Js.Value.Tagged.JsValue.FromBits(int64 ptr)  // heap pointer (tag=000, already aligned)
+
 /// Read a string from pointer
 let readString (ptr: nativeint) =
     get().ReadString(ptr)

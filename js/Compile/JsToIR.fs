@@ -97,7 +97,11 @@ and freeVarsStmt (stmt: Stmt) : Set<string> =
         let condVars = match cond with Some e -> freeVarsExpr e | None -> Set.empty
         let incrVars = match incr with Some e -> freeVarsExpr e | None -> Set.empty
         let bodyVars = freeVarsStmt body
-        Set.unionMany [initVars; condVars; incrVars; bodyVars]
+        // Remove variables declared in the for-loop init from free vars
+        let declared = match init with
+                       | Some(SVar(name, _)) | Some(SLet(name, _)) | Some(SConst(name, _)) -> Set.singleton name
+                       | _ -> Set.empty
+        Set.difference (Set.unionMany [initVars; condVars; incrVars; bodyVars]) declared
     | SForIn(varDecl, obj, body) ->
         let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
         let objVars = freeVarsExpr obj
@@ -265,11 +269,13 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         // Analyze function body
         let innerCtx = { ctx with CurrentFunction = name }
         for stmt in body do escapeAnalysisStmt innerCtx stmt
+        ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
     | EAwait expr -> escapeAnalysisExpr ctx expr
     | EAsyncFunction(name, params', body) ->
         // Analyze async function body
         let innerCtx = { ctx with CurrentFunction = name }
         for stmt in body do escapeAnalysisStmt innerCtx stmt
+        ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
 
 /// Check if a statement causes values to escape
 and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
@@ -315,9 +321,13 @@ and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
     | SFunction(name, params', body) ->
         let innerCtx = { ctx with CurrentFunction = Some name }
         for s in body do escapeAnalysisStmt innerCtx s
+        // Merge escaping functions found in inner scope back to parent
+        ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
     | SAsyncFunction(name, params', body) ->
         let innerCtx = { ctx with CurrentFunction = Some name }
         for s in body do escapeAnalysisStmt innerCtx s
+        // Merge escaping functions found in inner scope back to parent
+        ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
     | SThrow expr -> escapeAnalysisExpr ctx expr
     | STry(tryBody, _, catchBody, finallyBody) ->
         for s in tryBody do escapeAnalysisStmt ctx s
@@ -364,6 +374,7 @@ type ShapeRegistryAdapter() =
             |> List.map fst     // Get property names in order
         // Use global registry to create/get shape
         let globalShape = Js.Object.Shape.registry.GetOrCreateShape(propNames)
+        // printfn "      ShapeRegistryAdapter.GetOrCreate: props=[%s] -> id=%d" (String.concat ", " propNames) globalShape.Id
         // Convert to local Shape type
         { Id = globalShape.Id
           Slots = slots }
@@ -383,6 +394,18 @@ type ShapeRegistryAdapter() =
         |> List.map (fun gs ->
             let slots = gs.PropertyMap |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
             { Id = gs.Id; Slots = slots })
+
+    /// Find the best shape that contains a given property name
+    /// Prefers shapes with the most slots (most specific/final shapes)
+    member this.FindBestShapeFor(propName: string) : (int64 * int) option =
+        this.All()
+        |> List.choose (fun shape ->
+            match Map.tryFind propName shape.Slots with
+            | Some slotIdx -> Some (shape.Id, slotIdx, Map.count shape.Slots)
+            | None -> None)
+        |> List.sortByDescending (fun (_, _, count) -> count)
+        |> List.tryHead
+        |> Option.map (fun (id, slot, _) -> (id, slot))
 
 /// Alias for backward compatibility
 type ShapeRegistry = ShapeRegistryAdapter
@@ -470,6 +493,9 @@ type CompileCtx = {
     /// Global values from prelude (Array, Math, Promise, etc.)
     /// Maps global name -> int64 value (heap pointer or immediate)
     Globals: Map<string, int64>
+    /// Variables that are captured by a closure and mutated inside it
+    /// Maps var name -> box variable name (the box is a heap-allocated cell)
+    BoxedVars: Map<string, string>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -504,7 +530,8 @@ let makeCtx (escaping: Set<string>) =
       ConstVars = Set.empty
       ClosureVars = Set.empty
       AsyncPromiseVar = None
-      Globals = getPreludeGlobals() }
+      Globals = getPreludeGlobals()
+      BoxedVars = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -719,7 +746,10 @@ let emitObjSet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valu
 
 /// Shape ID for closure objects (special marker)
 /// Closures have shape 0xFFFFFFFF (distinguished from regular objects)
-let closureShapeId = 0x7FFFFFFFL  // Max positive 32-bit signed value
+/// Shape ID for closure objects.
+/// Uses HeapTag.Function (3) in low byte so readHeapTag identifies closures correctly.
+/// Format: 0x7FFFFF03 - high bytes are unique, low byte is HeapTag.Function
+let closureShapeId = 0x7FFFFF03L
 
 /// Emit IR for closure allocation (bump pointer)
 /// Closure layout: [shape:4][pad:4][funcPtr:8][captured0:4][captured1:4]...
@@ -756,12 +786,27 @@ let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcAddrExpr: H
 let emitClosureSetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: int) (valueExpr: HL.Expr) : HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "caddr"
+    let valTmp = fresh ctx "cval"
+    let tagTmp = fresh ctx "ctag"
+    let isHeapPtr = fresh ctx "cisheap"
+    let compressedTmp = fresh ctx "ccomp"
     let offset = 16L + (int64 captureIdx) * 4L  // shape + pad + funcPtr (8) + captureIdx * 4
     [
+        HL.Set(valTmp, valueExpr)
         // With 3-bit tagging, heap pointers have tag=000, no untagging needed
         HL.Set(ptrTmp, closureExpr)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]))
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, valueExpr))
+        // Check if heap pointer: tag=000 and non-zero
+        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 7L]))
+        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
+            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
+            HL.Op(ICmp (W64, Ne), [HL.Var valTmp; HL.Const 0L])
+        ]))
+        // Compress: if heap pointer, subtract heapBase; else use as-is
+        HL.Set(compressedTmp, HL.Op(ISub W64, [HL.Var valTmp;
+            HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])]))
+        // Store 32-bit compressed value
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var compressedTmp))
     ]
 
 /// Emit IR to get closure function pointer (64-bit at offset 8)
@@ -784,18 +829,103 @@ let emitClosureGetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: 
     let addrTmp = fresh ctx "caddr"
     let compressedTmp = fresh ctx "compressed"
     let signbitTmp = fresh ctx "signbit"
+    let signExtended = fresh ctx "signext"
+    let tagTmp = fresh ctx "ctag"
+    let isHeapPtr = fresh ctx "cisheap"
     let offset = 16L + (int64 captureIdx) * 4L  // shape+pad+funcPtr(8) = 16, then captures
     let stmts = [
         // With 3-bit tagging, heap pointers have tag=000, no untagging needed
         HL.Set(ptrTmp, closureExpr)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]))
+        // Load 32-bit compressed value
         HL.Set(compressedTmp, HL.Load(W32, HL.Var addrTmp))
+        // Sign-extend: check bit 31
         HL.Set(signbitTmp, HL.Op(IAnd W64, [HL.Var compressedTmp; HL.Const 0x80000000L]))
+        HL.Set(signExtended, HL.Op(IOr W64, [HL.Var compressedTmp;
+            HL.Op(IMul W64, [HL.Op(ICmp(W64, Gt), [HL.Var signbitTmp; HL.Const 0L]); HL.Const 0xFFFFFFFF00000000L])]))
+        // Check if heap pointer: tag=000 and non-zero
+        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var signExtended; HL.Const 7L]))
+        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
+            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
+            HL.Op(ICmp (W64, Ne), [HL.Var signExtended; HL.Const 0L])
+        ]))
     ]
-    // Sign-extend
-    let result = HL.Op(IOr W64, [HL.Var compressedTmp;
-        HL.Op(IMul W64, [HL.Op(ICmp(W64, Gt), [HL.Var signbitTmp; HL.Const 0L]); HL.Const 0xFFFFFFFF00000000L])])
+    // Result: if heap pointer, add heapBase; else use sign-extended value
+    let result = HL.Op(IAdd W64, [HL.Var signExtended;
+        HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])])
     (result, stmts)
+
+// ============================================================================
+// Mutable Capture Analysis
+// ============================================================================
+
+/// Find all variables that are assigned in an expression
+let rec private assignedVarsExpr (expr: Expr) : Set<string> =
+    match expr with
+    | ENumber _ | EBool _ | ENull | EUndefined | EString _ | EThis -> Set.empty
+    | EVar _ -> Set.empty
+    | EBinary(_, left, right) -> Set.union (assignedVarsExpr left) (assignedVarsExpr right)
+    | EUnary(_, operand) -> assignedVarsExpr operand
+    | ECall(callee, args) ->
+        let calleeVars = assignedVarsExpr callee
+        let argVars = args |> List.map assignedVarsExpr |> Set.unionMany
+        Set.union calleeVars argVars
+    | EProperty(obj, _) -> assignedVarsExpr obj
+    | EAssign(EVar name, value) -> Set.add name (assignedVarsExpr value)
+    | EAssign(target, value) -> Set.union (assignedVarsExpr target) (assignedVarsExpr value)
+    | ECompoundAssign(_, EVar name, value) -> Set.add name (assignedVarsExpr value)
+    | ECompoundAssign(_, target, value) -> Set.union (assignedVarsExpr target) (assignedVarsExpr value)
+    | ETernary(cond, thenE, elseE) ->
+        Set.unionMany [assignedVarsExpr cond; assignedVarsExpr thenE; assignedVarsExpr elseE]
+    | EIndex(arr, idx) -> Set.union (assignedVarsExpr arr) (assignedVarsExpr idx)
+    | EObject props -> props |> List.map (fun (_, v) -> assignedVarsExpr v) |> Set.unionMany
+    | EArray elems -> elems |> List.map assignedVarsExpr |> Set.unionMany
+    | ENew(ctor, args) ->
+        Set.union (assignedVarsExpr ctor) (args |> List.map assignedVarsExpr |> Set.unionMany)
+    | EFunction(_, _, body) -> assignedVarsStmts body
+    | EAwait expr -> assignedVarsExpr expr
+    | EAsyncFunction(_, _, body) -> assignedVarsStmts body
+
+/// Find all variables that are assigned in a list of statements
+and private assignedVarsStmt (stmt: Stmt) : Set<string> =
+    match stmt with
+    | SVar(_, Some expr) | SLet(_, Some expr) -> assignedVarsExpr expr
+    | SVar(_, None) | SLet(_, None) -> Set.empty
+    | SConst(_, expr) -> assignedVarsExpr expr
+    | SExpr expr -> assignedVarsExpr expr
+    | SBlock stmts -> assignedVarsStmts stmts
+    | SIf(cond, thenBr, elseBr) ->
+        let condVars = assignedVarsExpr cond
+        let thenVars = assignedVarsStmt thenBr
+        let elseVars = match elseBr with Some s -> assignedVarsStmt s | None -> Set.empty
+        Set.unionMany [condVars; thenVars; elseVars]
+    | SWhile(cond, body) -> Set.union (assignedVarsExpr cond) (assignedVarsStmt body)
+    | SDoWhile(body, cond) -> Set.union (assignedVarsStmt body) (assignedVarsExpr cond)
+    | SFor(init, cond, incr, body) ->
+        let initVars = match init with Some s -> assignedVarsStmt s | None -> Set.empty
+        let condVars = match cond with Some e -> assignedVarsExpr e | None -> Set.empty
+        let incrVars = match incr with Some e -> assignedVarsExpr e | None -> Set.empty
+        Set.unionMany [initVars; condVars; incrVars; assignedVarsStmt body]
+    | SReturn (Some expr) -> assignedVarsExpr expr
+    | SReturn None -> Set.empty
+    | SFunction(_, _, body) -> assignedVarsStmts body
+    | SAsyncFunction(_, _, body) -> assignedVarsStmts body
+    | SBreak | SContinue | SEmpty -> Set.empty
+    | SForIn(_, obj, body) -> Set.union (assignedVarsExpr obj) (assignedVarsStmt body)
+    | SForOf(_, iter, body) -> Set.union (assignedVarsExpr iter) (assignedVarsStmt body)
+    | SThrow expr -> assignedVarsExpr expr
+    | STry(tryBody, _, catchBody, finallyBody) ->
+        let tryVars = assignedVarsStmts tryBody
+        let catchVars = assignedVarsStmts catchBody
+        let finallyVars = match finallyBody with Some stmts -> assignedVarsStmts stmts | None -> Set.empty
+        Set.unionMany [tryVars; catchVars; finallyVars]
+    | SSwitch(expr, cases) ->
+        let exprVars = assignedVarsExpr expr
+        let caseVars = cases |> List.map (fun c -> assignedVarsStmts c.Body) |> Set.unionMany
+        Set.union exprVars caseVars
+
+and private assignedVarsStmts (stmts: Stmt list) : Set<string> =
+    stmts |> List.map assignedVarsStmt |> Set.unionMany
 
 // ============================================================================
 // JS AST to Expr/Expr
@@ -831,8 +961,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Global found - return as constant (baked into code)
             (HL.Const value, [])
         | None ->
-            // Regular variable
-            (HL.Var name, [])
+            // Check if variable is boxed (mutable capture)
+            match Map.tryFind name ctx.BoxedVars with
+            | Some boxVar ->
+                // Load value through box pointer
+                let valTmp = fresh ctx "boxval"
+                (HL.Var valTmp, [HL.Set(valTmp, HL.Load(W64, HL.Var boxVar))])
+            | None ->
+                // Regular variable
+                (HL.Var name, [])
 
     | EBinary(op, left, right) ->
         let (l, lPre) = compileExpr ctx left
@@ -1176,10 +1313,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Builtin(name, argExprs), allPre)
 
     | ECall(EVar name, args) ->
-        // Check if this might be a closure call (function stored in variable)
+        // Check if this is a known function (direct call) or a closure variable
         let isClosure = Set.contains name ctx.EscapingFunctions || Set.contains name ctx.ClosureVars
-        if isClosure then
-            // This is a call through a closure variable
+        let isKnownFunction = Set.contains name ctx.KnownFunctions || Map.containsKey name ctx.FunctionCaptures
+        if isClosure || not isKnownFunction then
+            // Closure call: variable holds a closure object (e.g., var c = makeCounter(); c())
             // Load function pointer from closure, then call with closure as first arg
             let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
             let closureTmp = fresh ctx "closure"
@@ -1321,7 +1459,23 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (getExpr, getStmts) = emitObjGet ctx (HL.Var objName) slotConst
                 (getExpr, getStmts)
             | None ->
-                failwithf "Property '%s' not found on object '%s'" prop objName
+                // Property not in compile-time layout — fall through to IC path
+                let expectedShape =
+                    ctx.Shapes.All()
+                    |> List.tryPick (fun shape ->
+                        match Map.tryFind prop shape.Slots with
+                        | Some slotIdx -> Some (shape.Id, slotIdx)
+                        | None -> None)
+                let (shapeId, slotOffset) =
+                    match expectedShape with
+                    | Some (id, slot) -> (id, slot)
+                    | None ->
+                        let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(prop, 0)])
+                        (newShape.Id, 0)
+                let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
+                let propHash = Builtins.hashPropertyName prop
+                let objTmp = fresh ctx "obj"
+                (HL.ICGet(HL.Var objTmp, propHash, int64 icAddr), [HL.Set(objTmp, HL.Var objName)])
         | None ->
             // Check if this is a global from prelude (Math, Array, etc.)
             match Map.tryFind objName ctx.Globals with
@@ -1408,8 +1562,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             failwithf "Cannot assign to const variable '%s'" name
 
         let (v, pre) = compileExpr ctx value
-        // Assignment is an expression that returns the value
-        (v, pre @ [HL.Set(name, v)])
+        // Check if variable is boxed (mutable capture)
+        match Map.tryFind name ctx.BoxedVars with
+        | Some boxVar ->
+            // Store through box pointer
+            (v, pre @ [HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxVar, v))])
+        | None ->
+            // Assignment is an expression that returns the assigned value.
+            // Return Var name (not v) to avoid duplicating complex expressions
+            // when the assignment is used as a statement.
+            (HL.Var name, pre @ [HL.Set(name, v)])
 
     | EAssign(EProperty(EVar objName, prop), value) ->
         // Property assignment on known variable
@@ -1423,9 +1585,41 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (setExpr, setStmts) = emitObjSet ctx (HL.Var objName) slotConst valExpr
                 (setExpr, valPre @ setStmts)
             | None ->
-                failwithf "Property '%s' not found on object '%s'" prop objName
+                // New property: add to layout at next slot
+                let slotIdx = layout.Count
+                let newLayout = Map.add prop slotIdx layout
+                ctx.ObjectLayouts <- Map.add objName newLayout ctx.ObjectLayouts
+                let (valExpr, valPre) = compileExpr ctx value
+                let slotConst = HL.Const (int64 slotIdx)
+                let (setExpr, setStmts) = emitObjSet ctx (HL.Var objName) slotConst valExpr
+                // Update shape ID to reflect new property layout
+                // Use GetOrCreateShape to get the shape without creating intermediates
+                let newShape = ctx.Shapes.GetOrCreate(newLayout)
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var objName, HL.Const newShape.Id))
+                (setExpr, valPre @ setStmts @ [shapeWriteStmt])
         | None ->
-            failwithf "Object '%s' has no known layout" objName
+            // No known layout: create one starting at slot 0
+            let layout = Map.ofList [(prop, 0)]
+            ctx.ObjectLayouts <- Map.add objName layout ctx.ObjectLayouts
+            let (valExpr, valPre) = compileExpr ctx value
+            let (setExpr, setStmts) = emitObjSet ctx (HL.Var objName) (HL.Const 0L) valExpr
+            // Update shape ID to reflect new property
+            let newShape = ctx.Shapes.GetOrCreate(layout)
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var objName, HL.Const newShape.Id))
+            (setExpr, valPre @ setStmts @ [shapeWriteStmt])
+
+    | EAssign(EIndex(arr, idx), value) ->
+        // arr[idx] = value
+        let (arrExpr, arrPre) = compileExpr ctx arr
+        let (idxExpr, idxPre) = compileExpr ctx idx
+        let (valExpr, valPre) = compileExpr ctx value
+        let arrTmp = fresh ctx "arr"
+        let idxTmp = fresh ctx "idx"
+        // Convert Smi index to slot: idx >> 3 (matching EIndex read path)
+        let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
+        let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) slotIdx valExpr
+        (valExpr, arrPre @ idxPre @ valPre @
+            [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @ setStmts)
 
     | EAssign(_, _) ->
         (HL.Const 0L, [])  // TODO: other assignments
@@ -1449,7 +1643,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | ShrAssign -> BinOp.Shr
         // Compile as x = x op value
         let (result, resultPre) = compileExpr ctx (EBinary(binOp, EVar name, value))
-        (result, vPre @ resultPre @ [HL.Set(name, result)])
+        // Return Var name to avoid duplicating the binary op expression
+        (HL.Var name, vPre @ resultPre @ [HL.Set(name, result)])
 
     | ECompoundAssign(op, EProperty(EVar objName, prop), value) ->
         // obj.prop op= value with known layout
@@ -1552,7 +1747,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let shape = ctx.Shapes.GetOrCreate(layout)
 
         let objTmp = fresh ctx "obj"
-        let numSlots = int64 props.Length
+        let numSlots = if props.IsEmpty then 8L else int64 props.Length
 
         // Allocate object using bump pointer allocation with shape ID
         let (allocExpr, allocPre) = emitObjAlloc ctx numSlots shape.Id
@@ -1576,8 +1771,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let arrTmp = fresh ctx "arr"
         let numElems = int64 elems.Length
 
-        // Allocate array using bump pointer allocation with shape ID 0
-        let (allocExpr, allocPre) = emitObjAlloc ctx numElems 0L
+        // Allocate array using bump pointer allocation with empty shape
+        let (allocExpr, allocPre) = emitObjAlloc ctx numElems (Js.Object.Shape.registry.EmptyShape.Id)
         let arrAlloc = allocPre @ [HL.Set(arrTmp, allocExpr)]
 
         let elemStmts =
@@ -1619,9 +1814,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Compile arguments
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
-        // Allocate new object with empty shape (shape 0 = no properties yet)
+        // Allocate new object with empty shape
         // Will have at least slot 0 for __proto__
-        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L 0L  // 8 slots, shape 0
+        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L (Js.Object.Shape.registry.EmptyShape.Id)
         let newObjTmp = fresh ctx "newobj"
 
         // Get Ctor.prototype using IC
@@ -1703,6 +1898,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> Set.toList
             |> List.sort  // Deterministic order
 
+        // Detect mutable captures: vars that are both captured and assigned in body
+        let bodyAssigned = assignedVarsStmts body
+        let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned) |> Set.ofList
+
         // Function takes closure as first parameter (for accessing captures)
         let closureParam = "__closure"
         let liftedParams = closureParam :: parameters
@@ -1712,21 +1911,39 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             captured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
         ctx.ClosureLayouts <- Map.add funcName closureLayout ctx.ClosureLayouts
 
+        // Build BoxedVars map for inner function context
+        let innerBoxedVars =
+            captured
+            |> List.choose (fun v ->
+                if Set.contains v mutableCaptures then
+                    Some (v, "__box_" + v)
+                else None)
+            |> Map.ofList
+
         // Compile function body - captures are loaded from closure
         let funcCtx = { ctx with
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
-                          KnownFunctions = Set.add funcName ctx.KnownFunctions }
+                          KnownFunctions = Set.add funcName ctx.KnownFunctions
+                          BoxedVars = innerBoxedVars }
 
         // Generate capture loading preamble
         let captureLoads =
             captured |> List.mapi (fun i capturedVar ->
                 let (loadExpr, loadStmts) = emitClosureGetCapture funcCtx (HL.Var closureParam) i
-                loadStmts @ [HL.Set(capturedVar, loadExpr)]
+                if Set.contains capturedVar mutableCaptures then
+                    // Mutable capture: closure holds box pointer, load it into box var
+                    let boxVar = "__box_" + capturedVar
+                    loadStmts @ [HL.Set(boxVar, loadExpr)]
+                else
+                    loadStmts @ [HL.Set(capturedVar, loadExpr)]
             ) |> List.concat
 
         let bodyStmts = body |> List.map (compileStmt funcCtx)
         let funcBody = HL.seqList (captureLoads @ bodyStmts)
+
+        // Merge any functions added by inner functions back to parent
+        ctx.Functions <- funcCtx.Functions
 
         let funDef: HL.FunDef = {
             Name = funcName
@@ -1740,13 +1957,34 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let closureTmp = fresh ctx "fnClos"
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
         let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr funcName)
+
+        // For mutable captures: allocate box in enclosing scope
+        let (boxAllocStmts, boxVarMap) =
+            captured
+            |> List.choose (fun v ->
+                if Set.contains v mutableCaptures then Some v else None)
+            |> List.fold (fun (stmts, bmap) v ->
+                let boxPtrVar = fresh ctx ("box_" + v)
+                let newPtrVar = fresh ctx "newboxptr"
+                let allocStmts = [
+                    HL.Set(boxPtrVar, HL.AllocPtr)
+                    HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxPtrVar, HL.Var v))
+                    HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxPtrVar; HL.Const 8L])))
+                ]
+                (stmts @ allocStmts, Map.add v boxPtrVar bmap)
+            ) ([], Map.empty)
+
         let captureStmts =
             captured |> List.mapi (fun i capturedVar ->
-                emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
+                if Set.contains capturedVar mutableCaptures then
+                    let boxPtrVar = Map.find capturedVar boxVarMap
+                    emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var boxPtrVar)
+                else
+                    emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
             ) |> List.concat
 
         // Return closure pointer as the expression value
-        let allStmts = allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts
+        let allStmts = boxAllocStmts @ allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts
         (HL.Var closureTmp, allStmts)
 
     | EAwait(promise) ->
@@ -1923,7 +2161,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
         | None ->
-            HL.Set(name, HL.Const 0L)  // undefined
+            HL.Set(name, HL.Const(SpecialValues.undefinedValue()))
 
     | SConst(name, init) ->
         // const must have initializer (enforced by parser)
@@ -1956,11 +2194,13 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     | SExpr expr ->
         let (e, pre) = compileExpr ctx expr
-        // Expression statement - execute for side effects, discard result
-        // IMPORTANT: We must execute `e` too, because it may contain side effects
-        // (e.g., intrinsics with Store operations nested inside Let chains)
-        // Bind result to _ to execute and discard
-        HL.seqList(pre @ [HL.Let(["_"], e, HL.Lit(HL.LInt 0L))])
+        match e with
+        | HL.Var _ | HL.Lit _ ->
+            // Pure value, side effects already in pre
+            HL.seqList pre
+        | _ ->
+            // Expression may have side effects (function call, assignment, etc.)
+            HL.seqList(pre @ [HL.Let(["_"], e, HL.Lit(HL.LInt 0L))])
 
     | SBlock stmts ->
         HL.seqList(List.map (compileStmt ctx) stmts)
@@ -1989,12 +2229,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SFor(init, cond, incr, body) ->
         // Desugar: init; while(cond) { body; incr }
         let initStmt = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
-        let (c, _) = match cond with Some e -> compileExpr ctx e | None -> (HL.Const 1L, [])
+        let (c, cPre) = match cond with Some e -> compileExpr ctx e | None -> (HL.Const 1L, [])
         let bodyStmt = compileStmt ctx body
         let incrStmt = match incr with
                        | Some e -> let (_, pre) = compileExpr ctx e in HL.seqList pre
                        | None -> HL.seqList []
-        HL.seqList [initStmt; HL.While(c, HL.seqList [bodyStmt; incrStmt])]
+        HL.seqList [initStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; incrStmt; HL.seqList cPre])]
 
     | SForIn(varDecl, obj, body) ->
         // for-in: iterate over property names
@@ -2125,7 +2365,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 let (v, pre) = compileExpr ctx e
                 HL.seqList(pre @ [HL.Return [v]])
             | None ->
-                HL.Return [HL.Const 0L]  // undefined
+                HL.Return [HL.Const(SpecialValues.undefinedValue())]
 
     | SFunction(name, parameters, body) ->
         // Compute free variables (captured from enclosing scope)
@@ -2151,26 +2391,48 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let closureParam = "__closure"
             let liftedParams = closureParam :: parameters
 
+            // Detect mutable captures: vars that are both captured and assigned in body
+            let bodyAssigned = assignedVarsStmts body
+            let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned) |> Set.ofList
+
             // Store closure layout for accessing captures
             let closureLayout =
                 captured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
             ctx.ClosureLayouts <- Map.add name closureLayout ctx.ClosureLayouts
 
+            // Build BoxedVars map for inner function context
+            let innerBoxedVars =
+                captured
+                |> List.choose (fun v ->
+                    if Set.contains v mutableCaptures then
+                        Some (v, "__box_" + v)
+                    else None)
+                |> Map.ofList
+
             // Compile function body - captures are loaded from closure
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
-                              KnownFunctions = Set.add name ctx.KnownFunctions }
+                              KnownFunctions = Set.add name ctx.KnownFunctions
+                              BoxedVars = innerBoxedVars }
 
             // Generate capture loading preamble
             let captureLoads =
                 captured |> List.mapi (fun i capturedVar ->
                     let (loadExpr, loadStmts) = emitClosureGetCapture funcCtx (HL.Var closureParam) i
-                    loadStmts @ [HL.Set(capturedVar, loadExpr)]
+                    if Set.contains capturedVar mutableCaptures then
+                        // Mutable capture: closure holds box pointer, load it into box var
+                        let boxVar = "__box_" + capturedVar
+                        loadStmts @ [HL.Set(boxVar, loadExpr)]
+                    else
+                        loadStmts @ [HL.Set(capturedVar, loadExpr)]
                 ) |> List.concat
 
             let bodyStmts = body |> List.map (compileStmt funcCtx)
-            let funcBody = HL.seqList (captureLoads @ bodyStmts)
+            let funcBody = HL.seqList (captureLoads @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
+
+            // Merge any functions added by inner (escaping) functions back to parent
+            ctx.Functions <- funcCtx.Functions
 
             let funDef: HL.FunDef = {
                 Name = name
@@ -2184,12 +2446,37 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let closureTmp = fresh ctx "clos"
             let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
             let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr name)
+
+            // For mutable captures: allocate box in enclosing scope, store initial value,
+            // then put box pointer into closure slot
+            let (boxAllocStmts, boxVarMap) =
+                captured
+                |> List.choose (fun v ->
+                    if Set.contains v mutableCaptures then Some v else None)
+                |> List.fold (fun (stmts, bmap) v ->
+                    let boxPtrVar = fresh ctx ("box_" + v)
+                    let newPtrVar = fresh ctx "newboxptr"
+                    let allocStmts = [
+                        HL.Set(boxPtrVar, HL.AllocPtr)
+                        // Store initial value into box
+                        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxPtrVar, HL.Var v))
+                        // Bump alloc pointer by 8 bytes (one 64-bit cell)
+                        HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxPtrVar; HL.Const 8L])))
+                    ]
+                    (stmts @ allocStmts, Map.add v boxPtrVar bmap)
+                ) ([], Map.empty)
+
             let captureStmts =
                 captured |> List.mapi (fun i capturedVar ->
-                    emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
+                    if Set.contains capturedVar mutableCaptures then
+                        // Store box pointer (not value) into closure
+                        let boxPtrVar = Map.find capturedVar boxVarMap
+                        emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var boxPtrVar)
+                    else
+                        emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
                 ) |> List.concat
 
-            HL.seqList (allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts @ [HL.Set(name, HL.Var closureTmp)])
+            HL.seqList (boxAllocStmts @ allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts @ [HL.Set(name, HL.Var closureTmp)])
         else
             // Non-escaping or no captures: use lambda lifting (more efficient)
             ctx.FunctionCaptures <- Map.add name captured ctx.FunctionCaptures
@@ -2204,7 +2491,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               KnownFunctions = Set.add name ctx.KnownFunctions }
 
             let bodyStmts = body |> List.map (compileStmt funcCtx)
-            let funcBody = HL.seqList bodyStmts
+            let funcBody = HL.seqList (bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
+
+            // Merge any functions added by inner (escaping) functions back to parent
+            ctx.Functions <- funcCtx.Functions
 
             // Add to function list with lifted parameters
             let funDef: HL.FunDef = {
@@ -2354,8 +2644,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
         HL.seqList(switchPre @ [HL.Set(switchTmp, switchVal)] @ [buildChain 0])
 
-    | SBreak | SContinue | SEmpty ->
-        HL.seqList []
+    | SBreak -> HL.Break(0, [])
+    | SContinue -> HL.Continue 0
+    | SEmpty -> HL.seqList []
 
 // ============================================================================
 // Program Compilation

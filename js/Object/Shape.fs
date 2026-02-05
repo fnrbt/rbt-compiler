@@ -32,14 +32,21 @@ type Shape = {
 }
 
 /// Shape registry manages shape allocation and transitions
+/// Shape IDs embed HeapTag.Object (2) in the low byte so that
+/// readHeapTag correctly identifies JIT objects as objects.
+/// Shape ID format: (counter << 8) | HeapTag.Object
+/// This ensures the low byte of all shape IDs is 2, matching HeapTag.Object.
 type ShapeRegistry() =
-    let mutable nextId = 1L
+    let heapTagObject = 2L  // HeapTag.Object value
+    let mutable nextCounter = 1L  // Counter for unique shape IDs (0 = empty shape)
     let shapes = Dictionary<int64, Shape>()
 
     /// The empty shape (root of all transition trees)
+    /// ID = (0 << 8) | 2 = 2, so readHeapTag returns HeapTag.Object
     let emptyShape =
+        let shapeId = (0L <<< 8) ||| heapTagObject  // = 2
         let shape = {
-            Id = 0L
+            Id = shapeId
             Parent = None
             PropertyName = None
             PropertyIndex = -1
@@ -47,7 +54,7 @@ type ShapeRegistry() =
             PropertyMap = Dictionary()
             SlotCount = 0
         }
-        shapes.[0L] <- shape
+        shapes.[shapeId] <- shape
         shape
 
     member _.EmptyShape = emptyShape
@@ -69,13 +76,16 @@ type ShapeRegistry() =
                 // Property already exists, no transition needed
                 fromShape
             else
-                // Create new shape
+                // Create new shape with packed ID: (counter << 8) | HeapTag.Object
                 let newSlotIndex = fromShape.SlotCount
                 let newPropertyMap = Dictionary(fromShape.PropertyMap)
                 newPropertyMap.[propertyName] <- newSlotIndex
 
+                let newId = (nextCounter <<< 8) ||| heapTagObject
+                nextCounter <- nextCounter + 1L
+
                 let newShape = {
-                    Id = nextId
+                    Id = newId
                     Parent = Some fromShape
                     PropertyName = Some propertyName
                     PropertyIndex = newSlotIndex
@@ -84,7 +94,6 @@ type ShapeRegistry() =
                     SlotCount = fromShape.SlotCount + 1
                 }
 
-                nextId <- nextId + 1L
                 shapes.[newShape.Id] <- newShape
                 fromShape.Transitions.[propertyName] <- newShape
                 newShape

@@ -46,26 +46,50 @@ let getBuiltinRegistry () : Js.IR.Types.BuiltinRegistry =
 ///         [24:8] = microtask queue tail
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type HeapState =
-    val mutable AllocPtr: nativeint
-    val mutable HeapBase: nativeint
-    val mutable MicrotaskHead: nativeint
-    val mutable MicrotaskTail: nativeint
+    val mutable AllocPtr: nativeint       // offset 0
+    val mutable HeapBase: nativeint       // offset 8
+    val mutable ShapeTableBase: nativeint // offset 16 (IC slow path reads this)
+    val mutable MicrotaskHead: nativeint  // offset 24
+    val mutable MicrotaskTail: nativeint  // offset 32
 
-/// Global heap state (mutable, updated by JIT code)
-let mutable private heapState = HeapState(AllocPtr = 0n, HeapBase = 0n, MicrotaskHead = 0n, MicrotaskTail = 0n)
+/// Global heap state stored as a pinned byte array for stable addressing
+/// Layout: [AllocPtr:8][HeapBase:8][ShapeTableBase:8][MicrotaskHead:8][MicrotaskTail:8]
+let private heapStateBuffer = Array.zeroCreate<byte> 40
+let private heapStateHandle = GCHandle.Alloc(heapStateBuffer, GCHandleType.Pinned)
+let private heapStatePtr = heapStateHandle.AddrOfPinnedObject()
+
+/// Read/write heap state fields at stable pinned address
+let private readHeapStateField (offset: int) = Marshal.ReadIntPtr(heapStatePtr + nativeint offset)
+let private writeHeapStateField (offset: int) (value: nativeint) = Marshal.WriteIntPtr(heapStatePtr + nativeint offset, value)
 
 /// Get heap base from heap state (for diagnostics)
-let getHeapStateBase () = heapState.HeapBase
+let getHeapStateBase () = readHeapStateField 8
 
-/// Get pointer to heap state
-let private getHeapStatePtr () =
-    // Pin the struct and get its address
-    // For simplicity, we use a GCHandle to pin it
-    let handle = GCHandle.Alloc(heapState, GCHandleType.Pinned)
-    let ptr = handle.AddrOfPinnedObject()
-    // Note: In real code, we'd need to free this handle
-    // For now, we keep it pinned for the lifetime of the JIT
-    ptr
+/// Shape table for IC slow path (pinned in memory)
+let private maxShapes = 1024
+let private shapeTableBuffer = Array.zeroCreate<byte> (maxShapes * ShapeDescriptorSize)
+let private shapeTableHandle = GCHandle.Alloc(shapeTableBuffer, GCHandleType.Pinned)
+let private shapeTableBase = int64 (shapeTableHandle.AddrOfPinnedObject())
+
+/// Sync all registered shapes to the shape table
+/// Must be called after compilation (when all shapes are known) and before JIT execution
+let syncShapeTable () =
+    let allShapes = Js.Object.Shape.registry.AllShapes()
+    // printfn "  syncShapeTable: %d shapes" (List.length allShapes)
+    for shape in allShapes do
+        // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
+        let tableIndex = shape.Id >>> 8
+        if tableIndex >= 0L && tableIndex < int64 maxShapes then
+            let propsWithHash =
+                shape.PropertyMap
+                |> Seq.map (fun kv -> (Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value))
+                |> Seq.toList
+            Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash
+    // Update ShapeTableBase at offset 16
+    writeHeapStateField 16 (nativeint shapeTableBase)
+
+/// Get pointer to heap state (stable pinned address)
+let private getHeapStatePtr () = heapStatePtr
 
 // ============================================================================
 // Compiled Function
@@ -108,80 +132,28 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
+    // Debug: print function definitions
+    for f in prog.Functions do
+        if f.Name = "makeAdder" || f.Name = "makeCounter" || f.Name = "pair" then
+            printfn "  HL FunDef '%s' params=%A body=%s" f.Name f.Params (HL.prettyPrint f.Body |> fun s -> if s.Length > 2000 then s.[..1999] + "..." else s)
+
     // HL.Module → ANF
     let anfProg = ANF.anfModule prog
 
     // ANF → CPS
     let cpsProg = CpsConvert.convertModule anfProg
 
-    // DEBUG: Print CPS for main
-    let cpsStr = CpsConvert.prettyExpr "  " cpsProg.Main
-    // Check if this looks like the prelude (has closure for mathAbs)
-    let hasFunctions = cpsProg.Functions.Length > 0
-    let funcNames = cpsProg.Functions |> List.map (fun f -> f.Name) |> String.concat ", "
-    printfn "  DEBUG compileProgramToMachineCode: %d functions [%s]" cpsProg.Functions.Length funcNames
-    if funcNames.Contains("mathAbs") then
-        printfn "  PRELUDE CPS Main:"
-        printfn "%s" cpsStr
-
     // CPS → Linear (with closure conversion)
     let linearProg = Linearity.linearizeProgram cpsProg
-
-    // DEBUG: Print Linear for specific functions we're debugging
-    for f in linearProg.Functions do
-        if f.Name = "mathMin" || f.Name = "mathFloor" || f.Name = "myMin" then
-            let linStr = Linearity.prettyExpr "    " f.Body
-            printfn "  Linear for %s (body length=%d):" f.Name linStr.Length
-            printfn "    params: %A" f.Params
-            printfn "%s" linStr
-
-    // DEBUG: Print Linear for main
-    let linStr = Linearity.prettyExpr "  " linearProg.Main
-    if linStr.Contains("mathAbs") then
-        printfn "  Linear Main (first 6000 chars):"
-        printfn "%s" (if linStr.Length > 6000 then linStr.Substring(0, 6000) + "..." else linStr)
 
     // Linear → LowIR
     let lowProg = LowerToLowIR.lowerProgram linearProg
 
-    // DEBUG: Print LowIR for functions (using %A)
-    for f in lowProg.Functions do
-        if f.Name = "mathMin" || f.Name = "mathFloor" || f.Name = "myMin" || f.Name = "mathAbs" then
-            printfn "  LowIR for %s:" f.Name
-            printfn "    %A" f.Body
-    if funcNames.Contains("mathMin") || funcNames.Contains("myMin") then
-        printfn "  DEBUG: Starting code generation..."
-
     // LowIR Program → machine code bytes (with builtin registry)
-    printfn "  DEBUG: About to call compileProgramToBytes..."
-    // DEBUG: Dump main LowIR if it contains CallIndirect or ICGet
-    let mainStr = sprintf "%A" lowProg.Main
-    if mainStr.Contains("CallIndirect") || mainStr.Contains("ICGet") then
-        printfn "  DEBUG LowIR Main (CallIndirect/ICGet found):"
-        printfn "    %A" lowProg.Main
-    // Also dump if we have functions with CallIndirect in main (like user-myMin test)
-    if lowProg.Functions.Length > 0 && mainStr.Contains("CallIndirect") then
-        printfn "  DEBUG: Program has %d functions with CallIndirect in main" lowProg.Functions.Length
     let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
-    printfn "  DEBUG: Code generated, %d bytes" code.Length
-    // Dump code to file for disassembly (around Test 10 size)
-    if code.Length > 1000 && code.Length < 2000 then
-        let filename = sprintf "C:\\Users\\olivia\\Dev\\browser\\jit_code_%d.bin" code.Length
-        System.IO.File.WriteAllBytes(filename, code)
-        printfn "  DEBUG: Dumped code to %s for disassembly" filename
-    // If this is a CallIndirect caller without functions, dump the code bytes
-    if lowProg.Functions.Length = 0 && mainStr.Contains("CallIndirect") && code.Length < 800 then
-        printfn "  DEBUG: Caller code bytes (CallIndirect):"
-        for i in 0 .. (min 750 (code.Length - 1)) / 8 do
-            let start = i * 8
-            let len = min 8 (code.Length - start)
-            let bytes = code.[start .. start + len - 1]
-            printfn "    +%03d: %s" start (bytes |> Array.map (sprintf "%02X") |> String.concat " ")
 
     // Write to executable memory
-    let addr = jit.WriteCode(code)
-    printfn "  DEBUG: Code written to 0x%X" addr
-    addr
+    jit.WriteCode(code)
 
 /// Compile JS source to executable function (with heap state)
 let compileWithHeap (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
@@ -216,6 +188,9 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
     // JS AST → IR Program (with functions)
     let prog = compileProgramToIR ast
+
+    // Sync shapes to shape table for IC slow path
+    syncShapeTable()
 
     // Program → machine code
     let addr = compileProgramToMachineCode backend jit prog
@@ -300,47 +275,39 @@ let initHeapState () =
     let allocPtr = heap.FreePtr()
     let heapBase = heap.FromSpaceBase()
     printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X" allocPtr heapBase
-    heapState <- HeapState(
-        AllocPtr = allocPtr,
-        HeapBase = heapBase,
-        MicrotaskHead = 0n,  // Empty queue
-        MicrotaskTail = 0n)
+    // Write to pinned buffer: [AllocPtr:8][HeapBase:8][ShapeTableBase:8][MicrotaskHead:8][MicrotaskTail:8]
+    writeHeapStateField 0 allocPtr
+    writeHeapStateField 8 heapBase
+    writeHeapStateField 16 (nativeint shapeTableBase)
+    writeHeapStateField 24 0n  // MicrotaskHead
+    writeHeapStateField 32 0n  // MicrotaskTail
 
 /// Run a compiled function with heap state and process microtask queue
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =
-    // Get pinned pointer to heap state
-    use handle = fixed &heapState
-    let ptr = NativeInterop.NativePtr.toNativeInt handle
-    printfn "    DEBUG runWithHeap: heapState ptr = 0x%X" (int64 ptr)
-    System.Console.Out.Flush()
-    printfn "    DEBUG runWithHeap: calling func.Invoke..."
-    System.Console.Out.Flush()
-    let result = func.Invoke(ptr)
-    printfn "    DEBUG runWithHeap: func.Invoke returned 0x%X" result
-    System.Console.Out.Flush()
+    let result = func.Invoke(heapStatePtr)
 
     // Process microtask queue (promise continuations)
     // Queue node layout: [callback:8][arg:8][next:8]
     let mutable iterations = 0
     let maxIterations = 10000  // Prevent infinite loops
-    while heapState.MicrotaskHead <> 0n && iterations < maxIterations do
+    while readHeapStateField 24 <> 0n && iterations < maxIterations do
         iterations <- iterations + 1
-        let nodePtr = heapState.MicrotaskHead
+        let nodePtr = readHeapStateField 24  // MicrotaskHead
         let callback = Marshal.ReadInt64(nodePtr, 0)
         let arg = Marshal.ReadInt64(nodePtr, 8)
         let next = Marshal.ReadInt64(nodePtr, 16)
 
         // Update queue head
-        heapState.MicrotaskHead <- nativeint next
+        writeHeapStateField 24 (nativeint next)  // MicrotaskHead
         if next = 0L then
-            heapState.MicrotaskTail <- 0n
+            writeHeapStateField 32 0n  // MicrotaskTail
 
         // Call the callback with the argument
         // Callback signature: (heapState: nativeint, arg: int64) -> int64
         if callback <> 0L then
             let callbackPtr = nativeint callback
             let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
-            callbackDelegate.Invoke(ptr) |> ignore
+            callbackDelegate.Invoke(heapStatePtr) |> ignore
 
     result
 
@@ -353,7 +320,7 @@ let demo () =
 
     // Initialize heap state
     initHeapState()
-    printfn "Heap initialized. AllocPtr = 0x%X" heapState.AllocPtr
+    printfn "Heap initialized. AllocPtr = 0x%X" (readHeapStateField 0)
 
     // Create intrinsic registry
     let registry = Intrinsics.createRegistry()
@@ -497,11 +464,11 @@ let demo () =
     printfn "Test 9: Object allocation with R12 heap pointer"
     printfn "  Source: var p = {x: 1, y: 2}; p.x"
     let source9 = "var p = {x: 1, y: 2}; p.x"
-    printfn "  AllocPtr before: 0x%X" heapState.AllocPtr
+    printfn "  AllocPtr before: 0x%X" (readHeapStateField 0)
     try
         let func9 = compileUserWithFunctions jit source9
         let result9 = runWithHeap func9
-        printfn "  AllocPtr after: 0x%X" heapState.AllocPtr
+        printfn "  AllocPtr after: 0x%X" (readHeapStateField 0)
         printfn "  Result (raw): %d" result9
         printfn "  Result (decoded): %d" (result9 >>> 3)
         printfn "  Expected: 1"

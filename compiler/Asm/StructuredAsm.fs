@@ -97,14 +97,14 @@ let private setTerm (ctx: LowerCtx) (blockIdx: int) (term: CTerm) =
     block.Term <- Some term
 
 let private resolveLabel (ctx: LowerCtx) (name: string) : int =
-    // Walk scope stack from innermost to outermost
+    // Walk scope stack from innermost to outermost, take first (innermost) match
     let mutable result = None
     for scope in ctx.LabelScopes do
-        match scope.TryGetValue(name) with
-        | true, idx ->
-            result <- Some idx
-            ()
-        | false, _ -> ()
+        if result.IsNone then
+            match scope.TryGetValue(name) with
+            | true, idx ->
+                result <- Some idx
+            | false, _ -> ()
     match result with
     | Some idx -> idx
     | None -> failwithf "Undefined label '%s' in %s" name ctx.FuncName

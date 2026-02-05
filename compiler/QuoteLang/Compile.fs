@@ -647,40 +647,40 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         // HeapVal tag constants (header byte): Number=0, String=1, Object=2, Function=3, Array=4
         match unionCase.Name with
         | "Null" ->
-            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
-            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 2L)]), TInt64, env)
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Null)]), TInt64, env)
         | "Undefined" ->
-            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
-            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 3L)]), TInt64, env)
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Undefined)]), TInt64, env)
         | "Bool" ->
             // Bool is 100 or 101, so (tag &&& 6) = 4
-            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
-            let maskedTag = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 0b110L)])
-            (HL.Op(ICmp(W64, Eq), [maskedTag; HL.Lit (HL.LInt 0b100L)]), TInt64, env)
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
+            let maskedTag = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt (Tag.False ||| Tag.True))])
+            (HL.Op(ICmp(W64, Eq), [maskedTag; HL.Lit (HL.LInt Tag.False)]), TInt64, env)
         | "Smi" ->
-            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
-            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 1L)]), TInt64, env)
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Smi)]), TInt64, env)
         | "Heap" ->
             // Heap is tag = 0 and value != 0
-            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt 7L)])
-            let isTagZero = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt 0L)])
+            let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
+            let isTagZero = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Heap)])
             (isTagZero, TInt64, env)
         // HeapVal cases (header byte)
         | "Number" ->
             let loadTag = HL.Load(W8, targetImp)
-            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 0L)]), TInt64, env)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Number)]), TInt64, env)
         | "String" ->
             let loadTag = HL.Load(W8, targetImp)
-            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 1L)]), TInt64, env)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.String)]), TInt64, env)
         | "Object" ->
             let loadTag = HL.Load(W8, targetImp)
-            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 2L)]), TInt64, env)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Object)]), TInt64, env)
         | "Function" ->
             let loadTag = HL.Load(W8, targetImp)
-            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 3L)]), TInt64, env)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Function)]), TInt64, env)
         | "Array" ->
             let loadTag = HL.Load(W8, targetImp)
-            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt 4L)]), TInt64, env)
+            (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Array)]), TInt64, env)
         | other -> failwithf "Unsupported union case: %s" other
 
     // ========================================================================
@@ -965,23 +965,8 @@ let rec quotationToStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * Compil
 // JsVal/HeapVal Pattern Matching Compilation
 // ============================================================================
 
-// Tag constants for JsVal (3 low bits)
-module JsValTag =
-    let Heap      = 0b000L
-    let Smi       = 0b001L
-    let Null      = 0b010L
-    let Undefined = 0b011L
-    let False     = 0b100L
-    let True      = 0b101L
-    let Mask      = 0b111L
-
-// Tag constants for HeapVal (header byte)
-module HeapObjTag =
-    let Number   = 0L
-    let String   = 1L
-    let Object   = 2L
-    let Function = 3L
-    let Array    = 4L
+// Tag constants for JsVal (3 low bits) — use Tag module from Js.IR.Types
+// Tag constants for HeapVal (header byte) — use HeapTag module from Js.IR.Types
 
 /// Check if an expression is a JsVal match (contains jsVal discriminator call)
 let rec isJsValMatch (expr: Expr) : bool =
@@ -1220,7 +1205,7 @@ and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
         | None -> failwith "Could not extract JsVal match target"
 
     // Now compile the cascading if-else to a tag-based switch
-    let tagExpr = HL.Op(IAnd W64, [HL.Var targetVar; HL.Lit (HL.LInt JsValTag.Mask)])
+    let tagExpr = HL.Op(IAnd W64, [HL.Var targetVar; HL.Lit (HL.LInt Tag.Mask)])
     compileJsValCases env targetVar tagExpr expr
 
 and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TypeEnv =
@@ -1232,19 +1217,19 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             let (thenImp, env') = quotationToStmtTyped env thenBranch
             let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
             // tag = 2 (Null)
-            let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Null)])
+            let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Null)])
             (HL.If(cmp, thenImp, elseImp), env')
         | Some "Undefined" ->
             let (thenImp, env') = quotationToStmtTyped env thenBranch
             let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
             // tag = 3 (Undefined)
-            let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Undefined)])
+            let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Undefined)])
             (HL.If(cmp, thenImp, elseImp), env')
         | Some "Bool" ->
             // Extract bound variable for boolean value
             let boolVar = extractBoundVar cond "Bool"
             // Bool case: tag is 4 (false) or 5 (true), check (tag &&& 6) = 4
-            let isBool = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 0b110L)]); HL.Lit (HL.LInt 0b100L)])
+            let isBool = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt (Tag.False ||| Tag.True))]); HL.Lit (HL.LInt Tag.False)])
             // Bind bool value: (tag &&& 1) = 1 means true
             let boolValue = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 1L)])
             let env' = Map.add boolVar TInt64 env
@@ -1255,7 +1240,7 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             // Extract bound variable for Smi value
             let smiVar = extractBoundVar cond "Smi"
             // Smi case: tag = 1
-            let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Smi)])
+            let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Smi)])
             // Bind Smi value: value >>> 3
             let smiValue = HL.Op(IShr W64, [HL.Var targetVar; HL.Lit (HL.LInt 3L)])
             let env' = Map.add smiVar TInt32 env
@@ -1266,7 +1251,7 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             // Extract bound variable for heap pointer
             let heapVar = extractBoundVar cond "Heap"
             // Heap case: tag = 0 and value != 0
-            let isHeap = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt JsValTag.Heap)])
+            let isHeap = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Heap)])
             let notZero = HL.Op(ICmp(W64, Ne), [HL.Var targetVar; HL.Lit (HL.LInt 0L)])
             let isValidHeap = HL.Op(IAnd W64, [isHeap; notZero])
             // Bind heap pointer (it's already the raw value)
@@ -1330,7 +1315,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
         match detectHeapValCase cond with
         | Some "Number" ->
             let ptrVar = extractHeapValVar cond "Number" 0
-            let isNumber = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Number)])
+            let isNumber = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Number)])
             let env' = Map.add ptrVar TPtr env
             let (thenImp, env'') = quotationToStmtTyped env' thenBranch
             let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
@@ -1338,7 +1323,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
         | Some "String" ->
             let lenVar = extractHeapValVar cond "String" 0
             let ptrVar = extractHeapValVar cond "String" 1
-            let isString = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.String)])
+            let isString = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.String)])
             // Load length from header (offset 4, 32-bit)
             let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
@@ -1348,7 +1333,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
         | Some "Object" ->
             let shapeVar = extractHeapValVar cond "Object" 0
             let ptrVar = extractHeapValVar cond "Object" 1
-            let isObject = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Object)])
+            let isObject = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Object)])
             // Load shapeId from header (offset 4, 32-bit)
             let shapeExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add shapeVar TInt32 (Map.add ptrVar TPtr env)
@@ -1358,7 +1343,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
         | Some "Function" ->
             let funcIdVar = extractHeapValVar cond "Function" 0
             let ptrVar = extractHeapValVar cond "Function" 1
-            let isFunction = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Function)])
+            let isFunction = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Function)])
             // Load funcId from header (offset 4, 32-bit)
             let funcIdExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add funcIdVar TInt32 (Map.add ptrVar TPtr env)
@@ -1368,7 +1353,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
         | Some "Array" ->
             let lenVar = extractHeapValVar cond "Array" 0
             let ptrVar = extractHeapValVar cond "Array" 1
-            let isArray = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapObjTag.Array)])
+            let isArray = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Array)])
             // Load length from header (offset 4, 32-bit)
             let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)

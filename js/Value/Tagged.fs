@@ -244,6 +244,7 @@ type JsValue =
 
     override this.ToString() =
         if this.IsSmi then sprintf "%d" (this.ToSmi())
+        elif isFunction this.Bits then "function"
         elif this.IsHeapObject then sprintf "[HeapObject 0x%08X]" this.Bits
         elif isNull this.Bits then "null"
         elif isUndefined this.Bits then "undefined"

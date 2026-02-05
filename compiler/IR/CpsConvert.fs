@@ -141,6 +141,8 @@ type CpsCtx = {
     CtrlStack: CtrlFrame list
     /// Current mutable state: original var -> current binding name
     MutState: Map<string, string>
+    /// Variables known to be in scope (for detecting loop-local vars)
+    KnownVars: Set<string>
 }
 
 // ============================================================================
@@ -157,10 +159,10 @@ let convertValue (ctx: CpsCtx) (v: Value) : CpsValue =
         | None -> CpsVar x
     | VInt n -> CpsConst n
     | VFloat _ -> failwith "Float not yet supported in CPS"
-    | VBool b -> CpsConst (if b then 1L else 0L)
+    | VBool b -> CpsConst (if b then Tag.True else Tag.False)
     | VString _ -> failwith "String not yet supported in CPS"
-    | VNull -> CpsConst 0L
-    | VUndefined -> CpsConst 0L
+    | VNull -> CpsConst Tag.Null
+    | VUndefined -> CpsConst Tag.Undefined
 
 /// Convert a list of values
 let convertValues (ctx: CpsCtx) (vs: Value list) : CpsValue list =
@@ -179,7 +181,11 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
 
     | ALet(names, rhs, body) ->
         cpsComplex ctx names rhs (fun ctx' ->
-            cps ctx' body k)
+            // When a variable is re-bound via let, remove it from MutState
+            // so the fresh binding takes precedence over any loop parameter alias
+            let cleanedMutState = names |> List.fold (fun m n -> Map.remove n m) ctx'.MutState
+            let ctx'' = { ctx' with KnownVars = Set.union ctx'.KnownVars (Set.ofList names); MutState = cleanedMutState }
+            cps ctx'' body k)
 
     | ASeq(e1, e2) ->
         cps ctx e1 (fun _ ctx' ->
@@ -240,10 +246,13 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
         let loopCtx = { ctx with CtrlStack = frame :: ctx.CtrlStack; MutState = loopMutState }
 
         // Get initial values for the loop (from current context)
+        // For loop-local variables (not yet in scope), use undefined
         let initialValues = mutatedList |> List.map (fun v ->
             match Map.tryFind v ctx.MutState with
             | Some renamed -> CpsVar renamed
-            | None -> CpsVar v)
+            | None ->
+                if Set.contains v ctx.KnownVars then CpsVar v
+                else CpsConst Tag.Undefined)
 
         let breakBody = k (CpsVar result) outCtx
         CpsLetCont(kBreak, breakParams, OneShot,
@@ -261,7 +270,7 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
     | ABreak(depth, vs) ->
         if depth < ctx.CtrlStack.Length then
             let frame = ctx.CtrlStack.[depth]
-            let v = if List.isEmpty vs then CpsConst 0L else convertValue ctx (List.head vs)
+            let v = if List.isEmpty vs then CpsConst Tag.Undefined else convertValue ctx (List.head vs)
             // Pass break value + current values of all live mutable variables
             let mutatedValues = frame.LiveVars |> List.map (fun var ->
                 match Map.tryFind var ctx.MutState with
@@ -287,7 +296,7 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
             failwithf "Continue depth %d exceeds control stack" depth
 
     | AReturn(vs) ->
-        let v = if List.isEmpty vs then CpsConst 0L else convertValue ctx (List.head vs)
+        let v = if List.isEmpty vs then CpsConst Tag.Undefined else convertValue ctx (List.head vs)
         CpsHalt v
 
     | ATry(body, catches, catchAll) ->
@@ -316,7 +325,7 @@ and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> Cp
         // Mutation: create new binding for the variable
         let value = convertValue ctx v
         let newName = ctx.Fresh.Fresh ("mut_" + name)
-        let ctx' = { ctx with MutState = Map.add name newName ctx.MutState }
+        let ctx' = { ctx with MutState = Map.add name newName ctx.MutState; KnownVars = Set.add name ctx.KnownVars }
         CpsLetVal(newName, value, k ctx')
 
     | COp(op, args) ->
@@ -533,6 +542,7 @@ let convertFunction (f: AFunDef) : CpsFunDef =
         Fresh = fresh
         CtrlStack = []
         MutState = Map.empty
+        KnownVars = Set.ofList f.Params
     }
     let body = cps ctx f.Body (fun v _ -> CpsHalt v)
     { Name = f.Name; Params = f.Params; Body = body }
@@ -546,6 +556,7 @@ let convertModule (m: AModule) : CpsProgram =
         Fresh = fresh
         CtrlStack = []
         MutState = Map.empty
+        KnownVars = Set.empty
     }
     let mainBody = cps mainCtx m.Main (fun v _ -> CpsHalt v)
 
