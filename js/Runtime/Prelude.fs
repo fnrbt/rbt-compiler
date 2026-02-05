@@ -76,6 +76,14 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
                 Js.Runtime.Builtins.setGlobal name value
                 registered <- registered + 1
 
+        // Set Math.PI to actual value (JIT can't handle float literals)
+        match Js.Runtime.Builtins.tryGetGlobal "Math" with
+        | Some mathAddr ->
+            let mathPtr = nativeint mathAddr
+            let piValue = Js.Runtime.Heap.allocNumber System.Math.PI
+            Js.Object.JsObject.setProperty mathPtr "PI" piValue |> ignore
+        | None -> ()
+
         printfn "  Prelude loaded (%d globals)" registered
     else
         printfn "  Prelude failed to return globals object (tag=%d)" tag

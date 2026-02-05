@@ -378,7 +378,7 @@ let testLevel8() =
     // test "Object in function" "function make(v) { var o = {}; o.val = v; return o; } make(42).val" "42"  // SIGSEGV in IC miss path
 
     // Global objects from prelude
-    test "Math.PI" "Math.PI" "3"
+    test "Math.PI" "Math.PI" "3.14159"
 
     printfn "  Level 8: %d/%d passed" passed total
     (passed, total)

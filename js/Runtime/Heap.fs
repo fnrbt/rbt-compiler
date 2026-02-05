@@ -54,6 +54,16 @@ type Heap(size: int) =
         nextFree <- nextFree + aligned
         ptr
 
+    /// Sync nextFree with JIT's allocation pointer
+    /// jitAllocPtr is the absolute pointer; convert to offset from fromSpace
+    member this.SyncWithJitAllocPtr(jitAllocPtr: nativeint) =
+        let fromBase = this.FromSpaceBase()
+        let offset = int (jitAllocPtr - fromBase)
+        if offset >= 8 && offset <= spaceSize then
+            nextFree <- offset
+        else
+            eprintfn "WARNING: Invalid JIT allocPtr 0x%X (fromBase=0x%X, offset=%d)" jitAllocPtr fromBase offset
+
     /// Flip spaces (called after GC)
     member this.FlipSpaces(newFree: int) =
         currentSpace <- 1 - currentSpace
@@ -142,6 +152,11 @@ let get() =
     | None ->
         initDefault()
         globalHeap.Value
+
+/// Sync heap's nextFree with JIT's allocation pointer
+/// Call this after running JIT code that allocates, before F# allocations
+let syncWithJitAllocPtr (jitAllocPtr: nativeint) =
+    get().SyncWithJitAllocPtr(jitAllocPtr)
 
 /// Allocate an object
 let allocObject() =

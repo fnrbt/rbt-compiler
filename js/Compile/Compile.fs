@@ -65,6 +65,9 @@ let private writeHeapStateField (offset: int) (value: nativeint) = Marshal.Write
 /// Get heap base from heap state (for diagnostics)
 let getHeapStateBase () = readHeapStateField 8
 
+/// Get allocation pointer from heap state (JIT's current allocPtr)
+let getHeapStateAllocPtr () = readHeapStateField 0
+
 /// Shape table for IC slow path (pinned in memory)
 let private maxShapes = 1024
 let private shapeTableBuffer = Array.zeroCreate<byte> (maxShapes * ShapeDescriptorSize)
@@ -284,7 +287,16 @@ let initHeapState () =
 
 /// Run a compiled function with heap state and process microtask queue
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =
+    // Sync HeapState.AllocPtr with F# heap's nextFree before running JIT code
+    // This ensures JIT doesn't overwrite F# allocations
+    let heap = Js.Runtime.Heap.get()
+    writeHeapStateField 0 (heap.FreePtr())
+
     let result = func.Invoke(heapStatePtr)
+
+    // Sync F# heap's nextFree with JIT's updated AllocPtr
+    // This ensures F# allocations don't overwrite JIT allocations
+    Js.Runtime.Heap.syncWithJitAllocPtr (readHeapStateField 0)
 
     // Process microtask queue (promise continuations)
     // Queue node layout: [callback:8][arg:8][next:8]
