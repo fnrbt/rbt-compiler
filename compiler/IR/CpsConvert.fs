@@ -181,9 +181,9 @@ let rec cps (ctx: CpsCtx) (e: AExpr) (k: CpsValue -> CpsCtx -> CpsExpr) : CpsExp
         cpsComplex ctx names rhs (fun ctx' ->
             cps ctx' body k)
 
-    | ASeq(eff, body) ->
-        cpsComplex ctx [] eff (fun ctx' ->
-            cps ctx' body k)
+    | ASeq(e1, e2) ->
+        cps ctx e1 (fun _ ctx' ->
+            cps ctx' e2 k)
 
     | AIf(c, t, e) ->
         let cv = convertValue ctx c
@@ -521,13 +521,6 @@ and cpsComplex (ctx: CpsCtx) (names: string list) (c: AComplex) (k: CpsCtx -> Cp
                                 // Not a heap pointer - treat as immediate value, resume directly
                                 CpsAppCont(kResume, [promiseVal])))))))
 
-    | CLoopEffect(loopExpr) ->
-        // A loop used as an effect (e.g., in Seq(Loop, e2))
-        // loopExpr is already ALoop(...), convert it directly
-        // The loop result (break value) is discarded, and we continue with k
-        cps ctx loopExpr (fun _loopResult ctx' ->
-            // After loop completes (via break), continue with k using updated context
-            k ctx')
 
 // ============================================================================
 // Entry points

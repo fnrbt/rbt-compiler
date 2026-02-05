@@ -34,8 +34,8 @@ type AExpr =
     // rhs must be an AComplex (not nested AExpr)
     | ALet of names: string list * rhs: AComplex * body: AExpr
 
-    // Sequence (effect then expression)
-    | ASeq of AComplex * AExpr
+    // Sequence (expression then expression, cons-style)
+    | ASeq of AExpr * AExpr
 
     // Control flow (remain expression-valued)
     | AIf of cond: Value * thn: AExpr * els: AExpr
@@ -105,9 +105,6 @@ and AComplex =
     // Async/await
     | CAwait of promise: Value * asyncPromise: string   // await promise; asyncPromise is the async function's own promise
 
-    // Loop as effect (for sequencing loops followed by expressions)
-    | CLoopEffect of body: AExpr
-
 /// Function definition
 type AFunDef = {
     Name: string
@@ -146,8 +143,8 @@ let rec freeVarsExpr (bound: Set<string>) (e: AExpr) : Set<string> =
         let rhsFv = freeVarsComplex bound rhs
         let bound' = Set.union bound (Set.ofList names)
         Set.union rhsFv (freeVarsExpr bound' body)
-    | ASeq(eff, body) ->
-        Set.union (freeVarsComplex bound eff) (freeVarsExpr bound body)
+    | ASeq(e1, e2) ->
+        Set.union (freeVarsExpr bound e1) (freeVarsExpr bound e2)
     | AIf(c, t, e) ->
         Set.unionMany [freeVarsValue bound c; freeVarsExpr bound t; freeVarsExpr bound e]
     | ABlock(body) -> freeVarsExpr bound body
@@ -208,14 +205,13 @@ and freeVarsComplex (bound: Set<string>) (c: AComplex) : Set<string> =
     | CClosureCall(clo, args) ->
         Set.union (freeVarsValue bound clo) (args |> List.map (freeVarsValue bound) |> Set.unionMany)
     | CAwait(promise, _) -> freeVarsValue bound promise
-    | CLoopEffect(body) -> freeVarsExpr bound body
 
 /// Find mutated variables
 let rec mutatedVarsExpr (e: AExpr) : Set<string> =
     match e with
     | AVal _ -> Set.empty
     | ALet(_, rhs, body) -> Set.union (mutatedVarsComplex rhs) (mutatedVarsExpr body)
-    | ASeq(eff, body) -> Set.union (mutatedVarsComplex eff) (mutatedVarsExpr body)
+    | ASeq(e1, e2) -> Set.union (mutatedVarsExpr e1) (mutatedVarsExpr e2)
     | AIf(_, t, e) -> Set.union (mutatedVarsExpr t) (mutatedVarsExpr e)
     | ABlock(body) -> mutatedVarsExpr body
     | ALoop(body) -> mutatedVarsExpr body
@@ -231,7 +227,6 @@ and mutatedVarsComplex (c: AComplex) : Set<string> =
     match c with
     | CSet(name, _) -> Set.singleton name
     | CLambda(_, body) -> mutatedVarsExpr body
-    | CLoopEffect(body) -> mutatedVarsExpr body
     | CAwait _ -> Set.empty
     | _ -> Set.empty
 
@@ -276,23 +271,29 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
             let t = fresh.Fresh "t"
             ALet([t], CSet(name, v), k [VVar name]))
 
-    // Sequence
+    // Sequence (cons-style: Seq(a, Seq(b, c)) - accumulate to avoid stack overflow)
     | HL.Seq(e1, e2) ->
-        // Special case: Loop in sequence
-        // Loop body always ends with terminators (Break/Continue) that don't call the continuation
-        // So we need to explicitly sequence using CLoopEffect
-        match e1, e2 with
-        | HL.Loop(loopBody), _ ->
-            // Loop is first in sequence: loop_effect { loop }; e2
-            let loopBodyANF = anf fresh loopBody (fun _ -> AVal VUndefined)
-            ASeq(CLoopEffect(ALoop loopBodyANF), anf fresh e2 k)
-        | _, HL.Loop(loopBody) ->
-            // Loop is second in sequence: e1; loop_effect { loop }; k
-            anf fresh e1 (fun _ ->
-                let loopBodyANF = anf fresh loopBody (fun _ -> AVal VUndefined)
-                ASeq(CLoopEffect(ALoop loopBodyANF), k [VUndefined]))
-        | _ ->
-            anf fresh e1 (fun _ -> anf fresh e2 k)
+        // Collect all sequenced expressions into a list, then fold
+        let rec collectSeq acc expr =
+            match expr with
+            | HL.Seq(a, b) -> collectSeq (a :: acc) b
+            | _ -> (expr, acc)
+        let (final, revPrefix) = collectSeq [e1] e2
+        let allExprs = List.rev (final :: revPrefix)  // [e1; e2; ...; final]
+        // Fold from right: convert each, sequence with ASeq
+        let rec buildSeq exprs =
+            match exprs with
+            | [] -> k [VUndefined]
+            | [e] -> anf fresh e k
+            | e :: rest ->
+                match e with
+                | HL.Loop(loopBody) ->
+                    // Loop needs special handling - convert body with dummy continuation
+                    let loopBodyANF = anf fresh loopBody (fun _ -> AVal VUndefined)
+                    ASeq(ALoop loopBodyANF, buildSeq rest)
+                | _ ->
+                    anf fresh e (fun _ -> buildSeq rest)
+        buildSeq allExprs
 
     // If (expression-valued)
     | HL.If(cond, thn, els) ->
@@ -618,7 +619,6 @@ let rec prettyComplex (c: AComplex) : string =
     | CEnvGet(slot) -> sprintf "env_get(%d)" slot
     | CClosureCall(clo, args) -> sprintf "closure_call(%s, [%s])" (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ")
     | CAwait(promise, asyncPromise) -> sprintf "await(%s, %s)" (prettyValue promise) asyncPromise
-    | CLoopEffect(body) -> sprintf "loop_effect {\n  %s\n}" (prettyExpr body |> fun s -> s.Replace("\n", "\n  "))
 
 and prettyExpr (e: AExpr) : string =
     let indent s = s |> String.collect (fun c -> if c = '\n' then "\n  " else string c)
@@ -626,8 +626,8 @@ and prettyExpr (e: AExpr) : string =
     | AVal v -> prettyValue v
     | ALet(names, rhs, body) ->
         sprintf "let %s = %s in\n%s" (String.concat ", " names) (prettyComplex rhs) (prettyExpr body)
-    | ASeq(eff, body) ->
-        sprintf "%s;\n%s" (prettyComplex eff) (prettyExpr body)
+    | ASeq(e1, e2) ->
+        sprintf "%s;\n%s" (prettyExpr e1) (prettyExpr e2)
     | AIf(c, t, e) ->
         sprintf "if %s then\n  %s\nelse\n  %s" (prettyValue c) (indent (prettyExpr t)) (indent (prettyExpr e))
     | ABlock(body) ->
