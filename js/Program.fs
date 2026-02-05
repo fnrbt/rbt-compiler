@@ -375,7 +375,7 @@ let testLevel8() =
     test "Property assignment" "var obj = {}; obj.x = 10; obj.x" "10"
     test "Multiple properties" "var obj = {}; obj.a = 1; obj.b = 2; obj.a + obj.b" "3"
     test "Nested objects" "var obj = { inner: { x: 42 } }; obj.inner.x" "42"
-    // test "Object in function" "function make(v) { var o = {}; o.val = v; return o; } make(42).val" "42"  // SIGSEGV in IC miss path
+    test "Object in function" "function make(v) { var o = {}; o.val = v; return o; } make(42).val" "42"
 
     // Global objects from prelude
     test "Math.PI" "Math.PI" "3.14159"
@@ -471,6 +471,126 @@ let testLevel10() =
         }
         arr[3] + arr[4]
     """ "25"
+
+    test "Array swap" """
+        var arr = {};
+        arr[0] = 5; arr[1] = 3;
+        var temp = arr[0];
+        arr[0] = arr[1];
+        arr[1] = temp;
+        arr[0] * 10 + arr[1]
+    """ "35"
+
+    test "Array swap with j+1" """
+        var arr = {};
+        arr[0] = 5; arr[1] = 3;
+        var j = 0;
+        var temp = arr[j];
+        arr[j] = arr[j + 1];
+        arr[j + 1] = temp;
+        arr[0] * 10 + arr[1]
+    """ "35"
+
+    test "Mini bubble sort" """
+        var arr = {};
+        arr[0] = 3; arr[1] = 1; arr[2] = 2;
+        for (var i = 0; i < 2; i = i + 1) {
+            for (var j = 0; j < 2 - i; j = j + 1) {
+                if (arr[j] > arr[j + 1]) {
+                    var temp = arr[j];
+                    arr[j] = arr[j + 1];
+                    arr[j + 1] = temp;
+                }
+            }
+        }
+        arr[0] * 100 + arr[1] * 10 + arr[2]
+    """ "123"
+
+    test "Length after index write" """
+        var arr = {};
+        arr[0] = 5;
+        arr.length = 3;
+        arr[1] = 7;
+        arr.length
+    """ "3"
+
+    test "Length minus expr" """
+        var arr = {};
+        arr.length = 5;
+        var i = 1;
+        arr.length - i - 1
+    """ "3"
+
+    test "Loop bound test" """
+        var arr = {};
+        arr.length = 3;
+        var i = 0;
+        var count = 0;
+        for (var j = 0; j < arr.length - i - 1; j = j + 1) {
+            count = count + 1;
+        }
+        count
+    """ "2"
+
+    test "For loop swap" """
+        var arr = {};
+        arr[0] = 3; arr[1] = 1; arr[2] = 2;
+        arr.length = 3;
+        for (var j = 0; j < 2; j = j + 1) {
+            if (arr[j] > arr[j + 1]) {
+                var temp = arr[j];
+                arr[j] = arr[j + 1];
+                arr[j + 1] = temp;
+            }
+        }
+        arr[0] * 100 + arr[1] * 10 + arr[2]
+    """ "123"
+
+    test "Bubble sort single pass" """
+        var arr = {};
+        arr[0] = 3; arr[1] = 1; arr[2] = 2;
+        var j = 0;
+        if (arr[j] > arr[j + 1]) {
+            var temp = arr[j];
+            arr[j] = arr[j + 1];
+            arr[j + 1] = temp;
+        }
+        j = 1;
+        if (arr[j] > arr[j + 1]) {
+            var temp = arr[j];
+            arr[j] = arr[j + 1];
+            arr[j + 1] = temp;
+        }
+        arr[0] * 100 + arr[1] * 10 + arr[2]
+    """ "123"
+
+    test "Bubble sort second pass" """
+        var arr = {};
+        arr[0] = 1; arr[1] = 3; arr[2] = 2;
+        var j = 0;
+        if (arr[j] > arr[j + 1]) {
+            var temp = arr[j];
+            arr[j] = arr[j + 1];
+            arr[j + 1] = temp;
+        }
+        arr[0] * 100 + arr[1] * 10 + arr[2]
+    """ "132"
+
+    test "Bubble sort with length" """
+        var arr = {};
+        arr[0] = 3; arr[1] = 1; arr[2] = 2;
+        arr.length = 3;
+        for (var i = 0; i < arr.length - 1; i = i + 1) {
+            for (var j = 0; j < arr.length - i - 1; j = j + 1) {
+                if (arr[j] > arr[j + 1]) {
+                    var temp = arr[j];
+                    arr[j] = arr[j + 1];
+                    arr[j + 1] = temp;
+                }
+            }
+        }
+        arr[0] * 100 + arr[1] * 10 + arr[2]
+    """ "123"
 
     test "Object accumulator" """
         function sum(n) {
@@ -953,11 +1073,11 @@ let runAllTests() =
         testLevel6()
         testLevel7()
         testLevel8()
-        // testLevel9()   // Constructor tests crash with SIGSEGV (pre-existing)
+        // testLevel9()   // Constructor tests hang (needs `new` keyword support)
         testLevel10()
         testLevel11()
         // testLevel12()  // Constructor tests crash with SIGSEGV
-        // testLevel13()  // Bubble sort crashes (AccessViolation)
+        testLevel13()  // Bubble sort - try again
         // Skip array/string method tests for now - methods not fully implemented
         // testLevel14()
         // testLevel15()
