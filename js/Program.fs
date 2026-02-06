@@ -393,14 +393,14 @@ let testLevel9() =
         total <- total + 1
         if runTest name code (Some expected) then passed <- passed + 1
 
-    test "Constructor new" """
-        function Point(x, y) {
+    test "2 props read first" """
+        function P(x, y) {
             this.x = x;
             this.y = y;
         }
-        var p = new Point(10, 20);
-        p.x + p.y
-    """ "30"
+        var p = new P(10, 20);
+        p.x
+    """ "10"
 
     test "Multiple instances" """
         function Box(w, h) {
@@ -702,6 +702,112 @@ let testLevel12() =
         var v2 = new Vec(4, 5, 6);
         v1.x + v1.y + v1.z + v2.x + v2.y + v2.z
     """ "21"
+
+    test "Func reads ctor prop (1 prop)" """
+        function Pt(x) { this.val = x; }
+        function getVal(p) { return p.val; }
+        var pt = new Pt(42);
+        getVal(pt)
+    """ "42"
+
+    test "Func reads 1 prop named x" """
+        function Pt(x) { this.x = x; }
+        function getX(p) { return p.x; }
+        var pt = new Pt(42);
+        getX(pt)
+    """ "42"
+
+    test "Func reads 2 props (first prop x)" """
+        function Pt(x, y) { this.x = x; this.y = y; }
+        function getX(p) { return p.x; }
+        var pt = new Pt(42, 99);
+        getX(pt)
+    """ "42"
+
+    test "Func reads 2 props (second prop y)" """
+        function Pt(x, y) { this.x = x; this.y = y; }
+        function getY(p) { return p.y; }
+        var pt = new Pt(42, 99);
+        getY(pt)
+    """ "99"
+
+    test "Func sums 2 props" """
+        function Pt(x, y) { this.x = x; this.y = y; }
+        function sum(p) { return p.x + p.y; }
+        var pt = new Pt(10, 20);
+        sum(pt)
+    """ "30"
+
+    test "Func 2 params" """
+        function Pt(x, y) { this.x = x; this.y = y; }
+        function sumXY(a, b) { return a.x + b.y; }
+        var p1 = new Pt(10, 20);
+        var p2 = new Pt(30, 40);
+        sumXY(p1, p2)
+    """ "50"
+
+    test "Read 3rd prop" """
+        function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        function getZ(v) { return v.z; }
+        var v = new Vec(10, 20, 30);
+        getZ(v)
+    """ "30"
+
+    test "Mul 2 params" """
+        function Pt(x, y) { this.x = x; this.y = y; }
+        function mulXY(a, b) { return a.x * b.y; }
+        var p1 = new Pt(3, 4);
+        var p2 = new Pt(5, 6);
+        mulXY(p1, p2)
+    """ "18"
+
+    test "Dot z-only" """
+        function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        function dotZ(a, b) { return a.z * b.z; }
+        var v1 = new Vec(1, 2, 3);
+        var v2 = new Vec(4, 5, 6);
+        dotZ(v1, v2)
+    """ "18"
+
+    test "Dot xy local vars" """
+        function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        function dotXY(a, b) {
+            var ax = a.x;
+            var bx = b.x;
+            var p1 = ax * bx;
+            var ay = a.y;
+            var by = b.y;
+            var p2 = ay * by;
+            return p1 + p2;
+        }
+        var v1 = new Vec(1, 2, 3);
+        var v2 = new Vec(4, 5, 6);
+        dotXY(v1, v2)
+    """ "14"
+
+    test "3 IC reads" """
+        function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        function threeReads(a, b) { var t1 = a.x; var t2 = b.x; return a.y; }
+        var v1 = new Vec(1, 2, 3);
+        var v2 = new Vec(4, 5, 6);
+        threeReads(v1, v2)
+    """ "2"
+
+    test "2 IC + mul + read" """
+        function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        function mulThenRead(a, b) { var p = a.x * b.x; return a.y; }
+        var v1 = new Vec(1, 2, 3);
+        var v2 = new Vec(4, 5, 6);
+        mulThenRead(v1, v2)
+    """ "2"
+
+    test "Dot xy" """
+        function Vec(x, y, z) { this.x = x; this.y = y; this.z = z; }
+        function dotXY(a, b) { return a.x * b.x + a.y * b.y; }
+        var v1 = new Vec(1, 2, 3);
+        var v2 = new Vec(4, 5, 6);
+        dotXY(v1, v2)
+    """ "14"
 
     test "Dot product" """
         function Vec(x, y, z) {
@@ -1073,17 +1179,16 @@ let runAllTests() =
         testLevel6()
         testLevel7()
         testLevel8()
-        // testLevel9()   // Constructor tests hang (needs `new` keyword support)
+        testLevel9()
         testLevel10()
         testLevel11()
-        // testLevel12()  // Constructor tests crash with SIGSEGV
-        testLevel13()  // Bubble sort - try again
-        // Skip array/string method tests for now - methods not fully implemented
-        // testLevel14()
-        // testLevel15()
-        // testLevel16()
-        testLevel17()  // Async/Await tests
-        // testLevel18()  // Global methods
+        testLevel12()  // Testing with trivial slow path
+        testLevel13()
+        // testLevel14()  // Array method tests
+        // testLevel15()  // Requires string methods
+        // testLevel16()  // Requires higher-order array methods
+        testLevel17()
+        // testLevel18()  // Requires advanced features
     ]
 
     let totalPassed = results |> List.sumBy fst

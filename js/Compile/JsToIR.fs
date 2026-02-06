@@ -165,6 +165,65 @@ and freeVarsStmts (stmts: Stmt list) : Set<string> =
     loop Set.empty Set.empty stmts
 
 // ============================================================================
+// 'this' Usage Detection
+// ============================================================================
+
+/// Check if an expression uses 'this' keyword
+let rec usesThisExpr (expr: Expr) : bool =
+    match expr with
+    | EThis -> true
+    | ENumber _ | EBool _ | ENull | EUndefined | EString _ -> false
+    | EVar _ -> false
+    | EBinary(_, l, r) -> usesThisExpr l || usesThisExpr r
+    | EUnary(_, e) -> usesThisExpr e
+    | ECall(callee, args) -> usesThisExpr callee || List.exists usesThisExpr args
+    | EProperty(obj, _) -> usesThisExpr obj
+    | EAssign(target, value) -> usesThisExpr target || usesThisExpr value
+    | ECompoundAssign(_, target, value) -> usesThisExpr target || usesThisExpr value
+    | ETernary(c, t, e) -> usesThisExpr c || usesThisExpr t || usesThisExpr e
+    | EIndex(arr, idx) -> usesThisExpr arr || usesThisExpr idx
+    | EObject props -> props |> List.exists (fun (_, v) -> usesThisExpr v)
+    | EArray elems -> elems |> List.exists usesThisExpr
+    | ENew(ctor, args) -> usesThisExpr ctor || List.exists usesThisExpr args
+    | EFunction _ | EAsyncFunction _ -> false  // Don't recurse into nested functions
+    | EAwait e -> usesThisExpr e
+
+/// Check if a list of statements uses 'this' keyword (top level only, not nested functions)
+and usesThisStmts (stmts: Stmt list) : bool =
+    stmts |> List.exists usesThisStmt
+
+and usesThisStmt (stmt: Stmt) : bool =
+    match stmt with
+    | SVar(_, Some e) | SLet(_, Some e) -> usesThisExpr e
+    | SVar(_, None) | SLet(_, None) -> false
+    | SConst(_, e) -> usesThisExpr e
+    | SExpr e -> usesThisExpr e
+    | SBlock stmts -> usesThisStmts stmts
+    | SIf(c, t, e) -> usesThisExpr c || usesThisStmt t || (match e with Some s -> usesThisStmt s | None -> false)
+    | SWhile(c, b) -> usesThisExpr c || usesThisStmt b
+    | SDoWhile(b, c) -> usesThisStmt b || usesThisExpr c
+    | SFor(init, cond, incr, body) ->
+        (match init with Some s -> usesThisStmt s | None -> false) ||
+        (match cond with Some e -> usesThisExpr e | None -> false) ||
+        (match incr with Some e -> usesThisExpr e | None -> false) ||
+        usesThisStmt body
+    | SForIn(_, obj, body) -> usesThisExpr obj || usesThisStmt body
+    | SReturn(Some e) -> usesThisExpr e
+    | SReturn None -> false
+    | SBreak | SContinue | SEmpty -> false
+    | SFunction _ | SAsyncFunction _ -> false  // Don't recurse into nested functions
+    | STry(tryBody, _, catchBody, finallyBody) ->
+        usesThisStmts tryBody || usesThisStmts catchBody ||
+        (match finallyBody with Some stmts -> usesThisStmts stmts | None -> false)
+    | SThrow e -> usesThisExpr e
+    | SForOf(_, iterable, body) -> usesThisExpr iterable || usesThisStmt body
+    | SSwitch(expr, cases) ->
+        usesThisExpr expr ||
+        cases |> List.exists (fun c ->
+            (match c.Test with Some e -> usesThisExpr e | None -> false) ||
+            usesThisStmts c.Body)
+
+// ============================================================================
 // Escape Analysis
 // ============================================================================
 
@@ -262,6 +321,9 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
                 ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
             | _ -> ()
             escapeAnalysisExpr ctx elem
+    | ENew(EVar _, args) ->
+        // Constructor called directly by name - doesn't escape (like ECall)
+        for arg in args do escapeAnalysisExpr ctx arg
     | ENew(ctor, args) ->
         escapeAnalysisExpr ctx ctor
         for arg in args do escapeAnalysisExpr ctx arg
@@ -496,6 +558,12 @@ type CompileCtx = {
     /// Variables that are captured by a closure and mutated inside it
     /// Maps var name -> box variable name (the box is a heap-allocated cell)
     BoxedVars: Map<string, string>
+    /// Variables known to hold JsArray-format arrays (for array method dispatch)
+    mutable ArrayVars: Set<string>
+    /// Functions that use 'this' keyword (constructors) - need __this as extra param
+    mutable ThisFunctions: Set<string>
+    /// Constructor name -> final property layout (captured after compiling constructor body)
+    mutable ConstructorLayouts: Map<string, Map<string, int>>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -531,7 +599,10 @@ let makeCtx (escaping: Set<string>) =
       ClosureVars = Set.empty
       AsyncPromiseVar = None
       Globals = getPreludeGlobals()
-      BoxedVars = Map.empty }
+      BoxedVars = Map.empty
+      ArrayVars = Set.empty
+      ThisFunctions = Set.empty
+      ConstructorLayouts = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -1373,6 +1444,61 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | None ->
             failwithf "Global '%s' has unknown shape %d" objName shapeId
 
+    | ECall(EProperty(EVar arrName, methodName), args)
+        when Set.contains arrName ctx.ArrayVars &&
+             (match methodName with
+              | "push" | "pop" | "shift" | "unshift" | "indexOf"
+              | "includes" | "reverse" | "slice" -> true
+              | _ -> false) ->
+        // Array method dispatch: arr.method(args) using builtins
+        let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+        let builtinName = sprintf "__method_arr_%s" methodName
+        match methodName with
+        | "push" when args.Length > 1 ->
+            // Multiple push: push each arg sequentially, return last result
+            let pushStmts =
+                argExprs |> List.mapi (fun i arg ->
+                    let pre = argPres.[i]
+                    let resultTmp = fresh ctx "pushret"
+                    pre @ [HL.Set(resultTmp, HL.Builtin("__method_arr_push", [HL.Var arrName; arg]))])
+                |> List.concat
+            let lastResult = fresh ctx "lastpush"
+            // The last push call's result is already in the last resultTmp
+            // But we need to extract it. Simplify: call push for each
+            let stmts = ref []
+            let lastTmp = ref ""
+            for i in 0 .. argExprs.Length - 1 do
+                let tmp = fresh ctx "pushret"
+                stmts.Value <- stmts.Value @ argPres.[i] @ [HL.Set(tmp, HL.Builtin("__method_arr_push", [HL.Var arrName; argExprs.[i]]))]
+                lastTmp.Value <- tmp
+            (HL.Var lastTmp.Value, stmts.Value)
+        | "unshift" when args.Length > 1 ->
+            // Multiple unshift: need to insert all args at position 0 in order
+            // Simplest: unshift them in reverse order (so first arg ends up first)
+            let stmts = ref []
+            let lastTmp = ref ""
+            for i in (argExprs.Length - 1) .. -1 .. 0 do
+                let tmp = fresh ctx "unshiftret"
+                stmts.Value <- stmts.Value @ argPres.[i] @ [HL.Set(tmp, HL.Builtin("__method_arr_unshift", [HL.Var arrName; argExprs.[i]]))]
+                lastTmp.Value <- tmp
+            (HL.Var lastTmp.Value, stmts.Value)
+        | "slice" when args.Length = 0 ->
+            // slice() with no args = slice(0, length)
+            let lenTmp = fresh ctx "sliceLen"
+            let smiZero = HL.Const 1L  // Smi(0) = (0 << 3) | 1 = 1
+            (HL.Builtin("__method_arr_slice", [HL.Var arrName; smiZero; HL.Var lenTmp]),
+             [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))])
+        | "slice" when args.Length = 1 ->
+            // slice(start) = slice(start, length)
+            let lenTmp = fresh ctx "sliceLen"
+            (HL.Builtin("__method_arr_slice", [HL.Var arrName; argExprs.[0]; HL.Var lenTmp]),
+             List.concat argPres @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))])
+        | "slice" ->
+            // slice(start, end)
+            (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
+        | _ ->
+            (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
+
     | ECall(EProperty(obj, methodName), args) ->
         // Method call: obj.method(args)
         // 1. Evaluate obj (becomes 'this')
@@ -1448,6 +1574,57 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Other complex calls not yet supported
         (HL.Const 0L, [])  // TODO
 
+    | EProperty(EThis, prop) ->
+        // Property access on 'this' (inside constructor)
+        let thisKey = "__this__"
+        match Map.tryFind thisKey ctx.ObjectLayouts with
+        | Some layout ->
+            match Map.tryFind prop layout with
+            | Some slotIdx ->
+                let slotConst = HL.Const (int64 slotIdx)
+                let (getExpr, getStmts) = emitObjGet ctx (HL.Var "__this") slotConst
+                (getExpr, getStmts)
+            | None ->
+                // Property not found in this layout - use IC
+                let expectedShape =
+                    ctx.Shapes.All()
+                    |> List.tryPick (fun shape ->
+                        match Map.tryFind prop shape.Slots with
+                        | Some slotIdx -> Some (shape.Id, slotIdx)
+                        | None -> None)
+                let (shapeId, slotOffset) =
+                    match expectedShape with
+                    | Some (id, slot) -> (id, slot)
+                    | None ->
+                        let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(prop, 0)])
+                        (newShape.Id, 0)
+                let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
+                let propHash = Builtins.hashPropertyName prop
+                let thisTmp = fresh ctx "this"
+                (HL.ICGet(HL.Var thisTmp, propHash, int64 icAddr), [HL.Set(thisTmp, HL.Var "__this")])
+        | None ->
+            // No layout for this - use IC
+            let expectedShape =
+                ctx.Shapes.All()
+                |> List.tryPick (fun shape ->
+                    match Map.tryFind prop shape.Slots with
+                    | Some slotIdx -> Some (shape.Id, slotIdx)
+                    | None -> None)
+            let (shapeId, slotOffset) =
+                match expectedShape with
+                | Some (id, slot) -> (id, slot)
+                | None ->
+                    let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(prop, 0)])
+                    (newShape.Id, 0)
+            let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
+            let propHash = Builtins.hashPropertyName prop
+            let thisTmp = fresh ctx "this"
+            (HL.ICGet(HL.Var thisTmp, propHash, int64 icAddr), [HL.Set(thisTmp, HL.Var "__this")])
+
+    | EProperty(EVar arrName, "length") when Set.contains arrName ctx.ArrayVars ->
+        // JsArray .length access using builtin
+        (HL.Builtin("__arr_len_smi", [HL.Var arrName]), [])
+
     | EProperty(EVar objName, prop) ->
         // Property access on known variable: look up slot from layout
         match Map.tryFind objName ctx.ObjectLayouts with
@@ -1501,7 +1678,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
             | None ->
                 // Unknown layout (e.g., function parameter) - use inline cache
-                // Try to find a shape that has this property
+                // Try to find a shape with this property for IC initialization
                 let expectedShape =
                     ctx.Shapes.All()
                     |> List.tryPick (fun shape ->
@@ -1530,7 +1707,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Dynamic property access on computed expression - use inline cache
         let (objExpr, objPre) = compileExpr ctx obj
 
-        // Try to find a shape that has this property
+        // Try to find a shape with this property for IC initialization
         let expectedShape =
             ctx.Shapes.All()
             |> List.tryPick (fun shape ->
@@ -1542,17 +1719,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             match expectedShape with
             | Some (id, slot) -> (id, slot)
             | None ->
-                // Create a shape for this property at slot 0
                 let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(prop, 0)])
                 (newShape.Id, 0)
 
-        // Allocate IC data and pre-initialize
         let icAddr = ctx.ICData.Allocate(shapeId, slotOffset)
-
-        // Hash the property name for slow path lookup
         let propHash = Builtins.hashPropertyName prop
-
-        // Store obj in temp var, then use ICGet
         let objTmp = fresh ctx "obj"
         (HL.ICGet(HL.Var objTmp, propHash, int64 icAddr), objPre @ [HL.Set(objTmp, objExpr)])
 
@@ -1608,8 +1779,68 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var objName, HL.Const newShape.Id))
             (setExpr, valPre @ setStmts @ [shapeWriteStmt])
 
+    | EAssign(EProperty(EThis, prop), value) ->
+        // Property assignment on 'this' (inside constructor via new)
+        // Use "__this__" as synthetic key in ObjectLayouts
+        let thisKey = "__this__"
+        match Map.tryFind thisKey ctx.ObjectLayouts with
+        | Some layout ->
+            match Map.tryFind prop layout with
+            | Some slotIdx ->
+                // Known slot - write directly
+                let (valExpr, valPre) = compileExpr ctx value
+                let slotConst = HL.Const (int64 slotIdx)
+                let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") slotConst valExpr
+                (setExpr, valPre @ setStmts)
+            | None ->
+                // New property on this - extend layout
+                let slotIdx = layout.Count
+                let newLayout = Map.add prop slotIdx layout
+                ctx.ObjectLayouts <- Map.add thisKey newLayout ctx.ObjectLayouts
+                let (valExpr, valPre) = compileExpr ctx value
+                let slotConst = HL.Const (int64 slotIdx)
+                let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") slotConst valExpr
+                let newShape = ctx.Shapes.GetOrCreate(newLayout)
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var "__this", HL.Const newShape.Id))
+                (setExpr, valPre @ setStmts @ [shapeWriteStmt])
+        | None ->
+            // First property on this - create layout
+            let layout = Map.ofList [(prop, 0)]
+            ctx.ObjectLayouts <- Map.add thisKey layout ctx.ObjectLayouts
+            let (valExpr, valPre) = compileExpr ctx value
+            let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") (HL.Const 0L) valExpr
+            let newShape = ctx.Shapes.GetOrCreate(layout)
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var "__this", HL.Const newShape.Id))
+            (setExpr, valPre @ setStmts @ [shapeWriteStmt])
+
+    | EAssign(EProperty(obj, prop), value) ->
+        // Generic property assignment on computed expression (e.g. a.b = value)
+        let (objExpr, objPre) = compileExpr ctx obj
+        let (valExpr, valPre) = compileExpr ctx value
+        let objTmp = fresh ctx "obj"
+        // Try to find a shape with this property for IC initialization
+        let expectedShape =
+            ctx.Shapes.All()
+            |> List.tryPick (fun shape ->
+                match Map.tryFind prop shape.Slots with
+                | Some slotIdx -> Some (shape.Id, slotIdx)
+                | None -> None)
+        let slotOffset =
+            match expectedShape with
+            | Some (_, slot) -> slot
+            | None -> 0
+        let slotConst = HL.Const (int64 slotOffset)
+        let (setExpr, setStmts) = emitObjSet ctx (HL.Var objTmp) slotConst valExpr
+        (setExpr, objPre @ valPre @ [HL.Set(objTmp, objExpr)] @ setStmts)
+
+    | EAssign(EIndex(EVar arrName, idx), value) when Set.contains arrName ctx.ArrayVars ->
+        // JsArray index assignment: arr[idx] = value using __arr_set builtin
+        let (idxExpr, idxPre) = compileExpr ctx idx
+        let (valExpr, valPre) = compileExpr ctx value
+        (HL.Builtin("__arr_set", [HL.Var arrName; idxExpr; valExpr]), idxPre @ valPre)
+
     | EAssign(EIndex(arr, idx), value) ->
-        // arr[idx] = value
+        // Object-based arr[idx] = value
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
@@ -1766,27 +1997,27 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EArray elems ->
         // Array literal: [1, 2, 3]
-        // Similar to object but with integer indices
-        // Arrays use shape ID 0 (special case for indexed access)
+        // Use JsArray format: [Tag:4][Length:4][elem0:4]...[elemN:4]
         let arrTmp = fresh ctx "arr"
         let numElems = int64 elems.Length
-
-        // Allocate array using bump pointer allocation with empty shape
-        let (allocExpr, allocPre) = emitObjAlloc ctx numElems (Js.Object.Shape.registry.EmptyShape.Id)
-        let arrAlloc = allocPre @ [HL.Set(arrTmp, allocExpr)]
-
+        // Smi-encode the length: (n << 3) | 1
+        let smiLen = HL.Const ((numElems <<< 3) ||| 1L)
+        let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiLen]))
         let elemStmts =
             elems |> List.mapi (fun i elem ->
                 let (elemE, elemPre) = compileExpr ctx elem
-                let idxConst = HL.Const (int64 i)
-                let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) idxConst elemE
-                elemPre @ setStmts)
+                let smiIdx = HL.Const ((int64 i <<< 3) ||| 1L)
+                elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_set", [HL.Var arrTmp; smiIdx; elemE]))])
             |> List.concat
+        (HL.Var arrTmp, [allocStmt] @ elemStmts)
 
-        (HL.Var arrTmp, arrAlloc @ elemStmts)
+    | EIndex(EVar arrName, idx) when Set.contains arrName ctx.ArrayVars ->
+        // JsArray access: arr[idx] using __arr_get builtin
+        let (idxExpr, idxPre) = compileExpr ctx idx
+        (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
 
     | EIndex(arr, idx) ->
-        // Array access: arr[idx]
+        // Object-based array access: arr[idx]
         // Index is a Smi with 3-bit tag, convert to slot index: idx >> 3
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
@@ -1796,16 +2027,52 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (getExpr, arrPre @ idxPre @ [slotIdxStmt] @ getStmts)
 
     | EThis ->
-        // Read 'this' from stack frame
-        (HL.This, [])
+        // 'this' is passed as parameter "__this" for constructor functions
+        (HL.Var "__this", [])
+
+    | ENew(EVar ctorName, args) when Set.contains ctorName ctx.KnownFunctions || Map.containsKey ctorName ctx.FunctionCaptures ->
+        // new Ctor(args) for known lambda-lifted function:
+        // 1. Allocate new object
+        // 2. Call Ctor with this=newObj (using JsCall for lambda-lifted functions)
+        // 3. Return newObj
+
+        // Compile arguments
+        let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+
+        // Allocate new object with empty shape (8 slots capacity)
+        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L (Js.Object.Shape.registry.EmptyShape.Id)
+        let newObjTmp = fresh ctx "newobj"
+
+        // Add lambda-lifted capture args if any
+        let capturedArgs =
+            match Map.tryFind ctorName ctx.FunctionCaptures with
+            | Some captures -> captures |> List.map HL.Var
+            | None -> []
+
+        // Call constructor with this=newObj as first argument (regular Call)
+        // Only prepend newObj if the constructor uses 'this' (has __this param)
+        let callResultTmp = fresh ctx "ctorret"
+        let allArgs =
+            if Set.contains ctorName ctx.ThisFunctions then
+                HL.Var newObjTmp :: argExprs @ capturedArgs
+            else
+                argExprs @ capturedArgs
+        let callExpr = HL.Call(ctorName, allArgs)
+
+        let allPre =
+            List.concat argPres @
+            allocStmts @
+            [HL.Set(newObjTmp, newObjExpr)]
+
+        (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
 
     | ENew(ctor, args) ->
-        // new Ctor(args):
-        // 1. Evaluate constructor
+        // new Ctor(args) for closure-based constructor:
+        // 1. Evaluate constructor expression
         // 2. Allocate new object
-        // 3. Set __proto__ to Ctor.prototype
-        // 4. Call Ctor with this=newObj
-        // 5. Return newObj (simplified - ignoring constructor return)
+        // 3. Extract function pointer from closure
+        // 4. Call Ctor with this=newObj via JsCallIndirect
+        // 5. Return newObj
 
         // Compile constructor expression
         let (ctorExpr, ctorPre) = compileExpr ctx ctor
@@ -1814,41 +2081,18 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Compile arguments
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
-        // Allocate new object with empty shape
-        // Will have at least slot 0 for __proto__
+        // Allocate new object with empty shape (8 slots capacity)
         let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L (Js.Object.Shape.registry.EmptyShape.Id)
         let newObjTmp = fresh ctx "newobj"
 
-        // Get Ctor.prototype using IC
-        let protoShape =
-            ctx.Shapes.All()
-            |> List.tryPick (fun shape ->
-                match Map.tryFind "prototype" shape.Slots with
-                | Some slotIdx -> Some (shape.Id, slotIdx)
-                | None -> None)
-
-        let (protoShapeId, protoSlotOffset) =
-            match protoShape with
-            | Some (id, slot) -> (id, slot)
-            | None ->
-                let newShape = ctx.Shapes.GetOrCreate(Map.ofList [("prototype", 0)])
-                (newShape.Id, 0)
-
-        let protoIcAddr = ctx.ICData.Allocate(protoShapeId, protoSlotOffset)
-        let protoPropHash = Builtins.hashPropertyName "prototype"
-
-        let protoTmp = fresh ctx "proto"
-        let getProtoStmt = HL.Set(protoTmp, HL.ICGet(HL.Var ctorTmp, protoPropHash, int64 protoIcAddr))
-
-        // Set newObj.__proto__ (slot 0) to prototype
-        let (_, setProtoStmts) = emitObjSet ctx (HL.Var newObjTmp) (HL.Const 0L) (HL.Var protoTmp)
-
-        // Extract function pointer from constructor (assuming it's a closure)
+        // Extract function pointer from constructor closure
         let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var ctorTmp)
 
-        // Call constructor with this=newObj
-        // The constructor's return value is ignored for simplicity
+        // Call constructor with closure + this + args via CallIndirect
+        // Closure-based constructors have params: [__closure, __this, ...]
         let callResultTmp = fresh ctx "ctorret"
+        let allArgs = HL.Var ctorTmp :: HL.Var newObjTmp :: argExprs
+        let callExpr = HL.CallIndirect(funcPtr, allArgs)
 
         let allPre =
             ctorPre @
@@ -1856,24 +2100,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             List.concat argPres @
             allocStmts @
             [HL.Set(newObjTmp, newObjExpr)] @
-            [getProtoStmt] @
-            setProtoStmts @
             funcPtrStmts
 
-        // JsCallIndirect returns the result, but we return newObj
-        // We need to sequence: call constructor, then return newObj
-        // Use a sequence trick: assign call result to temp, then result is newObj
-        let callExpr = HL.JsCallIndirect(funcPtr, HL.Var newObjTmp, argExprs)
-
-        // Return the new object (the call result is in callResultTmp but we ignore it)
-        // We need to express this as: let _ = call(...); newObj
-        // In our IR, expressions don't have sequencing, so we'll use the pre statements
-        // and have the expression just be the newObj
-        // But JsCallIndirect is an expression... we need to execute it somehow
-
-        // Actually, the result of the whole ENew should be newObj, but we need to
-        // execute the constructor call for its side effects.
-        // Let's add the call to the pre-statements via Assign
         (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
 
     | EFunction(maybeName, parameters, body) ->
@@ -2147,9 +2375,17 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | Some (EArray elems) ->
-            // Array literal: treated as object with numeric slot indices
-            // Layout not needed for index access (computed at runtime)
+            // Array literal: track as JsArray-format variable
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx (EArray elems)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (ENew(EVar ctorName, _) as expr) ->
+            // Constructor call: track the object layout from constructor
+            match Map.tryFind ctorName ctx.ConstructorLayouts with
+            | Some layout -> ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
+            | None -> ()
+            let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | Some (EFunction _ | EAsyncFunction _ as expr) ->
@@ -2179,6 +2415,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | EArray elems ->
+            // Track as JsArray-format variable
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx (EArray elems)
             HL.seqList(pre @ [HL.Set(name, e)])
 
@@ -2385,11 +2623,18 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // Check if this function escapes
         let escapes = Set.contains name ctx.EscapingFunctions
 
+        // Check if this function body uses 'this' (constructor pattern)
+        let bodyUsesThis = usesThisStmts body
+        if bodyUsesThis then
+            ctx.ThisFunctions <- Set.add name ctx.ThisFunctions
+
         if escapes then
             // Escaping function: create closure object at runtime (even without captures)
             // The function itself takes closure as first parameter
             let closureParam = "__closure"
-            let liftedParams = closureParam :: parameters
+            let liftedParams =
+                if bodyUsesThis then closureParam :: "__this" :: parameters
+                else closureParam :: parameters
 
             // Detect mutable captures: vars that are both captured and assigned in body
             let bodyAssigned = assignedVarsStmts body
@@ -2410,6 +2655,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 |> Map.ofList
 
             // Compile function body - captures are loaded from closure
+            // Reset __this__ layout so constructors don't pollute each other
+            let savedThisLayout = Map.tryFind "__this__" ctx.ObjectLayouts
+            ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
@@ -2429,6 +2677,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 ) |> List.concat
 
             let bodyStmts = body |> List.map (compileStmt funcCtx)
+            // Save constructor layout before restoring (use funcCtx since that's what the body modifies)
+            if bodyUsesThis then
+                match Map.tryFind "__this__" funcCtx.ObjectLayouts with
+                | Some layout -> ctx.ConstructorLayouts <- Map.add name layout ctx.ConstructorLayouts
+                | None -> ()
+            // Restore __this__ layout
+            match savedThisLayout with
+            | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
+            | None -> ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
             let funcBody = HL.seqList (captureLoads @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
 
             // Merge any functions added by inner (escaping) functions back to parent
@@ -2482,15 +2739,30 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ctx.FunctionCaptures <- Map.add name captured ctx.FunctionCaptures
 
             // Lambda lifting: add captured vars as extra parameters
-            let liftedParams = parameters @ captured
+            // If body uses 'this', add __this as first parameter
+            let liftedParams =
+                if bodyUsesThis then "__this" :: parameters @ captured
+                else parameters @ captured
 
             // Compile function body with lifted parameters
+            // Reset __this__ layout so constructors don't pollute each other
+            let savedThisLayout2 = Map.tryFind "__this__" ctx.ObjectLayouts
+            ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
                               KnownFunctions = Set.add name ctx.KnownFunctions }
 
             let bodyStmts = body |> List.map (compileStmt funcCtx)
+            // Save constructor layout before restoring (use funcCtx since that's what the body modifies)
+            if bodyUsesThis then
+                match Map.tryFind "__this__" funcCtx.ObjectLayouts with
+                | Some layout -> ctx.ConstructorLayouts <- Map.add name layout ctx.ConstructorLayouts
+                | None -> ()
+            // Restore __this__ layout
+            match savedThisLayout2 with
+            | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
+            | None -> ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
             let funcBody = HL.seqList (bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
 
             // Merge any functions added by inner (escaping) functions back to parent
@@ -2781,8 +3053,8 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     // Prepend function initialization (closure allocation) to main body
     let mainBody = HL.seqList (funcInitCode @ [compileMainStmts mainStmts])
 
-    { Functions = List.rev ctx.Functions  // Reverse to preserve order
-      Main = mainBody }
+    let funcs = List.rev ctx.Functions
+    { Functions = funcs; Main = mainBody }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
 let compileProgram (program: Js.Lang.Ast.Program) : HL.Expr =

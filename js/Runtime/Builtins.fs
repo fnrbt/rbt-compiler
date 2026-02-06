@@ -2267,56 +2267,61 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
-            // Get shape ID from object header (32-bit, sign-extend)
             let ptr = obj
             let shapeIdRaw = load32 ptr
-            let shapeSignBit = shapeIdRaw &&& 0x80000000L
-            let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
 
-            // Get shape table base from context: ctx.ShapeTableBase
+            // Shape table lookup
             let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
-
-            // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
-            let tableIndex = shapeId >>> 8
-
-            // Calculate shape descriptor address: shapeTable[tableIndex]
+            let tableIndex = shapeIdRaw >>> 8
             let shapeDescAddr = shapeTableBase + tableIndex * shapeDescSize
 
-            // Read property count: shape.PropCount
-            let propCount = load32 (shapeDescAddr + propCountOffset)
-
-            // Scan descriptors array to find matching hash
-            let mutable i = 0L
-            let mutable found = 0L
-            let mutable foundSlot = 0L
-
-            while i < propCount && found = 0L do
-                // Get descriptor address: &shape.descriptors[i]
-                let descAddr = shapeDescAddr + shapeHeaderSize + i * propDescSize
-                // Read desc.NameHash
-                let descHash = load64 (descAddr + descNameHashOffset)
-                if descHash = propHash then
-                    found <- 1L
-                    // Read desc.SlotIndex
-                    foundSlot <- load32 (descAddr + descSlotIndexOffset)
-                i <- i + 1L
-
-            if found = 1L then
-                // Update IC data: icData.CachedShapeId = shapeId (still 64-bit for fast path cmp)
-                let _ = store64 (icDataAddr + icShapeIdOffset) shapeId
-                // icData.ByteOffset = 8 + slot * 4 (8-byte header, then 32-bit slots)
-                let byteOffset = 8L + foundSlot * 4L
-                let _ = store32 (icDataAddr + icByteOffsetOffset) byteOffset
-
-                // Load 32-bit compressed property value and sign-extend to 64-bit
-                let valueAddr = ptr + byteOffset
-                let compressed = load32 valueAddr
-                let signbit = compressed &&& 0x80000000L
-                if signbit > 0L then compressed ||| 0xFFFFFFFF00000000L
-                else compressed
+            // Check descriptor 0
+            let desc0Addr = shapeDescAddr + shapeHeaderSize
+            let desc0Hash = load64 (desc0Addr + descNameHashOffset)
+            if desc0Hash = propHash then
+                let slot0 = load32 (desc0Addr + descSlotIndexOffset)
+                let byteOff = 8L + slot0 * 4L
+                let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
+                let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
+                // Read compressed 32-bit value and sign-extend via arithmetic shift
+                let compressed = load32 (ptr + byteOff)
+                (compressed <<< 32) >>> 32
             else
-                // Property not found - return undefined (tag 011 = 3)
-                3L
+                // Check descriptor 1
+                let desc1Addr = desc0Addr + propDescSize
+                let desc1Hash = load64 (desc1Addr + descNameHashOffset)
+                if desc1Hash = propHash then
+                    let slot1 = load32 (desc1Addr + descSlotIndexOffset)
+                    let byteOff = 8L + slot1 * 4L
+                    let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
+                    let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
+                    let compressed = load32 (ptr + byteOff)
+                    (compressed <<< 32) >>> 32
+                else
+                    // Check descriptor 2
+                    let desc2Addr = desc1Addr + propDescSize
+                    let desc2Hash = load64 (desc2Addr + descNameHashOffset)
+                    if desc2Hash = propHash then
+                        let slot2 = load32 (desc2Addr + descSlotIndexOffset)
+                        let byteOff = 8L + slot2 * 4L
+                        let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
+                        let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
+                        let compressed = load32 (ptr + byteOff)
+                        (compressed <<< 32) >>> 32
+                    else
+                        // Check descriptor 3
+                        let desc3Addr = desc2Addr + propDescSize
+                        let desc3Hash = load64 (desc3Addr + descNameHashOffset)
+                        if desc3Hash = propHash then
+                            let slot3 = load32 (desc3Addr + descSlotIndexOffset)
+                            let byteOff = 8L + slot3 * 4L
+                            let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
+                            let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
+                            let compressed = load32 (ptr + byteOff)
+                            (compressed <<< 32) >>> 32
+                        else
+                            // Not found
+                            3L
     @>
     defineIntrinsic "__ic_slow_get" quot.Raw
 

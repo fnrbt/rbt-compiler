@@ -35,19 +35,8 @@ type PreludeState = {
 /// Load and compile the prelude
 /// Returns the global bindings created by the prelude
 let load (jit: Js.Asm.Jit.JitCompiler) : unit =
-    printfn "Loading prelude..."
-
-    // Debug: print what we're compiling
-    printfn "  Prelude source:\n%s" preludeSource
-
     // Parse and analyze
     let ast = Js.Lang.Parser.parse preludeSource
-    printfn "  AST: %A" (ast |> List.truncate 3)
-
-    // Compile to IR to see what's generated
-    let prog = Js.Compile.JsToIR.compileProgramToIR ast
-    printfn "  Functions: %A" (prog.Functions |> List.map (fun f -> f.Name, f.Params))
-    printfn "  Main IR (truncated): %s" (Js.IR.HighLang.prettyPrint prog.Main |> fun s -> if s.Length > 8000 then s.Substring(0, 8000) + "..." else s)
 
     // Compile with builtin access
     let func = compileWithFunctions jit preludeSource

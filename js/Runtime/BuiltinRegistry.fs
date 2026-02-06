@@ -88,7 +88,7 @@ let private compileBuiltin (jitCompiler: JitCompiler) (backend: IBackend) (name:
     let linearModule = Linearity.linearizeProgram cpsModule
     // Debug: print Linear CPS
     let linearFunc = linearModule.Functions |> List.find (fun f -> f.Name = name)
-    printfn "    Linear for %s: %s" name (Linearity.prettyExpr "      " linearFunc.Body)
+    // printfn "    Linear for %s: %s" name (Linearity.prettyExpr "      " linearFunc.Body)
     let lowModule = LowerToLowIR.lowerProgram linearModule
 
     // Find the function in the compiled module
@@ -322,6 +322,161 @@ let initialize (jitCompiler: JitCompiler) =
                 value
             else
                 3L  // undefined (tag 011 = 3)
+        @>
+
+        // Get array length as Smi-encoded value
+        define "__arr_len_smi" <@ fun (arr: int64) ->
+            let len = int64 (JsArray.length (JsArray.header arr))
+            (len <<< 3) ||| 1L  // Return as Smi
+        @>
+
+        // =========================================================================
+        // Array method builtins (for Level 14 tests)
+        // =========================================================================
+
+        // push: append element, return new length as Smi
+        define "__method_arr_push" <@ fun (arr: int64) (value: int64) ->
+            let hdr = JsArray.header arr
+            let oldLen = int64 (JsArray.length hdr)
+            let elemPtr = JsArray.elemsN hdr (oldLen + 1L) .@. oldLen
+            (elemPtr .*-> fun e -> e.Value) *<- int32 value
+            let newLen = oldLen + 1L
+            JsArray.setLength hdr (int32 newLen)
+            (newLen <<< 3) ||| 1L  // Return new length as Smi
+        @>
+
+        // pop: remove last element, return it
+        define "__method_arr_pop" <@ fun (arr: int64) ->
+            let hdr = JsArray.header arr
+            let oldLen = int64 (JsArray.length hdr)
+            if oldLen > 0L then
+                let newLen = oldLen - 1L
+                let compressed = int64 ((JsArray.elemsN hdr oldLen .@. newLen) |> deref).Value
+                let signbit = (compressed >>> 31) &&& 1L
+                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                JsArray.setLength hdr (int32 newLen)
+                value
+            else
+                3L  // undefined
+        @>
+
+        // shift: remove first element, shift remaining left, return removed
+        define "__method_arr_shift" <@ fun (arr: int64) ->
+            let hdr = JsArray.header arr
+            let oldLen = int64 (JsArray.length hdr)
+            if oldLen > 0L then
+                // Get first element
+                let compressed = int64 ((JsArray.elemsN hdr 1L .@. 0L) |> deref).Value
+                let signbit = (compressed >>> 31) &&& 1L
+                let first = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                // Shift elements left
+                let mutable i = 0L
+                while i < oldLen - 1L do
+                    let srcCompressed = int64 ((JsArray.elemsN hdr (i + 2L) .@. (i + 1L)) |> deref).Value
+                    let dstPtr = JsArray.elemsN hdr (i + 1L) .@. i
+                    (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
+                    i <- i + 1L
+                JsArray.setLength hdr (int32 (oldLen - 1L))
+                first
+            else
+                3L  // undefined
+        @>
+
+        // unshift: insert at position 0, return new length as Smi
+        define "__method_arr_unshift" <@ fun (arr: int64) (value: int64) ->
+            let hdr = JsArray.header arr
+            let oldLen = int64 (JsArray.length hdr)
+            // Shift elements right
+            let mutable i = oldLen
+            while i > 0L do
+                let srcCompressed = int64 ((JsArray.elemsN hdr i .@. (i - 1L)) |> deref).Value
+                let dstPtr = JsArray.elemsN hdr (i + 1L) .@. i
+                (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
+                i <- i - 1L
+            // Set first element
+            let firstPtr = JsArray.elemsN hdr 1L .@. 0L
+            (firstPtr .*-> fun e -> e.Value) *<- int32 value
+            let newLen = oldLen + 1L
+            JsArray.setLength hdr (int32 newLen)
+            (newLen <<< 3) ||| 1L  // Return new length as Smi
+        @>
+
+        // indexOf: find element, return Smi index or Smi(-1)
+        define "__method_arr_indexOf" <@ fun (arr: int64) (elem: int64) ->
+            let hdr = JsArray.header arr
+            let len = int64 (JsArray.length hdr)
+            let mutable found = -1L
+            let mutable i = 0L
+            while i < len do
+                let compressed = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
+                let signbit = (compressed >>> 31) &&& 1L
+                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                if value = elem then
+                    if found = -1L then
+                        found <- i
+                i <- i + 1L
+            (found <<< 3) ||| 1L  // Return as Smi
+        @>
+
+        // includes: check if element exists, return true(5)/false(4)
+        define "__method_arr_includes" <@ fun (arr: int64) (elem: int64) ->
+            let hdr = JsArray.header arr
+            let len = int64 (JsArray.length hdr)
+            let mutable found = 0L
+            let mutable i = 0L
+            while i < len do
+                let compressed = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
+                let signbit = (compressed >>> 31) &&& 1L
+                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                if value = elem then
+                    found <- 1L
+                i <- i + 1L
+            if found = 1L then 5L else 4L  // true=5, false=4
+        @>
+
+        // reverse: in-place reverse, return arr
+        define "__method_arr_reverse" <@ fun (arr: int64) ->
+            let hdr = JsArray.header arr
+            let len = int64 (JsArray.length hdr)
+            let mutable lo = 0L
+            let mutable hi = len - 1L
+            while lo < hi do
+                // Get elements at lo and hi
+                let loCompressed = int64 ((JsArray.elemsN hdr (lo + 1L) .@. lo) |> deref).Value
+                let hiCompressed = int64 ((JsArray.elemsN hdr (hi + 1L) .@. hi) |> deref).Value
+                // Swap
+                let loPtr = JsArray.elemsN hdr (lo + 1L) .@. lo
+                let hiPtr = JsArray.elemsN hdr (hi + 1L) .@. hi
+                (loPtr .*-> fun e -> e.Value) *<- int32 hiCompressed
+                (hiPtr .*-> fun e -> e.Value) *<- int32 loCompressed
+                lo <- lo + 1L
+                hi <- hi - 1L
+            arr
+        @>
+
+        // slice: create new array from range [start, end)
+        // start and end are Smi-encoded
+        define "__method_arr_slice" <@ fun (arr: int64) (startSmi: int64) (endSmi: int64) ->
+            let hdr = JsArray.header arr
+            let startIdx = startSmi >>> 3
+            let endIdx = endSmi >>> 3
+            let newLen = endIdx - startIdx
+            // Allocate new array
+            let newAddr = allocPtr()
+            let rawSize = Sizes.ArrayHeader + newLen * Sizes.ArrayElem
+            let alignedSize = (rawSize + 7L) &&& ~~~7L
+            allocPtrSet (newAddr + alignedSize) |> ignore
+            let newHdr = JsArray.header newAddr
+            (newHdr .*-> fun h -> h.Tag) *<- 0
+            JsArray.setLength newHdr (int32 newLen)
+            // Copy elements
+            let mutable i = 0L
+            while i < newLen do
+                let srcCompressed = int64 ((JsArray.elemsN hdr (startIdx + i + 1L) .@. (startIdx + i)) |> deref).Value
+                let dstPtr = JsArray.elemsN newHdr (i + 1L) .@. i
+                (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
+                i <- i + 1L
+            newAddr
         @>
 
         printfn "Compiled %d builtins" builtinsByName.Count

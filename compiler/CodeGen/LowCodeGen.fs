@@ -686,8 +686,19 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
     let acc = ResizeArray<S>()
     let mutable current = expr
     let mutable running = true
+    let mutable iters = 0
 
     while running do
+        iters <- iters + 1
+        if iters > 0 then
+            let tag = match current with
+                      | LetAtom _ -> "LetAtom"
+                      | LetPrim _ -> "LetPrim"
+                      | LetLoad _ -> "LetLoad"
+                      | Store _ -> "Store"
+                      | LetICGet _ -> "LetICGet"
+                      | _ -> "Other"
+            System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "iter=%d tag=%s\n" iters tag)
         match current with
         // === Linear cases: accumulate and continue ===
         | LetAtom(vr, atom, body) ->
@@ -1007,10 +1018,24 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         | LetICGet(vr, obj, propHash, icDataAddr, body) ->
             let loc = allocate ctx vr
             if not usePolymorphicIC then
+                // Determine which allocatable regs are in use and need saving
+                // The slow path (and even the hit path) clobber R8-R11
+                let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11]
+                let regsToSave =
+                    ctx.VRegLoc
+                    |> Seq.choose (fun kv ->
+                        match kv.Value with
+                        | InReg reg when List.contains reg callerSavedRegs -> Some reg
+                        | _ -> None)
+                    |> Seq.distinct |> Seq.toList
+                let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
+                let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+
                 // Monomorphic IC (but uses PolyICData format for compatibility)
                 // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)]
                 acc.Add(LabelBlock [
-                    ("ic_start", seqList [
+                    ("ic_start", seqList (
+                        saveInstrs @ [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
                         Instr(icMaskTags())  // and rax, 0xFFFFFFF8 (mask tags)
@@ -1018,7 +1043,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))  // RDX = &IC.Entry0.ShapeId
                         Instr(icLoadDwordRdx())  // mov edx, [rdx] (expected shape, low 32 bits)
                         Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), "ic_miss", "ic_hit")
-                    ])
+                    ]))
                     ("ic_hit", seqList (
                         [
                             Instr(X64.pop Reg.RAX)
@@ -1028,14 +1053,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(icLoadDwordR8())  // mov r8d, [r8]
                             Instr(icMovsxdRaxR8())  // movsxd rax, dword [rax + r8]
                         ] @ decompressHeapPtr() @ [
+                            // Result in RAX. Save to RCX, restore caller-saved regs, put result back
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ restoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "ic_done"
                         ]))
                     ("ic_miss", seqList (
                         [
                             // Stack-based calling convention: push args in reverse order
-                            // At entry: [rsp] = obj (pushed at IC start)
-                            // After call, callee sees: [rbp+16]=obj, [rbp+24]=propHash, [rbp+32]=icDataAddr
+                            // At entry: [rsp] = obj (pushed at IC start), saved regs below
                             Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
                             // Push in reverse order (last arg first)
                             Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
@@ -1047,6 +1075,10 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
                         ] @ decompressHeapPtr() @ [
+                            // Result in RAX. Save to RCX, restore caller-saved regs, put result back
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ restoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "ic_done"
                         ]))
@@ -1282,6 +1314,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) : byte[] =
+    System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf ">>> ENTER compileProgramToBytes, %d funcs\n" (List.length prog.Functions))
     // Compile each function as a labeled block
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
@@ -1324,19 +1357,17 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ) |> seqList
 
             // Function body
-            printfn "    DEBUG: compiling function body '%s'..." func.Name
-            let bodyStr = sprintf "%A" func.Body
-            if bodyStr.Contains("Label") && bodyStr.Length < 2000 then
-                printfn "    DEBUG LowIR for '%s':" func.Name
-                printfn "      %s" bodyStr
+            System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "COMPILING_FUNC %s (%d params)\n" func.Name func.Params)
             let body =
                 try
                     compile ctx builtins func.Body
                 with ex ->
                     failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
-            printfn "    DEBUG: function body '%s' compiled OK" func.Name
+            System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "COMPILED_FUNC %s\n" func.Name)
             (func.Name, seqList [prologue; loadParams; body]))
 
+    System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "=== %d funcs: %s\n" (List.length prog.Functions) (prog.Functions |> List.map (fun f -> f.Name) |> String.concat ", "))
+    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "compiling main...\n")
     // Compile main (with heap state setup)
     let mainCtx = {
         FreeRegs = allocatableRegs
@@ -1358,27 +1389,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         // Load allocation pointer from context into R12
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
     ]
-    printfn "    DEBUG: compiling main body..."
     let mainBody = compile mainCtx builtins prog.Main
-    printfn "    DEBUG: main body compiled OK"
 
     // Assemble everything: main first, then functions
     let full = LabelBlock (
         ("main", seqList [mainPrologue; mainBody]) :: funcBlocks
     )
 
-    for (name, _) in funcBlocks do
-        printfn "  - %s" name
-
-    // DEBUG: Dump each function individually to see compiled bytes
-    for (name, body) in funcBlocks do
-        if name = "mathMin" || name = "mathFloor" || name = "myMin" then
-            let funcCode = Js.Asm.StructuredAsm.compile backend name body
-            printfn "  DEBUG %s code (%d bytes):" name funcCode.Length
-            let hexDump = funcCode |> Array.mapi (fun i b -> if i % 8 = 0 then sprintf "\n    +%03d: %02X" i b else sprintf " %02X" b) |> String.concat ""
-            printfn "%s" hexDump
-
-    printfn "    DEBUG: assembling full program..."
+    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "main body compiled OK\nassembling...\n")
     let result = Js.Asm.StructuredAsm.compile backend "main" full
-    printfn "    DEBUG: assembly complete, %d bytes" result.Length
+    eprintfn "      [codegen] assembly done, %d bytes" result.Length
     result
