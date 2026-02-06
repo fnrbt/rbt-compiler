@@ -2281,7 +2281,8 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
-            let ptr = obj
+            // Convert offset to absolute address for heap access
+            let ptr = obj + QMarkers.heapBase()
             let shapeIdRaw = load32 ptr
 
             // Shape table lookup
@@ -2297,9 +2298,8 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                 let byteOff = 8L + slot0 * 4L
                 let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
                 let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
-                // Read compressed 32-bit value and sign-extend via arithmetic shift
-                let compressed = load32 (ptr + byteOff)
-                (compressed <<< 32) >>> 32
+                // Read 32-bit slot value (already an offset, zero-extended)
+                load32 (ptr + byteOff)
             else
                 // Check descriptor 1
                 let desc1Addr = desc0Addr + propDescSize
@@ -2309,8 +2309,7 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                     let byteOff = 8L + slot1 * 4L
                     let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
                     let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
-                    let compressed = load32 (ptr + byteOff)
-                    (compressed <<< 32) >>> 32
+                    load32 (ptr + byteOff)
                 else
                     // Check descriptor 2
                     let desc2Addr = desc1Addr + propDescSize
@@ -2320,8 +2319,7 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                         let byteOff = 8L + slot2 * 4L
                         let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
                         let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
-                        let compressed = load32 (ptr + byteOff)
-                        (compressed <<< 32) >>> 32
+                        load32 (ptr + byteOff)
                     else
                         // Check descriptor 3
                         let desc3Addr = desc2Addr + propDescSize
@@ -2331,8 +2329,7 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                             let byteOff = 8L + slot3 * 4L
                             let _ = store64 (icDataAddr + icShapeIdOffset) shapeIdRaw
                             let _ = store32 (icDataAddr + icByteOffsetOffset) byteOff
-                            let compressed = load32 (ptr + byteOff)
-                            (compressed <<< 32) >>> 32
+                            load32 (ptr + byteOff)
                         else
                             // Not found
                             3L
@@ -2365,17 +2362,15 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
-            // Get shape ID from object header (32-bit, sign-extend)
-            let ptr = obj
+            // Convert offset to absolute address for heap access
+            let ptr = obj + QMarkers.heapBase()
             let shapeIdRaw = load32 ptr
-            let shapeSignBit = shapeIdRaw &&& 0x80000000L
-            let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
 
             // Get shape table base from context
             let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
 
             // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
-            let tableIndex = shapeId >>> 8
+            let tableIndex = shapeIdRaw >>> 8
 
             // Calculate shape descriptor address
             let shapeDescAddr = shapeTableBase + tableIndex * shapeDescSize
@@ -2405,7 +2400,7 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                 if entryCount < 4L then
                     // Add new entry at entryCount position
                     let newEntryAddr = icDataAddr + entry0Offset + entryCount * entrySize
-                    let _ = store64 (newEntryAddr + entryShapeIdOffset) shapeId
+                    let _ = store64 (newEntryAddr + entryShapeIdOffset) shapeIdRaw
                     let _ = store32 (newEntryAddr + entryByteOffsetOffset) byteOffset
 
                     // Increment entry count
@@ -2443,19 +2438,15 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
                     let _ = store32 (entry2Addr + entryByteOffsetOffset) e3Offset
 
                     // Write new entry at position 3
-                    let _ = store64 (entry3Addr + entryShapeIdOffset) shapeId
+                    let _ = store64 (entry3Addr + entryShapeIdOffset) shapeIdRaw
                     let _ = store32 (entry3Addr + entryByteOffsetOffset) byteOffset
 
                     // Mark as megamorphic
                     let _ = store32 (icDataAddr + stateOffset) 3L
                     ()
 
-                // Load and return property value
-                let valueAddr = ptr + byteOffset
-                let compressed = load32 valueAddr
-                let signbit = compressed &&& 0x80000000L
-                if signbit > 0L then compressed ||| 0xFFFFFFFF00000000L
-                else compressed
+                // Load and return property value (already an offset, no sign-extension)
+                load32 (ptr + byteOffset)
             else
                 3L  // Property not found - return undefined (tag 011 = 3)
     @>

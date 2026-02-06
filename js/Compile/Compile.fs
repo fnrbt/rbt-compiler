@@ -110,48 +110,43 @@ type CompiledFunc = delegate of unit -> int64
 // Full Compilation Pipeline
 // ============================================================================
 
+/// Run a function on a thread with a large stack (64MB) to avoid stack overflow
+/// on deeply nested IR from complex JS programs and builtins
+let private runWithLargeStack (f: unit -> 'T) : 'T =
+    let mutable result = Unchecked.defaultof<'T>
+    let mutable exn: System.Exception = null
+    let thread = System.Threading.Thread(
+        (fun () ->
+            try result <- f()
+            with e -> exn <- e
+        ), 64 * 1024 * 1024)
+    thread.Start()
+    thread.Join()
+    if exn <> null then raise exn
+    result
+
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
-    // Wrap expression in a module with no functions
-    let prog: HL.Module = { Functions = []; Main = ir }
-
-    // HL.Module → ANF
-    let anfProg = ANF.anfModule prog
-
-    // ANF → CPS
-    let cpsProg = CpsConvert.convertModule anfProg
-
-    // CPS → Linear (with closure conversion)
-    let linearProg = Linearity.linearizeProgram cpsProg
-
-    // Linear → LowIR
-    let lowProg = LowerToLowIR.lowerProgram linearProg
-
-    // LowIR Program → machine code bytes (with builtin registry)
-    let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
-
-    // Write to executable memory
-    jit.WriteCode(code)
+    runWithLargeStack (fun () ->
+        let prog: HL.Module = { Functions = []; Main = ir }
+        let anfProg = ANF.anfModule prog
+        let cpsProg = CpsConvert.convertModule anfProg
+        let linearProg = Linearity.linearizeProgram cpsProg
+        let lowProg = LowerToLowIR.lowerProgram linearProg
+        let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
+        jit.WriteCode(code)
+    )
 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    // HL.Module → ANF
-    let anfProg = ANF.anfModule prog
-
-    // ANF → CPS
-    let cpsProg = CpsConvert.convertModule anfProg
-
-    // CPS → Linear (with closure conversion)
-    let linearProg = Linearity.linearizeProgram cpsProg
-
-    // Linear → LowIR
-    let lowProg = LowerToLowIR.lowerProgram linearProg
-
-    // LowIR Program → machine code bytes (with builtin registry)
-    let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
-
-    // Write to executable memory
-    jit.WriteCode(code)
+    runWithLargeStack (fun () ->
+        let anfProg = ANF.anfModule prog
+        let cpsProg = CpsConvert.convertModule anfProg
+        let linearProg = Linearity.linearizeProgram cpsProg
+        let lowProg = LowerToLowIR.lowerProgram linearProg
+        let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
+        jit.WriteCode(code)
+    )
 
 /// Compile JS source to executable function (with heap state)
 let compileWithHeap (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
@@ -278,6 +273,17 @@ let initHeapState () =
     writeHeapStateField 24 0n  // MicrotaskHead
     writeHeapStateField 32 0n  // MicrotaskTail
 
+/// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
+/// Heap pointers (tag=000, non-zero) are offsets from heapBase that need conversion.
+/// Other values (Smi, null, undefined, true, false) pass through unchanged.
+let jitValueToManaged (v: int64) : int64 =
+    let tag = v &&& 7L
+    if tag = 0L && v <> 0L then
+        // Heap pointer offset: convert to absolute address
+        int64 (readHeapStateField 8) + v
+    else
+        v
+
 /// Run a compiled function with heap state and process microtask queue
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // Sync HeapState.AllocPtr with F# heap's nextFree before running JIT code
@@ -314,7 +320,8 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
             callbackDelegate.Invoke(heapStatePtr) |> ignore
 
-    result
+    // Convert JIT result from offset-based to absolute for managed code
+    jitValueToManaged result
 
 let demo () =
     printfn ""

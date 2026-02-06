@@ -54,6 +54,9 @@ let allocPtr () : int64 = 0L
 /// Set allocation pointer, returns old value
 let allocPtrSet (value: int64) : int64 = 0L
 
+/// Read heap base (R14 register)
+let heapBase () : int64 = 0L
+
 // ============================================================================
 // Int64-address versions (for JS runtime where pointers are int64)
 // ============================================================================

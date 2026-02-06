@@ -184,10 +184,12 @@ let register () =
                 // But need to check for NaN === NaN case (should be false)
                 let tagA = a &&& Tag.Mask
                 if tagA = Tag.Heap then
+                    // Convert offset to absolute for heap access
+                    let absA = a + heapBase()
                     // Use JsString.tag to read heap type (all heap objects have same tag layout)
-                    let objTag = int64 (JsString.tag (JsString.header a))
+                    let objTag = int64 (JsString.tag (JsString.header absA))
                     if objTag = HeapTagI64.Number then
-                        let bits = JsNumber.bits (JsNumber.header a)
+                        let bits = JsNumber.bits (JsNumber.header absA)
                         // NaN: exponent=0x7FF and mantissa!=0
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& Float64.MantissaMask
@@ -208,21 +210,24 @@ let register () =
                     // Both Smis but different values (already checked a = b)
                     Tag.False
                 elif tagA = Tag.Heap then
-                    let hdrA = JsString.header a
-                    let hdrB = JsString.header b
+                    // Convert offsets to absolute for heap access
+                    let absA = a + heapBase()
+                    let absB = b + heapBase()
+                    let hdrA = JsString.header absA
+                    let hdrB = JsString.header absB
                     let objTagA = int64 (JsString.tag hdrA)
                     let objTagB = int64 (JsString.tag hdrB)
                     if objTagA <> objTagB then
                         Tag.False  // Different heap types
                     elif objTagA = HeapTagI64.String then
-                        // String: content comparison
+                        // String: content comparison (pass absolute ptrs)
                         let lenA = int64 (JsString.length hdrA)
                         let lenB = int64 (JsString.length hdrB)
-                        stringEqual (int32 lenA) a (int32 lenB) b
+                        stringEqual (int32 lenA) absA (int32 lenB) absB
                     elif objTagA = HeapTagI64.Number then
                         // Number: check for NaN, then compare
-                        let bitsA = JsNumber.bits (JsNumber.header a)
-                        let bitsB = JsNumber.bits (JsNumber.header b)
+                        let bitsA = JsNumber.bits (JsNumber.header absA)
+                        let bitsB = JsNumber.bits (JsNumber.header absB)
                         // NaN !== anything (including NaN)
                         let expA = (bitsA >>> 52) &&& 0x7FFL
                         let manA = bitsA &&& Float64.MantissaMask
@@ -265,8 +270,10 @@ let register () =
             elif tag = Tag.Smi then
                 TypeofStrings.numberPtr
             elif tag = Tag.Heap then
+                // Convert offset to absolute for heap access
+                let absX = x + heapBase()
                 // Heap object - check header tag via accessor
-                let objTag = int64 (JsString.tag (JsString.header x))
+                let objTag = int64 (JsString.tag (JsString.header absX))
                 if objTag = HeapTagI64.Number then
                     TypeofStrings.numberPtr
                 elif objTag = HeapTagI64.String then
@@ -299,11 +306,13 @@ let register () =
             elif tag = Tag.Smi then
                 if (x >>> 3) = 0L then Tag.False else Tag.True
             elif tag = Tag.Heap then
-                let hdr = JsString.header x
+                // Convert offset to absolute for heap access
+                let absX = x + heapBase()
+                let hdr = JsString.header absX
                 let objTag = int64 (JsString.tag hdr)
                 if objTag = HeapTagI64.Number then
                     // Number: +0, -0, and NaN are falsy
-                    let bits = JsNumber.bits (JsNumber.header x)
+                    let bits = JsNumber.bits (JsNumber.header absX)
                     let IsZero = (bits &&& Float64.AbsMask) = 0L
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& Float64.MantissaMask
@@ -427,7 +436,7 @@ let register () =
             (hdr .*-> fun h -> h.Padding) *<- 0
             // Write float64 bits
             JsNumber.setBits hdr bits
-            addr  // Return heap pointer (tag=000)
+            addr - heapBase()  // Return as offset from heap base
         @>
 
     // =========================================================================

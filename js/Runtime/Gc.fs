@@ -82,13 +82,18 @@ let scanAndUpdateSlot
     (fromLimit: nativeint)
     (toFree: nativeint ref)
     : unit =
-    // Read compressed 32-bit slot value
-    let compressedSlot = Marshal.ReadInt32(slotAddr)
+    // Read 32-bit slot value (offset from heapBase, zero-extended)
+    let slotOffset = int64 (Marshal.ReadInt32(slotAddr)) &&& 0xFFFFFFFFL
 
-    // Decompress to full 64-bit value (sign-extend)
+    // Convert offset to absolute address for heap pointer check
     let slotValue =
-        let signBit = (compressedSlot >>> 31) &&& 1
-        int64 compressedSlot ||| (int64 signBit * 0xFFFFFFFF00000000L)
+        let tag = slotOffset &&& 0b111L
+        if tag = 0L && slotOffset <> 0L then
+            // Heap pointer offset: convert to absolute
+            int64 heapBase + slotOffset
+        else
+            // Smi, null, undefined, true, false - just the tag value
+            slotOffset
 
     // Check if it's a heap pointer in from-space
     if isHeapPointerInRegion slotValue fromBase fromLimit then
@@ -96,16 +101,16 @@ let scanAndUpdateSlot
 
         match tryGetForwardingPtr oldObjPtr with
         | Some newPtr ->
-            // Already copied, update slot with compressed new pointer
-            Marshal.WriteInt32(slotAddr, int32 (int64 newPtr))
+            // Already copied, update slot with new offset from heapBase
+            Marshal.WriteInt32(slotAddr, int32 (int64 newPtr - int64 heapBase))
         | None ->
             // Not copied yet, copy now
             let newPtr = !toFree
             copyObject oldObjPtr newPtr |> ignore
             toFree := newPtr + nativeint COPY_SIZE
 
-            // Update slot with compressed new pointer
-            Marshal.WriteInt32(slotAddr, int32 (int64 newPtr))
+            // Update slot with new offset from heapBase
+            Marshal.WriteInt32(slotAddr, int32 (int64 newPtr - int64 heapBase))
 
 /// Scan an object's slots and update any heap pointers
 /// Uses HeapObjTag constants for type discrimination
@@ -179,24 +184,33 @@ let collect (heap: Heap) (stackBase: nativeint) (stackTop: nativeint) : unit =
     // =========================================================================
     let mutable stackPtr = stackBase
     while stackPtr < stackTop do
-        let value = Marshal.ReadInt64(stackPtr)
+        let rawValue = Marshal.ReadInt64(stackPtr)
+
+        // Stack values are 32-bit offsets (upper bits zero)
+        // Convert offset to absolute address for heap pointer check
+        let tag = rawValue &&& 0b111L
+        let absValue =
+            if tag = 0L && rawValue <> 0L then
+                int64 heapBase + rawValue
+            else
+                rawValue
 
         // Check if this stack slot contains a heap pointer
-        if isHeapPointerInRegion value fromBase fromLimit then
-            let objPtr = nativeint value  // With 3-bit tagging, heap ptr is raw address
+        if isHeapPointerInRegion absValue fromBase fromLimit then
+            let objPtr = nativeint absValue
 
             match tryGetForwardingPtr objPtr with
             | Some newPtr ->
-                // Already copied, update stack slot
-                Marshal.WriteInt64(stackPtr, int64 newPtr)
+                // Already copied, update stack slot with new offset
+                Marshal.WriteInt64(stackPtr, int64 newPtr - int64 heapBase)
             | None ->
                 // Copy object to to-space
                 let newPtr = toFree
                 copyObject objPtr newPtr |> ignore
                 toFree <- toFree + nativeint COPY_SIZE
 
-                // Update stack slot with new location
-                Marshal.WriteInt64(stackPtr, int64 newPtr)
+                // Update stack slot with new offset from heapBase
+                Marshal.WriteInt64(stackPtr, int64 newPtr - int64 heapBase)
 
         stackPtr <- stackPtr + nativeint 8
 

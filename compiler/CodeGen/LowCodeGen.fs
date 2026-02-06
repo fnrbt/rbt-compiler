@@ -45,6 +45,11 @@ let allocPtrReg = Reg.R12
 /// Using R13 (callee-saved) for fast access instead of stack slot
 let contextPtrReg = Reg.R13
 
+/// Heap base register (pinned)
+/// All JS heap pointers are 32-bit offsets from this base.
+/// To dereference: lea rax, [r14 + offset]
+let heapBaseReg = Reg.R14
+
 /// Heap state pointer location on stack (offset from RBP) - DEPRECATED
 /// Now using R13 register instead. Kept for compatibility during transition.
 let heapStatePtrOffset = -8
@@ -73,18 +78,12 @@ let storeContextField (offset: int) (src: Reg) : S =
     else
         Instr(movMemDisp32Reg Reg.R13 offset src)
 
-/// Emit instructions to decompress a heap pointer in RAX
-/// Heap pointers (tag=000, non-zero) need heapBase added back
-/// Other values (Smis, booleans, null, undefined) are used as-is
-/// Returns a list of structured assembly instructions
-let decompressHeapPtr () : S list =
+/// Convert a JS heap offset in RAX to an absolute address by adding R14 (heap base).
+/// Used when dereferencing a heap pointer to access object fields/slots.
+/// lea rax, [r14 + rax]
+let derefHeapPtr () : S list =
     [
-        Instr(X64.movRegReg Reg.RCX Reg.RAX)          // mov rcx, rax
-        Instr(andImm32 Reg.RCX 7)                      // and rcx, 7
-        Instr [| 0x75uy; 0x09uy |]                     // jnz +9 (skip if not heap ptr)
-        Instr(testRegReg Reg.RAX Reg.RAX)             // test rax, rax
-        Instr [| 0x74uy; 0x04uy |]                     // jz +4 (skip if null)
-        Instr(addRegMemDisp8 Reg.RAX Reg.R13 8y)      // add rax, [r13+8] (heapBase at offset 8 in HeapState)
+        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)    // lea rax, [r14 + rax*1]
     ]
 
 /// IC slow path function address (compiled native code) - monomorphic
@@ -459,7 +458,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
 
     // Allocation pointer operations (R12 is alloc ptr)
     | LowBuiltin("AllocPtr"), [] ->
-        // Return current R12 value in RAX
+        // Return current R12 value in RAX (absolute address)
         Instr(X64.movRegReg Reg.RAX allocPtrReg)
 
     | LowBuiltin("AllocPtrSet"), [newValue] ->
@@ -469,10 +468,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.movRegReg allocPtrReg Reg.RAX)
         ]
 
-    // Heap base address (from context at offset 8 in HeapState)
+    // Heap base address (R14 register)
     | LowBuiltin("HeapBase"), [] ->
-        // Load heap base from ctx: RAX = [R13 + 8]
-        Instr(movRegMemDisp8 Reg.RAX Reg.R13 8y)
+        // Return R14 (heap base register) in RAX
+        Instr(X64.movRegReg Reg.RAX heapBaseReg)
 
     // Context pointer read (R13 holds context pointer)
     | LowBuiltin("CtxPtr"), [] ->
@@ -906,6 +905,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 acc.Add(Instr(movMemDisp8Reg Reg.R13 0y Reg.R12))
                 acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RCX))
                 acc.Add(Instr(X64.addImm32 Reg.RSP 4096))
+                acc.Add(Instr(X64.pop Reg.R14))
                 acc.Add(Instr(X64.pop Reg.R13))
                 acc.Add(Instr(X64.pop Reg.R12))
                 acc.Add(Instr(X64.pop Reg.RBP))
@@ -935,34 +935,55 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         | Loop(_, _, _, _, _) ->
             failwith "Loop construct not yet implemented"
 
-        // === Branching cases: compile branches recursively, stop ===
+        // === Branching cases: flatten if-else chains iteratively ===
         | Case(cond, thenBranch, elseBranch) ->
-            // With 3-bit tagging, false=4, true=5
-            // QuoteLang ICmp produces C-booleans: false=0, true=1
-            // Normalize: OR with 4 maps 0→4, 1→5, 4→4, 5→5
-            // Then compare against false (4): if equal, go to else
-            let thenCtx = {
-                FreeRegs = List.ofSeq ctx.FreeRegs
-                VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
-                StackOffset = ctx.StackOffset
-                IsMainEntry = ctx.IsMainEntry
-            }
+            // Flatten chained Case(c1, t1, Case(c2, t2, Case(c3, t3, ...else)))
+            // into a single LabelBlock with all branches at the same level
+            let cases = ResizeArray<_>()
+            let mutable idx = 0
+            let mutable cur_cond = cond
+            let mutable cur_then = thenBranch
+            let mutable cur_else = elseBranch
+            let mutable flattening = true
+            while flattening do
+                cases.Add((idx, cur_cond, cur_then))
+                idx <- idx + 1
+                match cur_else with
+                | Case(c, t, e) ->
+                    cur_cond <- c
+                    cur_then <- t
+                    cur_else <- e
+                | _ -> flattening <- false
+            // cur_else is the final else branch
+            let blocks = ResizeArray<string * S>()
+            for (i, c, t) in cases do
+                let checkLabel = if i = 0 then "if_check" else sprintf "if_check_%d" i
+                let thenLabel = if i = 0 then "if_then" else sprintf "if_then_%d" i
+                let nextLabel =
+                    if i < cases.Count - 1 then
+                        sprintf "if_check_%d" (i + 1)
+                    else "if_else"
+                let branchCtx = {
+                    FreeRegs = List.ofSeq ctx.FreeRegs
+                    VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
+                    StackOffset = ctx.StackOffset
+                    IsMainEntry = ctx.IsMainEntry
+                }
+                blocks.Add((checkLabel, seqList [
+                    loadAtom ctx c
+                    Instr(X64.orImm32 Reg.RAX 4)
+                    Instr(X64.movImm64 Reg.RCX 4UL)
+                    Br(Cond.CEqual(Reg.RAX, Reg.RCX), nextLabel, thenLabel)
+                ]))
+                blocks.Add((thenLabel, compile branchCtx builtins t))
             let elseCtx = {
                 FreeRegs = List.ofSeq ctx.FreeRegs
                 VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
                 StackOffset = ctx.StackOffset
                 IsMainEntry = ctx.IsMainEntry
             }
-            acc.Add(LabelBlock [
-                ("if_check", seqList [
-                    loadAtom ctx cond
-                    Instr(X64.orImm32 Reg.RAX 4)      // Normalize: 0→4, 1→5, 4→4, 5→5
-                    Instr(X64.movImm64 Reg.RCX 4UL)   // Load false value
-                    Br(Cond.CEqual(Reg.RAX, Reg.RCX), "if_else", "if_then")
-                ])
-                ("if_then", compile thenCtx builtins thenBranch)
-                ("if_else", compile elseCtx builtins elseBranch)
-            ])
+            blocks.Add(("if_else", compile elseCtx builtins cur_else))
+            acc.Add(LabelBlock (List.ofSeq blocks))
             running <- false
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
@@ -1044,7 +1065,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         saveInstrs @ [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
-                        Instr(icMaskTags())  // and rax, 0xFFFFFFF8 (mask tags)
+                        // Convert offset→absolute: lea rax, [r14 + rax] (heap dereference)
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                         Instr(icLoadShapeRax())  // mov ecx, [rax] (obj's shape ID)
                         Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))  // RDX = &IC.Entry0.ShapeId
                         Instr(icLoadDwordRdx())  // mov edx, [rdx] (expected shape, low 32 bits)
@@ -1053,12 +1075,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ("ic_hit", seqList (
                         [
                             Instr(X64.pop Reg.RAX)
-                            Instr(icMaskTags())  // and rax, 0xFFFFFFF8 (mask tags)
+                            // Convert offset→absolute for slot access
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             // IC data layout: [0:EntryCount][4:State][8:ShapeId][16:ByteOffset]
                             Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))  // R8 = &IC.Entry0.ByteOffset
-                            Instr(icLoadDwordR8())  // mov r8d, [r8]
-                            Instr(icMovsxdRaxR8())  // movsxd rax, dword [rax + r8]
-                        ] @ decompressHeapPtr() @ [
+                            Instr(icLoadDwordR8())  // mov r8d, [r8] (byte offset into object)
+                            // Load 32-bit slot value (already an offset, no decompression needed)
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)  // mov eax, [rax + r8]
                             // Result in RAX. Save to RCX, restore caller-saved regs, put result back
                             Instr(X64.movRegReg Reg.RCX Reg.RAX)
                         ] @ restoreInstrs @ [
@@ -1080,8 +1103,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
-                        ] @ decompressHeapPtr() @ [
-                            // Result in RAX. Save to RCX, restore caller-saved regs, put result back
+                            // Result already a 32-bit offset (no decompression needed)
+                            // Save to RCX, restore caller-saved regs, put result back
                             Instr(X64.movRegReg Reg.RCX Reg.RAX)
                         ] @ restoreInstrs @ [
                             Instr(X64.movRegReg Reg.RAX Reg.RCX)
@@ -1096,8 +1119,9 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ("pic_start", seqList [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
-                        Instr(icMaskTags())  // and rax, 0xFFFFFFF8
-                        Instr(icLoadShapeRax())  // mov ecx, [rax]
+                        // Convert offset→absolute: lea rax, [r14 + rax]
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        Instr(icLoadShapeRax())  // mov ecx, [rax] (obj's shape ID)
                         Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
                         Instr(icLoadR9FromR8())  // mov r9d, [r8] - entry count
                         Js.Asm.StructuredAsm.Goto "pic_check0"
@@ -1107,16 +1131,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit0", "pic_check1")
                     ])
-                    ("pic_hit0", seqList (
-                        [
+                    ("pic_hit0", seqList [
                             Instr(X64.pop Reg.RAX)
-                            Instr(icMaskTags())  // and rax, 0xFFFFFFF8
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)  // offset→absolute
                             Instr(icLoadR11FromR8Disp8 16y)  // mov r11d, [r8+16] - offset 0
-                            Instr(icMovsxdRaxR11())  // movsxd rax, dword [rax+r11]
-                        ] @ decompressHeapPtr() @ [
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)  // mov eax, [rax+r11]
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ]))
+                        ])
                     ("pic_check1", seqList [
                         Instr(X64.movImm64 Reg.RDX 2UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -1127,16 +1149,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit1", "pic_check2")
                     ])
-                    ("pic_hit1", seqList (
-                        [
+                    ("pic_hit1", seqList [
                             Instr(X64.pop Reg.RAX)
-                            Instr(icMaskTags())  // and rax, 0xFFFFFFF8
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(icLoadR11FromR8Disp8 32y)  // mov r11d, [r8+32] - offset 1
-                            Instr(icMovsxdRaxR11())  // movsxd rax, dword [rax+r11]
-                        ] @ decompressHeapPtr() @ [
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ]))
+                        ])
                     ("pic_check2", seqList [
                         Instr(X64.movImm64 Reg.RDX 3UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -1147,16 +1167,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit2", "pic_check3")
                     ])
-                    ("pic_hit2", seqList (
-                        [
+                    ("pic_hit2", seqList [
                             Instr(X64.pop Reg.RAX)
-                            Instr(icMaskTags())  // and rax, 0xFFFFFFF8
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(icLoadR11FromR8Disp8 48y)  // mov r11d, [r8+48] - offset 2
-                            Instr(icMovsxdRaxR11())  // movsxd rax, dword [rax+r11]
-                        ] @ decompressHeapPtr() @ [
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ]))
+                        ])
                     ("pic_check3", seqList [
                         Instr(X64.movImm64 Reg.RDX 4UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -1167,18 +1185,15 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit3", "pic_miss")
                     ])
-                    ("pic_hit3", seqList (
-                        [
+                    ("pic_hit3", seqList [
                             Instr(X64.pop Reg.RAX)
-                            Instr(icMaskTags())  // and rax, 0xFFFFFFF8
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(icLoadR11FromR8Disp8 64y)  // mov r11d, [r8+64] - offset 3
-                            Instr(icMovsxdRaxR11())  // movsxd rax, dword [rax+r11]
-                        ] @ decompressHeapPtr() @ [
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ]))
-                    ("pic_miss", seqList (
-                        [
+                        ])
+                    ("pic_miss", seqList [
                             // Stack-based calling convention: push args in reverse order
                             // At entry: [rsp] = obj (pushed at PIC start)
                             Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
@@ -1192,10 +1207,10 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
-                        ] @ decompressHeapPtr() @ [
+                            // Result already a 32-bit offset (no decompression needed)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ]))
+                        ])
                     ("pic_done", compile ctx builtins body)
                 ])
             running <- false
@@ -1229,13 +1244,17 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         // Save callee-saved registers
         Instr(X64.push Reg.R12)  // Allocation pointer
         Instr(X64.push Reg.R13)  // Context pointer
-        // Allocate stack frame (adjusted for extra push)
+        Instr(X64.push Reg.R14)  // Heap base
+        // Allocate stack frame
         Instr(X64.subImm32 Reg.RSP 4096)
         // Store context pointer in R13 for fast access
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
         // R12 = [R13 + 0] (ctx.AllocPtr is at offset 0)
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
+        // Load heap base from context into R14
+        // R14 = [R13 + 8] (ctx.HeapBase is at offset 8)
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
         // Body
         body
     ]
@@ -1261,11 +1280,14 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
         Instr(X64.push Reg.R13)
+        Instr(X64.push Reg.R14)
         Instr(X64.subImm32 Reg.RSP 4096)
         // Store context pointer in R13
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
-        Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
+        Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)
+        // Load heap base from context into R14
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
         body
     ]
 
@@ -1383,12 +1405,15 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         // Save callee-saved registers
         Instr(X64.push Reg.R12)  // Allocation pointer
         Instr(X64.push Reg.R13)  // Context pointer
+        Instr(X64.push Reg.R14)  // Heap base
         // Allocate generous stack frame (many vregs may be spilled to stack)
         Instr(X64.subImm32 Reg.RSP 4096)
         // Store context pointer in R13 for fast access
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
-        Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
+        Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)
+        // Load heap base from context into R14
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
     ]
     let mainBody = compile mainCtx builtins prog.Main
 

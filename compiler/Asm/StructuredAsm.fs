@@ -110,56 +110,62 @@ let private resolveLabel (ctx: LowerCtx) (name: string) : int =
     | None -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
 
 let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
-    match stmt with
-    | Nil -> cur
+    // Flatten right-nested Seq chains iteratively to avoid stack overflow
+    let mutable s = stmt
+    let mutable c = cur
+    let mutable running = true
+    while running do
+        match s with
+        | Nil -> running <- false
 
-    | Seq(left, right) ->
-        let cur' = lowerStmt ctx left cur
-        lowerStmt ctx right cur'
+        | Seq(left, right) ->
+            c <- lowerStmt ctx left c
+            s <- right  // continue loop with right (tail position)
 
-    | Instr bytes ->
-        appendInstr ctx cur (CRaw bytes)
-        cur
+        | Instr bytes ->
+            appendInstr ctx c (CRaw bytes)
+            running <- false
 
-    | CallSym name ->
-        // Validate that symbol exists in module
-        if not (ctx.ModuleFuncs.ContainsKey(name)) then
-            failwithf "Undefined CallSym '%s' in %s" name ctx.FuncName
-        appendInstr ctx cur (CCallSym name)
-        cur
+        | CallSym name ->
+            if not (ctx.ModuleFuncs.ContainsKey(name)) then
+                failwithf "Undefined CallSym '%s' in %s" name ctx.FuncName
+            appendInstr ctx c (CCallSym name)
+            running <- false
 
-    | CallLabel label ->
-        // Call internal function - label will be resolved during emission
-        appendInstr ctx cur (CCallLabel label)
-        cur
+        | CallLabel label ->
+            appendInstr ctx c (CCallLabel label)
+            running <- false
 
-    | CallAddr addr ->
-        // Direct call to absolute address - offset computed during emission
-        appendInstr ctx cur (CCallAddr addr)
-        cur
+        | CallAddr addr ->
+            appendInstr ctx c (CCallAddr addr)
+            running <- false
 
-    | LeaLabel(reg, label) ->
-        // LEA reg, [rip + label] - load label address into register
-        appendInstr ctx cur (CLeaLabel(reg, label))
-        cur
+        | LeaLabel(reg, label) ->
+            appendInstr ctx c (CLeaLabel(reg, label))
+            running <- false
 
-    | Ret ->
-        setTerm ctx cur CRet
-        newDeadBlock ctx
+        | Ret ->
+            setTerm ctx c CRet
+            c <- newDeadBlock ctx
+            running <- false
 
-    | Goto label ->
-        let tgt = resolveLabel ctx label
-        setTerm ctx cur (CJmp tgt)
-        newDeadBlock ctx
+        | Goto label ->
+            let tgt = resolveLabel ctx label
+            setTerm ctx c (CJmp tgt)
+            c <- newDeadBlock ctx
+            running <- false
 
-    | Br(cond, tLabel, fLabel) ->
-        let t = resolveLabel ctx tLabel
-        let f = resolveLabel ctx fLabel
-        setTerm ctx cur (CJcc(cond, t, f))
-        newDeadBlock ctx
+        | Br(cond, tLabel, fLabel) ->
+            let t = resolveLabel ctx tLabel
+            let f = resolveLabel ctx fLabel
+            setTerm ctx c (CJcc(cond, t, f))
+            c <- newDeadBlock ctx
+            running <- false
 
-    | LabelBlock items ->
-        lowerLabelBlock ctx items cur
+        | LabelBlock items ->
+            c <- lowerLabelBlock ctx items c
+            running <- false
+    c
 
 and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int) : int =
     if items.IsEmpty then cur

@@ -68,34 +68,33 @@ let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
 /// Compile a QuoteLang body to machine code as a callable function
 /// Uses internal calling convention (args on stack at [rbp+16], [rbp+24], ...)
 let private compileBuiltin (jitCompiler: JitCompiler) (backend: IBackend) (name: string) (parameters: string list) (body: HL.Expr) : int64 =
-    // Create function definition
-    let funDef: HL.FunDef = {
-        Name = name
-        Params = parameters
-        ResultCount = 1
-        Body = body
-    }
-
-    // Wrap in module for pipeline - use dummy main since we only extract the function
-    let hlModule: HL.Module = {
-        Functions = [funDef]
-        Main = HL.Return [HL.Const 0L]
-    }
-
-    // Compile through proper pipeline: HL → ANF → CPS → Linearity → LowIR
-    let anfModule = ANF.anfModule hlModule
-    let cpsModule = CpsConvert.convertModule anfModule
-    let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
-
-    // Find the function in the compiled module
-    let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = name)
-    // Use current builtins registry so one builtin can call another
-    let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
-    let code = Js.IR.LowCodeGen.compileFunctionToBytes backend registry lowFun
-
-    // Write to executable memory and return address
-    int64 (jitCompiler.WriteCode(code))
+    // Run compilation on a thread with a large stack to avoid stack overflow
+    // on deeply nested IR (e.g. complex string builtins)
+    let mutable result = 0L
+    let thread = System.Threading.Thread(
+        (fun () ->
+            let funDef: HL.FunDef = {
+                Name = name
+                Params = parameters
+                ResultCount = 1
+                Body = body
+            }
+            let hlModule: HL.Module = {
+                Functions = [funDef]
+                Main = HL.Return [HL.Const 0L]
+            }
+            let anfModule = ANF.anfModule hlModule
+            let cpsModule = CpsConvert.convertModule anfModule
+            let linearModule = Linearity.linearizeProgram cpsModule
+            let lowModule = LowerToLowIR.lowerProgram linearModule
+            let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = name)
+            let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
+            let code = Js.IR.LowCodeGen.compileFunctionToBytes backend registry lowFun
+            result <- int64 (jitCompiler.WriteCode(code))
+        ), 64 * 1024 * 1024)  // 64 MB stack
+    thread.Start()
+    thread.Join()
+    result
 
 /// Extract parameters and body from a quotation
 let private extractParams (expr: Expr) : string list * Expr =
@@ -186,29 +185,32 @@ let initialize (jitCompiler: JitCompiler) =
             (p .*-> fun h -> h.State) *<- StatePending
             (p .*-> fun h -> h.Value) *<- 0
             (p .*-> fun h -> h.Continuation) *<- 0L
-            baseAddr  // 3-bit tagging: heap pointers have tag 000 (no bits set)
+            baseAddr - heapBase()  // return offset from heap base
         @>
 
         define "__promise_get_state" <@ fun (promise: int64) ->
-            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
+            let absP = promise + heapBase()
+            let p: Ptr<PromiseHeader> = ptr absP
             int64 ((p .*-> fun h -> h.State) |> deref)
         @>
 
         define "__promise_get_value" <@ fun (promise: int64) ->
-            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
-            let compressed = int64 ((p .*-> fun h -> h.Value) |> deref)
-            let signbit = (compressed >>> 31) &&& 1L
-            compressed ||| (signbit * 0xFFFFFFFF00000000L)
+            let absP = promise + heapBase()
+            let p: Ptr<PromiseHeader> = ptr absP
+            let value = int64 ((p .*-> fun h -> h.Value) |> deref)
+            value
         @>
 
         define "__promise_set_continuation" <@ fun (promise: int64) (cont: int64) ->
-            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
+            let absP = promise + heapBase()
+            let p: Ptr<PromiseHeader> = ptr absP
             (p .*-> fun h -> h.Continuation) *<- cont
             0L
         @>
 
         define "__promise_get_continuation" <@ fun (promise: int64) ->
-            let p: Ptr<PromiseHeader> = ptr promise  // 3-bit tagging: heap pointer is raw address
+            let absP = promise + heapBase()
+            let p: Ptr<PromiseHeader> = ptr absP
             (p .*-> fun h -> h.Continuation) |> deref
         @>
 
@@ -240,19 +242,21 @@ let initialize (jitCompiler: JitCompiler) =
             let hdr = JsArray.header addr
             (hdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
             JsArray.setLength hdr (int32 rawLen)
-            addr
+            addr - heapBase()  // return offset from heap base
         @>
 
         // Get array shape: 0 = small (inline), 1 = large (trie)
         // HeapTag.Array = 4 for small, 5 for large
         define "__arr_shape" <@ fun (arr: int64) ->
-            let tag = int64 (JsArray.tag (JsArray.header arr))
+            let absArr = arr + heapBase()
+            let tag = int64 (JsArray.tag (JsArray.header absArr))
             tag - 4L  // Convert 4 -> 0 (small), 5 -> 1 (large)
         @>
 
         // Get array length
         define "__arr_len" <@ fun (arr: int64) ->
-            int64 (JsArray.length (JsArray.header arr))
+            let absArr = arr + heapBase()
+            int64 (JsArray.length (JsArray.header absArr))
         @>
 
         // Allocate array (same as small for now)
@@ -265,24 +269,25 @@ let initialize (jitCompiler: JitCompiler) =
             let hdr = JsArray.header addr
             (hdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
             JsArray.setLength hdr (int32 rawLen)
-            addr
+            addr - heapBase()  // return offset from heap base
         @>
 
         // Get element from array
         // idx is Smi-encoded (3-bit tag)
         define "__arr_get" <@ fun (arr: int64) (idx: int64) ->
             let rawIdx = idx >>> 3
-            let hdr = JsArray.header arr
-            let compressed = int64 ((JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx) |> deref).Value
-            let signbit = (compressed >>> 31) &&& 1L
-            compressed ||| (signbit * 0xFFFFFFFF00000000L)
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
+            let value = int64 ((JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx) |> deref).Value
+            value
         @>
 
         // Set element in array
         // idx is Smi-encoded (3-bit tag)
         define "__arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
             let rawIdx = idx >>> 3
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let elemPtr = JsArray.elemsN hdr (rawIdx + 1L) .@. rawIdx
             (elemPtr .*-> fun e -> e.Value) *<- int32 value
             value
@@ -290,13 +295,15 @@ let initialize (jitCompiler: JitCompiler) =
 
         // Set array length
         define "__small_arr_set_len" <@ fun (arr: int64) (len: int64) ->
-            JsArray.setLength (JsArray.header arr) (int32 len)
+            let absArr = arr + heapBase()
+            JsArray.setLength (JsArray.header absArr) (int32 len)
             len
         @>
 
         // Push element to array
         define "__arr_push" <@ fun (arr: int64) (value: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let oldLen = int64 (JsArray.length hdr)
             // Set element at oldLen position
             let elemPtr = JsArray.elemsN hdr (oldLen + 1L) .@. oldLen
@@ -308,14 +315,13 @@ let initialize (jitCompiler: JitCompiler) =
 
         // Pop element from array
         define "__arr_pop" <@ fun (arr: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let oldLen = int64 (JsArray.length hdr)
             if oldLen > 0L then
                 let newLen = oldLen - 1L
                 // Get element at newLen position
-                let compressed = int64 ((JsArray.elemsN hdr oldLen .@. newLen) |> deref).Value
-                let signbit = (compressed >>> 31) &&& 1L
-                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                let value = int64 ((JsArray.elemsN hdr oldLen .@. newLen) |> deref).Value
                 // Decrement length
                 JsArray.setLength hdr (int32 newLen)
                 value
@@ -325,7 +331,8 @@ let initialize (jitCompiler: JitCompiler) =
 
         // Get array length as Smi-encoded value
         define "__arr_len_smi" <@ fun (arr: int64) ->
-            let len = int64 (JsArray.length (JsArray.header arr))
+            let absArr = arr + heapBase()
+            let len = int64 (JsArray.length (JsArray.header absArr))
             (len <<< 3) ||| 1L  // Return as Smi
         @>
 
@@ -335,7 +342,8 @@ let initialize (jitCompiler: JitCompiler) =
 
         // push: append element, return new length as Smi
         define "__method_arr_push" <@ fun (arr: int64) (value: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let oldLen = int64 (JsArray.length hdr)
             let elemPtr = JsArray.elemsN hdr (oldLen + 1L) .@. oldLen
             (elemPtr .*-> fun e -> e.Value) *<- int32 value
@@ -346,13 +354,12 @@ let initialize (jitCompiler: JitCompiler) =
 
         // pop: remove last element, return it
         define "__method_arr_pop" <@ fun (arr: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let oldLen = int64 (JsArray.length hdr)
             if oldLen > 0L then
                 let newLen = oldLen - 1L
-                let compressed = int64 ((JsArray.elemsN hdr oldLen .@. newLen) |> deref).Value
-                let signbit = (compressed >>> 31) &&& 1L
-                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                let value = int64 ((JsArray.elemsN hdr oldLen .@. newLen) |> deref).Value
                 JsArray.setLength hdr (int32 newLen)
                 value
             else
@@ -361,13 +368,12 @@ let initialize (jitCompiler: JitCompiler) =
 
         // shift: remove first element, shift remaining left, return removed
         define "__method_arr_shift" <@ fun (arr: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let oldLen = int64 (JsArray.length hdr)
             if oldLen > 0L then
                 // Get first element
-                let compressed = int64 ((JsArray.elemsN hdr 1L .@. 0L) |> deref).Value
-                let signbit = (compressed >>> 31) &&& 1L
-                let first = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                let first = int64 ((JsArray.elemsN hdr 1L .@. 0L) |> deref).Value
                 // Shift elements left
                 let mutable i = 0L
                 while i < oldLen - 1L do
@@ -383,7 +389,8 @@ let initialize (jitCompiler: JitCompiler) =
 
         // unshift: insert at position 0, return new length as Smi
         define "__method_arr_unshift" <@ fun (arr: int64) (value: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let oldLen = int64 (JsArray.length hdr)
             // Shift elements right
             let mutable i = oldLen
@@ -402,14 +409,13 @@ let initialize (jitCompiler: JitCompiler) =
 
         // indexOf: find element, return Smi index or Smi(-1)
         define "__method_arr_indexOf" <@ fun (arr: int64) (elem: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let len = int64 (JsArray.length hdr)
             let mutable found = -1L
             let mutable i = 0L
             while i < len do
-                let compressed = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
-                let signbit = (compressed >>> 31) &&& 1L
-                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                let value = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
                 if value = elem then
                     if found = -1L then
                         found <- i
@@ -419,14 +425,13 @@ let initialize (jitCompiler: JitCompiler) =
 
         // includes: check if element exists, return true(5)/false(4)
         define "__method_arr_includes" <@ fun (arr: int64) (elem: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let len = int64 (JsArray.length hdr)
             let mutable found = 0L
             let mutable i = 0L
             while i < len do
-                let compressed = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
-                let signbit = (compressed >>> 31) &&& 1L
-                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                let value = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
                 if value = elem then
                     found <- 1L
                 i <- i + 1L
@@ -435,7 +440,8 @@ let initialize (jitCompiler: JitCompiler) =
 
         // reverse: in-place reverse, return arr
         define "__method_arr_reverse" <@ fun (arr: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let len = int64 (JsArray.length hdr)
             let mutable lo = 0L
             let mutable hi = len - 1L
@@ -456,7 +462,8 @@ let initialize (jitCompiler: JitCompiler) =
         // slice: create new array from range [start, end)
         // start and end are Smi-encoded
         define "__method_arr_slice" <@ fun (arr: int64) (startSmi: int64) (endSmi: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let startIdx = startSmi >>> 3
             let endIdx = endSmi >>> 3
             let newLen = endIdx - startIdx
@@ -475,7 +482,7 @@ let initialize (jitCompiler: JitCompiler) =
                 let dstPtr = JsArray.elemsN newHdr (i + 1L) .@. i
                 (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
                 i <- i + 1L
-            newAddr
+            newAddr - heapBase()  // return offset from heap base
         @>
 
         // =========================================================================
@@ -488,8 +495,9 @@ let initialize (jitCompiler: JitCompiler) =
             let tag = value &&& 7L
             if tag = 0L then
                 if value <> 0L then
-                    // Heap pointer - read tag byte at offset 0
-                    let heapTag = load8i value
+                    // Heap pointer (offset) - add heapBase to get absolute address
+                    let absVal = value + heapBase()
+                    let heapTag = load8i absVal
                     if heapTag = 4L then 5L  // true (HeapObjTag.Array = 4)
                     else 4L  // false
                 else 4L  // null is not array
@@ -503,7 +511,8 @@ let initialize (jitCompiler: JitCompiler) =
         // Join array elements as a string with separator
         // arr: JsArray pointer, sep: JS value (undefined = ",", string = custom)
         define "__method_arr_join" <@ fun (arr: int64) (sep: int64) ->
-            let hdr = JsArray.header arr
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
             let len = int64 (JsArray.length hdr)
 
             // Allocate output string buffer (generous estimate)
@@ -514,9 +523,10 @@ let initialize (jitCompiler: JitCompiler) =
             let sepTag = sep &&& 7L
             let mutable sepLen = 1L
             let mutable sepIsDefault = 1L
+            let absSep = sep + heapBase()
             if sepTag = 0L then
-                // Heap string - read its length
-                sepLen <- int64 (JsString.length (JsString.header sep))
+                // Heap string - read its length using absolute address
+                sepLen <- int64 (JsString.length (JsString.header absSep))
                 sepIsDefault <- 0L
 
             let mutable writePos = 0L
@@ -529,18 +539,16 @@ let initialize (jitCompiler: JitCompiler) =
                         store8i (dataStart + writePos) 44L |> ignore
                         writePos <- writePos + 1L
                     else
-                        // Custom separator - copy bytes
+                        // Custom separator - copy bytes using absolute address
                         let mutable j = 0L
                         while j < sepLen do
-                            let ch = load8i (sep + 8L + j)
+                            let ch = load8i (absSep + 8L + j)
                             store8i (dataStart + writePos) ch |> ignore
                             writePos <- writePos + 1L
                             j <- j + 1L
 
-                // Get element
-                let compressed = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
-                let signbit = (compressed >>> 31) &&& 1L
-                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                // Get element - 32-bit value is already an offset, no sign extension needed
+                let value = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
                 let elemTag = value &&& 7L
 
                 if elemTag = 1L then
@@ -582,7 +590,7 @@ let initialize (jitCompiler: JitCompiler) =
             let totalSize = 8L + writePos
             let alignedSize = (totalSize + 7L) &&& ~~~7L
             allocPtrSet (strAddr + alignedSize) |> ignore
-            strAddr
+            strAddr - heapBase()  // return offset from heap base
         @>
 
         // =========================================================================
@@ -593,30 +601,32 @@ let initialize (jitCompiler: JitCompiler) =
         // Helper: allocate a string from a byte range in another string
         // Returns heap pointer (tag=000)
         define "__method_str_charAt" <@ fun (str: int64) (idx: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let i = idx >>> 3  // decode Smi
             if i >= 0L && i < len then
-                let ch = load8i (str + 8L + i)
+                let ch = load8i (absStr + 8L + i)
                 let newStr = allocPtr()
                 store32i newStr 1L |> ignore          // tag = String
                 store32i (newStr + 4L) 1L |> ignore   // length = 1
                 store8i (newStr + 8L) ch |> ignore     // the byte
                 allocPtrSet (newStr + 16L) |> ignore   // bump alloc (aligned to 8)
-                newStr
+                newStr - heapBase()  // return offset
             else
                 // return empty string
                 let newStr = allocPtr()
                 store32i newStr 1L |> ignore
                 store32i (newStr + 4L) 0L |> ignore
                 allocPtrSet (newStr + 8L) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
         @>
 
         define "__method_str_charCodeAt" <@ fun (str: int64) (idx: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let i = idx >>> 3  // decode Smi
             if i >= 0L && i < len then
-                let ch = load8i (str + 8L + i)
+                let ch = load8i (absStr + 8L + i)
                 (ch <<< 3) ||| 1L  // return as Smi
             else
                 // return NaN - allocate heap number
@@ -627,11 +637,12 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i (addr + 8L) 0L |> ignore
                 store32i (addr + 12L) 0x7FF80000L |> ignore
                 allocPtrSet (addr + 16L) |> ignore
-                addr
+                addr - heapBase()  // return offset
         @>
 
         define "__method_str_substring" <@ fun (str: int64) (startIdx: int64) (endIdx: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let s = startIdx >>> 3
             let e = endIdx >>> 3
             // Clamp to [0, len]
@@ -652,16 +663,17 @@ let initialize (jitCompiler: JitCompiler) =
             store32i (newStr + 4L) newLen |> ignore
             let mutable j = 0L
             while j < newLen do
-                let ch = load8i (str + 8L + s' + j)
+                let ch = load8i (absStr + 8L + s' + j)
                 store8i (newStr + 8L + j) ch |> ignore
                 j <- j + 1L
             let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_substr" <@ fun (str: int64) (startIdx: int64) (lengthArg: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let mutable s = (startIdx - 1L) / 8L  // signed Smi decode
             let reqLen = lengthArg >>> 3
             if s < 0L then s <- len + s
@@ -671,7 +683,7 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i newStr 1L |> ignore
                 store32i (newStr + 4L) 0L |> ignore
                 allocPtrSet (newStr + 8L) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
             else
                 let mutable actualLen = reqLen
                 if actualLen > len - s then actualLen <- len - s
@@ -680,16 +692,17 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i (newStr + 4L) actualLen |> ignore
                 let mutable j = 0L
                 while j < actualLen do
-                    let ch = load8i (str + 8L + s + j)
+                    let ch = load8i (absStr + 8L + s + j)
                     store8i (newStr + 8L + j) ch |> ignore
                     j <- j + 1L
                 let alignedSize = ((8L + actualLen) + 7L) &&& ~~~7L
                 allocPtrSet (newStr + alignedSize) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
         @>
 
         define "__method_str_slice" <@ fun (str: int64) (startIdx: int64) (endIdx: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let mutable s = (startIdx - 1L) / 8L  // signed Smi decode
             let mutable e = (endIdx - 1L) / 8L
             if s < 0L then s <- len + s
@@ -703,7 +716,7 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i newStr 1L |> ignore
                 store32i (newStr + 4L) 0L |> ignore
                 allocPtrSet (newStr + 8L) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
             else
                 let newLen = e - s
                 let newStr = allocPtr()
@@ -711,17 +724,19 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i (newStr + 4L) newLen |> ignore
                 let mutable j = 0L
                 while j < newLen do
-                    let ch = load8i (str + 8L + s + j)
+                    let ch = load8i (absStr + 8L + s + j)
                     store8i (newStr + 8L + j) ch |> ignore
                     j <- j + 1L
                 let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
                 allocPtrSet (newStr + alignedSize) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
         @>
 
         define "__method_str_indexOf" <@ fun (str: int64) (search: int64) (fromIdx: int64) ->
-            let len = load32i (str + 4L)
-            let searchLen = load32i (search + 4L)
+            let absStr = str + heapBase()
+            let absSearch = search + heapBase()
+            let len = load32i (absStr + 4L)
+            let searchLen = load32i (absSearch + 4L)
             let mutable from' = fromIdx >>> 3
             if from' < 0L then from' <- 0L
             if searchLen = 0L then
@@ -735,7 +750,7 @@ let initialize (jitCompiler: JitCompiler) =
                     let mutable matches = 1L
                     let mutable k = 0L
                     while k < searchLen do
-                        if load8i (str + 8L + i + k) <> load8i (search + 8L + k) then
+                        if load8i (absStr + 8L + i + k) <> load8i (absSearch + 8L + k) then
                             matches <- 0L
                             k <- searchLen  // break
                         k <- k + 1L
@@ -748,8 +763,10 @@ let initialize (jitCompiler: JitCompiler) =
         @>
 
         define "__method_str_lastIndexOf" <@ fun (str: int64) (search: int64) ->
-            let len = load32i (str + 4L)
-            let searchLen = load32i (search + 4L)
+            let absStr = str + heapBase()
+            let absSearch = search + heapBase()
+            let len = load32i (absStr + 4L)
+            let searchLen = load32i (absSearch + 4L)
             if searchLen > len then
                 ((-1L) <<< 3) ||| 1L
             else
@@ -759,7 +776,7 @@ let initialize (jitCompiler: JitCompiler) =
                     let mutable matches = 1L
                     let mutable k = 0L
                     while k < searchLen do
-                        if load8i (str + 8L + i + k) <> load8i (search + 8L + k) then
+                        if load8i (absStr + 8L + i + k) <> load8i (absSearch + 8L + k) then
                             matches <- 0L
                             k <- searchLen
                         k <- k + 1L
@@ -772,44 +789,47 @@ let initialize (jitCompiler: JitCompiler) =
         @>
 
         define "__method_str_toUpperCase" <@ fun (str: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let newStr = allocPtr()
             store32i newStr 1L |> ignore
             store32i (newStr + 4L) len |> ignore
             let mutable i = 0L
             while i < len do
-                let ch = load8i (str + 8L + i)
+                let ch = load8i (absStr + 8L + i)
                 let upper = if ch >= 97L && ch <= 122L then ch - 32L else ch
                 store8i (newStr + 8L + i) upper |> ignore
                 i <- i + 1L
             let alignedSize = ((8L + len) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_toLowerCase" <@ fun (str: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let newStr = allocPtr()
             store32i newStr 1L |> ignore
             store32i (newStr + 4L) len |> ignore
             let mutable i = 0L
             while i < len do
-                let ch = load8i (str + 8L + i)
+                let ch = load8i (absStr + 8L + i)
                 let lower = if ch >= 65L && ch <= 90L then ch + 32L else ch
                 store8i (newStr + 8L + i) lower |> ignore
                 i <- i + 1L
             let alignedSize = ((8L + len) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_trim" <@ fun (str: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let mutable start = 0L
-            while start < len && load8i (str + 8L + start) <= 32L do
+            while start < len && load8i (absStr + 8L + start) <= 32L do
                 start <- start + 1L
             let mutable end' = len
-            while end' > start && load8i (str + 8L + end' - 1L) <= 32L do
+            while end' > start && load8i (absStr + 8L + end' - 1L) <= 32L do
                 end' <- end' - 1L
             let newLen = end' - start
             let newStr = allocPtr()
@@ -817,17 +837,18 @@ let initialize (jitCompiler: JitCompiler) =
             store32i (newStr + 4L) newLen |> ignore
             let mutable i = 0L
             while i < newLen do
-                store8i (newStr + 8L + i) (load8i (str + 8L + start + i)) |> ignore
+                store8i (newStr + 8L + i) (load8i (absStr + 8L + start + i)) |> ignore
                 i <- i + 1L
             let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_trimStart" <@ fun (str: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let mutable start = 0L
-            while start < len && load8i (str + 8L + start) <= 32L do
+            while start < len && load8i (absStr + 8L + start) <= 32L do
                 start <- start + 1L
             let newLen = len - start
             let newStr = allocPtr()
@@ -835,17 +856,18 @@ let initialize (jitCompiler: JitCompiler) =
             store32i (newStr + 4L) newLen |> ignore
             let mutable i = 0L
             while i < newLen do
-                store8i (newStr + 8L + i) (load8i (str + 8L + start + i)) |> ignore
+                store8i (newStr + 8L + i) (load8i (absStr + 8L + start + i)) |> ignore
                 i <- i + 1L
             let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_trimEnd" <@ fun (str: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let mutable end' = len
-            while end' > 0L && load8i (str + 8L + end' - 1L) <= 32L do
+            while end' > 0L && load8i (absStr + 8L + end' - 1L) <= 32L do
                 end' <- end' - 1L
             let newLen = end'
             let newStr = allocPtr()
@@ -853,22 +875,24 @@ let initialize (jitCompiler: JitCompiler) =
             store32i (newStr + 4L) newLen |> ignore
             let mutable i = 0L
             while i < newLen do
-                store8i (newStr + 8L + i) (load8i (str + 8L + i)) |> ignore
+                store8i (newStr + 8L + i) (load8i (absStr + 8L + i)) |> ignore
                 i <- i + 1L
             let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_startsWith" <@ fun (str: int64) (prefix: int64) ->
-            let len = load32i (str + 4L)
-            let prefixLen = load32i (prefix + 4L)
+            let absStr = str + heapBase()
+            let absPrefix = prefix + heapBase()
+            let len = load32i (absStr + 4L)
+            let prefixLen = load32i (absPrefix + 4L)
             if prefixLen > len then 4L  // false
             else
                 let mutable matches = 1L
                 let mutable i = 0L
                 while i < prefixLen do
-                    if load8i (str + 8L + i) <> load8i (prefix + 8L + i) then
+                    if load8i (absStr + 8L + i) <> load8i (absPrefix + 8L + i) then
                         matches <- 0L
                         i <- prefixLen
                     i <- i + 1L
@@ -876,15 +900,17 @@ let initialize (jitCompiler: JitCompiler) =
         @>
 
         define "__method_str_endsWith" <@ fun (str: int64) (suffix: int64) ->
-            let len = load32i (str + 4L)
-            let suffixLen = load32i (suffix + 4L)
+            let absStr = str + heapBase()
+            let absSuffix = suffix + heapBase()
+            let len = load32i (absStr + 4L)
+            let suffixLen = load32i (absSuffix + 4L)
             if suffixLen > len then 4L  // false
             else
                 let offset = len - suffixLen
                 let mutable matches = 1L
                 let mutable i = 0L
                 while i < suffixLen do
-                    if load8i (str + 8L + offset + i) <> load8i (suffix + 8L + i) then
+                    if load8i (absStr + 8L + offset + i) <> load8i (absSuffix + 8L + i) then
                         matches <- 0L
                         i <- suffixLen
                     i <- i + 1L
@@ -892,7 +918,8 @@ let initialize (jitCompiler: JitCompiler) =
         @>
 
         define "__method_str_repeat" <@ fun (str: int64) (count: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let len = load32i (absStr + 4L)
             let n = count >>> 3  // decode Smi
             let newLen = len * n
             let newStr = allocPtr()
@@ -902,20 +929,22 @@ let initialize (jitCompiler: JitCompiler) =
             while rep < n do
                 let mutable i = 0L
                 while i < len do
-                    store8i (newStr + 8L + rep * len + i) (load8i (str + 8L + i)) |> ignore
+                    store8i (newStr + 8L + rep * len + i) (load8i (absStr + 8L + i)) |> ignore
                     i <- i + 1L
                 rep <- rep + 1L
             let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
             allocPtrSet (newStr + alignedSize) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         define "__method_str_padStart" <@ fun (str: int64) (targetLen: int64) (fillStr: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let absFill = fillStr + heapBase()
+            let len = load32i (absStr + 4L)
             let target = targetLen >>> 3
-            if target <= len then str  // no padding needed
+            if target <= len then str  // no padding needed, return original offset
             else
-                let fillLen = load32i (fillStr + 4L)
+                let fillLen = load32i (absFill + 4L)
                 let padLen = target - len
                 let newStr = allocPtr()
                 store32i newStr 1L |> ignore
@@ -924,7 +953,7 @@ let initialize (jitCompiler: JitCompiler) =
                 let mutable i = 0L
                 let mutable fi = 0L
                 while i < padLen do
-                    let ch = load8i (fillStr + 8L + fi)
+                    let ch = load8i (absFill + 8L + fi)
                     store8i (newStr + 8L + i) ch |> ignore
                     fi <- fi + 1L
                     if fi >= fillLen then fi <- 0L
@@ -932,19 +961,21 @@ let initialize (jitCompiler: JitCompiler) =
                 // Write original string
                 let mutable j = 0L
                 while j < len do
-                    store8i (newStr + 8L + padLen + j) (load8i (str + 8L + j)) |> ignore
+                    store8i (newStr + 8L + padLen + j) (load8i (absStr + 8L + j)) |> ignore
                     j <- j + 1L
                 let alignedSize = ((8L + target) + 7L) &&& ~~~7L
                 allocPtrSet (newStr + alignedSize) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
         @>
 
         define "__method_str_padEnd" <@ fun (str: int64) (targetLen: int64) (fillStr: int64) ->
-            let len = load32i (str + 4L)
+            let absStr = str + heapBase()
+            let absFill = fillStr + heapBase()
+            let len = load32i (absStr + 4L)
             let target = targetLen >>> 3
-            if target <= len then str
+            if target <= len then str  // no padding needed, return original offset
             else
-                let fillLen = load32i (fillStr + 4L)
+                let fillLen = load32i (absFill + 4L)
                 let padLen = target - len
                 let newStr = allocPtr()
                 store32i newStr 1L |> ignore
@@ -952,26 +983,29 @@ let initialize (jitCompiler: JitCompiler) =
                 // Write original string
                 let mutable i = 0L
                 while i < len do
-                    store8i (newStr + 8L + i) (load8i (str + 8L + i)) |> ignore
+                    store8i (newStr + 8L + i) (load8i (absStr + 8L + i)) |> ignore
                     i <- i + 1L
                 // Write padding (cycle through fill string)
                 let mutable j = 0L
                 let mutable fi = 0L
                 while j < padLen do
-                    let ch = load8i (fillStr + 8L + fi)
+                    let ch = load8i (absFill + 8L + fi)
                     store8i (newStr + 8L + len + j) ch |> ignore
                     fi <- fi + 1L
                     if fi >= fillLen then fi <- 0L
                     j <- j + 1L
                 let alignedSize = ((8L + target) + 7L) &&& ~~~7L
                 allocPtrSet (newStr + alignedSize) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
         @>
 
         define "__method_str_replace" <@ fun (str: int64) (search: int64) (replacement: int64) ->
-            let len = load32i (str + 4L)
-            let searchLen = load32i (search + 4L)
-            let replLen = load32i (replacement + 4L)
+            let absStr = str + heapBase()
+            let absSearch = search + heapBase()
+            let absRepl = replacement + heapBase()
+            let len = load32i (absStr + 4L)
+            let searchLen = load32i (absSearch + 4L)
+            let replLen = load32i (absRepl + 4L)
             // Find first occurrence
             let mutable foundAt = -1L
             let mutable i = 0L
@@ -979,7 +1013,7 @@ let initialize (jitCompiler: JitCompiler) =
                 let mutable matches = 1L
                 let mutable k = 0L
                 while k < searchLen do
-                    if load8i (str + 8L + i + k) <> load8i (search + 8L + k) then
+                    if load8i (absStr + 8L + i + k) <> load8i (absSearch + 8L + k) then
                         matches <- 0L
                         k <- searchLen
                     k <- k + 1L
@@ -995,11 +1029,11 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i (newStr + 4L) len |> ignore
                 let mutable j = 0L
                 while j < len do
-                    store8i (newStr + 8L + j) (load8i (str + 8L + j)) |> ignore
+                    store8i (newStr + 8L + j) (load8i (absStr + 8L + j)) |> ignore
                     j <- j + 1L
                 let alignedSize = ((8L + len) + 7L) &&& ~~~7L
                 allocPtrSet (newStr + alignedSize) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
             else
                 let newLen = len - searchLen + replLen
                 let newStr = allocPtr()
@@ -1008,28 +1042,30 @@ let initialize (jitCompiler: JitCompiler) =
                 // Copy before match
                 let mutable j = 0L
                 while j < foundAt do
-                    store8i (newStr + 8L + j) (load8i (str + 8L + j)) |> ignore
+                    store8i (newStr + 8L + j) (load8i (absStr + 8L + j)) |> ignore
                     j <- j + 1L
                 // Copy replacement
                 let mutable k = 0L
                 while k < replLen do
-                    store8i (newStr + 8L + foundAt + k) (load8i (replacement + 8L + k)) |> ignore
+                    store8i (newStr + 8L + foundAt + k) (load8i (absRepl + 8L + k)) |> ignore
                     k <- k + 1L
                 // Copy after match
                 let mutable m = 0L
                 let afterStart = foundAt + searchLen
                 let remaining = len - afterStart
                 while m < remaining do
-                    store8i (newStr + 8L + foundAt + replLen + m) (load8i (str + 8L + afterStart + m)) |> ignore
+                    store8i (newStr + 8L + foundAt + replLen + m) (load8i (absStr + 8L + afterStart + m)) |> ignore
                     m <- m + 1L
                 let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
                 allocPtrSet (newStr + alignedSize) |> ignore
-                newStr
+                newStr - heapBase()  // return offset
         @>
 
         define "__method_str_split" <@ fun (str: int64) (sep: int64) ->
-            let len = load32i (str + 4L)
-            let sepLen = load32i (sep + 4L)
+            let absStr = str + heapBase()
+            let absSep = sep + heapBase()
+            let len = load32i (absStr + 4L)
+            let sepLen = load32i (absSep + 4L)
             if sepLen = 0L then
                 // Split into individual characters
                 let arrAddr = allocPtr()
@@ -1044,12 +1080,12 @@ let initialize (jitCompiler: JitCompiler) =
                     let chStr = allocPtr()
                     store32i chStr 1L |> ignore
                     store32i (chStr + 4L) 1L |> ignore
-                    store8i (chStr + 8L) (load8i (str + 8L + i)) |> ignore
+                    store8i (chStr + 8L) (load8i (absStr + 8L + i)) |> ignore
                     allocPtrSet (chStr + 16L) |> ignore
-                    // Store compressed pointer in array element
-                    store32i (arrAddr + 8L + i * 4L) (int64 (int32 chStr)) |> ignore
+                    // Store offset in array element (chStr is absolute, convert to offset)
+                    store32i (arrAddr + 8L + i * 4L) (int64 (int32 (chStr - heapBase()))) |> ignore
                     i <- i + 1L
-                arrAddr
+                arrAddr - heapBase()  // return offset
             else
                 // Count occurrences first to know array size
                 let mutable count = 1L
@@ -1058,7 +1094,7 @@ let initialize (jitCompiler: JitCompiler) =
                     let mutable matches = 1L
                     let mutable k = 0L
                     while k < sepLen do
-                        if load8i (str + 8L + i + k) <> load8i (sep + 8L + k) then
+                        if load8i (absStr + 8L + i + k) <> load8i (absSep + 8L + k) then
                             matches <- 0L
                             k <- sepLen
                         k <- k + 1L
@@ -1082,7 +1118,7 @@ let initialize (jitCompiler: JitCompiler) =
                     let mutable matches = 1L
                     let mutable k = 0L
                     while k < sepLen do
-                        if load8i (str + 8L + j + k) <> load8i (sep + 8L + k) then
+                        if load8i (absStr + 8L + j + k) <> load8i (absSep + 8L + k) then
                             matches <- 0L
                             k <- sepLen
                         k <- k + 1L
@@ -1094,11 +1130,12 @@ let initialize (jitCompiler: JitCompiler) =
                         store32i (segStr + 4L) segLen |> ignore
                         let mutable m = 0L
                         while m < segLen do
-                            store8i (segStr + 8L + m) (load8i (str + 8L + segStart + m)) |> ignore
+                            store8i (segStr + 8L + m) (load8i (absStr + 8L + segStart + m)) |> ignore
                             m <- m + 1L
                         let segAligned = ((8L + segLen) + 7L) &&& ~~~7L
                         allocPtrSet (segStr + segAligned) |> ignore
-                        store32i (arrAddr + 8L + arrIdx * 4L) (int64 (int32 segStr)) |> ignore
+                        // Store offset in array element (segStr is absolute, convert to offset)
+                        store32i (arrAddr + 8L + arrIdx * 4L) (int64 (int32 (segStr - heapBase()))) |> ignore
                         arrIdx <- arrIdx + 1L
                         segStart <- j + sepLen
                         j <- j + sepLen
@@ -1111,25 +1148,28 @@ let initialize (jitCompiler: JitCompiler) =
                 store32i (lastStr + 4L) lastLen |> ignore
                 let mutable m = 0L
                 while m < lastLen do
-                    store8i (lastStr + 8L + m) (load8i (str + 8L + segStart + m)) |> ignore
+                    store8i (lastStr + 8L + m) (load8i (absStr + 8L + segStart + m)) |> ignore
                     m <- m + 1L
                 let lastAligned = ((8L + lastLen) + 7L) &&& ~~~7L
                 allocPtrSet (lastStr + lastAligned) |> ignore
-                store32i (arrAddr + 8L + arrIdx * 4L) (int64 (int32 lastStr)) |> ignore
-                arrAddr
+                // Store offset in array element (lastStr is absolute, convert to offset)
+                store32i (arrAddr + 8L + arrIdx * 4L) (int64 (int32 (lastStr - heapBase()))) |> ignore
+                arrAddr - heapBase()  // return offset
         @>
 
         // String equality: compare two strings byte-by-byte, return tagged bool
         define "__str_eq" <@ fun (a: int64) (b: int64) ->
-            let lenA = load32i (a + 4L)
-            let lenB = load32i (b + 4L)
+            let absA = a + heapBase()
+            let absB = b + heapBase()
+            let lenA = load32i (absA + 4L)
+            let lenB = load32i (absB + 4L)
             if lenA <> lenB then
                 4L  // false (different lengths)
             else
                 let mutable i = 0L
                 let mutable equal = 1L
                 while i < lenA do
-                    if load8i (a + 8L + i) <> load8i (b + 8L + i) then
+                    if load8i (absA + 8L + i) <> load8i (absB + 8L + i) then
                         equal <- 0L
                     i <- i + 1L
                 if equal = 1L then 5L else 4L  // true=5, false=4
@@ -1137,23 +1177,25 @@ let initialize (jitCompiler: JitCompiler) =
 
         // String concatenation: concat two strings into a new one
         define "__str_concat" <@ fun (a: int64) (b: int64) ->
-            let lenA = load32i (a + 4L)
-            let lenB = load32i (b + 4L)
+            let absA = a + heapBase()
+            let absB = b + heapBase()
+            let lenA = load32i (absA + 4L)
+            let lenB = load32i (absB + 4L)
             let newLen = lenA + lenB
             let newStr = allocPtr()
             store32i newStr 1L |> ignore
             store32i (newStr + 4L) newLen |> ignore
             let mutable i = 0L
             while i < lenA do
-                store8i (newStr + 8L + i) (load8i (a + 8L + i)) |> ignore
+                store8i (newStr + 8L + i) (load8i (absA + 8L + i)) |> ignore
                 i <- i + 1L
             let mutable j = 0L
             while j < lenB do
-                store8i (newStr + 8L + lenA + j) (load8i (b + 8L + j)) |> ignore
+                store8i (newStr + 8L + lenA + j) (load8i (absB + 8L + j)) |> ignore
                 j <- j + 1L
             let aligned = ((8L + newLen) + 7L) &&& ~~~7L
             allocPtrSet (newStr + aligned) |> ignore
-            newStr
+            newStr - heapBase()  // return offset
         @>
 
         printfn "Compiled %d builtins" builtinsByName.Count

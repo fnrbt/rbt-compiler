@@ -654,8 +654,8 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
             HL.Set(fresh ctx "_", HL.Store(W8, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (byte ch)))))
         |> Array.toList
 
-    // Return heap pointer (already has tag=000 due to 8-byte alignment)
-    (HL.Var ptrTmp, allocStmts @ charStmts)
+    // Return offset from heap base (convert absolute address to offset)
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), allocStmts @ charStmts)
 
 /// Emit IR for heap number allocation (for floats and large integers)
 /// HeapNumber layout: [header:8][value:8] where header = [tag:8][flags:8][reserved:16][payload:32]
@@ -684,8 +684,8 @@ let emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr lis
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
 
-    // Return heap pointer (already has tag=000 due to 8-byte alignment)
-    (HL.Var ptrTmp, stmts)
+    // Return offset from heap base (convert absolute address to offset)
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
 /// Emit IR for promise allocation
 /// Promise layout: [State:4][Value:4][Continuation:8] = 16 bytes
@@ -709,8 +709,8 @@ let emitPromiseAlloc (ctx: CompileCtx) : HL.Expr * HL.Expr list =
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
 
-    // Return heap pointer (already has tag=000 due to 8-byte alignment)
-    (HL.Var ptrTmp, stmts)
+    // Return offset from heap base (convert absolute address to offset)
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
 /// Check if a number can be represented as a Smi (29-bit signed integer with 3-bit tag)
 let canBeSmi (n: float) : bool =
@@ -723,9 +723,9 @@ let canBeSmi (n: float) : bool =
 // booleans (4=false, 5=true) and conditions compare against false (4).
 
 /// Emit IR for object allocation (bump pointer)
-/// Object layout: [shape:8][slot0:4][slot1:4]... (64-bit shape, 32-bit compressed slots)
+/// Object layout: [shape:8][slot0:4][slot1:4]... (64-bit shape, 32-bit offset slots)
 /// Uses AllocPtr/AllocPtrSet which map to R12 at codegen
-/// Returns: (resultExpr, prefixStmts) where result is tagged pointer
+/// Returns: (resultExpr, prefixStmts) where result is offset from heap base
 let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let newPtrTmp = fresh ctx "newptr"
@@ -733,84 +733,50 @@ let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.E
     let rawSize = 8L + numSlots * 4L
     let size = (rawSize + 7L) &&& ~~~7L  // Round up to 8
     let stmts = [
-        // Capture current alloc pointer (reads R12)
+        // Capture current alloc pointer (reads R12) - absolute address
         HL.Set(ptrTmp, HL.AllocPtr)
         // Initialize shape with the shape ID (64-bit to match JsObject.readShapeId)
         HL.Set(fresh ctx "_", HL.Store(W64, HL.Var ptrTmp, HL.Const shapeId))
         // Bump alloc pointer for next allocation (writes R12)
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
-    // Return heap pointer (already has tag=000 due to 8-byte alignment)
-    (HL.Var ptrTmp, stmts)
+    // Return offset from heap base (convert absolute address to offset)
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
-/// Emit IR for object slot read (32-bit compressed, decompress to 64-bit)
-/// obj: tagged pointer, slotIdx: slot index
-/// Compression: heap pointers (tag=000, non-zero) have heapBase subtracted; add it back
-/// Other values (Smi, null, undefined, true, false) are sign-extended
-/// Returns: value from slot (decompressed)
+/// Emit IR for object slot read (32-bit offset value)
+/// obj: 32-bit offset from heap base, slotIdx: slot index
+/// Values are 32-bit offsets stored directly in slots, no decompression needed
+/// Returns: value from slot
 let emitObjGet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let addrTmp = fresh ctx "addr"
-    let compressedTmp = fresh ctx "compressed"
-    let signbitTmp = fresh ctx "signbit"
-    let signExtended = fresh ctx "signext"
-    let tagTmp = fresh ctx "tag"
-    let isHeapPtr = fresh ctx "isheap"
+    let resultTmp = fresh ctx "slotval"
     let stmts = [
-        // With 3-bit tagging, heap pointers have tag=000 (8-byte aligned), no untagging needed
-        HL.Set(ptrTmp, objExpr)
+        // Convert offset to absolute address: ptr = obj + heapBase
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [objExpr; HL.HeapBase]))
         // addr = ptr + 8 + slotIdx * 4 (8-byte header, 4-byte slots)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-        // Load 32-bit compressed value
-        HL.Set(compressedTmp, HL.Load(W32, HL.Var addrTmp))
-        // Sign-extend: check bit 31
-        HL.Set(signbitTmp, HL.Op(IAnd W64, [HL.Var compressedTmp; HL.Const 0x80000000L]))
-        // Sign-extended value
-        HL.Set(signExtended, HL.Op(IOr W64, [HL.Var compressedTmp;
-            HL.Op(IMul W64, [HL.Op(ICmp(W64, Gt), [HL.Var signbitTmp; HL.Const 0L]); HL.Const 0xFFFFFFFF00000000L])]))
-        // Check if heap pointer: tag=000 and non-zero
-        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var signExtended; HL.Const 7L]))
-        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
-            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
-            HL.Op(ICmp (W64, Ne), [HL.Var signExtended; HL.Const 0L])
-        ]))
+        // Load 32-bit value (already an offset, no decompression needed)
+        HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
     ]
-    // Result: if heap pointer, add heapBase; else use sign-extended value
-    // heapBase is added only when isHeapPtr is true (1)
-    let result = HL.Op(IAdd W64, [HL.Var signExtended;
-        HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])])
-    (result, stmts)
+    (HL.Var resultTmp, stmts)
 
-/// Emit IR for object slot write (compress 64-bit to 32-bit)
-/// obj: tagged pointer, slotIdx: slot index, value: value to write
-/// Compression: heap pointers (tag=000, non-zero) have heapBase subtracted
+/// Emit IR for object slot write (32-bit offset value)
+/// obj: 32-bit offset from heap base, slotIdx: slot index, value: 32-bit offset value
+/// Values are 32-bit offsets stored directly, no compression needed
 /// Returns: the original value (for chaining)
 let emitObjSet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valueExpr: HL.Expr) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let addrTmp = fresh ctx "addr"
     let valTmp = fresh ctx "val"
-    let tagTmp = fresh ctx "tag"
-    let isHeapPtr = fresh ctx "isheap"
-    let compressedTmp = fresh ctx "comp"
     let stmts = [
-        // Capture value first (in case valueExpr has side effects)
         HL.Set(valTmp, valueExpr)
-        // With 3-bit tagging, heap pointers have tag=000 (8-byte aligned), no untagging needed
-        HL.Set(ptrTmp, objExpr)
+        // Convert offset to absolute address: ptr = obj + heapBase
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [objExpr; HL.HeapBase]))
         // addr = ptr + 8 + slotIdx * 4 (8-byte header, 4-byte slots)
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-        // Check if heap pointer: tag=000 and non-zero
-        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 7L]))
-        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
-            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
-            HL.Op(ICmp (W64, Ne), [HL.Var valTmp; HL.Const 0L])
-        ]))
-        // Compress: if heap pointer, subtract heapBase; else use as-is
-        // compressed = val - (heapBase * isHeapPtr)
-        HL.Set(compressedTmp, HL.Op(ISub W64, [HL.Var valTmp;
-            HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])]))
-        // Store 32-bit compressed value
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var compressedTmp))
+        // Store 32-bit value directly (no compression needed)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
     ]
     (HL.Var valTmp, stmts)
 
@@ -833,7 +799,7 @@ let closureShapeId = 0x7FFFFF03L
 /// Emit IR for closure allocation (bump pointer)
 /// Closure layout: [shape:4][pad:4][funcPtr:8][captured0:4][captured1:4]...
 /// Function pointer is stored as 64-bit at offset 8 (for alignment)
-/// Returns: (resultExpr, prefixStmts) where result is tagged pointer
+/// Returns: (resultExpr, prefixStmts) where result is offset from heap base
 let emitClosureAlloc (ctx: CompileCtx) (numCaptures: int) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "closptr"
     let newPtrTmp = fresh ctx "newptr"
@@ -847,17 +813,17 @@ let emitClosureAlloc (ctx: CompileCtx) (numCaptures: int) : HL.Expr * HL.Expr li
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
-    // Return heap pointer (already has tag=000 due to 8-byte alignment)
-    (HL.Var ptrTmp, stmts)
+    // Return offset from heap base (convert absolute address to offset)
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
 /// Emit IR to set closure function pointer (at offset 8, 64-bit)
 let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcAddrExpr: HL.Expr) : HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "faddr"
     [
-        // With 3-bit tagging, heap pointers have tag=000, so no untagging needed
-        HL.Set(ptrTmp, closureExpr)
-        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))   // Skip shape+padding, point to funcPtr
+        // Convert closure offset to absolute address
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))
         HL.Set(fresh ctx "_", HL.Store(W64, HL.Var addrTmp, funcAddrExpr))
     ]
 
@@ -866,26 +832,14 @@ let emitClosureSetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: 
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "caddr"
     let valTmp = fresh ctx "cval"
-    let tagTmp = fresh ctx "ctag"
-    let isHeapPtr = fresh ctx "cisheap"
-    let compressedTmp = fresh ctx "ccomp"
-    let offset = 16L + (int64 captureIdx) * 4L  // shape + pad + funcPtr (8) + captureIdx * 4
+    let offset = 16L + (int64 captureIdx) * 4L
     [
         HL.Set(valTmp, valueExpr)
-        // With 3-bit tagging, heap pointers have tag=000, no untagging needed
-        HL.Set(ptrTmp, closureExpr)
+        // Convert offset to absolute address
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]))
-        // Check if heap pointer: tag=000 and non-zero
-        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 7L]))
-        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
-            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
-            HL.Op(ICmp (W64, Ne), [HL.Var valTmp; HL.Const 0L])
-        ]))
-        // Compress: if heap pointer, subtract heapBase; else use as-is
-        HL.Set(compressedTmp, HL.Op(ISub W64, [HL.Var valTmp;
-            HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])]))
-        // Store 32-bit compressed value
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var compressedTmp))
+        // Store 32-bit value directly (no compression needed)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
     ]
 
 /// Emit IR to get closure function pointer (64-bit at offset 8)
@@ -894,10 +848,9 @@ let emitClosureGetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) : HL.Expr * HL.E
     let addrTmp = fresh ctx "faddr"
     let resultTmp = fresh ctx "funcptr"
     let stmts = [
-        // With 3-bit tagging, heap pointers have tag=000, no untagging needed
-        HL.Set(ptrTmp, closureExpr)
+        // Convert closure offset to absolute address
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))
-        // Load 64-bit function pointer
         HL.Set(resultTmp, HL.Load(W64, HL.Var addrTmp))
     ]
     (HL.Var resultTmp, stmts)
@@ -906,33 +859,16 @@ let emitClosureGetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) : HL.Expr * HL.E
 let emitClosureGetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: int) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "caddr"
-    let compressedTmp = fresh ctx "compressed"
-    let signbitTmp = fresh ctx "signbit"
-    let signExtended = fresh ctx "signext"
-    let tagTmp = fresh ctx "ctag"
-    let isHeapPtr = fresh ctx "cisheap"
-    let offset = 16L + (int64 captureIdx) * 4L  // shape+pad+funcPtr(8) = 16, then captures
+    let resultTmp = fresh ctx "capval"
+    let offset = 16L + (int64 captureIdx) * 4L
     let stmts = [
-        // With 3-bit tagging, heap pointers have tag=000, no untagging needed
-        HL.Set(ptrTmp, closureExpr)
+        // Convert offset to absolute address
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]))
-        // Load 32-bit compressed value
-        HL.Set(compressedTmp, HL.Load(W32, HL.Var addrTmp))
-        // Sign-extend: check bit 31
-        HL.Set(signbitTmp, HL.Op(IAnd W64, [HL.Var compressedTmp; HL.Const 0x80000000L]))
-        HL.Set(signExtended, HL.Op(IOr W64, [HL.Var compressedTmp;
-            HL.Op(IMul W64, [HL.Op(ICmp(W64, Gt), [HL.Var signbitTmp; HL.Const 0L]); HL.Const 0xFFFFFFFF00000000L])]))
-        // Check if heap pointer: tag=000 and non-zero
-        HL.Set(tagTmp, HL.Op(IAnd W64, [HL.Var signExtended; HL.Const 7L]))
-        HL.Set(isHeapPtr, HL.Op(IAnd W64, [
-            HL.Op(ICmp (W64, Eq), [HL.Var tagTmp; HL.Const 0L])
-            HL.Op(ICmp (W64, Ne), [HL.Var signExtended; HL.Const 0L])
-        ]))
+        // Load 32-bit value (already an offset, no decompression needed)
+        HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
     ]
-    // Result: if heap pointer, add heapBase; else use sign-extended value
-    let result = HL.Op(IAdd W64, [HL.Var signExtended;
-        HL.Op(IMul W64, [HL.Var isHeapPtr; HL.HeapBase])])
-    (result, stmts)
+    (HL.Var resultTmp, stmts)
 
 // ============================================================================
 // Mutable Capture Analysis
@@ -1037,15 +973,22 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Check if it's a global from prelude (Array, Math, Promise, etc.)
         match Map.tryFind name ctx.Globals with
         | Some value ->
-            // Global found - return as constant (baked into code)
-            (HL.Const value, [])
+            // Global found - convert absolute address to offset for JIT code
+            let jitValue =
+                let tag = value &&& 7L
+                if tag = 0L && value <> 0L then
+                    // Heap pointer: convert to offset from heap base
+                    value - int64 (Js.Runtime.Heap.get().FromSpaceBase())
+                else value
+            (HL.Const jitValue, [])
         | None ->
             // Check if variable is boxed (mutable capture)
             match Map.tryFind name ctx.BoxedVars with
             | Some boxVar ->
-                // Load value through box pointer
+                // Load value through box pointer (boxVar is offset, convert to absolute)
                 let valTmp = fresh ctx "boxval"
-                (HL.Var valTmp, [HL.Set(valTmp, HL.Load(W64, HL.Var boxVar))])
+                let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+                (HL.Var valTmp, [HL.Set(valTmp, HL.Load(W64, boxAddr))])
             | None ->
                 // Regular variable
                 (HL.Var name, [])
@@ -1238,8 +1181,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Heap]);
                     HL.Op(ICmp(W64, Ne), [e; HL.Const 0L])]),
                 HL.seqList [
-                    // Load heap object tag byte
-                    let heapTag = HL.Load(W8, e)
+                    // Load heap object tag byte (convert offset to absolute address)
+                    let heapTag = HL.Load(W8, HL.Op(IAdd W64, [e; HL.HeapBase]))
                     // HeapNumber(0) -> "number"
                     HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 0L]),
                         HL.Set(typeofResult, HL.Const 17L),
@@ -1500,10 +1443,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 // Compile arguments
                 let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
-                // Direct slot read for method
+                // Direct slot read for method (convert absolute addr to offset for JIT)
                 let methodTmp = fresh ctx "method"
                 let slotConst = HL.Const (int64 slotIdx)
-                let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalAddr) slotConst
+                let globalOffset = globalAddr - int64 (Js.Runtime.Heap.get().FromSpaceBase())
+                let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalOffset) slotConst
 
                 // Extract function pointer from closure
                 let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var methodTmp)
@@ -2038,8 +1982,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (strE, strPre) = compileExpr ctx strExpr
         let strTmp = fresh ctx "strLen"
         let lenTmp = fresh ctx "rawLen"
-        // Read raw length from offset 4, convert to Smi
-        let readLen = HL.Load(W32, HL.Op(IAdd W64, [HL.Var strTmp; HL.Const 4L]))
+        // Convert string offset to absolute address, read raw length from offset 4, convert to Smi
+        let readLen = HL.Load(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var strTmp; HL.HeapBase]); HL.Const 4L]))
         let smiLen = HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var lenTmp; HL.Const 3L]); HL.Const 1L])
         let resultTmp = fresh ctx "smiLen"
         (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE); HL.Set(lenTmp, readLen); HL.Set(resultTmp, smiLen)])
@@ -2088,9 +2032,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 | Some shape ->
                     match shape.PropertyMap.TryGetValue(prop) with
                     | true, slotIdx ->
-                        // Direct slot read: header(8) + slot*4
+                        // Direct slot read: header(8) + slot*4 (convert absolute addr to offset)
                         let slotConst = HL.Const (int64 slotIdx)
-                        let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalAddr) slotConst
+                        let globalOffset = globalAddr - int64 (Js.Runtime.Heap.get().FromSpaceBase())
+                        let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalOffset) slotConst
                         (getExpr, getStmts)
                     | false, _ ->
                         // Property not found on global - return undefined
@@ -2159,8 +2104,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Check if variable is boxed (mutable capture)
         match Map.tryFind name ctx.BoxedVars with
         | Some boxVar ->
-            // Store through box pointer
-            (v, pre @ [HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxVar, v))])
+            // Store through box pointer (boxVar is offset, convert to absolute)
+            let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+            (v, pre @ [HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, v))])
         | None ->
             // Assignment is an expression that returns the assigned value.
             // Return Var name (not v) to avoid duplicating complex expressions
@@ -2189,7 +2135,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 // Update shape ID to reflect new property layout
                 // Use GetOrCreateShape to get the shape without creating intermediates
                 let newShape = ctx.Shapes.GetOrCreate(newLayout)
-                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var objName, HL.Const newShape.Id))
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var objName; HL.HeapBase]), HL.Const newShape.Id))
                 (setExpr, valPre @ setStmts @ [shapeWriteStmt])
         | None ->
             // No known layout: create one starting at slot 0
@@ -2199,7 +2145,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (setExpr, setStmts) = emitObjSet ctx (HL.Var objName) (HL.Const 0L) valExpr
             // Update shape ID to reflect new property
             let newShape = ctx.Shapes.GetOrCreate(layout)
-            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var objName, HL.Const newShape.Id))
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var objName; HL.HeapBase]), HL.Const newShape.Id))
             (setExpr, valPre @ setStmts @ [shapeWriteStmt])
 
     | EAssign(EProperty(EThis, prop), value) ->
@@ -2224,7 +2170,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let slotConst = HL.Const (int64 slotIdx)
                 let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") slotConst valExpr
                 let newShape = ctx.Shapes.GetOrCreate(newLayout)
-                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var "__this", HL.Const newShape.Id))
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var "__this"; HL.HeapBase]), HL.Const newShape.Id))
                 (setExpr, valPre @ setStmts @ [shapeWriteStmt])
         | None ->
             // First property on this - create layout
@@ -2233,7 +2179,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (valExpr, valPre) = compileExpr ctx value
             let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") (HL.Const 0L) valExpr
             let newShape = ctx.Shapes.GetOrCreate(layout)
-            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Var "__this", HL.Const newShape.Id))
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var "__this"; HL.HeapBase]), HL.Const newShape.Id))
             (setExpr, valPre @ setStmts @ [shapeWriteStmt])
 
     | EAssign(EProperty(obj, prop), value) ->
@@ -2626,11 +2572,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 if Set.contains v mutableCaptures then Some v else None)
             |> List.fold (fun (stmts, bmap) v ->
                 let boxPtrVar = fresh ctx ("box_" + v)
+                let boxAbsVar = fresh ctx ("boxabs_" + v)
                 let newPtrVar = fresh ctx "newboxptr"
                 let allocStmts = [
-                    HL.Set(boxPtrVar, HL.AllocPtr)
-                    HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxPtrVar, HL.Var v))
-                    HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxPtrVar; HL.Const 8L])))
+                    // Allocate box: get absolute address, store initial value, bump alloc ptr
+                    HL.Set(boxAbsVar, HL.AllocPtr)
+                    HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxAbsVar, HL.Var v))
+                    HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxAbsVar; HL.Const 8L])))
+                    // Convert to offset for storage in closure captures
+                    HL.Set(boxPtrVar, HL.Op(ISub W64, [HL.Var boxAbsVar; HL.HeapBase]))
                 ]
                 (stmts @ allocStmts, Map.add v boxPtrVar bmap)
             ) ([], Map.empty)
@@ -3115,12 +3065,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let resolveStmts = [
                 // Capture value first
                 HL.Set(valTmp, valueExpr)
-                // Untag promise pointer: ptr = promise & ~1
-                // With 3-bit tagging, heap pointers have tag=000, no untagging needed
-                HL.Set(ptrTmp, HL.Var promiseVar)
+                // Convert promise offset to absolute address for memory access
+                HL.Set(ptrTmp, HL.Op(IAdd W64, [HL.Var promiseVar; HL.HeapBase]))
                 // Store state=0 (resolved) at offset 0
                 HL.Store(W32, HL.Var ptrTmp, HL.Const 0L)
-                // Store compressed value at offset 4 (ptr + 4)
+                // Store value at offset 4 (ptr + 4)
                 HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]),
                          HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 0xFFFFFFFFL]))
             ]
@@ -3243,13 +3192,17 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     if Set.contains v mutableCaptures then Some v else None)
                 |> List.fold (fun (stmts, bmap) v ->
                     let boxPtrVar = fresh ctx ("box_" + v)
+                    let boxAbsVar = fresh ctx ("boxabs_" + v)
                     let newPtrVar = fresh ctx "newboxptr"
                     let allocStmts = [
-                        HL.Set(boxPtrVar, HL.AllocPtr)
+                        // Allocate box: get absolute address, store initial value, bump alloc ptr
+                        HL.Set(boxAbsVar, HL.AllocPtr)
                         // Store initial value into box
-                        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxPtrVar, HL.Var v))
+                        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxAbsVar, HL.Var v))
                         // Bump alloc pointer by 8 bytes (one 64-bit cell)
-                        HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxPtrVar; HL.Const 8L])))
+                        HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxAbsVar; HL.Const 8L])))
+                        // Convert to offset for storage in closure captures
+                        HL.Set(boxPtrVar, HL.Op(ISub W64, [HL.Var boxAbsVar; HL.HeapBase]))
                     ]
                     (stmts @ allocStmts, Map.add v boxPtrVar bmap)
                 ) ([], Map.empty)

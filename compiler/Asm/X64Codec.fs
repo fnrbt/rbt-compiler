@@ -1053,6 +1053,19 @@ let setge (dst: Reg) =
 /// MFENCE - memory fence
 let mfence () = [| 0x0Fuy; 0xAEuy; 0xF0uy |]
 
+/// MOV r32, [r64+r64] - load dword from memory with SIB addressing (zero-extends to 64-bit)
+let movReg32MemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
+    let needsRex = int dst >= 8 || int index >= 8 || int baseReg >= 8
+    if needsRex then
+        let rex = 0x40uy ||| (if int dst >= 8 then 0x04uy else 0uy)
+                  ||| (if int index >= 8 then 0x02uy else 0uy)
+                  ||| (if int baseReg >= 8 then 0x01uy else 0uy)
+        [| rex; 0x8Buy; 0x04uy + ((byte dst &&& 7uy) <<< 3);
+           ((byte index &&& 7uy) <<< 3) + (byte baseReg &&& 7uy) |]
+    else
+        [| 0x8Buy; 0x04uy + ((byte dst &&& 7uy) <<< 3);
+           ((byte index &&& 7uy) <<< 3) + (byte baseReg &&& 7uy) |]
+
 /// MOVSXD r64, [r64+r64] - sign-extend dword from memory with SIB addressing
 let movsxdRegMemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
     let rex = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy)

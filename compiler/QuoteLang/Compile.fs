@@ -209,6 +209,10 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (valueImp, _, env') = quotationToImpTyped env valueExpr
         (HL.Builtin("AllocPtrSet", [valueImp]), TInt64, env')
 
+    // heapBase() - get heap base register (R14)
+    | Call(None, mi, []) when mi.Name = "heapBase" ->
+        (HL.Builtin("HeapBase", []), TInt64, env)
+
     // Static property/module value access (e.g., Sizes.TrieLeaf)
     | PropertyGet(None, propInfo, []) ->
         // Try to evaluate at compile time
@@ -1256,11 +1260,12 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             let isHeap = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Heap)])
             let notZero = HL.Op(ICmp(W64, Ne), [HL.Var targetVar; HL.Lit (HL.LInt 0L)])
             let isValidHeap = HL.Op(IAnd W64, [isHeap; notZero])
-            // Bind heap pointer (it's already the raw value)
+            // Bind heap pointer: convert offset to absolute address (offset + heapBase)
+            let absPtr = HL.Op(IAdd W64, [HL.Var targetVar; HL.Builtin("HeapBase", [])])
             let env' = Map.add heapVar TInt64 env
             let (thenImp, env'') = quotationToStmtTyped env' thenBranch
             let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isValidHeap, HL.Let([heapVar], HL.Var targetVar, thenImp), elseImp), env'')
+            (HL.If(isValidHeap, HL.Let([heapVar], absPtr, thenImp), elseImp), env'')
         | _ ->
             // Unknown case - treat as default
             quotationToStmtTyped env thenBranch
