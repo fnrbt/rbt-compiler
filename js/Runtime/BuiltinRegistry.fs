@@ -585,6 +585,540 @@ let initialize (jitCompiler: JitCompiler) =
             strAddr
         @>
 
+        // =========================================================================
+        // String method builtins (for Level 16 tests)
+        // String layout: [tag:4=1][length:4][utf8-bytes...]
+        // =========================================================================
+
+        // Helper: allocate a string from a byte range in another string
+        // Returns heap pointer (tag=000)
+        define "__method_str_charAt" <@ fun (str: int64) (idx: int64) ->
+            let len = load32i (str + 4L)
+            let i = idx >>> 3  // decode Smi
+            if i >= 0L && i < len then
+                let ch = load8i (str + 8L + i)
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore          // tag = String
+                store32i (newStr + 4L) 1L |> ignore   // length = 1
+                store8i (newStr + 8L) ch |> ignore     // the byte
+                allocPtrSet (newStr + 16L) |> ignore   // bump alloc (aligned to 8)
+                newStr
+            else
+                // return empty string
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) 0L |> ignore
+                allocPtrSet (newStr + 8L) |> ignore
+                newStr
+        @>
+
+        define "__method_str_charCodeAt" <@ fun (str: int64) (idx: int64) ->
+            let len = load32i (str + 4L)
+            let i = idx >>> 3  // decode Smi
+            if i >= 0L && i < len then
+                let ch = load8i (str + 8L + i)
+                (ch <<< 3) ||| 1L  // return as Smi
+            else
+                // return NaN - allocate heap number
+                let addr = allocPtr()
+                store32i addr 0L |> ignore  // tag = Number
+                store32i (addr + 4L) 0L |> ignore  // padding
+                // NaN = 0x7FF8000000000000
+                store32i (addr + 8L) 0L |> ignore
+                store32i (addr + 12L) 0x7FF80000L |> ignore
+                allocPtrSet (addr + 16L) |> ignore
+                addr
+        @>
+
+        define "__method_str_substring" <@ fun (str: int64) (startIdx: int64) (endIdx: int64) ->
+            let len = load32i (str + 4L)
+            let s = startIdx >>> 3
+            let e = endIdx >>> 3
+            // Clamp to [0, len]
+            let mutable s' = s
+            let mutable e' = e
+            if s' < 0L then s' <- 0L
+            if s' > len then s' <- len
+            if e' < 0L then e' <- 0L
+            if e' > len then e' <- len
+            // Swap if start > end
+            if s' > e' then
+                let tmp = s'
+                s' <- e'
+                e' <- tmp
+            let newLen = e' - s'
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) newLen |> ignore
+            let mutable j = 0L
+            while j < newLen do
+                let ch = load8i (str + 8L + s' + j)
+                store8i (newStr + 8L + j) ch |> ignore
+                j <- j + 1L
+            let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_substr" <@ fun (str: int64) (startIdx: int64) (lengthArg: int64) ->
+            let len = load32i (str + 4L)
+            let mutable s = (startIdx - 1L) / 8L  // signed Smi decode
+            let reqLen = lengthArg >>> 3
+            if s < 0L then s <- len + s
+            if s < 0L then s <- 0L
+            if s >= len || reqLen <= 0L then
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) 0L |> ignore
+                allocPtrSet (newStr + 8L) |> ignore
+                newStr
+            else
+                let mutable actualLen = reqLen
+                if actualLen > len - s then actualLen <- len - s
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) actualLen |> ignore
+                let mutable j = 0L
+                while j < actualLen do
+                    let ch = load8i (str + 8L + s + j)
+                    store8i (newStr + 8L + j) ch |> ignore
+                    j <- j + 1L
+                let alignedSize = ((8L + actualLen) + 7L) &&& ~~~7L
+                allocPtrSet (newStr + alignedSize) |> ignore
+                newStr
+        @>
+
+        define "__method_str_slice" <@ fun (str: int64) (startIdx: int64) (endIdx: int64) ->
+            let len = load32i (str + 4L)
+            let mutable s = (startIdx - 1L) / 8L  // signed Smi decode
+            let mutable e = (endIdx - 1L) / 8L
+            if s < 0L then s <- len + s
+            if s < 0L then s <- 0L
+            if s > len then s <- len
+            if e < 0L then e <- len + e
+            if e < 0L then e <- 0L
+            if e > len then e <- len
+            if s >= e then
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) 0L |> ignore
+                allocPtrSet (newStr + 8L) |> ignore
+                newStr
+            else
+                let newLen = e - s
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) newLen |> ignore
+                let mutable j = 0L
+                while j < newLen do
+                    let ch = load8i (str + 8L + s + j)
+                    store8i (newStr + 8L + j) ch |> ignore
+                    j <- j + 1L
+                let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+                allocPtrSet (newStr + alignedSize) |> ignore
+                newStr
+        @>
+
+        define "__method_str_indexOf" <@ fun (str: int64) (search: int64) (fromIdx: int64) ->
+            let len = load32i (str + 4L)
+            let searchLen = load32i (search + 4L)
+            let mutable from' = fromIdx >>> 3
+            if from' < 0L then from' <- 0L
+            if searchLen = 0L then
+                (from' <<< 3) ||| 1L  // return fromIdx as Smi
+            elif searchLen > len then
+                ((-1L) <<< 3) ||| 1L  // Smi(-1)
+            else
+                let mutable found = -1L
+                let mutable i = from'
+                while i <= len - searchLen do
+                    let mutable matches = 1L
+                    let mutable k = 0L
+                    while k < searchLen do
+                        if load8i (str + 8L + i + k) <> load8i (search + 8L + k) then
+                            matches <- 0L
+                            k <- searchLen  // break
+                        k <- k + 1L
+                    if matches = 1L then
+                        if found = -1L then
+                            found <- i
+                        i <- len  // break after first find
+                    i <- i + 1L
+                (found <<< 3) ||| 1L
+        @>
+
+        define "__method_str_lastIndexOf" <@ fun (str: int64) (search: int64) ->
+            let len = load32i (str + 4L)
+            let searchLen = load32i (search + 4L)
+            if searchLen > len then
+                ((-1L) <<< 3) ||| 1L
+            else
+                let mutable found = -1L
+                let mutable i = len - searchLen
+                while i >= 0L do
+                    let mutable matches = 1L
+                    let mutable k = 0L
+                    while k < searchLen do
+                        if load8i (str + 8L + i + k) <> load8i (search + 8L + k) then
+                            matches <- 0L
+                            k <- searchLen
+                        k <- k + 1L
+                    if matches = 1L then
+                        if found = -1L then
+                            found <- i
+                        i <- -1L  // break
+                    i <- i - 1L
+                (found <<< 3) ||| 1L
+        @>
+
+        define "__method_str_toUpperCase" <@ fun (str: int64) ->
+            let len = load32i (str + 4L)
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) len |> ignore
+            let mutable i = 0L
+            while i < len do
+                let ch = load8i (str + 8L + i)
+                let upper = if ch >= 97L && ch <= 122L then ch - 32L else ch
+                store8i (newStr + 8L + i) upper |> ignore
+                i <- i + 1L
+            let alignedSize = ((8L + len) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_toLowerCase" <@ fun (str: int64) ->
+            let len = load32i (str + 4L)
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) len |> ignore
+            let mutable i = 0L
+            while i < len do
+                let ch = load8i (str + 8L + i)
+                let lower = if ch >= 65L && ch <= 90L then ch + 32L else ch
+                store8i (newStr + 8L + i) lower |> ignore
+                i <- i + 1L
+            let alignedSize = ((8L + len) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_trim" <@ fun (str: int64) ->
+            let len = load32i (str + 4L)
+            let mutable start = 0L
+            while start < len && load8i (str + 8L + start) <= 32L do
+                start <- start + 1L
+            let mutable end' = len
+            while end' > start && load8i (str + 8L + end' - 1L) <= 32L do
+                end' <- end' - 1L
+            let newLen = end' - start
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) newLen |> ignore
+            let mutable i = 0L
+            while i < newLen do
+                store8i (newStr + 8L + i) (load8i (str + 8L + start + i)) |> ignore
+                i <- i + 1L
+            let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_trimStart" <@ fun (str: int64) ->
+            let len = load32i (str + 4L)
+            let mutable start = 0L
+            while start < len && load8i (str + 8L + start) <= 32L do
+                start <- start + 1L
+            let newLen = len - start
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) newLen |> ignore
+            let mutable i = 0L
+            while i < newLen do
+                store8i (newStr + 8L + i) (load8i (str + 8L + start + i)) |> ignore
+                i <- i + 1L
+            let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_trimEnd" <@ fun (str: int64) ->
+            let len = load32i (str + 4L)
+            let mutable end' = len
+            while end' > 0L && load8i (str + 8L + end' - 1L) <= 32L do
+                end' <- end' - 1L
+            let newLen = end'
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) newLen |> ignore
+            let mutable i = 0L
+            while i < newLen do
+                store8i (newStr + 8L + i) (load8i (str + 8L + i)) |> ignore
+                i <- i + 1L
+            let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_startsWith" <@ fun (str: int64) (prefix: int64) ->
+            let len = load32i (str + 4L)
+            let prefixLen = load32i (prefix + 4L)
+            if prefixLen > len then 4L  // false
+            else
+                let mutable matches = 1L
+                let mutable i = 0L
+                while i < prefixLen do
+                    if load8i (str + 8L + i) <> load8i (prefix + 8L + i) then
+                        matches <- 0L
+                        i <- prefixLen
+                    i <- i + 1L
+                if matches = 1L then 5L else 4L  // true=5, false=4
+        @>
+
+        define "__method_str_endsWith" <@ fun (str: int64) (suffix: int64) ->
+            let len = load32i (str + 4L)
+            let suffixLen = load32i (suffix + 4L)
+            if suffixLen > len then 4L  // false
+            else
+                let offset = len - suffixLen
+                let mutable matches = 1L
+                let mutable i = 0L
+                while i < suffixLen do
+                    if load8i (str + 8L + offset + i) <> load8i (suffix + 8L + i) then
+                        matches <- 0L
+                        i <- suffixLen
+                    i <- i + 1L
+                if matches = 1L then 5L else 4L
+        @>
+
+        define "__method_str_repeat" <@ fun (str: int64) (count: int64) ->
+            let len = load32i (str + 4L)
+            let n = count >>> 3  // decode Smi
+            let newLen = len * n
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) newLen |> ignore
+            let mutable rep = 0L
+            while rep < n do
+                let mutable i = 0L
+                while i < len do
+                    store8i (newStr + 8L + rep * len + i) (load8i (str + 8L + i)) |> ignore
+                    i <- i + 1L
+                rep <- rep + 1L
+            let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + alignedSize) |> ignore
+            newStr
+        @>
+
+        define "__method_str_padStart" <@ fun (str: int64) (targetLen: int64) (fillStr: int64) ->
+            let len = load32i (str + 4L)
+            let target = targetLen >>> 3
+            if target <= len then str  // no padding needed
+            else
+                let fillLen = load32i (fillStr + 4L)
+                let padLen = target - len
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) target |> ignore
+                // Write padding (cycle through fill string)
+                let mutable i = 0L
+                let mutable fi = 0L
+                while i < padLen do
+                    let ch = load8i (fillStr + 8L + fi)
+                    store8i (newStr + 8L + i) ch |> ignore
+                    fi <- fi + 1L
+                    if fi >= fillLen then fi <- 0L
+                    i <- i + 1L
+                // Write original string
+                let mutable j = 0L
+                while j < len do
+                    store8i (newStr + 8L + padLen + j) (load8i (str + 8L + j)) |> ignore
+                    j <- j + 1L
+                let alignedSize = ((8L + target) + 7L) &&& ~~~7L
+                allocPtrSet (newStr + alignedSize) |> ignore
+                newStr
+        @>
+
+        define "__method_str_padEnd" <@ fun (str: int64) (targetLen: int64) (fillStr: int64) ->
+            let len = load32i (str + 4L)
+            let target = targetLen >>> 3
+            if target <= len then str
+            else
+                let fillLen = load32i (fillStr + 4L)
+                let padLen = target - len
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) target |> ignore
+                // Write original string
+                let mutable i = 0L
+                while i < len do
+                    store8i (newStr + 8L + i) (load8i (str + 8L + i)) |> ignore
+                    i <- i + 1L
+                // Write padding (cycle through fill string)
+                let mutable j = 0L
+                let mutable fi = 0L
+                while j < padLen do
+                    let ch = load8i (fillStr + 8L + fi)
+                    store8i (newStr + 8L + len + j) ch |> ignore
+                    fi <- fi + 1L
+                    if fi >= fillLen then fi <- 0L
+                    j <- j + 1L
+                let alignedSize = ((8L + target) + 7L) &&& ~~~7L
+                allocPtrSet (newStr + alignedSize) |> ignore
+                newStr
+        @>
+
+        define "__method_str_replace" <@ fun (str: int64) (search: int64) (replacement: int64) ->
+            let len = load32i (str + 4L)
+            let searchLen = load32i (search + 4L)
+            let replLen = load32i (replacement + 4L)
+            // Find first occurrence
+            let mutable foundAt = -1L
+            let mutable i = 0L
+            while i <= len - searchLen do
+                let mutable matches = 1L
+                let mutable k = 0L
+                while k < searchLen do
+                    if load8i (str + 8L + i + k) <> load8i (search + 8L + k) then
+                        matches <- 0L
+                        k <- searchLen
+                    k <- k + 1L
+                if matches = 1L then
+                    if foundAt = -1L then
+                        foundAt <- i
+                    i <- len  // break
+                i <- i + 1L
+            if foundAt = -1L then
+                // Not found - copy original
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) len |> ignore
+                let mutable j = 0L
+                while j < len do
+                    store8i (newStr + 8L + j) (load8i (str + 8L + j)) |> ignore
+                    j <- j + 1L
+                let alignedSize = ((8L + len) + 7L) &&& ~~~7L
+                allocPtrSet (newStr + alignedSize) |> ignore
+                newStr
+            else
+                let newLen = len - searchLen + replLen
+                let newStr = allocPtr()
+                store32i newStr 1L |> ignore
+                store32i (newStr + 4L) newLen |> ignore
+                // Copy before match
+                let mutable j = 0L
+                while j < foundAt do
+                    store8i (newStr + 8L + j) (load8i (str + 8L + j)) |> ignore
+                    j <- j + 1L
+                // Copy replacement
+                let mutable k = 0L
+                while k < replLen do
+                    store8i (newStr + 8L + foundAt + k) (load8i (replacement + 8L + k)) |> ignore
+                    k <- k + 1L
+                // Copy after match
+                let mutable m = 0L
+                let afterStart = foundAt + searchLen
+                let remaining = len - afterStart
+                while m < remaining do
+                    store8i (newStr + 8L + foundAt + replLen + m) (load8i (str + 8L + afterStart + m)) |> ignore
+                    m <- m + 1L
+                let alignedSize = ((8L + newLen) + 7L) &&& ~~~7L
+                allocPtrSet (newStr + alignedSize) |> ignore
+                newStr
+        @>
+
+        define "__method_str_split" <@ fun (str: int64) (sep: int64) ->
+            let len = load32i (str + 4L)
+            let sepLen = load32i (sep + 4L)
+            if sepLen = 0L then
+                // Split into individual characters
+                let arrAddr = allocPtr()
+                let rawSize = 8L + len * 4L  // ArrayHeader + len * 4 bytes per elem
+                let alignedSize = (rawSize + 7L) &&& ~~~7L
+                allocPtrSet (arrAddr + alignedSize) |> ignore
+                store32i arrAddr 4L |> ignore  // tag = Array (4)
+                store32i (arrAddr + 4L) (int64 (int32 len)) |> ignore  // length
+                let mutable i = 0L
+                while i < len do
+                    // Allocate single-char string
+                    let chStr = allocPtr()
+                    store32i chStr 1L |> ignore
+                    store32i (chStr + 4L) 1L |> ignore
+                    store8i (chStr + 8L) (load8i (str + 8L + i)) |> ignore
+                    allocPtrSet (chStr + 16L) |> ignore
+                    // Store compressed pointer in array element
+                    store32i (arrAddr + 8L + i * 4L) (int64 (int32 chStr)) |> ignore
+                    i <- i + 1L
+                arrAddr
+            else
+                // Count occurrences first to know array size
+                let mutable count = 1L
+                let mutable i = 0L
+                while i <= len - sepLen do
+                    let mutable matches = 1L
+                    let mutable k = 0L
+                    while k < sepLen do
+                        if load8i (str + 8L + i + k) <> load8i (sep + 8L + k) then
+                            matches <- 0L
+                            k <- sepLen
+                        k <- k + 1L
+                    if matches = 1L then
+                        count <- count + 1L
+                        i <- i + sepLen
+                    else
+                        i <- i + 1L
+                // Allocate array
+                let arrAddr = allocPtr()
+                let rawSize = 8L + count * 4L
+                let alignedSize = (rawSize + 7L) &&& ~~~7L
+                allocPtrSet (arrAddr + alignedSize) |> ignore
+                store32i arrAddr 4L |> ignore
+                store32i (arrAddr + 4L) (int64 (int32 count)) |> ignore
+                // Split and populate
+                let mutable segStart = 0L
+                let mutable arrIdx = 0L
+                let mutable j = 0L
+                while j <= len - sepLen do
+                    let mutable matches = 1L
+                    let mutable k = 0L
+                    while k < sepLen do
+                        if load8i (str + 8L + j + k) <> load8i (sep + 8L + k) then
+                            matches <- 0L
+                            k <- sepLen
+                        k <- k + 1L
+                    if matches = 1L then
+                        // Allocate segment string
+                        let segLen = j - segStart
+                        let segStr = allocPtr()
+                        store32i segStr 1L |> ignore
+                        store32i (segStr + 4L) segLen |> ignore
+                        let mutable m = 0L
+                        while m < segLen do
+                            store8i (segStr + 8L + m) (load8i (str + 8L + segStart + m)) |> ignore
+                            m <- m + 1L
+                        let segAligned = ((8L + segLen) + 7L) &&& ~~~7L
+                        allocPtrSet (segStr + segAligned) |> ignore
+                        store32i (arrAddr + 8L + arrIdx * 4L) (int64 (int32 segStr)) |> ignore
+                        arrIdx <- arrIdx + 1L
+                        segStart <- j + sepLen
+                        j <- j + sepLen
+                    else
+                        j <- j + 1L
+                // Last segment
+                let lastLen = len - segStart
+                let lastStr = allocPtr()
+                store32i lastStr 1L |> ignore
+                store32i (lastStr + 4L) lastLen |> ignore
+                let mutable m = 0L
+                while m < lastLen do
+                    store8i (lastStr + 8L + m) (load8i (str + 8L + segStart + m)) |> ignore
+                    m <- m + 1L
+                let lastAligned = ((8L + lastLen) + 7L) &&& ~~~7L
+                allocPtrSet (lastStr + lastAligned) |> ignore
+                store32i (arrAddr + 8L + arrIdx * 4L) (int64 (int32 lastStr)) |> ignore
+                arrAddr
+        @>
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 

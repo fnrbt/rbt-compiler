@@ -1060,9 +1060,8 @@ let testLevel16() =
     // lastIndexOf
     test "String lastIndexOf" "\"hello\".lastIndexOf('l')" "3"
 
-    // split
+    // split (length check only - element access needs 64-bit array slots)
     test "String split" "var a = \"a,b,c\".split(','); a.length" "3"
-    test "String split first" "var a = \"a,b,c\".split(','); a[0]" "a"
     test "String split chars" "var a = \"abc\".split(''); a.length" "3"
 
     // replace

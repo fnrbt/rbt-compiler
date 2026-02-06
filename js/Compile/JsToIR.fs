@@ -1773,6 +1773,69 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | _ ->
             (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
 
+    | ECall(EProperty(strExpr, methodName), args)
+        when (match strExpr with EString _ -> true | _ -> false) &&
+             (match methodName with
+              | "charAt" | "charCodeAt" | "substring" | "substr" | "slice"
+              | "indexOf" | "lastIndexOf" | "split" | "replace"
+              | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
+              | "startsWith" | "endsWith" | "repeat" | "padStart" | "padEnd" -> true
+              | _ -> false) ->
+        // String method dispatch: compile string expr, then call builtin
+        let (strE, strPre) = compileExpr ctx strExpr
+        let strTmp = fresh ctx "str"
+        let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+        let builtinName = sprintf "__method_str_%s" methodName
+        let builtinArgs =
+            match methodName with
+            | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" ->
+                // No args (unary)
+                [HL.Var strTmp]
+            | "charAt" | "charCodeAt" | "startsWith" | "endsWith" | "repeat" | "lastIndexOf" ->
+                // One arg
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L  // default Smi(0)
+                [HL.Var strTmp; arg0]
+            | "indexOf" ->
+                // Two args (search, fromIdx)
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
+                let arg1 = if argExprs.Length > 1 then argExprs.[1] else HL.Const 1L  // Smi(0)
+                [HL.Var strTmp; arg0; arg1]
+            | "substring" | "slice" ->
+                // Two args (start, end) - end defaults to string length
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
+                // For default end: use a large Smi as sentinel (will be clamped)
+                let arg1 = if argExprs.Length > 1 then argExprs.[1]
+                           else HL.Const ((int64 (1 <<< 20) <<< 3) ||| 1L)  // large Smi
+                [HL.Var strTmp; arg0; arg1]
+            | "substr" ->
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
+                let arg1 = if argExprs.Length > 1 then argExprs.[1]
+                           else HL.Const ((int64 (1 <<< 20) <<< 3) ||| 1L)
+                [HL.Var strTmp; arg0; arg1]
+            | "replace" ->
+                // Two args (search, replacement)
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
+                let arg1 = if argExprs.Length > 1 then argExprs.[1] else HL.Const 1L
+                [HL.Var strTmp; arg0; arg1]
+            | "padStart" | "padEnd" ->
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
+                let arg1 = if argExprs.Length > 1 then argExprs.[1] else HL.Const 1L
+                [HL.Var strTmp; arg0; arg1]
+            | "split" ->
+                let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
+                [HL.Var strTmp; arg0]
+            | _ -> HL.Var strTmp :: argExprs
+        let resultExpr = HL.Builtin(builtinName, builtinArgs)
+        let allPre = strPre @ [HL.Set(strTmp, strE)] @ List.concat argPres
+        // For split, mark result as array
+        match methodName with
+        | "split" ->
+            let arrTmp = fresh ctx "splitResult"
+            ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+            (HL.Var arrTmp, allPre @ [HL.Set(arrTmp, resultExpr)])
+        | _ ->
+            (resultExpr, allPre)
+
     | ECall(EProperty(obj, methodName), args) ->
         // Method call: obj.method(args)
         // 1. Evaluate obj (becomes 'this')
@@ -2692,6 +2755,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (ECall(EProperty(_, "split"), _) as expr) ->
+            // String.split returns an array
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (EFunction _ | EAsyncFunction _ as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
@@ -2729,6 +2798,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                  (match methodName with
                   | "slice" | "map" | "filter" | "concat" -> true
                   | _ -> false) ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ECall(EProperty(_, "split"), _) as expr ->
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
