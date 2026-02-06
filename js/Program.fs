@@ -532,6 +532,35 @@ let testLevel10() =
         count
     """ "2"
 
+    test "Loop bound with swap" """
+        var arr = {};
+        arr[0] = 3; arr[1] = 1; arr[2] = 2;
+        arr.length = 3;
+        var i = 0;
+        var count = 0;
+        for (var j = 0; j < arr.length - i - 1; j = j + 1) {
+            if (arr[j] > arr[j + 1]) {
+                var temp = arr[j];
+                arr[j] = arr[j + 1];
+                arr[j + 1] = temp;
+            }
+            count = count + 1;
+        }
+        count
+    """ "2"
+
+    test "Nested loop count" """
+        var arr = {};
+        arr.length = 3;
+        var count = 0;
+        for (var i = 0; i < arr.length - 1; i = i + 1) {
+            for (var j = 0; j < arr.length - i - 1; j = j + 1) {
+                count = count + 1;
+            }
+        }
+        count
+    """ "3"
+
     test "For loop swap" """
         var arr = {};
         arr[0] = 3; arr[1] = 1; arr[2] = 2;

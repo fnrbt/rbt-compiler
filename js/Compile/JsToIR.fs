@@ -811,6 +811,11 @@ let emitObjSet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valu
     ]
     (HL.Var valTmp, stmts)
 
+/// Get next available slot index for a layout (handles non-contiguous slot assignments)
+let nextSlot (layout: Map<string, int>) =
+    if layout.IsEmpty then 0
+    else (layout |> Map.toSeq |> Seq.map snd |> Seq.max) + 1
+
 // ============================================================================
 // Closure Object Operations
 // ============================================================================
@@ -2026,7 +2031,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (setExpr, valPre @ setStmts)
             | None ->
                 // New property: add to layout at next slot
-                let slotIdx = layout.Count
+                let slotIdx = nextSlot layout
                 let newLayout = Map.add prop slotIdx layout
                 ctx.ObjectLayouts <- Map.add objName newLayout ctx.ObjectLayouts
                 let (valExpr, valPre) = compileExpr ctx value
@@ -2063,7 +2068,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (setExpr, valPre @ setStmts)
             | None ->
                 // New property on this - extend layout
-                let slotIdx = layout.Count
+                let slotIdx = nextSlot layout
                 let newLayout = Map.add prop slotIdx layout
                 ctx.ObjectLayouts <- Map.add thisKey newLayout ctx.ObjectLayouts
                 let (valExpr, valPre) = compileExpr ctx value
@@ -2110,6 +2115,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EAssign(EIndex(arr, idx), value) ->
         // Object-based arr[idx] = value
+        // Reserve slot in ObjectLayouts for constant numeric indices
+        // to prevent collision with named properties (e.g. arr[0] vs arr.length)
+        match arr, idx with
+        | EVar arrName, ENumber n when canBeSmi n ->
+            let intIdx = int n
+            let idxKey = string intIdx
+            let layout = defaultArg (Map.tryFind arrName ctx.ObjectLayouts) Map.empty
+            if not (Map.containsKey idxKey layout) then
+                ctx.ObjectLayouts <- Map.add arrName (Map.add idxKey intIdx layout) ctx.ObjectLayouts
+        | _ -> ()
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
@@ -2642,7 +2657,13 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 props
                 |> List.mapi (fun i (propName, _) -> (propName, i))
                 |> Map.ofList
-            ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
+            // For empty objects, preserve pre-scanned index slot reservations
+            // (e.g. arr[0]=v; arr[1]=v reserves slots 0,1 so arr.length avoids them)
+            let finalLayout =
+                if props.IsEmpty then
+                    defaultArg (Map.tryFind name ctx.ObjectLayouts) layout
+                else layout
+            ctx.ObjectLayouts <- Map.add name finalLayout ctx.ObjectLayouts
 
             let (e, pre) = compileExpr ctx (EObject props)
             HL.seqList(pre @ [HL.Set(name, e)])
@@ -3240,6 +3261,15 @@ let rec private preRegisterShapesExpr (ctx: CompileCtx) (expr: Js.Lang.Ast.Expr)
         preRegisterShapesExpr ctx callee
         args |> List.iter (preRegisterShapesExpr ctx)
     | Js.Lang.Ast.EProperty(e, _) -> preRegisterShapesExpr ctx e
+    | Js.Lang.Ast.EAssign(Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar arrName, Js.Lang.Ast.ENumber n), r) when canBeSmi n ->
+        // Reserve slot in ObjectLayouts for constant numeric index assignments
+        // to prevent collision with named properties (e.g. arr[0] vs arr.length)
+        let intIdx = int n
+        let idxKey = string intIdx
+        let layout = defaultArg (Map.tryFind arrName ctx.ObjectLayouts) Map.empty
+        if not (Map.containsKey idxKey layout) then
+            ctx.ObjectLayouts <- Map.add arrName (Map.add idxKey intIdx layout) ctx.ObjectLayouts
+        preRegisterShapesExpr ctx r
     | Js.Lang.Ast.EAssign(l, r) ->
         preRegisterShapesExpr ctx l
         preRegisterShapesExpr ctx r
