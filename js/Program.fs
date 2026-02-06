@@ -1091,6 +1091,43 @@ let testLevel16() =
     test "String padStart" "\"5\".padStart(3, '0')" "005"
     test "String padEnd" "\"5\".padEnd(3, '0')" "500"
 
+    // String .length
+    test "String literal length" "\"hello\".length" "5"
+    test "String empty length" "\"\".length" "0"
+
+    // String variable operations
+    test "String var length" "var s = \"hello\"; s.length" "5"
+    test "String var method" "var s = \"hello\"; s.toUpperCase()" "HELLO"
+    test "String var charAt" "var s = \"hello\"; s.charAt(1)" "e"
+    test "String var indexOf" "var s = \"hello world\"; s.indexOf(\"world\")" "6"
+    test "String var slice" "var s = \"hello\"; s.slice(1, 3)" "el"
+    test "String var chain" "var s = \"Hello\"; var t = s.toLowerCase(); t.charAt(0)" "h"
+    test "String var result length" "var s = \"hello world\"; var t = s.substring(0, 5); t.length" "5"
+
+    // String concatenation
+    test "String concat literals" "\"hello\" + \" world\"" "hello world"
+    test "String concat var" "var s = \"hello\"; s + \" world\"" "hello world"
+    test "String concat vars" "var a = \"hello\"; var b = \" world\"; a + b" "hello world"
+    test "String concat chain" "\"a\" + \"b\" + \"c\"" "abc"
+    test "String concat length" "var s = \"hello\" + \" world\"; s.length" "11"
+    test "String concat method" "var s = \"hello\" + \" world\"; s.toUpperCase()" "HELLO WORLD"
+
+    // String equality
+    test "String eq same" "\"hello\" === \"hello\"" "true"
+    test "String eq diff" "\"hello\" === \"world\"" "false"
+    test "String ne same" "\"hello\" !== \"hello\"" "false"
+    test "String ne diff" "\"hello\" !== \"world\"" "true"
+    test "String eq var" "var s = \"hello\"; s === \"hello\"" "true"
+    test "String eq method" "var s = \"HELLO\"; s.toLowerCase() === \"hello\"" "true"
+
+    // typeof with strings
+    test "typeof string" "typeof \"hello\" === \"string\"" "true"
+    test "typeof number" "typeof 42 === \"number\"" "true"
+    test "typeof string ne" "typeof \"hello\" !== \"number\"" "true"
+    test "typeof bool" "typeof true === \"boolean\"" "true"
+    test "typeof undefined" "typeof undefined === \"undefined\"" "true"
+    test "typeof null" "typeof null === \"object\"" "true"
+
     printfn "  Level 16: %d/%d passed" passed total
     (passed, total)
 

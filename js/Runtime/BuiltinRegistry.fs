@@ -1119,6 +1119,43 @@ let initialize (jitCompiler: JitCompiler) =
                 arrAddr
         @>
 
+        // String equality: compare two strings byte-by-byte, return tagged bool
+        define "__str_eq" <@ fun (a: int64) (b: int64) ->
+            let lenA = load32i (a + 4L)
+            let lenB = load32i (b + 4L)
+            if lenA <> lenB then
+                4L  // false (different lengths)
+            else
+                let mutable i = 0L
+                let mutable equal = 1L
+                while i < lenA do
+                    if load8i (a + 8L + i) <> load8i (b + 8L + i) then
+                        equal <- 0L
+                    i <- i + 1L
+                if equal = 1L then 5L else 4L  // true=5, false=4
+        @>
+
+        // String concatenation: concat two strings into a new one
+        define "__str_concat" <@ fun (a: int64) (b: int64) ->
+            let lenA = load32i (a + 4L)
+            let lenB = load32i (b + 4L)
+            let newLen = lenA + lenB
+            let newStr = allocPtr()
+            store32i newStr 1L |> ignore
+            store32i (newStr + 4L) newLen |> ignore
+            let mutable i = 0L
+            while i < lenA do
+                store8i (newStr + 8L + i) (load8i (a + 8L + i)) |> ignore
+                i <- i + 1L
+            let mutable j = 0L
+            while j < lenB do
+                store8i (newStr + 8L + lenA + j) (load8i (b + 8L + j)) |> ignore
+                j <- j + 1L
+            let aligned = ((8L + newLen) + 7L) &&& ~~~7L
+            allocPtrSet (newStr + aligned) |> ignore
+            newStr
+        @>
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 

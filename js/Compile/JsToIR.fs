@@ -560,6 +560,8 @@ type CompileCtx = {
     mutable BoxedVars: Map<string, string>
     /// Variables known to hold JsArray-format arrays (for array method dispatch)
     mutable ArrayVars: Set<string>
+    /// Variables known to hold string values (for string method dispatch)
+    mutable StringVars: Set<string>
     /// Functions that use 'this' keyword (constructors) - need __this as extra param
     mutable ThisFunctions: Set<string>
     /// Constructor name -> final property layout (captured after compiling constructor body)
@@ -601,6 +603,7 @@ let makeCtx (escaping: Set<string>) =
       Globals = getPreludeGlobals()
       BoxedVars = Map.empty
       ArrayVars = Set.empty
+      StringVars = Set.empty
       ThisFunctions = Set.empty
       ConstructorLayouts = Map.empty }
 
@@ -1046,6 +1049,71 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | None ->
                 // Regular variable
                 (HL.Var name, [])
+
+    | EBinary(BinOp.Add, left, right)
+        when (match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
+             (match right with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
+        // String concatenation
+        let (l, lPre) = compileExpr ctx left
+        let (r, rPre) = compileExpr ctx right
+        let lTmp = fresh ctx "concatL"
+        let rTmp = fresh ctx "concatR"
+        let resultExpr = HL.Builtin("__str_concat", [HL.Var lTmp; HL.Var rTmp])
+        let resultTmp = fresh ctx "concatResult"
+        ctx.StringVars <- Set.add resultTmp ctx.StringVars
+        (HL.Var resultTmp, lPre @ rPre @ [HL.Set(lTmp, l); HL.Set(rTmp, r); HL.Set(resultTmp, resultExpr)])
+
+    | EBinary((BinOp.StrictEq | BinOp.Eq) as op, EUnary(UnaryOp.TypeOf, operand), EString typeName)
+    | EBinary((BinOp.StrictEq | BinOp.Eq) as op, EString typeName, EUnary(UnaryOp.TypeOf, operand)) ->
+        // typeof x === "string" -> compare typeof Smi result directly
+        let typeCode =
+            match typeName with
+            | "undefined" -> 1L  // (0 << 3) | 1
+            | "boolean"   -> 9L  // (1 << 3) | 1
+            | "number"    -> 17L // (2 << 3) | 1
+            | "string"    -> 25L // (3 << 3) | 1
+            | "object"    -> 33L // (4 << 3) | 1
+            | "function"  -> 41L // (5 << 3) | 1
+            | _ -> -1L
+        let (e, pre) = compileExpr ctx (EUnary(UnaryOp.TypeOf, operand))
+        let cmpResult = HL.Op(ICmp(W64, Eq), [e; HL.Const typeCode])
+        let toBool = HL.Op(IAdd W64, [cmpResult; HL.Const 4L])
+        (toBool, pre)
+
+    | EBinary((BinOp.StrictNe | BinOp.Ne), EUnary(UnaryOp.TypeOf, operand), EString typeName)
+    | EBinary((BinOp.StrictNe | BinOp.Ne), EString typeName, EUnary(UnaryOp.TypeOf, operand)) ->
+        let typeCode =
+            match typeName with
+            | "undefined" -> 1L
+            | "boolean"   -> 9L
+            | "number"    -> 17L
+            | "string"    -> 25L
+            | "object"    -> 33L
+            | "function"  -> 41L
+            | _ -> -1L
+        let (e, pre) = compileExpr ctx (EUnary(UnaryOp.TypeOf, operand))
+        let cmpResult = HL.Op(ICmp(W64, Ne), [e; HL.Const typeCode])
+        let toBool = HL.Op(IAdd W64, [cmpResult; HL.Const 4L])
+        (toBool, pre)
+
+    | EBinary((BinOp.StrictEq | BinOp.Eq | BinOp.StrictNe | BinOp.Ne) as op, left, right)
+        when (match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
+             (match right with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
+        // String equality: compare by value
+        let (l, lPre) = compileExpr ctx left
+        let (r, rPre) = compileExpr ctx right
+        let lTmp = fresh ctx "eqL"
+        let rTmp = fresh ctx "eqR"
+        let eqResult = HL.Builtin("__str_eq", [HL.Var lTmp; HL.Var rTmp])
+        match op with
+        | BinOp.StrictNe | BinOp.Ne ->
+            // Flip: if eq returns 5(true), we want 4(false) and vice versa
+            // 5 xor 1 = 4, 4 xor 1 = 5
+            let eqTmp = fresh ctx "eqTmp"
+            let flipped = HL.Op(IXor W64, [HL.Var eqTmp; HL.Const 1L])
+            (flipped, lPre @ rPre @ [HL.Set(lTmp, l); HL.Set(rTmp, r); HL.Set(eqTmp, eqResult)])
+        | _ ->
+            (eqResult, lPre @ rPre @ [HL.Set(lTmp, l); HL.Set(rTmp, r)])
 
     | EBinary(op, left, right) ->
         let (l, lPre) = compileExpr ctx left
@@ -1774,7 +1842,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
 
     | ECall(EProperty(strExpr, methodName), args)
-        when (match strExpr with EString _ -> true | _ -> false) &&
+        when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
              (match methodName with
               | "charAt" | "charCodeAt" | "substring" | "substr" | "slice"
               | "indexOf" | "lastIndexOf" | "split" | "replace"
@@ -1833,6 +1901,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let arrTmp = fresh ctx "splitResult"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
             (HL.Var arrTmp, allPre @ [HL.Set(arrTmp, resultExpr)])
+        | "charAt" | "substring" | "substr" | "slice" | "replace"
+        | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
+        | "repeat" | "padStart" | "padEnd" ->
+            let strResult = fresh ctx "strResult"
+            ctx.StringVars <- Set.add strResult ctx.StringVars
+            (HL.Var strResult, allPre @ [HL.Set(strResult, resultExpr)])
         | _ ->
             (resultExpr, allPre)
 
@@ -1957,6 +2031,18 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let propHash = Builtins.hashPropertyName prop
             let thisTmp = fresh ctx "this"
             (HL.ICGet(HL.Var thisTmp, propHash, int64 icAddr), [HL.Set(thisTmp, HL.Var "__this")])
+
+    | EProperty(strExpr, "length")
+        when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
+        // String .length: read length from string header, return as Smi
+        let (strE, strPre) = compileExpr ctx strExpr
+        let strTmp = fresh ctx "strLen"
+        let lenTmp = fresh ctx "rawLen"
+        // Read raw length from offset 4, convert to Smi
+        let readLen = HL.Load(W32, HL.Op(IAdd W64, [HL.Var strTmp; HL.Const 4L]))
+        let smiLen = HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var lenTmp; HL.Const 3L]); HL.Const 1L])
+        let resultTmp = fresh ctx "smiLen"
+        (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE); HL.Set(lenTmp, readLen); HL.Set(resultTmp, smiLen)])
 
     | EProperty(EVar arrName, "length") when Set.contains arrName ctx.ArrayVars ->
         // JsArray .length access using builtin
@@ -2761,6 +2847,36 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (EString _ as expr) ->
+            // String literal: track as string variable
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (ECall(EProperty(strExpr, methodName), _) as expr)
+            when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+                 (match methodName with
+                  | "charAt" | "substring" | "substr" | "slice" | "replace"
+                  | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
+                  | "repeat" | "padStart" | "padEnd" -> true
+                  | _ -> false) ->
+            // String method returning a string: track result as string variable
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (EBinary(BinOp.Add, l, r) as expr)
+            when (match l with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
+                 (match r with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (EVar v) when Set.contains v ctx.StringVars ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx (EVar v)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (EFunction _ | EAsyncFunction _ as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
@@ -2805,6 +2921,34 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | ECall(EProperty(_, "split"), _) as expr ->
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | EString _ as expr ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ECall(EProperty(strExpr, methodName), _) as expr
+            when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+                 (match methodName with
+                  | "charAt" | "substring" | "substr" | "slice" | "replace"
+                  | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
+                  | "repeat" | "padStart" | "padEnd" -> true
+                  | _ -> false) ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | EBinary(BinOp.Add, l, r) as expr
+            when (match l with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
+                 (match r with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | EVar v when Set.contains v ctx.StringVars ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx (EVar v)
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | EFunction _ | EAsyncFunction _ as expr ->
