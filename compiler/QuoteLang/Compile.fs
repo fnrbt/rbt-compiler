@@ -370,26 +370,22 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (condImp, _, env') = quotationToImpTyped env cond
         let (thenImp, thenType, env'') = quotationToImpTyped env' thenExpr
         let (elseImp, _, env''') = quotationToImpTyped env'' elseExpr
-        // Case codegen expects tagged booleans (4=false, 5=true), but ICmp produces 0/1.
-        // Convert: 0+4=4(false), 1+4=5(true)
-        let taggedCond = HL.Op(IAdd W64, [condImp; HL.Const 4L])
-        (HL.If(taggedCond, thenImp, elseImp), thenType, env''')
+        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        (HL.If(condImp, thenImp, elseImp), thenType, env''')
 
     // Boolean && (short-circuit AND) - F# compiles to IfThenElse but we can also match directly
     | SpecificCall <@ (&&) @> (_, _, [left; right]) ->
         let (leftImp, _, env') = quotationToImpTyped env left
         let (rightImp, _, env'') = quotationToImpTyped env' right
-        // a && b = if a then b else false; tag conditions for Case codegen (0/1 → 4/5)
-        let taggedLeft = HL.Op(IAdd W64, [leftImp; HL.Const 4L])
-        (HL.If(taggedLeft, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
+        // a && b = if a then b else false
+        (HL.If(leftImp, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
 
     // Boolean || (short-circuit OR)
     | SpecificCall <@ (||) @> (_, _, [left; right]) ->
         let (leftImp, _, env') = quotationToImpTyped env left
         let (rightImp, _, env'') = quotationToImpTyped env' right
-        // a || b = if a then true (1) else b; tag condition for Case codegen
-        let taggedLeft = HL.Op(IAdd W64, [leftImp; HL.Const 4L])
-        (HL.If(taggedLeft, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
+        // a || b = if a then true (1) else b
+        (HL.If(leftImp, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
 
     // Boolean not
     | SpecificCall <@ not @> (_, _, [arg]) ->
@@ -934,9 +930,8 @@ let rec quotationToStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * Compil
         let (condImp, _, ctx') = quotationToImpWithCtx ctx cond
         let (thenStmt, _) = quotationToStmtWithCtx ctx' thenBranch
         let (elseStmt, _) = quotationToStmtWithCtx ctx' elseBranch
-        // Tag condition for Case codegen: ICmp 0/1 → tagged 4/5
-        let taggedCond = HL.Op(IAdd W64, [condImp; HL.Const 4L])
-        (HL.If(taggedCond, thenStmt, elseStmt), ctx')
+        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        (HL.If(condImp, thenStmt, elseStmt), ctx')
 
     | Sequential(first, second) ->
         let (firstStmt, ctx') = quotationToStmtWithCtx ctx first
@@ -947,9 +942,8 @@ let rec quotationToStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * Compil
         let (condImp, _, ctx') = quotationToImpWithCtx ctx cond
         let (bodyStmt, _) = quotationToStmtWithCtx ctx' body
         // while cond do body → loop { if cond then { body; continue } else break }
-        // Tag condition for Case codegen: ICmp 0/1 → tagged 4/5
-        let taggedCond = HL.Op(IAdd W64, [condImp; HL.Const 4L])
-        (HL.Loop(HL.If(taggedCond, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), ctx')
+        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), ctx')
 
     // Mutable variable assignment: x <- value
     | VarSet(var, value) ->

@@ -86,9 +86,6 @@ let private compileBuiltin (jitCompiler: JitCompiler) (backend: IBackend) (name:
     let anfModule = ANF.anfModule hlModule
     let cpsModule = CpsConvert.convertModule anfModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    // Debug: print Linear CPS
-    let linearFunc = linearModule.Functions |> List.find (fun f -> f.Name = name)
-    // printfn "    Linear for %s: %s" name (Linearity.prettyExpr "      " linearFunc.Body)
     let lowModule = LowerToLowIR.lowerProgram linearModule
 
     // Find the function in the compiled module
@@ -241,14 +238,16 @@ let initialize (jitCompiler: JitCompiler) =
             let alignedSize = (rawSize + 7L) &&& ~~~7L
             allocPtrSet (addr + alignedSize) |> ignore
             let hdr = JsArray.header addr
-            (hdr .*-> fun h -> h.Tag) *<- 0  // Tag = 0 (small array)
+            (hdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
             JsArray.setLength hdr (int32 rawLen)
             addr
         @>
 
-        // Get array shape (tag)
+        // Get array shape: 0 = small (inline), 1 = large (trie)
+        // HeapTag.Array = 4 for small, 5 for large
         define "__arr_shape" <@ fun (arr: int64) ->
-            int64 (JsArray.tag (JsArray.header arr))
+            let tag = int64 (JsArray.tag (JsArray.header arr))
+            tag - 4L  // Convert 4 -> 0 (small), 5 -> 1 (large)
         @>
 
         // Get array length
@@ -264,7 +263,7 @@ let initialize (jitCompiler: JitCompiler) =
             let alignedSize = (rawSize + 7L) &&& ~~~7L
             allocPtrSet (addr + alignedSize) |> ignore
             let hdr = JsArray.header addr
-            (hdr .*-> fun h -> h.Tag) *<- 0
+            (hdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
             JsArray.setLength hdr (int32 rawLen)
             addr
         @>
@@ -467,7 +466,7 @@ let initialize (jitCompiler: JitCompiler) =
             let alignedSize = (rawSize + 7L) &&& ~~~7L
             allocPtrSet (newAddr + alignedSize) |> ignore
             let newHdr = JsArray.header newAddr
-            (newHdr .*-> fun h -> h.Tag) *<- 0
+            (newHdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
             JsArray.setLength newHdr (int32 newLen)
             // Copy elements
             let mutable i = 0L
@@ -477,6 +476,113 @@ let initialize (jitCompiler: JitCompiler) =
                 (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
                 i <- i + 1L
             newAddr
+        @>
+
+        // =========================================================================
+        // Array.isArray builtin
+        // =========================================================================
+
+        // Check if a value is a JsArray (heap pointer with tag byte = 4)
+        // Returns tagged true (5) or false (4)
+        define "__arr_is_array" <@ fun (value: int64) ->
+            let tag = value &&& 7L
+            if tag = 0L then
+                if value <> 0L then
+                    // Heap pointer - read tag byte at offset 0
+                    let heapTag = load8i value
+                    if heapTag = 4L then 5L  // true (HeapObjTag.Array = 4)
+                    else 4L  // false
+                else 4L  // null is not array
+            else 4L  // not heap pointer, so not array
+        @>
+
+        // =========================================================================
+        // Array.join builtin
+        // =========================================================================
+
+        // Join array elements as a string with separator
+        // arr: JsArray pointer, sep: JS value (undefined = ",", string = custom)
+        define "__method_arr_join" <@ fun (arr: int64) (sep: int64) ->
+            let hdr = JsArray.header arr
+            let len = int64 (JsArray.length hdr)
+
+            // Allocate output string buffer (generous estimate)
+            let strAddr = allocPtr()
+            let dataStart = strAddr + 8L
+
+            // Determine separator
+            let sepTag = sep &&& 7L
+            let mutable sepLen = 1L
+            let mutable sepIsDefault = 1L
+            if sepTag = 0L then
+                // Heap string - read its length
+                sepLen <- int64 (JsString.length (JsString.header sep))
+                sepIsDefault <- 0L
+
+            let mutable writePos = 0L
+            let mutable i = 0L
+            while i < len do
+                // Write separator between elements
+                if i > 0L then
+                    if sepIsDefault = 1L then
+                        // Default comma separator
+                        store8i (dataStart + writePos) 44L |> ignore
+                        writePos <- writePos + 1L
+                    else
+                        // Custom separator - copy bytes
+                        let mutable j = 0L
+                        while j < sepLen do
+                            let ch = load8i (sep + 8L + j)
+                            store8i (dataStart + writePos) ch |> ignore
+                            writePos <- writePos + 1L
+                            j <- j + 1L
+
+                // Get element
+                let compressed = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
+                let signbit = (compressed >>> 31) &&& 1L
+                let value = compressed ||| (signbit * 0xFFFFFFFF00000000L)
+                let elemTag = value &&& 7L
+
+                if elemTag = 1L then
+                    // Smi - convert to decimal string
+                    let raw = value >>> 3
+                    if raw = 0L then
+                        store8i (dataStart + writePos) 48L |> ignore
+                        writePos <- writePos + 1L
+                    else
+                        let mutable n = raw
+                        if n < 0L then
+                            store8i (dataStart + writePos) 45L |> ignore
+                            writePos <- writePos + 1L
+                            n <- 0L - n
+                        // Count digits
+                        let mutable digitCount = 0L
+                        let mutable temp = n
+                        while temp > 0L do
+                            digitCount <- digitCount + 1L
+                            temp <- temp / 10L
+                        // Write digits from end
+                        let mutable pos = writePos + digitCount - 1L
+                        temp <- n
+                        while temp > 0L do
+                            let d = temp - (temp / 10L) * 10L
+                            store8i (dataStart + pos) (d + 48L) |> ignore
+                            pos <- pos - 1L
+                            temp <- temp / 10L
+                        writePos <- writePos + digitCount
+                // else: undefined/null - skip (empty string contribution)
+
+                i <- i + 1L
+
+            // Write string header: tag=1 at offset 0-3, length at offset 4-7
+            store32i strAddr 1L |> ignore
+            store32i (strAddr + 4L) writePos |> ignore
+
+            // Update alloc pointer (8-byte aligned)
+            let totalSize = 8L + writePos
+            let alignedSize = (totalSize + 7L) &&& ~~~7L
+            allocPtrSet (strAddr + alignedSize) |> ignore
+            strAddr
         @>
 
         printfn "Compiled %d builtins" builtinsByName.Count

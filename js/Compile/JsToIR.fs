@@ -557,7 +557,7 @@ type CompileCtx = {
     Globals: Map<string, int64>
     /// Variables that are captured by a closure and mutated inside it
     /// Maps var name -> box variable name (the box is a heap-allocated cell)
-    BoxedVars: Map<string, string>
+    mutable BoxedVars: Map<string, string>
     /// Variables known to hold JsArray-format arrays (for array method dispatch)
     mutable ArrayVars: Set<string>
     /// Functions that use 'this' keyword (constructors) - need __this as extra param
@@ -1409,6 +1409,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Add captured variables to call
             (HL.Call(name, argExprs @ capturedArgs), List.concat argPres)
 
+    | ECall(EProperty(EVar "Array", "isArray"), [arg]) ->
+        // Array.isArray(x) - check if value is a JsArray
+        let (argExpr, argPre) = compileExpr ctx arg
+        (HL.Builtin("__arr_is_array", [argExpr]), argPre)
+
     | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
         // Method call on known global (Math.min, etc.)
         // Use direct slot access since we know the shape at compile time
@@ -1444,11 +1449,27 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | None ->
             failwithf "Global '%s' has unknown shape %d" objName shapeId
 
+    | ECall(EProperty(EArray _ as arrExpr, methodName), args)
+        when (match methodName with
+              | "push" | "pop" | "shift" | "unshift" | "indexOf"
+              | "includes" | "reverse" | "slice" | "join"
+              | "forEach" | "map" | "filter" | "reduce"
+              | "find" | "findIndex" | "some" | "every" -> true
+              | _ -> false) ->
+        // Array literal method call: store in temp, then dispatch as array method
+        let arrTmp = fresh ctx "arrlit"
+        ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+        let (arrE, arrPre) = compileExpr ctx arrExpr
+        let (resultExpr, resultPre) = compileExpr ctx (ECall(EProperty(EVar arrTmp, methodName), args))
+        (resultExpr, arrPre @ [HL.Set(arrTmp, arrE)] @ resultPre)
+
     | ECall(EProperty(EVar arrName, methodName), args)
         when Set.contains arrName ctx.ArrayVars &&
              (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" -> true
+              | "includes" | "reverse" | "slice" | "join"
+              | "forEach" | "map" | "filter" | "reduce"
+              | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
         // Array method dispatch: arr.method(args) using builtins
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
@@ -1496,6 +1517,254 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | "slice" ->
             // slice(start, end)
             (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
+        | "join" when args.Length = 0 ->
+            // join() with no args = join with undefined (default comma)
+            (HL.Builtin("__method_arr_join", [HL.Var arrName; HL.Const Js.Value.Tagged.jsUndefined]), [])
+        | "join" ->
+            // join(separator)
+            (HL.Builtin("__method_arr_join", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+
+        // =====================================================================
+        // Higher-order array methods: inline expansion with CallIndirect
+        // =====================================================================
+
+        | "forEach" ->
+            // arr.forEach(fn) → loop calling fn(elem) for each element
+            let fnTmp = fresh ctx "forEachFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let callRes = fresh ctx "feres"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(callRes, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(iTmp, HL.Const 1L)]  // Smi(0) = 1
+            (HL.Const Js.Value.Tagged.jsUndefined, allPre @ [HL.While(cond, loopBody)])
+
+        | "map" ->
+            // arr.map(fn) → new array with fn(elem) for each element
+            let fnTmp = fresh ctx "mapFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultArr = fresh ctx "mapResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let mappedTmp = fresh ctx "mapped"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(mappedTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(fresh ctx "_", HL.Builtin("__arr_set", [HL.Var resultArr; HL.Var iTmp; HL.Var mappedTmp]))
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [HL.Var lenTmp]))] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            // Track result as array var for chaining
+            ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
+            (HL.Var resultArr, allPre @ [HL.While(cond, loopBody)])
+
+        | "filter" ->
+            // arr.filter(fn) → new array with elements where fn(elem) is truthy
+            let fnTmp = fresh ctx "filterFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultArr = fresh ctx "filterResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let testTmp = fresh ctx "test"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(testTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                // If test is truthy (not false=4, not undefined=3, not null=2, not 0=Smi(0)=1)
+                // Simple check: test != false(4) and test != Smi(0)=1
+                HL.If(HL.Var testTmp,
+                    HL.Set(fresh ctx "_", HL.Builtin("__method_arr_push", [HL.Var resultArr; HL.Var elemTmp])),
+                    HL.seqList [])
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            // Allocate empty result array (length 0)
+            let smiZero = HL.Const 1L  // Smi(0) = 1
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [smiZero]))] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
+            (HL.Var resultArr, allPre @ [HL.While(cond, loopBody)])
+
+        | "reduce" ->
+            // arr.reduce(fn, init) → accumulated result
+            let fnTmp = fresh ctx "reduceFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let accTmp = fresh ctx "acc"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(accTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            // Initial value is second argument
+            let initVal = if argExprs.Length > 1 then argExprs.[1] else HL.Const Js.Value.Tagged.jsUndefined
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(accTmp, initVal)] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            (HL.Var accTmp, allPre @ [HL.While(cond, loopBody)])
+
+        | "find" ->
+            // arr.find(fn) → first element where fn(elem) is truthy, or undefined
+            let fnTmp = fresh ctx "findFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultTmp = fresh ctx "findResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let testTmp = fresh ctx "test"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(testTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.If(HL.Var testTmp,
+                    HL.seqList [
+                        HL.Set(resultTmp, HL.Var elemTmp)
+                        HL.Set(iTmp, HL.Var lenTmp)  // Break out of loop by setting i = len
+                    ],
+                    HL.seqList [])
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultTmp, HL.Const Js.Value.Tagged.jsUndefined)] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
+
+        | "findIndex" ->
+            // arr.findIndex(fn) → index of first element where fn(elem) is truthy, or -1
+            let fnTmp = fresh ctx "findIdxFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultTmp = fresh ctx "findIdxResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let testTmp = fresh ctx "test"
+            let smiNeg1 = HL.Const ((-1L <<< 3) ||| 1L)  // Smi(-1)
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(testTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.If(HL.Var testTmp,
+                    HL.seqList [
+                        // Convert loop index (Smi) to 0-based: idx = (i - 1) / 8 then Smi encode
+                        // Actually i is already a Smi loop index. Convert: (i >> 3) is raw index, then re-encode
+                        // Simpler: i is the Smi index directly, with offset.
+                        // i starts at Smi(0)=1, increments by 8 (Smi step).
+                        // To get the element index as Smi: i itself IS the Smi for that index.
+                        // Wait: Smi(0)=1, Smi(1)=9, Smi(2)=17...
+                        // The index value we want as Smi: subtract 1 from i to get Smi(0) for first, etc.
+                        // No: Smi(n) = (n << 3) | 1. So Smi(0)=1, Smi(1)=9. i starts at 1 (Smi 0).
+                        // The raw index = (i - 1) / 8 = (i >>> 3). Then Smi encode: ((i>>>3) << 3) | 1 = i.
+                        // So i IS already the correct Smi index. We just use i directly.
+                        HL.Set(resultTmp, HL.Var iTmp)
+                        HL.Set(iTmp, HL.Var lenTmp)  // Break
+                    ],
+                    HL.seqList [])
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultTmp, smiNeg1)] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
+
+        | "some" ->
+            // arr.some(fn) → true if fn(elem) is truthy for any element
+            let fnTmp = fresh ctx "someFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultTmp = fresh ctx "someResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let testTmp = fresh ctx "test"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(testTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.If(HL.Var testTmp,
+                    HL.seqList [
+                        HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))
+                        HL.Set(iTmp, HL.Var lenTmp)  // Break
+                    ],
+                    HL.seqList [])
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
+
+        | "every" ->
+            // arr.every(fn) → true if fn(elem) is truthy for all elements
+            let fnTmp = fresh ctx "everyFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultTmp = fresh ctx "everyResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let testTmp = fresh ctx "test"
+            let loopBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(testTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.If(HL.Var testTmp,
+                    HL.seqList [],  // truthy - continue
+                    HL.seqList [
+                        HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))
+                        HL.Set(iTmp, HL.Var lenTmp)  // Break
+                    ])
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
+
         | _ ->
             (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
 
@@ -2202,6 +2471,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (stmts @ allocStmts, Map.add v boxPtrVar bmap)
             ) ([], Map.empty)
 
+        // Update outer scope to read/write mutable captures through box pointers
+        if not boxVarMap.IsEmpty then
+            ctx.BoxedVars <- Map.foldBack Map.add boxVarMap ctx.BoxedVars
+
         let captureStmts =
             captured |> List.mapi (fun i capturedVar ->
                 if Set.contains capturedVar mutableCaptures then
@@ -2388,6 +2661,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (ECall(EProperty(EVar arrName, methodName), _) as expr)
+            when Set.contains arrName ctx.ArrayVars &&
+                 (match methodName with
+                  | "slice" | "map" | "filter" | "concat" -> true
+                  | _ -> false) ->
+            // Array method returning a new array: track result as array variable
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (EFunction _ | EAsyncFunction _ as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
@@ -2418,6 +2701,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Track as JsArray-format variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx (EArray elems)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ECall(EProperty(EVar arrName, methodName), _) as expr
+            when Set.contains arrName ctx.ArrayVars &&
+                 (match methodName with
+                  | "slice" | "map" | "filter" | "concat" -> true
+                  | _ -> false) ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | EFunction _ | EAsyncFunction _ as expr ->
@@ -2722,6 +3014,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     ]
                     (stmts @ allocStmts, Map.add v boxPtrVar bmap)
                 ) ([], Map.empty)
+
+            // Update outer scope to read/write mutable captures through box pointers
+            if not boxVarMap.IsEmpty then
+                ctx.BoxedVars <- Map.foldBack Map.add boxVarMap ctx.BoxedVars
 
             let captureStmts =
                 captured |> List.mapi (fun i capturedVar ->

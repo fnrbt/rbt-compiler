@@ -135,32 +135,22 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    // Debug: print function definitions
-    for f in prog.Functions do
-        ()
-
     // HL.Module → ANF
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "[stage] ANF...\n")
     let anfProg = ANF.anfModule prog
 
     // ANF → CPS
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "[stage] CPS...\n")
     let cpsProg = CpsConvert.convertModule anfProg
 
     // CPS → Linear (with closure conversion)
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "[stage] Linear...\n")
     let linearProg = Linearity.linearizeProgram cpsProg
 
     // Linear → LowIR
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "[stage] LowIR...\n")
     let lowProg = LowerToLowIR.lowerProgram linearProg
 
     // LowIR Program → machine code bytes (with builtin registry)
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "[stage] CodeGen...\n")
     let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
 
     // Write to executable memory
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "[stage] WriteCode...\n")
     jit.WriteCode(code)
 
 /// Compile JS source to executable function (with heap state)
@@ -195,15 +185,11 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     let ast = parse source
 
     // JS AST → IR Program (with functions)
-    eprintfn "  [compile] JsToIR..."
     let prog = compileProgramToIR ast
-    eprintfn "  [compile] syncShapeTable..."
     // Sync shapes to shape table for IC slow path
     syncShapeTable()
-    eprintfn "  [compile] compileProgramToMachineCode..."
     // Program → machine code
     let addr = compileProgramToMachineCode backend jit prog
-    eprintfn "  [compile] done"
 
     // Create callable delegate
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)

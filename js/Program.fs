@@ -934,7 +934,7 @@ let testLevel14() =
 
     // Array.isArray
     test "Array.isArray on array" "Array.isArray([1, 2, 3])" "true"
-    test "Array.isArray on object" "Array.isArray({ length: 3 })" "true"  // Has length, so array-like
+    test "Array.isArray on object" "Array.isArray({ length: 3 })" "false"
     test "Array.isArray on number" "Array.isArray(42)" "false"
 
     // push
@@ -1182,11 +1182,10 @@ let runAllTests() =
         testLevel9()
         testLevel10()
         testLevel11()
-        testLevel12()  // Testing with trivial slow path
+        testLevel14()
+        testLevel15()
+        testLevel12()  // Testing with trivial slow path (some IC issues)
         testLevel13()
-        // testLevel14()  // Array method tests
-        // testLevel15()  // Requires string methods
-        // testLevel16()  // Requires higher-order array methods
         testLevel17()
         // testLevel18()  // Requires advanced features
     ]

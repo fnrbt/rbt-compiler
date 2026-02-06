@@ -318,6 +318,7 @@ type JsValue with
     member this.IsUndefined = isUndefined this.Bits
     member this.IsBool = isBool this.Bits
     member this.IsFunction = isFunction this.Bits
+    member this.IsArray = isArray this.Bits
     member this.IsTruthy = toBool this.Bits
 
     member this.AsDouble = toNumber this.Bits

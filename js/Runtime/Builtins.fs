@@ -92,7 +92,7 @@ let inline toBool (v: JsValue) : bool = Js.Value.Tagged.toBool v.Bits
 let inline toInt32 (v: JsValue) : int32 = Js.Value.Tagged.toInt32 v.Bits
 
 /// Convert JsValue to display string
-let valueToString (v: JsValue) : string =
+let rec valueToString (v: JsValue) : string =
     if v.IsDouble then
         let d = v.AsDouble
         if d = Math.Floor(d) && Math.Abs(d) < 1e15 then
@@ -101,6 +101,19 @@ let valueToString (v: JsValue) : string =
             sprintf "%g" d
     elif v.IsInt32 then
         sprintf "%d" (v.ToInt32())
+    elif v.IsArray then
+        // JsArray format: [tag:4][length:4][elem0:4]...
+        let ptr = nativeint v.Bits
+        let length = Marshal.ReadInt32(ptr + 4n)
+        let elems = [|
+            for i in 0 .. length - 1 do
+                let compressed = Marshal.ReadInt32(ptr + 8n + nativeint (i * 4))
+                // Sign-extend compressed 32-bit value to 64-bit
+                let extended = int64 compressed
+                let elemValue = JsValue.FromBits(extended)
+                valueToString elemValue
+        |]
+        String.concat "," elems
     elif v.IsFunction then
         "function"
     elif v.IsObject then
@@ -1765,8 +1778,9 @@ let createRegistry () : IntrinsicRegistry =
     // =========================================================================
 
     // Get array tag (to distinguish small vs large)
+    // Returns 0 for small, 1 for large (tag byte is 4 for small, 5 for large)
     def "__arr_shape" <@ fun (arr: int64) ->
-        int64 (JsArray.tag (JsArray.header arr))
+        int64 (JsArray.tag (JsArray.header arr)) - 4L
     @>
 
     // Get array length (works for both small and large)
@@ -1792,7 +1806,7 @@ let createRegistry () : IntrinsicRegistry =
         allocPtrSet (addr + alignedSize) |> ignore
         // Initialize header via accessor module
         let hdr = JsArray.header addr
-        (hdr .*-> fun h -> h.Tag) *<- 0  // Tag = 0 (small array)
+        (hdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
         JsArray.setLength hdr (int32 rawLen)
         addr
     @>
@@ -1839,7 +1853,7 @@ let createRegistry () : IntrinsicRegistry =
         let alignedSize = (rawSize + 7L) &&& ~~~7L
         allocPtrSet (addr + alignedSize) |> ignore
         let hdr = JsArray.header addr
-        (hdr .*-> fun h -> h.Tag) *<- 0
+        (hdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
         JsArray.setLength hdr (int32 rawLen)
         addr
     @>
@@ -1928,7 +1942,7 @@ let createRegistry () : IntrinsicRegistry =
         allocPtrSet newPtr |> ignore
         // Initialize header using TypedPtr
         let hdr: Ptr<LargeArrayHeader> = ptr headerAddr
-        (hdr .*-> fun h -> h.Tag) *<- int32 LargeArrayTag
+        (hdr .*-> fun h -> h.Tag) *<- 5  // HeapTag.Array(4) + LargeArrayTag(1) = 5
         (hdr .*-> fun h -> h.Length) *<- int32 length
         (hdr .*-> fun h -> h.Depth) *<- 0
         (hdr .*-> fun h -> h.TailLen) *<- int32 tailLen

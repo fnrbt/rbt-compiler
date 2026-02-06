@@ -252,7 +252,7 @@ let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
             Instr(X64.push Reg.RBP)
             Instr(X64.movRegReg Reg.RBP Reg.RSP)
             // Reserve space for local param slots + locals
-            Instr(X64.subImm32 Reg.RSP (paramSlotsSize + 256))
+            Instr(X64.subImm32 Reg.RSP (paramSlotsSize + 2048))
 
             // Load argCount from [RBP + 24]
             Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
@@ -657,16 +657,29 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
 
     // Pre-compiled builtins - look up address and generate call
+    // Must save/restore caller-saved registers (R8-R11, RDX) since builtins clobber them
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
         let addr = BuiltinRegistry.getAddress builtins name
+        // Find allocated caller-saved registers to save
+        let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
+        let allocatedCallerSaved =
+            ctx.VRegLoc
+            |> Seq.choose (fun kv ->
+                match kv.Value with
+                | InReg reg when List.contains reg callerSavedRegs -> Some reg
+                | _ -> None)
+            |> Seq.distinct |> Seq.toList
         // Push args in reverse order (stack calling convention)
+        // Use RCX for loading args to avoid clobbering saved registers
         let pushArgs = args |> List.rev |> List.map (fun arg ->
             seqList [
-                loadAtomTo ctx arg Reg.RAX
-                Instr(X64.push Reg.RAX)
+                loadAtomTo ctx arg Reg.RCX
+                Instr(X64.push Reg.RCX)
             ])
         let argBytes = List.length args * 8
         seqList [
+            // Save caller-saved registers
+            yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
             // Push arguments
             yield! pushArgs
             // Load function address and call
@@ -675,6 +688,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             // Clean up stack (caller cleanup)
             if argBytes > 0 then
                 Instr(X64.addImm32 Reg.RSP argBytes)
+            // Restore caller-saved registers (reverse order)
+            yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
         ]
 
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
@@ -686,19 +701,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
     let acc = ResizeArray<S>()
     let mutable current = expr
     let mutable running = true
-    let mutable iters = 0
-
     while running do
-        iters <- iters + 1
-        if iters > 0 then
-            let tag = match current with
-                      | LetAtom _ -> "LetAtom"
-                      | LetPrim _ -> "LetPrim"
-                      | LetLoad _ -> "LetLoad"
-                      | Store _ -> "Store"
-                      | LetICGet _ -> "LetICGet"
-                      | _ -> "Other"
-            System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "iter=%d tag=%s\n" iters tag)
         match current with
         // === Linear cases: accumulate and continue ===
         | LetAtom(vr, atom, body) ->
@@ -902,7 +905,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 acc.Add(Instr(X64.movRegReg Reg.RCX Reg.RAX))
                 acc.Add(Instr(movMemDisp8Reg Reg.R13 0y Reg.R12))
                 acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RCX))
-                acc.Add(Instr(X64.addImm32 Reg.RSP 512))
+                acc.Add(Instr(X64.addImm32 Reg.RSP 4096))
                 acc.Add(Instr(X64.pop Reg.R13))
                 acc.Add(Instr(X64.pop Reg.R12))
                 acc.Add(Instr(X64.pop Reg.RBP))
@@ -935,7 +938,9 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         // === Branching cases: compile branches recursively, stop ===
         | Case(cond, thenBranch, elseBranch) ->
             // With 3-bit tagging, false=4, true=5
-            // Compare against false (4): if equal to false, go to else
+            // QuoteLang ICmp produces C-booleans: false=0, true=1
+            // Normalize: OR with 4 maps 0→4, 1→5, 4→4, 5→5
+            // Then compare against false (4): if equal, go to else
             let thenCtx = {
                 FreeRegs = List.ofSeq ctx.FreeRegs
                 VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
@@ -951,7 +956,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             acc.Add(LabelBlock [
                 ("if_check", seqList [
                     loadAtom ctx cond
-                    Instr(X64.movImm64 Reg.RCX 4UL)  // Load false value
+                    Instr(X64.orImm32 Reg.RAX 4)      // Normalize: 0→4, 1→5, 4→4, 5→5
+                    Instr(X64.movImm64 Reg.RCX 4UL)   // Load false value
                     Br(Cond.CEqual(Reg.RAX, Reg.RCX), "if_else", "if_then")
                 ])
                 ("if_then", compile thenCtx builtins thenBranch)
@@ -1224,7 +1230,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         Instr(X64.push Reg.R12)  // Allocation pointer
         Instr(X64.push Reg.R13)  // Context pointer
         // Allocate stack frame (adjusted for extra push)
-        Instr(X64.subImm32 Reg.RSP 512)
+        Instr(X64.subImm32 Reg.RSP 4096)
         // Store context pointer in R13 for fast access
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
@@ -1255,7 +1261,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
         Instr(X64.push Reg.R13)
-        Instr(X64.subImm32 Reg.RSP 512)
+        Instr(X64.subImm32 Reg.RSP 4096)
         // Store context pointer in R13
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
@@ -1280,7 +1286,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let prologue = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
-        Instr(X64.subImm32 Reg.RSP 256)
+        Instr(X64.subImm32 Reg.RSP 2048)
     ]
 
     // Load parameters from stack into vregs
@@ -1314,7 +1320,6 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) : byte[] =
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf ">>> ENTER compileProgramToBytes, %d funcs\n" (List.length prog.Functions))
     // Compile each function as a labeled block
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
@@ -1329,7 +1334,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let prologue = seqList [
                 Instr(X64.push Reg.RBP)
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
-                Instr(X64.subImm32 Reg.RSP 256)
+                Instr(X64.subImm32 Reg.RSP 2048)
             ]
 
             // Load parameters into vregs
@@ -1357,17 +1362,13 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ) |> seqList
 
             // Function body
-            System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "COMPILING_FUNC %s (%d params)\n" func.Name func.Params)
             let body =
                 try
                     compile ctx builtins func.Body
                 with ex ->
                     failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
-            System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "COMPILED_FUNC %s\n" func.Name)
             (func.Name, seqList [prologue; loadParams; body]))
 
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", sprintf "=== %d funcs: %s\n" (List.length prog.Functions) (prog.Functions |> List.map (fun f -> f.Name) |> String.concat ", "))
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "compiling main...\n")
     // Compile main (with heap state setup)
     let mainCtx = {
         FreeRegs = allocatableRegs
@@ -1383,7 +1384,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         Instr(X64.push Reg.R12)  // Allocation pointer
         Instr(X64.push Reg.R13)  // Context pointer
         // Allocate generous stack frame (many vregs may be spilled to stack)
-        Instr(X64.subImm32 Reg.RSP 512)
+        Instr(X64.subImm32 Reg.RSP 4096)
         // Store context pointer in R13 for fast access
         Instr(X64.movRegReg Reg.R13 argReg)
         // Load allocation pointer from context into R12
@@ -1396,7 +1397,5 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         ("main", seqList [mainPrologue; mainBody]) :: funcBlocks
     )
 
-    System.IO.File.AppendAllText("/tmp/codegen_log.txt", "main body compiled OK\nassembling...\n")
     let result = Js.Asm.StructuredAsm.compile backend "main" full
-    eprintfn "      [codegen] assembly done, %d bytes" result.Length
     result
