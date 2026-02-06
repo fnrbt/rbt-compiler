@@ -37,11 +37,7 @@
     <Compile Include="Lang\Lexer.fs" />
     <Compile Include="Lang\Parser.fs" />
 
-    <!-- Inline caches -->
-    <Compile Include="IC\PropertyIC.fs" />
-
     <!-- Compile: JS AST → HighLang -->
-    <Compile Include="Compile\RuntimeFunctions.fs" />
     <Compile Include="Compile\JsToIR.fs" />
     <Compile Include="Compile\Compile.fs" />
 

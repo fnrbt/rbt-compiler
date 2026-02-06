@@ -2,11 +2,7 @@
 /// Uses new 3-bit tagging and JsVal/HeapVal discriminated unions
 module Js.Runtime.Gc
 
-open System
 open System.Runtime.InteropServices
-open Js.Asm.StructuredV2
-open Js.Asm.Encoding
-open Js.Asm.Jit
 open Js.Value.Tagged
 open Js.Value.JsTypes
 open Js.Object.JsObject
@@ -220,30 +216,3 @@ let collect (heap: Heap) (stackBase: nativeint) (stackTop: nativeint) : unit =
     let bytesUsed = int (toFree - toBase)
     heap.FlipSpaces(bytesUsed)
 
-// ============================================================================
-// GC Delegate and Entry Point
-// ============================================================================
-
-/// Delegate type for GC routine (called from native code)
-type GcFunc = delegate of stackBase: nativeint * stackTop: nativeint -> unit
-
-/// Compile GC entry point (calls F# collect function)
-let compileGcEntry (jit: JitCompiler) (heap: Heap) : nativeint =
-    let collectFunc = Marshal.GetFunctionPointerForDelegate(GcFunc(fun stackBase stackTop ->
-        collect heap stackBase stackTop
-    ))
-
-    // Simple wrapper that calls F# collect
-    let code = asm (
-        S.seq [
-            // Args already in RDI, RSI (stack base, top) on SysV ABI
-            // On Windows: RCX, RDX
-            S.sub Reg.RSP 8        // Align stack
-            S.movi64 Reg.RAX (uint64 collectFunc)
-            S.raw [| 0xFFuy; 0xD0uy |]  // call rax
-            S.addi Reg.RSP 8
-            S.ret
-        ]
-    )
-
-    jit.WriteCode(code)
