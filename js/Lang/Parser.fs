@@ -109,6 +109,7 @@ let rec private parsePrimary state =
         | TNull -> advance state |> ignore; ENull
         | TUndefined -> advance state |> ignore; EUndefined
         | TThis -> advance state |> ignore; EThis
+        | TSuper -> advance state |> ignore; EVar "super"
         | TIdent name -> advance state |> ignore; EVar name
         | TTemplateNoSub s -> advance state |> ignore; EString s
         | TTemplateHead _ -> parseTemplateLiteral state
@@ -269,7 +270,12 @@ and private parseCall state =
     postfix state parsePrimary [
         TLParen, (fun state expr ->
             let args = if check state TRParen then []
-                       else sepByUntil state TRParen TComma (fun state -> parseAssignment state)
+                       else sepByUntil state TRParen TComma (fun state ->
+                           if peek state = TDotDotDot then
+                               advance state |> ignore
+                               ESpread(parseAssignment state)
+                           else
+                               parseAssignment state)
             expect state TRParen
             ECall(expr, args))
         TDot, (fun state expr ->
@@ -363,6 +369,7 @@ and private parseExpr state = parseAssignment state
 
 /// Parse parameter list, returning (names, defaultStmts)
 /// Default params are desugared: function f(x = 10) -> f(x) with body prefix: if (x === undefined) x = 10;
+/// Rest params are marked with "..." prefix: function f(a, ...rest) -> params = ["a"; "...rest"]
 and private parseParametersWithDefaults state : string list * Stmt list =
     bracketed state TLParen TRParen (fun state ->
         if check state TRParen then ([], [])
@@ -370,18 +377,27 @@ and private parseParametersWithDefaults state : string list * Stmt list =
             let names = ResizeArray<string>()
             let defaults = ResizeArray<Stmt>()
             let items = sepByUntil state TRParen TComma (fun state ->
-                match advance state with
-                | TIdent p ->
-                    names.Add(p)
-                    if matchTok state TAssign then
-                        let defaultExpr = parseAssignment state
-                        // if (p === undefined) p = defaultExpr;
-                        defaults.Add(SIf(
-                            EBinary(StrictEq, EVar p, EUndefined),
-                            SExpr(EAssign(EVar p, defaultExpr)),
-                            None))
-                    p
-                | _ -> failwith "Expected parameter name"
+                if peek state = TDotDotDot then
+                    advance state |> ignore  // consume ...
+                    match advance state with
+                    | TIdent p ->
+                        let restName = "..." + p
+                        names.Add(restName)
+                        restName
+                    | _ -> failwith "Expected parameter name after ..."
+                else
+                    match advance state with
+                    | TIdent p ->
+                        names.Add(p)
+                        if matchTok state TAssign then
+                            let defaultExpr = parseAssignment state
+                            // if (p === undefined) p = defaultExpr;
+                            defaults.Add(SIf(
+                                EBinary(StrictEq, EVar p, EUndefined),
+                                SExpr(EAssign(EVar p, defaultExpr)),
+                                None))
+                        p
+                    | _ -> failwith "Expected parameter name"
             )
             (items, List.ofSeq defaults)
     )
@@ -810,15 +826,39 @@ and private parseClassDecl state =
             ))
         )
 
-    // If there's a parent class, call super() in constructor
-    // Desugar: at the start of constructor, call ParentClass.call(this, ...args)
-    // For simplicity: if extends, add parent constructor call at start
-    let superCallStmts =
+    // Handle inheritance: rewrite super() calls and copy parent methods
+    let constructorBody' =
         match parentClass with
-        | Some _parent -> []  // TODO: super() calls
-        | None -> []
+        | Some parent ->
+            // Rewrite super(args) in constructor body to Parent(this, args)
+            let rec rewriteSuperExpr expr =
+                match expr with
+                | ECall(EVar "super", args) ->
+                    // super(args) -> Parent(args) — called within child constructor,
+                    // the compiler's ThisFunctions mechanism will pass __this automatically
+                    ECall(EVar parent, args)
+                | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
+                | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
+                | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
+                | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
+                | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
+                | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
+                | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
+                | _ -> expr
+            let rec rewriteSuperStmt stmt =
+                match stmt with
+                | SExpr e -> SExpr(rewriteSuperExpr e)
+                | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
+                | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
+                | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
+                | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
+                | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
+                | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
+                | _ -> stmt
+            List.map rewriteSuperStmt constructorBody
+        | None -> constructorBody
 
-    let fullBody = superCallStmts @ constructorBody @ selfStmt @ methodStmts
+    let fullBody = constructorBody' @ selfStmt @ methodStmts
     SFunction(className, constructorParams, fullBody)
 
 let parse (input: string) : Program =

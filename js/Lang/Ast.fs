@@ -146,11 +146,13 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         Set.union (exprFreeVars cond) (Set.union (exprFreeVars t) (exprFreeVars f))
     | EFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
-        Set.difference bodyVars (Set.ofList parameters)
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList cleanParams)
     | EAwait expr -> exprFreeVars expr
     | EAsyncFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
-        Set.difference bodyVars (Set.ofList parameters)
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList cleanParams)
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ESpread e -> exprFreeVars e
@@ -191,7 +193,9 @@ and stmtFreeVars (stmt: Stmt) : string list =
         Set.union iterVars bodyVars |> Set.toList
     | SFunction(name, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
-        Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList
+        // Strip "..." prefix from rest params for free var analysis
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList (name :: cleanParams)) |> Set.toList
     | SAsyncFunction(name, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList

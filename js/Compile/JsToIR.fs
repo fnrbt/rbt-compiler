@@ -58,19 +58,21 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | EFunction(name, params', body) ->
         // Function expression: free vars are those used but not in params
         let bodyVars = freeVarsStmts body
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         let boundVars =
             match name with
-            | Some n -> Set.add n (Set.ofList params')
-            | None -> Set.ofList params'
+            | Some n -> Set.add n (Set.ofList cleanParams)
+            | None -> Set.ofList cleanParams
         Set.difference bodyVars boundVars
     | EAwait expr -> freeVarsExpr expr
     | EAsyncFunction(name, params', body) ->
         // Async function expression: same as regular function
         let bodyVars = freeVarsStmts body
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         let boundVars =
             match name with
-            | Some n -> Set.add n (Set.ofList params')
-            | None -> Set.ofList params'
+            | Some n -> Set.add n (Set.ofList cleanParams)
+            | None -> Set.ofList cleanParams
         Set.difference bodyVars boundVars
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
@@ -120,12 +122,14 @@ and freeVarsStmt (stmt: Stmt) : Set<string> =
         // Function declaration: binds name, params are local
         // Use freeVarsStmts to properly track local variable declarations
         let bodyVars = freeVarsStmts body
-        let localVars = Set.ofList (name :: params')
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        let localVars = Set.ofList (name :: cleanParams)
         Set.difference bodyVars localVars
     | SAsyncFunction(name, params', body) ->
         // Async function declaration: same as regular function
         let bodyVars = freeVarsStmts body
-        let localVars = Set.ofList (name :: params')
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        let localVars = Set.ofList (name :: cleanParams)
         Set.difference bodyVars localVars
     | SThrow expr -> freeVarsExpr expr
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
@@ -560,6 +564,8 @@ type CompileCtx = {
     mutable ClosureVars: Set<string>
     /// In async function context: Some(promiseVar) means return should resolve the promise
     AsyncPromiseVar: string option
+    /// Whether we're inside a function that uses 'this' (has __this param)
+    InThisFunction: bool
     /// Global values from prelude (Array, Math, Promise, etc.)
     /// Maps global name -> int64 value (heap pointer or immediate)
     Globals: Map<string, int64>
@@ -576,6 +582,8 @@ type CompileCtx = {
     mutable ConstructorLayouts: Map<string, Map<string, int>>
     /// Function name -> parameter count (for padding missing args with undefined)
     mutable FunctionParamCounts: Map<string, int>
+    /// Function name -> rest param start index (for packing trailing args into array)
+    mutable RestParamFunctions: Map<string, int>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -610,13 +618,15 @@ let makeCtx (escaping: Set<string>) =
       ConstVars = Set.empty
       ClosureVars = Set.empty
       AsyncPromiseVar = None
+      InThisFunction = false
       Globals = getPreludeGlobals()
       BoxedVars = Map.empty
       ArrayVars = Set.empty
       StringVars = Set.empty
       ThisFunctions = Set.empty
       ConstructorLayouts = Map.empty
-      FunctionParamCounts = Map.empty }
+      FunctionParamCounts = Map.empty
+      RestParamFunctions = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -1468,6 +1478,18 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let allStmts = List.concat argPres @ [HL.Set(closureTmp, HL.Var name)] @ funcPtrStmts
             (HL.CallIndirect(funcPtr, closureArg :: paddedArgs), allStmts)
         else
+            // Pack rest arguments into array if callee has rest param
+            let args =
+                match Map.tryFind name ctx.RestParamFunctions with
+                | Some restIdx when args.Length >= restIdx ->
+                    let normalArgs = args |> List.take restIdx
+                    let restArgs = args |> List.skip restIdx
+                    // Optimization: f(...arr) passes arr directly instead of creating [..arr]
+                    match restArgs with
+                    | [ESpread(expr)] -> normalArgs @ [expr]
+                    | _ -> normalArgs @ [EArray restArgs]
+                | _ -> args
+
             // Regular function call (lambda lifted)
             let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
@@ -1485,8 +1507,27 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 | Some captures -> captures |> List.map HL.Var
                 | None -> []
 
-            // Add captured variables to call
-            (HL.Call(name, paddedArgs @ capturedArgs), List.concat argPres)
+            // If calling a ThisFunction (like a super() call), pass __this from current context
+            let isSuperCall = Set.contains name ctx.ThisFunctions && ctx.InThisFunction
+            let finalArgs =
+                if isSuperCall then
+                    HL.Var "__this" :: paddedArgs @ capturedArgs
+                else
+                    paddedArgs @ capturedArgs
+            // After super call, merge parent's constructor layout into __this__ layout
+            // so child constructor assigns properties at correct slots
+            if isSuperCall then
+                match Map.tryFind name ctx.ConstructorLayouts with
+                | Some parentLayout ->
+                    let thisKey = "__this__"
+                    let currentLayout =
+                        match Map.tryFind thisKey ctx.ObjectLayouts with
+                        | Some l -> l
+                        | None -> Map.empty
+                    let mergedLayout = Map.foldBack Map.add parentLayout currentLayout
+                    ctx.ObjectLayouts <- Map.add thisKey mergedLayout ctx.ObjectLayouts
+                | None -> ()
+            (HL.Call(name, finalArgs), List.concat argPres)
 
     | ECall(EProperty(EVar "Array", "isArray"), [arg]) ->
         // Array.isArray(x) - check if value is a JsArray
@@ -1539,7 +1580,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ECall(EProperty(EArray _ as arrExpr, methodName), args)
         when (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
@@ -1554,7 +1595,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         when Set.contains arrName ctx.ArrayVars &&
              (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
@@ -1616,6 +1657,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | "fill" ->
             // fill(value) - fill array with value, returns array
             (HL.Builtin("__method_arr_fill", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+        | "splice" when args.Length >= 2 ->
+            // splice(start, deleteCount) - remove elements, return removed array
+            (HL.Builtin("__method_arr_splice", [HL.Var arrName; argExprs.[0]; argExprs.[1]]), List.concat argPres)
+        | "splice" when args.Length = 1 ->
+            // splice(start) - remove from start to end
+            let lenTmp = fresh ctx "spliceLen"
+            (HL.Builtin("__method_arr_splice", [HL.Var arrName; argExprs.[0]; HL.Var lenTmp]),
+             List.concat argPres @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))])
+        | "sort" ->
+            // sort() - numeric sort in-place (no comparator support yet)
+            (HL.Builtin("__method_arr_sort_numeric", [HL.Var arrName]), List.concat argPres)
 
         // =====================================================================
         // Higher-order array methods: inline expansion with CallIndirect
@@ -2531,6 +2583,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // 2. Call Ctor with this=newObj (using JsCall for lambda-lifted functions)
         // 3. Return newObj
 
+        // Pack rest arguments into array if constructor has rest param
+        let args =
+            match Map.tryFind ctorName ctx.RestParamFunctions with
+            | Some restIdx when args.Length >= restIdx ->
+                let normalArgs = args |> List.take restIdx
+                let restArgs = args |> List.skip restIdx
+                normalArgs @ [EArray restArgs]
+            | _ -> args
+
         // Compile arguments
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
@@ -2973,7 +3034,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some (ECall(EProperty(EVar arrName, methodName), _) as expr)
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
-                  | "slice" | "map" | "filter" | "concat" -> true
+                  | "slice" | "map" | "filter" | "concat" | "splice" -> true
                   | _ -> false) ->
             // Array method returning a new array: track result as array variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
@@ -3052,7 +3113,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | ECall(EProperty(EVar arrName, methodName), _) as expr
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
-                  | "slice" | "map" | "filter" | "concat" -> true
+                  | "slice" | "map" | "filter" | "concat" | "splice" -> true
                   | _ -> false) ->
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx expr
@@ -3223,6 +3284,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 HL.Return [HL.Const(SpecialValues.undefinedValue())]
 
     | SFunction(name, parameters, body) ->
+        // Detect and strip rest parameter (marked with "..." prefix by parser)
+        let hasRest = parameters |> List.exists (fun p -> p.StartsWith("..."))
+        let (cleanParams, restParamName) =
+            if hasRest then
+                let rest = parameters |> List.find (fun p -> p.StartsWith("..."))
+                let restName = rest.Substring(3) // strip "..."
+                let nonRest = parameters |> List.filter (fun p -> not (p.StartsWith("...")))
+                ctx.RestParamFunctions <- Map.add name (List.length nonRest) ctx.RestParamFunctions
+                (nonRest @ [restName], Some restName)
+            else
+                (parameters, None)
+        let parameters = cleanParams
+
         // Record parameter count for missing-argument padding
         ctx.FunctionParamCounts <- Map.add name (List.length parameters) ctx.FunctionParamCounts
 
@@ -3282,7 +3356,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
                               KnownFunctions = Set.add name ctx.KnownFunctions
-                              BoxedVars = innerBoxedVars }
+                              BoxedVars = innerBoxedVars
+                              InThisFunction = bodyUsesThis }
+            // Mark rest param as ArrayVar so array methods work on it
+            match restParamName with
+            | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
+            | None -> ()
 
             // Generate capture loading preamble
             let captureLoads =
@@ -3379,7 +3458,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
-                              KnownFunctions = Set.add name ctx.KnownFunctions }
+                              KnownFunctions = Set.add name ctx.KnownFunctions
+                              InThisFunction = bodyUsesThis }
+            // Mark rest param as ArrayVar so array methods work on it
+            match restParamName with
+            | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
+            | None -> ()
 
             let bodyStmts = body |> List.map (compileStmt funcCtx)
             // Save constructor layout before restoring (use funcCtx since that's what the body modifies)

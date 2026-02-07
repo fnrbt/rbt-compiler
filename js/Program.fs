@@ -1294,6 +1294,26 @@ let testLevel19() =
     test "Num plus string" "42 + ' is it'" "42 is it"
     test "String plus bool" "'is: ' + true" "is: true"
     test "String plus null" "'x: ' + null" "x: null"
+    // Class inheritance
+    test "Class extends" "class Animal { constructor(name) { this.name = name; } } class Dog extends Animal { constructor(name) { super(name); this.type = 'dog'; } } var d = new Dog('Rex'); d.name" "Rex"
+    test "Class extends type" "class Animal { constructor(name) { this.name = name; } } class Dog extends Animal { constructor(name) { super(name); this.type = 'dog'; } } var d = new Dog('Rex'); d.type" "dog"
+    test "Class extends method" "class Shape { constructor(name) { this.name = name; } area() { return 0; } } class Rect extends Shape { constructor(w, h) { super('rect'); this.w = w; this.h = h; } area() { return this.w * this.h; } } var r = new Rect(3, 4); r.area()" "12"
+    test "Class extends 3 props" "class A { constructor(x) { this.a = x; } } class B extends A { constructor(x, y) { super(x); this.b = y; this.c = x + y; } } var o = new B(10, 20); o.a + o.b + o.c" "60"
+    // Rest parameters
+    test "Rest params basic" "function sum(...nums) { var total = 0; for (var i = 0; i < nums.length; i++) { total = total + nums[i]; } return total; } sum(1, 2, 3)" "6"
+    test "Rest params with regular" "function f(a, ...rest) { return a + rest.length; } f(10, 20, 30)" "12"
+    test "Rest params empty" "function f(a, ...rest) { return rest.length; } f(10)" "0"
+    // Spread in function calls
+    test "Spread in call" "function sum(...nums) { var t = 0; for (var i = 0; i < nums.length; i++) { t = t + nums[i]; } return t; } var a = [1, 2, 3]; sum(...a)" "6"
+    test "Spread with regular arg" "function f(x, ...rest) { return x + rest[0]; } var a = [20, 30]; f(10, ...a)" "30"
+    // Array.splice
+    test "Array splice" "var a = [1, 2, 3, 4, 5]; var r = a.splice(1, 2); a.length" "3"
+    test "Array splice removed" "var a = [1, 2, 3, 4, 5]; var r = a.splice(1, 2); r[0]" "2"
+    test "Array splice remaining" "var a = [1, 2, 3, 4, 5]; a.splice(1, 2); a[1]" "4"
+    // Array.sort
+    test "Array sort" "var a = [3, 1, 4, 1, 5]; a.sort(); a[0]" "1"
+    test "Array sort last" "var a = [3, 1, 4, 1, 5]; a.sort(); a[4]" "5"
+    test "Array sort returns" "var a = [5, 2, 8]; var r = a.sort(); r[0]" "2"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)

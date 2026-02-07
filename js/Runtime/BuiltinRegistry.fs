@@ -532,6 +532,74 @@ let initialize (jitCompiler: JitCompiler) =
             arr  // return original array
         @>
 
+        // Array.splice: remove deleteCount elements at start, return removed as new array
+        // splice(start, deleteCount)
+        define "__method_arr_splice" <@ fun (arr: int64) (startSmi: int64) (deleteCountSmi: int64) ->
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
+            let len = int64 (JsArray.length hdr)
+            let start = startSmi >>> 3
+            let deleteCount = deleteCountSmi >>> 3
+            // Clamp
+            let mutable s = start
+            if s < 0L then s <- len + s
+            if s < 0L then s <- 0L
+            if s > len then s <- len
+            let mutable dc = deleteCount
+            if dc < 0L then dc <- 0L
+            if dc > len - s then dc <- len - s
+            // Allocate result array for removed elements
+            let newAddr = allocPtr()
+            let rawSize = Sizes.ArrayHeader + dc * Sizes.ArrayElem
+            let alignedSize = (rawSize + 7L) &&& ~~~7L
+            allocPtrSet (newAddr + alignedSize) |> ignore
+            let newHdr = JsArray.header newAddr
+            (newHdr .*-> fun h -> h.Tag) *<- 4
+            JsArray.setLength newHdr (int32 dc)
+            // Copy removed elements to result
+            let mutable i = 0L
+            while i < dc do
+                let srcVal = int64 ((JsArray.elemsN hdr (s + i + 1L) .@. (s + i)) |> deref).Value
+                let dstPtr = JsArray.elemsN newHdr (i + 1L) .@. i
+                (dstPtr .*-> fun e -> e.Value) *<- int32 srcVal
+                i <- i + 1L
+            // Shift remaining elements left to fill the gap
+            let mutable j = s
+            while j < len - dc do
+                let srcVal = int64 ((JsArray.elemsN hdr (j + dc + 1L) .@. (j + dc)) |> deref).Value
+                let dstPtr = JsArray.elemsN hdr (j + 1L) .@. j
+                (dstPtr .*-> fun e -> e.Value) *<- int32 srcVal
+                j <- j + 1L
+            JsArray.setLength hdr (int32 (len - dc))
+            newAddr - heapBase()
+        @>
+
+        // Array.sort: in-place bubble sort using numeric comparison
+        // If comparator is undefined (3), sorts by default numeric order
+        // Returns original array
+        define "__method_arr_sort_numeric" <@ fun (arr: int64) ->
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
+            let len = int64 (JsArray.length hdr)
+            let mutable swapped = 1L
+            while swapped = 1L do
+                swapped <- 0L
+                let mutable i = 0L
+                while i < len - 1L do
+                    let aVal = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
+                    let bVal = int64 ((JsArray.elemsN hdr (i + 2L) .@. (i + 1L)) |> deref).Value
+                    // Compare as Smis: since tag is 1 bit, comparing tagged values works
+                    // (a << 3 | 1) > (b << 3 | 1) iff a > b
+                    if aVal > bVal then
+                        let aPtr = JsArray.elemsN hdr (i + 1L) .@. i
+                        let bPtr = JsArray.elemsN hdr (i + 2L) .@. (i + 1L)
+                        (aPtr .*-> fun e -> e.Value) *<- int32 bVal
+                        (bPtr .*-> fun e -> e.Value) *<- int32 aVal
+                        swapped <- 1L
+                    i <- i + 1L
+            arr
+        @>
+
         // =========================================================================
         // Array.isArray builtin
         // =========================================================================
