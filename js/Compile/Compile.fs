@@ -20,6 +20,7 @@ module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 module Low = Js.IR.LowIR
+module NewPipeline = Js.IR.NewPipeline
 open Js.IR.LowCodeGen
 open Js.IR.Types
 
@@ -125,12 +126,19 @@ let private runWithLargeStack (f: unit -> 'T) : 'T =
     if exn <> null then raise exn
     result
 
+/// Compile HL.Module through the selected pipeline to CpsProgram
+let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
+    if NewPipeline.useNewPipeline then
+        NewPipeline.compileNew prog
+    else
+        let anfProg = ANF.anfModule prog
+        CpsConvert.convertModule anfProg
+
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
     runWithLargeStack (fun () ->
         let prog: HL.Module = { Functions = []; Main = ir }
-        let anfProg = ANF.anfModule prog
-        let cpsProg = CpsConvert.convertModule anfProg
+        let cpsProg = compileModuleToCps prog
         let linearProg = Linearity.linearizeProgram cpsProg
         let lowProg = LowerToLowIR.lowerProgram linearProg
         let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
@@ -140,8 +148,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
-        let anfProg = ANF.anfModule prog
-        let cpsProg = CpsConvert.convertModule anfProg
+        let cpsProg = compileModuleToCps prog
         let linearProg = Linearity.linearizeProgram cpsProg
         let lowProg = LowerToLowIR.lowerProgram linearProg
         let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg

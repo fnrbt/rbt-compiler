@@ -11,8 +11,16 @@
     <Compile Include="IR\StructLayout.fs" />
     <Compile Include="IR\LinearCps.fs" />
     <Compile Include="IR\HighLang.fs" />
+    <Compile Include="IR\Core.fs" />
+    <Compile Include="IR\HighLangToCore.fs" />
+    <Compile Include="IR\CFG.fs" />
+    <Compile Include="IR\Dominators.fs" />
+    <Compile Include="IR\BoxingDecision.fs" />
     <Compile Include="IR\ANF.fs" />
     <Compile Include="IR\CpsConvert.fs" />
+    <Compile Include="IR\SSA.fs" />
+    <Compile Include="IR\CpsReadoff.fs" />
+    <Compile Include="IR\NewPipeline.fs" />
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
     <Compile Include="IR\LowerToLowIR.fs" />
