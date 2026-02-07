@@ -31,6 +31,13 @@ type Token =
     // Punctuation
     | TLParen | TRParen | TLBrace | TRBrace | TLBracket | TRBracket
     | TComma | TColon | TSemi | TDot | TQuestion | TArrow
+    // Template literals: `hello ${expr} world`
+    // Head = "hello " (before first ${), Tail = " world" (after last }), Middle = between
+    // NoSub = no interpolation at all (e.g., `hello`)
+    | TTemplateHead of string    // `hello ${  -> "hello "
+    | TTemplateMiddle of string  // } middle ${ -> " middle "
+    | TTemplateTail of string    // } world`  -> " world"
+    | TTemplateNoSub of string   // `hello`   -> "hello"
     // End of file
     | TEof
 
@@ -47,11 +54,15 @@ type LexerState = {
     mutable Pos: int
     mutable Line: int
     mutable Column: int
+    /// Stack of template brace depths. When non-empty, we're inside template interpolations.
+    /// Each entry tracks the brace nesting depth for that template level.
+    TemplateBraceDepth: System.Collections.Generic.Stack<int>
 }
 
 /// Create lexer state
 let create (input: string) =
-    { Input = input; Pos = 0; Line = 1; Column = 1 }
+    { Input = input; Pos = 0; Line = 1; Column = 1
+      TemplateBraceDepth = System.Collections.Generic.Stack<int>() }
 
 /// Check if at end
 let private atEnd state =
@@ -152,6 +163,44 @@ let private readString state (quote: char) =
     advance state |> ignore  // Closing quote
     TString (sb.ToString())
 
+/// Read a template literal segment (after ` or after })
+/// Returns either TTemplateNoSub, TTemplateHead, TTemplateMiddle, or TTemplateTail
+let private readTemplateSegment state (isHead: bool) =
+    let sb = StringBuilder()
+    let mutable foundInterp = false
+    while not (atEnd state) && peek state <> '`' && not foundInterp do
+        let c = peek state
+        if c = '$' && peekNext state = '{' then
+            advance state |> ignore  // $
+            advance state |> ignore  // {
+            foundInterp <- true
+        elif c = '\\' then
+            advance state |> ignore  // backslash
+            if not (atEnd state) then
+                let escaped = advance state
+                match escaped with
+                | 'n' -> sb.Append('\n') |> ignore
+                | 'r' -> sb.Append('\r') |> ignore
+                | 't' -> sb.Append('\t') |> ignore
+                | '\\' -> sb.Append('\\') |> ignore
+                | '`' -> sb.Append('`') |> ignore
+                | '$' -> sb.Append('$') |> ignore
+                | _ -> sb.Append(escaped) |> ignore
+        else
+            sb.Append(advance state) |> ignore
+    let text = sb.ToString()
+    if foundInterp then
+        // Push brace depth tracking for this template interpolation
+        state.TemplateBraceDepth.Push(0)
+        if isHead then TTemplateHead text
+        else TTemplateMiddle text
+    else
+        // Must end with backtick
+        if atEnd state then failwith "Unterminated template literal"
+        advance state |> ignore  // consume closing `
+        if isHead then TTemplateNoSub text
+        else TTemplateTail text
+
 /// Read an identifier or keyword
 let private readIdent state =
     let sb = StringBuilder()
@@ -206,6 +255,7 @@ let nextToken state : TokenInfo =
             match c with
             | c when isDigit c -> readNumber state
             | c when isIdentStart c -> readIdent state
+            | '`' -> advance state |> ignore; readTemplateSegment state true
             | '"' | '\'' -> readString state c
             | '+' ->
                 advance state |> ignore
@@ -296,8 +346,25 @@ let nextToken state : TokenInfo =
                 else TBitOr
             | '(' -> advance state |> ignore; TLParen
             | ')' -> advance state |> ignore; TRParen
-            | '{' -> advance state |> ignore; TLBrace
-            | '}' -> advance state |> ignore; TRBrace
+            | '{' ->
+                advance state |> ignore
+                // Track brace depth inside template interpolations
+                if state.TemplateBraceDepth.Count > 0 then
+                    let d = state.TemplateBraceDepth.Pop()
+                    state.TemplateBraceDepth.Push(d + 1)
+                TLBrace
+            | '}' ->
+                if state.TemplateBraceDepth.Count > 0 && state.TemplateBraceDepth.Peek() = 0 then
+                    // End of template interpolation - continue scanning template
+                    state.TemplateBraceDepth.Pop() |> ignore
+                    advance state |> ignore  // consume }
+                    readTemplateSegment state false
+                else
+                    advance state |> ignore
+                    if state.TemplateBraceDepth.Count > 0 then
+                        let d = state.TemplateBraceDepth.Pop()
+                        state.TemplateBraceDepth.Push(d - 1)
+                    TRBrace
             | '[' -> advance state |> ignore; TLBracket
             | ']' -> advance state |> ignore; TRBracket
             | ',' -> advance state |> ignore; TComma

@@ -72,6 +72,8 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
             | Some n -> Set.add n (Set.ofList params')
             | None -> Set.ofList params'
         Set.difference bodyVars boundVars
+    | ETemplateLiteral(_, exprs) ->
+        exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
 
 /// Find free variables in a statement
 and freeVarsStmt (stmt: Stmt) : Set<string> =
@@ -187,6 +189,7 @@ let rec usesThisExpr (expr: Expr) : bool =
     | ENew(ctor, args) -> usesThisExpr ctor || List.exists usesThisExpr args
     | EFunction _ | EAsyncFunction _ -> false  // Don't recurse into nested functions
     | EAwait e -> usesThisExpr e
+    | ETemplateLiteral(_, exprs) -> exprs |> List.exists usesThisExpr
 
 /// Check if a list of statements uses 'this' keyword (top level only, not nested functions)
 and usesThisStmts (stmts: Stmt list) : bool =
@@ -338,6 +341,8 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         let innerCtx = { ctx with CurrentFunction = name }
         for stmt in body do escapeAnalysisStmt innerCtx stmt
         ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
+    | ETemplateLiteral(_, exprs) ->
+        for e in exprs do escapeAnalysisExpr ctx e
 
 /// Check if a statement causes values to escape
 and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
@@ -900,6 +905,7 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | EFunction(_, _, body) -> assignedVarsStmts body
     | EAwait expr -> assignedVarsExpr expr
     | EAsyncFunction(_, _, body) -> assignedVarsStmts body
+    | ETemplateLiteral(_, exprs) -> exprs |> List.map assignedVarsExpr |> Set.unionMany
 
 /// Find all variables that are assigned in a list of statements
 and private assignedVarsStmt (stmt: Stmt) : Set<string> =
@@ -2741,6 +2747,68 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         let allStmts = allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts
         (HL.Var closureTmp, allStmts)
+
+    | ETemplateLiteral(parts, exprs) ->
+        // Template literal: `hello ${expr1} world ${expr2}!`
+        // parts = ["hello "; " world "; "!"], exprs = [expr1; expr2]
+        // Desugar to: concat(concat(concat("hello ", toString(expr1)), " world "), toString(expr2)) + "!"
+        // Build list of segments alternating: part0, expr0, part1, expr1, ..., partN
+        let segments = ResizeArray<HL.Expr * HL.Expr list>()
+        for i in 0 .. parts.Length - 1 do
+            if parts.[i].Length > 0 then
+                segments.Add(emitStringAlloc ctx parts.[i])
+            if i < exprs.Length then
+                let (exprVal, exprPre) = compileExpr ctx exprs.[i]
+                // Check if expression is known to be a string
+                let isKnownString =
+                    match exprs.[i] with
+                    | EString _ -> true
+                    | EVar v -> Set.contains v ctx.StringVars
+                    | _ -> false
+                if isKnownString then
+                    segments.Add((exprVal, exprPre))
+                else
+                    // Need runtime toString conversion
+                    // Check tag: Smi -> __smi_to_string, heap string -> pass through, etc.
+                    let valTmp = fresh ctx "tmplVal"
+                    let resultTmp = fresh ctx "tmplToStr"
+                    let tag = HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 7L])
+                    let isSmi = HL.Op(ICmp(W64, Eq), [tag; HL.Const Js.Value.Tagged.Tag.Smi])
+                    let toStrExpr =
+                        HL.If(isSmi,
+                            HL.Builtin("__smi_to_string", [HL.Var valTmp]),
+                            // Not Smi: assume it's a heap string (pass through)
+                            // TODO: handle other types (bool, null, undefined, objects)
+                            HL.Var valTmp)
+                    ctx.StringVars <- Set.add resultTmp ctx.StringVars
+                    segments.Add((HL.Var resultTmp, exprPre @ [
+                        HL.Set(valTmp, exprVal)
+                        HL.Set(resultTmp, toStrExpr)
+                    ]))
+        if segments.Count = 0 then
+            // Empty template ``
+            emitStringAlloc ctx ""
+        elif segments.Count = 1 then
+            segments.[0]
+        else
+            // Chain concat calls
+            let mutable (accExpr, accPre) = segments.[0]
+            let accTmp = fresh ctx "tmpl"
+            accPre <- accPre @ [HL.Set(accTmp, accExpr)]
+            accExpr <- HL.Var accTmp
+            ctx.StringVars <- Set.add accTmp ctx.StringVars
+            for i in 1 .. segments.Count - 1 do
+                let (segExpr, segPre) = segments.[i]
+                let segTmp = fresh ctx "tmplSeg"
+                let resultTmp = fresh ctx "tmplR"
+                let concatExpr = HL.Builtin("__str_concat", [accExpr; HL.Var segTmp])
+                accPre <- accPre @ segPre @ [
+                    HL.Set(segTmp, segExpr)
+                    HL.Set(resultTmp, concatExpr)
+                ]
+                accExpr <- HL.Var resultTmp
+                ctx.StringVars <- Set.add resultTmp ctx.StringVars
+            (accExpr, accPre)
 
 /// Compile JS statement to HL.Expr
 /// Also collects function definitions into ctx.Functions

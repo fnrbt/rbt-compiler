@@ -1198,6 +1198,45 @@ let initialize (jitCompiler: JitCompiler) =
             newStr - heapBase()  // return offset
         @>
 
+        // =========================================================================
+        // toString: Smi integer to string conversion
+        // =========================================================================
+
+        define "__smi_to_string" <@ fun (value: int64) ->
+            // value is a Smi: (n << 3) | 1. Extract n = value >> 3
+            let num = value >>> 3
+            let isNeg = num < 0L
+            let mutable n = if isNeg then -num else num
+            // Count digits
+            let mutable digitCount = 0L
+            let mutable tmp = n
+            if tmp = 0L then
+                digitCount <- 1L
+            else
+                while tmp > 0L do
+                    digitCount <- digitCount + 1L
+                    tmp <- tmp / 10L
+            let strLen = if isNeg then digitCount + 1L else digitCount
+            let strPtr = allocPtr()
+            store32i strPtr 1L |> ignore  // HeapTag.String = 1
+            store32i (strPtr + 4L) strLen |> ignore
+            // Write digits right-to-left
+            let mutable pos = strLen - 1L
+            if n = 0L then
+                store8i (strPtr + 8L) 48L |> ignore  // '0'
+            else
+                while n > 0L do
+                    let digit = n % 10L
+                    store8i (strPtr + 8L + pos) (digit + 48L) |> ignore
+                    n <- n / 10L
+                    pos <- pos - 1L
+            if isNeg then
+                store8i (strPtr + 8L) 45L |> ignore  // '-'
+            let aligned = ((8L + strLen) + 7L) &&& ~~~7L
+            allocPtrSet (strPtr + aligned) |> ignore
+            strPtr - heapBase()
+        @>
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 

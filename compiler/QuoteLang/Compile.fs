@@ -302,6 +302,16 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (rightImp, _, env'') = quotationToImpTyped env' right
         (HL.Op(IDiv W64, [leftImp; rightImp]), TInt64, env'')
 
+    | SpecificCall <@ (%) @> (_, _, [left; right]) ->
+        let (leftImp, _, env') = quotationToImpTyped env left
+        let (rightImp, _, env'') = quotationToImpTyped env' right
+        (HL.Op(IRem W64, [leftImp; rightImp]), TInt64, env'')
+
+    // Unary negation: -x becomes 0 - x
+    | Call(None, mi, [arg]) when mi.Name = "op_UnaryNegation" ->
+        let (argImp, _, env') = quotationToImpTyped env arg
+        (HL.Op(ISub W64, [HL.Lit (HL.LInt 0L); argImp]), TInt64, env')
+
     // Comparisons
     | SpecificCall <@ (=) @> (_, _, [left; right]) ->
         let (leftImp, _, env') = quotationToImpTyped env left

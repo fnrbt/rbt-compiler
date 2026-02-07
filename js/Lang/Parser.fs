@@ -107,6 +107,8 @@ let rec private parsePrimary state =
         | TUndefined -> advance state |> ignore; EUndefined
         | TThis -> advance state |> ignore; EThis
         | TIdent name -> advance state |> ignore; EVar name
+        | TTemplateNoSub s -> advance state |> ignore; EString s
+        | TTemplateHead _ -> parseTemplateLiteral state
         | TLParen -> bracketed state TLParen TRParen parseExpr
         | TLBrace -> parseObjectLiteral state
         | TLBracket -> parseArrayLiteral state
@@ -114,6 +116,28 @@ let rec private parsePrimary state =
         | TNew -> parseNewExpr state
         | TAsync -> parseAsyncFunctionExpr state
         | _ -> failwithf "Unexpected token %A" (peek state)
+
+and private parseTemplateLiteral state =
+    // TTemplateHead has already been peeked, consume it
+    let headText = match advance state with TTemplateHead s -> s | _ -> failwith "Expected template head"
+    let parts = ResizeArray<string>()
+    let exprs = ResizeArray<Expr>()
+    parts.Add(headText)
+    // Parse expression, then expect TTemplateMiddle or TTemplateTail
+    let mutable cont = true
+    while cont do
+        let expr = parseExpr state
+        exprs.Add(expr)
+        match peek state with
+        | TTemplateMiddle s ->
+            advance state |> ignore
+            parts.Add(s)
+        | TTemplateTail s ->
+            advance state |> ignore
+            parts.Add(s)
+            cont <- false
+        | _ -> failwith "Expected template continuation"
+    ETemplateLiteral(List.ofSeq parts, List.ofSeq exprs)
 
 and private parseObjectLiteral state =
     bracketed state TLBrace TRBrace (fun state ->

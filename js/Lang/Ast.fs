@@ -56,6 +56,8 @@ type Expr =
     // Async/await
     | EAwait of Expr                     // await expr
     | EAsyncFunction of string option * string list * Stmt list  // async function name(params) { body }
+    // Template literal
+    | ETemplateLiteral of string list * Expr list  // `hello ${expr} world` -> (["hello "; " world"], [expr])
 
 /// Statement AST
 and Stmt =
@@ -147,6 +149,8 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | EAsyncFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         Set.difference bodyVars (Set.ofList parameters)
+    | ETemplateLiteral(_, exprs) ->
+        exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with

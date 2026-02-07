@@ -1184,6 +1184,37 @@ let testLevel18() =
     printfn "  Level 17: %d/%d passed" passed total
     (passed, total)
 
+/// Level 19: Template Literals
+let testLevel19() =
+    printfn "\n=== Level 19: Template Literals ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Basic template literal (no interpolation)
+    test "Template no interp" "`hello`" "hello"
+    test "Template empty" "``" ""
+
+    // String interpolation
+    test "Template var" "var x = `world`; `hello ${x}`" "hello world"
+    test "Template expr" "`sum is ${1 + 2}`" "sum is 3"
+    test "Template multi" "var a = `hello`; var b = `world`; `${a} ${b}`" "hello world"
+
+    // Template with string variable
+    test "Template string var" "var name = `Alice`; `Hello, ${name}!`" "Hello, Alice!"
+
+    // Nested expressions
+    test "Template ternary" "var x = 1; `${x > 0 ? `pos` : `neg`}`" "pos"
+
+    // Multiple interpolations
+    test "Template multi interp" "var a = 1; var b = 2; `${a} + ${b} = ${a + b}`" "1 + 2 = 3"
+
+    printfn "  Level 19: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1210,6 +1241,7 @@ let runAllTests() =
         testLevel13()
         testLevel16()
         testLevel17()
+        testLevel19()
         // testLevel18()  // Requires advanced features
     ]
 

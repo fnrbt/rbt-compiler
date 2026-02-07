@@ -335,6 +335,15 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(cqo())
             Instr(idivReg Reg.RCX)
         ]
+    | LowOp(IRem _), [a; b] ->
+        // idiv puts remainder in RDX, move it to RAX (result register)
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(cqo())
+            Instr(idivReg Reg.RCX)
+            Instr(X64.movRegReg Reg.RAX Reg.RDX)
+        ]
     // Bitwise operations
     | LowOp(IAnd _), [a; b] ->
         seqList [
