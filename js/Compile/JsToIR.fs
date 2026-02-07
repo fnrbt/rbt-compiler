@@ -77,6 +77,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
     | ESpread e -> freeVarsExpr e
+    | EComma exprs -> exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
 
 /// Find free variables in a statement
 and freeVarsStmt (stmt: Stmt) : Set<string> =
@@ -196,6 +197,7 @@ let rec usesThisExpr (expr: Expr) : bool =
     | EAwait e -> usesThisExpr e
     | ETemplateLiteral(_, exprs) -> exprs |> List.exists usesThisExpr
     | ESpread e -> usesThisExpr e
+    | EComma exprs -> exprs |> List.exists usesThisExpr
 
 /// Check if a list of statements uses 'this' keyword (top level only, not nested functions)
 and usesThisStmts (stmts: Stmt list) : bool =
@@ -350,6 +352,7 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
     | ETemplateLiteral(_, exprs) ->
         for e in exprs do escapeAnalysisExpr ctx e
     | ESpread e -> escapeAnalysisExpr ctx e
+    | EComma exprs -> for e in exprs do escapeAnalysisExpr ctx e
 
 /// Check if a statement causes values to escape
 and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
@@ -923,6 +926,7 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | EAsyncFunction(_, _, body) -> assignedVarsStmts body
     | ETemplateLiteral(_, exprs) -> exprs |> List.map assignedVarsExpr |> Set.unionMany
     | ESpread e -> assignedVarsExpr e
+    | EComma exprs -> exprs |> List.map assignedVarsExpr |> Set.unionMany
 
 /// Find all variables that are assigned in a list of statements
 and private assignedVarsStmt (stmt: Stmt) : Set<string> =
@@ -1176,6 +1180,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
 
         (result, lPre @ rPre)
+
+    | EUnary(UnaryOp.Void, operand) ->
+        // void expr: evaluate operand for side effects, return undefined
+        let (e, pre) = compileExpr ctx operand
+        let tmp = fresh ctx "_void"
+        (HL.Const 3L, pre @ [HL.Set(tmp, e)])  // 3L = undefined
 
     | EUnary(UnaryOp.Neg, operand) ->
         let (e, pre) = compileExpr ctx operand
@@ -1544,6 +1554,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (argExpr, argPre) = compileExpr ctx arg
         (HL.Builtin("__arr_is_array", [argExpr]), argPre)
 
+    | ECall(EProperty(EVar "Array", "from"), [arg]) ->
+        // Array.from(arr) - copy array to new array
+        let (argExpr, argPre) = compileExpr ctx arg
+        let resultTmp = fresh ctx "arrFrom"
+        ctx.ArrayVars <- Set.add resultTmp ctx.ArrayVars
+        (HL.Var resultTmp, argPre @ [HL.Set(resultTmp, HL.Builtin("__arr_from", [argExpr]))])
+
     | ECall(EProperty(EVar "String", "fromCharCode"), [arg]) ->
         // String.fromCharCode(code) - create 1-char string from code
         let (argExpr, argPre) = compileExpr ctx arg
@@ -1588,9 +1605,25 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | ECall(EProperty(EVar "Math", "floor"), [arg])
     | ECall(EProperty(EVar "Math", "ceil"), [arg])
-    | ECall(EProperty(EVar "Math", "round"), [arg]) ->
-        // Math.floor/ceil/round for Smi: identity (integers are already whole)
+    | ECall(EProperty(EVar "Math", "round"), [arg])
+    | ECall(EProperty(EVar "Math", "trunc"), [arg]) ->
+        // Math.floor/ceil/round/trunc for Smi: identity (integers are already whole)
         compileExpr ctx arg
+
+    | ECall(EProperty(EVar "Math", "sign"), [arg]) ->
+        // Math.sign: returns -1, 0, or 1 (as Smi)
+        let (argExpr, argPre) = compileExpr ctx arg
+        let resultTmp = fresh ctx "sign"
+        let zeroCheck = fresh ctx "isZero"
+        let negCheck = fresh ctx "isNeg"
+        // Check if zero: (arg == Smi(0)) where Smi(0) = 1
+        // Check if negative: arg < 0 using JsLt
+        (HL.Var resultTmp, argPre @
+          [HL.Set(resultTmp, HL.Const 9L)  // default: 1 as Smi = (1<<3)|1 = 9
+           HL.Set(zeroCheck, HL.JsOp(JsOp.JsEq, [argExpr; HL.Const 1L]))  // arg == 0
+           HL.Set(resultTmp, HL.If(HL.Var zeroCheck, HL.Const 1L, HL.Var resultTmp))  // 0 as Smi
+           HL.Set(negCheck, HL.JsOp(JsOp.JsLt, [argExpr; HL.Const 1L]))  // arg < 0
+           HL.Set(resultTmp, HL.If(HL.Var negCheck, HL.Const ((-1L <<< 3) ||| 1L), HL.Var resultTmp))])  // -1 as Smi
 
     | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
         // Method call on known global (Math.min, etc.)
@@ -1631,7 +1664,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ECall(EProperty(EArray _ as arrExpr, methodName), args)
         when (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort" | "flat"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
@@ -1646,7 +1679,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         when Set.contains arrName ctx.ArrayVars &&
              (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort" | "flat"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
@@ -1719,6 +1752,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | "sort" ->
             // sort() - numeric sort in-place (no comparator support yet)
             (HL.Builtin("__method_arr_sort_numeric", [HL.Var arrName]), List.concat argPres)
+        | "flat" ->
+            // flat() - flatten one level of nested arrays
+            (HL.Builtin("__method_arr_flat", [HL.Var arrName]), List.concat argPres)
 
         // =====================================================================
         // Higher-order array methods: inline expansion with CallIndirect
@@ -1969,7 +2005,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
              (match methodName with
               | "charAt" | "charCodeAt" | "substring" | "substr" | "slice"
-              | "indexOf" | "lastIndexOf" | "includes" | "split" | "replace"
+              | "indexOf" | "lastIndexOf" | "includes" | "split" | "replace" | "replaceAll"
               | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
               | "startsWith" | "endsWith" | "repeat" | "padStart" | "padEnd" -> true
               | _ -> false) ->
@@ -2004,7 +2040,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let arg1 = if argExprs.Length > 1 then argExprs.[1]
                            else HL.Const ((int64 (1 <<< 20) <<< 3) ||| 1L)
                 [HL.Var strTmp; arg0; arg1]
-            | "replace" ->
+            | "replace" | "replaceAll" ->
                 // Two args (search, replacement)
                 let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L
                 let arg1 = if argExprs.Length > 1 then argExprs.[1] else HL.Const 1L
@@ -2025,7 +2061,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let arrTmp = fresh ctx "splitResult"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
             (HL.Var arrTmp, allPre @ [HL.Set(arrTmp, resultExpr)])
-        | "charAt" | "substring" | "substr" | "slice" | "replace"
+        | "charAt" | "substring" | "substr" | "slice" | "replace" | "replaceAll"
         | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
         | "repeat" | "padStart" | "padEnd" ->
             let strResult = fresh ctx "strResult"
@@ -3044,6 +3080,21 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ESpread _ ->
         failwith "Spread operator (...) is only valid inside array literals or function calls"
 
+    | EComma exprs ->
+        // Comma operator: evaluate all expressions, return the last one
+        let mutable allPre = []
+        let mutable lastExpr = HL.Const 3L // undefined
+        for i in 0 .. exprs.Length - 1 do
+            let (e, pre) = compileExpr ctx exprs.[i]
+            allPre <- allPre @ pre
+            if i < exprs.Length - 1 then
+                // Non-last expression: evaluate for side effects
+                let tmp = fresh ctx "_comma"
+                allPre <- allPre @ [HL.Set(tmp, e)]
+            else
+                lastExpr <- e
+        (lastExpr, allPre)
+
 /// Compile JS statement to HL.Expr
 /// Also collects function definitions into ctx.Functions
 and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
@@ -3086,7 +3137,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some (ECall(EProperty(EVar arrName, methodName), _) as expr)
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
-                  | "slice" | "map" | "filter" | "concat" | "splice" -> true
+                  | "slice" | "map" | "filter" | "concat" | "splice" | "flat" -> true
                   | _ -> false) ->
             // Array method returning a new array: track result as array variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
@@ -3165,7 +3216,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | ECall(EProperty(EVar arrName, methodName), _) as expr
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
-                  | "slice" | "map" | "filter" | "concat" | "splice" -> true
+                  | "slice" | "map" | "filter" | "concat" | "splice" | "flat" -> true
                   | _ -> false) ->
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx expr

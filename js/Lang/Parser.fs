@@ -302,6 +302,7 @@ and private parseUnary state =
     | TMinus -> advance state |> ignore; EUnary(Neg, parseUnary state)
     | TNot -> advance state |> ignore; EUnary(Not, parseUnary state)
     | TTypeOf -> advance state |> ignore; EUnary(TypeOf, parseUnary state)
+    | TVoid -> advance state |> ignore; EUnary(Void, parseUnary state)
     | TBitNot -> advance state |> ignore; EUnary(BitNot, parseUnary state)
     | TPlusPlus -> advance state |> ignore; EUnary(PreInc, parseUnary state)
     | TMinusMinus -> advance state |> ignore; EUnary(PreDec, parseUnary state)
@@ -365,7 +366,24 @@ and private parseAssignment state =
             ECompoundAssign(op, expr, parseAssignment state)
         | None -> expr
 
-and private parseExpr state = parseAssignment state
+and private parseExpr state =
+    let first = parseAssignment state
+    if peek state = TComma then
+        // Check if this is a for-loop context or other statement context
+        // The comma operator only applies in expression contexts
+        // We need to be careful: for (a, b; ...) or function(a, b) are NOT comma operators
+        // Since parseExpr is only called from expression statement contexts,
+        // we can safely parse comma sequences here
+        let mutable exprs = [first]
+        while peek state = TComma do
+            advance state |> ignore
+            // Only treat as comma operator if next token is NOT the start of a statement
+            // Parse next assignment expression
+            exprs <- exprs @ [parseAssignment state]
+        match exprs with
+        | [single] -> single
+        | many -> EComma(many)
+    else first
 
 /// Parse parameter list, returning (names, defaultStmts)
 /// Default params are desugared: function f(x = 10) -> f(x) with body prefix: if (x === undefined) x = 10;

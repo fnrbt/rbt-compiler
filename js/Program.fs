@@ -1324,6 +1324,10 @@ let testLevel19() =
     test "Nested ternary" "var x = 5; x > 3 ? (x > 10 ? 'big' : 'medium') : 'small'" "medium"
     // Chained method calls
     test "Chained array methods" "var a = [3, 1, 4, 1, 5]; a.sort(); a.reverse(); a[0]" "5"
+    // Array.flat
+    test "Array flat" "var a = [[1, 2], [3, 4]]; var b = a.flat(); b[0]" "1"
+    test "Array flat mixed" "var a = [1, [2, 3], 4]; var b = a.flat(); b.length" "4"
+    test "Array flat last" "var a = [[1, 2], [3, 4]]; var b = a.flat(); b[3]" "4"
     // parseInt
     test "parseInt string" "parseInt('42')" "42"
     test "parseInt negative" "parseInt('-7')" "-7"

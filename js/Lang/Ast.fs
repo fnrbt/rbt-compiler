@@ -16,7 +16,7 @@ type CompoundOp =
 
 /// Unary operators
 type UnaryOp =
-    | Neg | Not | TypeOf | BitNot
+    | Neg | Not | TypeOf | BitNot | Void
     | PreInc | PreDec | PostInc | PostDec
 
 /// Expression AST
@@ -60,6 +60,8 @@ type Expr =
     | ETemplateLiteral of string list * Expr list  // `hello ${expr} world` -> (["hello "; " world"], [expr])
     // Spread expression (in array literals and call arguments)
     | ESpread of Expr  // ...expr
+    // Comma operator (evaluate all, return last)
+    | EComma of Expr list  // (a, b, c) -> evaluates all, returns c
 
 /// Statement AST
 and Stmt =
@@ -156,6 +158,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ESpread e -> exprFreeVars e
+    | EComma exprs -> exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with

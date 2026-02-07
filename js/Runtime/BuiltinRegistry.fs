@@ -1446,6 +1446,69 @@ let initialize (jitCompiler: JitCompiler) =
                 value
         @>
 
+        // Array.flat: flatten one level of nested arrays
+        define "__method_arr_flat" <@ fun (arr: int64) ->
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
+            let len = int64 (JsArray.length hdr)
+            // First pass: count total elements
+            let mutable totalLen = 0L
+            let mutable i = 0L
+            while i < len do
+                let elem = int64 ((JsArray.elemsN hdr (i + 1L) .@. i) |> deref).Value
+                let elemTag = elem &&& 7L
+                if elemTag = 0L && elem <> 0L then
+                    let absElem = elem + heapBase()
+                    let heapTag = load8i absElem
+                    if heapTag = 4L then
+                        // Inner array: count its elements
+                        let innerHdr = JsArray.header absElem
+                        totalLen <- totalLen + int64 (JsArray.length innerHdr)
+                    else
+                        totalLen <- totalLen + 1L
+                else
+                    totalLen <- totalLen + 1L
+                i <- i + 1L
+            // Allocate result array
+            let newAddr = allocPtr()
+            let rawSize = Sizes.ArrayHeader + totalLen * Sizes.ArrayElem
+            let alignedSize = (rawSize + 7L) &&& ~~~7L
+            allocPtrSet (newAddr + alignedSize) |> ignore
+            let newHdr = JsArray.header newAddr
+            (newHdr .*-> fun h -> h.Tag) *<- 4
+            JsArray.setLength newHdr (int32 totalLen)
+            // Second pass: copy elements
+            let mutable writeIdx = 0L
+            let mutable j = 0L
+            while j < len do
+                let elem = int64 ((JsArray.elemsN hdr (j + 1L) .@. j) |> deref).Value
+                let elemTag = elem &&& 7L
+                if elemTag = 0L && elem <> 0L then
+                    let absElem = elem + heapBase()
+                    let heapTag = load8i absElem
+                    if heapTag = 4L then
+                        // Inner array: copy its elements
+                        let innerHdr = JsArray.header absElem
+                        let innerLen = int64 (JsArray.length innerHdr)
+                        let mutable k = 0L
+                        while k < innerLen do
+                            let innerElem = int64 ((JsArray.elemsN innerHdr (k + 1L) .@. k) |> deref).Value
+                            let dstPtr = JsArray.elemsN newHdr (writeIdx + 1L) .@. writeIdx
+                            (dstPtr .*-> fun e -> e.Value) *<- int32 innerElem
+                            writeIdx <- writeIdx + 1L
+                            k <- k + 1L
+                    else
+                        let dstPtr = JsArray.elemsN newHdr (writeIdx + 1L) .@. writeIdx
+                        (dstPtr .*-> fun e -> e.Value) *<- int32 elem
+                        writeIdx <- writeIdx + 1L
+                else
+                    let dstPtr = JsArray.elemsN newHdr (writeIdx + 1L) .@. writeIdx
+                    (dstPtr .*-> fun e -> e.Value) *<- int32 elem
+                    writeIdx <- writeIdx + 1L
+                j <- j + 1L
+            newAddr - heapBase()
+        @>
+
         // parseInt: parse string to integer, return as Smi
         define "__parseInt" <@ fun (str: int64) ->
             let tag = str &&& 7L

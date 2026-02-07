@@ -13,7 +13,7 @@ type Token =
     // Keywords
     | TVar | TLet | TConst | TFunction | TReturn | TIf | TElse | TWhile | TFor | TDo
     | TIn | TOf  // for-in, for-of
-    | TTrue | TFalse | TNull | TUndefined | TNew | TThis | TTypeOf
+    | TTrue | TFalse | TNull | TUndefined | TNew | TThis | TTypeOf | TVoid
     | TBreak | TContinue | TThrow | TTry | TCatch
     | TSwitch | TCase | TDefault | TFinally
     | TAsync | TAwait  // async/await
@@ -233,6 +233,7 @@ let private readIdent state =
     | "new" -> TNew
     | "this" -> TThis
     | "typeof" -> TTypeOf
+    | "void" -> TVoid
     | "break" -> TBreak
     | "continue" -> TContinue
     | "throw" -> TThrow
