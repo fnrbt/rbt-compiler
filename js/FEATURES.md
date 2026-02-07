@@ -15,12 +15,13 @@
 - [x] Break, continue
 - [x] Switch/case/default
 - [x] Functions (declaration, expression, recursion)
-- [x] Arrow functions
+- [x] Arrow functions (with default params)
 - [x] Closures
-- [x] Objects (literals, property access, assignment)
-- [x] Arrays (literals, indexing, 16 methods)
+- [x] Objects (literals, property access, assignment, shorthand, method shorthand)
+- [x] Arrays (literals, indexing, 18 methods: push/pop/shift/unshift/indexOf/includes/reverse/slice/join/concat/fill + higher-order)
 - [x] Array higher-order (forEach, map, filter, reduce, find, findIndex, some, every)
-- [x] Strings (25+ methods, concat, equality, length)
+- [x] Strings (27+ methods, concat, equality, length, includes, fromCharCode)
+- [x] String + coercion (number, bool, null, undefined auto-convert)
 - [x] Constructor pattern (new, this)
 - [x] Try/catch/finally, throw
 - [x] Async/await (basic)
@@ -28,24 +29,22 @@
 - [x] typeof operator
 - [x] console.log
 - [x] Math.PI
-
-- [x] Template literals (`hello ${name}`)
+- [x] Template literals (`hello ${name}` with toString for all types)
 - [x] Destructuring (array and object)
-- [x] Default parameters
-- [x] Rest/spread operator (...)
-- [x] Classes (class, constructor, methods)
-
-## In Progress
-- [ ] Optional chaining (?.)
-- [ ] Nullish coalescing (??)
-- [ ] Computed property names ({ [expr]: val })
-- [ ] Rest parameters (...args)
-- [ ] for...of with arrays
+- [x] Default parameters (functions and arrows)
+- [x] Spread operator (...arr in array literals)
+- [x] Classes (class, constructor, methods, default params)
+- [x] Nullish coalescing (??)
+- [x] Optional chaining (?.)
+- [x] for...of with arrays
+- [x] Array.isArray()
+- [x] String.fromCharCode()
 
 ## Future
-- [ ] Optional chaining (?.)
-- [ ] Nullish coalescing (??)
 - [ ] Computed property names ({ [expr]: val })
+- [ ] Rest parameters (...args)
+- [ ] Spread in function calls f(...args)
+- [ ] Class extends/super
 - [ ] Getters/setters
 - [ ] Regular expressions
 - [ ] Generators/yield
@@ -53,9 +52,10 @@
 - [ ] Promise constructor, Promise.all/race
 - [ ] import/export modules
 - [ ] arguments object
-- [ ] Array.concat, splice, sort, flat
+- [ ] Array.splice, sort, flat
 - [ ] String.match, matchAll (needs regex)
 - [ ] Error types (TypeError, ReferenceError, etc.)
 - [ ] Proxy/Reflect
 - [ ] WeakMap/WeakSet
 - [ ] setTimeout/setInterval
+- [ ] String + number runtime coercion (when both types unknown at compile time)
