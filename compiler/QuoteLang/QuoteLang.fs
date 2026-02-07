@@ -106,3 +106,85 @@ let signExtend32 (value: int64) : int64 = 0L
 
 /// Check if value is in range [lo, hi)
 let inRange (value: int64) (lo: int64) (hi: int64) : int64 = 0L
+
+// ============================================================================
+// JsVal tagging helpers (compiled inline by QuoteLang)
+// ============================================================================
+
+/// Encode an integer as a Smi: (n << 3) | 1
+let mkSmi (n: int64) : int64 = (n <<< 3) ||| 1L
+
+/// Decode a Smi to integer: v >>> 3 (arithmetic shift)
+let decodeSmi (v: int64) : int64 = v >>> 3
+
+/// Convert heap offset to absolute pointer: offset + heapBase
+let toAbsolute (offset: int64) : int64 = 0L
+
+/// Convert absolute pointer to heap offset: abs - heapBase
+let toOffset (absPtr: int64) : int64 = 0L
+
+// ============================================================================
+// High-level Str module: JS string operations
+// Layout: [tag:4=1][length:4][bytes...]
+// All pointers are absolute (not heap offsets)
+// ============================================================================
+
+module Str =
+    /// Open a JsVal string for access (converts heap offset → absolute pointer)
+    let open_ (jsval: int64) : int64 = 0L
+    /// Get byte length
+    let length (s: int64) : int64 = 0L
+    /// Get byte at index
+    let get (s: int64) (i: int64) : int64 = 0L
+    /// Set byte at index
+    let set (s: int64) (i: int64) (ch: int64) : unit = ()
+    /// Allocate a new string of given length (header pre-written, returns absolute ptr)
+    let create (len: int64) : int64 = 0L
+    /// Finalize: bump alloc pointer, return as JsVal (heap offset)
+    let finish (s: int64) : int64 = 0L
+    /// Copy len bytes: src[srcOff..] → dst[dstOff..]
+    let copy (dst: int64) (dstOff: int64) (src: int64) (srcOff: int64) (len: int64) : unit = ()
+    /// Create a string from a compile-time literal (compiler emits byte stores)
+    let literal (s: string) : int64 = 0L
+    /// Extract substring: create + copy + finish in one (returns JsVal offset)
+    let sub (s: int64) (start: int64) (len: int64) : int64 = 0L
+    /// Find first occurrence of search in s starting at fromIdx, return index or -1
+    let find (s: int64) (search: int64) (fromIdx: int64) : int64 = 0L
+    /// Create a 1-char string from a byte value (returns JsVal offset)
+    let char (code: int64) : int64 = 0L
+
+// ============================================================================
+// High-level Arr module: JS small array operations
+// Layout: [tag:4=4][length:4][elem0:4][elem1:4]...
+// Elements are compressed 32-bit JsVals
+// All pointers are absolute (not heap offsets)
+// ============================================================================
+
+module Arr =
+    /// Open a JsVal array for access (converts heap offset → absolute pointer)
+    let open_ (jsval: int64) : int64 = 0L
+    /// Get element count
+    let length (a: int64) : int64 = 0L
+    /// Get element at index (zero-extended to int64)
+    let get (a: int64) (i: int64) : int64 = 0L
+    /// Set element at index (truncated to int32)
+    let set (a: int64) (i: int64) (v: int64) : unit = ()
+    /// Set element count (mutates header)
+    let setLength (a: int64) (n: int64) : unit = ()
+    /// Allocate a new array of given count (header pre-written, returns absolute ptr)
+    let create (count: int64) : int64 = 0L
+    /// Finalize: bump alloc pointer, return as JsVal (heap offset)
+    let finish (a: int64) : int64 = 0L
+    /// Copy len elements: src[srcIdx..] → dst[dstIdx..]
+    let copy (dst: int64) (dstIdx: int64) (src: int64) (srcIdx: int64) (len: int64) : unit = ()
+
+// ============================================================================
+// High-level Num module: JS HeapNumber operations
+// Layout: [tag:4=0][padding:4][float64:8] = 16 bytes
+// ============================================================================
+
+module Num =
+    /// Allocate a HeapNumber with given float64 bits, return as JsVal (heap offset)
+    let create (bits: int64) : int64 = 0L
+    /// Read float64 bits from absolute pointer to HeapNumber
+    let bits (absPtr: int64) : int64 = 0L
