@@ -12,6 +12,8 @@ type ParserState = {
 let create (tokens: TokenInfo list) =
     { Tokens = Array.ofList tokens; Pos = 0 }
 
+let mutable private destructTmpCounter = 0
+
 let private atEnd state =
     state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
 
@@ -386,33 +388,115 @@ and private parseStmt state : Stmt =
         matchTok state TSemi |> ignore
         SExpr expr
 
+/// Parse array destructuring pattern: [a, b, c]
+/// Returns list of names (None for holes like [a, , c])
+and private parseArrayDestructPattern state : string option list =
+    expect state TLBracket
+    let names = ResizeArray<string option>()
+    while not (check state TRBracket) && not (atEnd state) do
+        if check state TComma then
+            names.Add(None)  // hole
+        else
+            match advance state with
+            | TIdent name -> names.Add(Some name)
+            | _ -> failwith "Expected identifier in destructuring pattern"
+        if not (check state TRBracket) then expect state TComma
+    expect state TRBracket
+    List.ofSeq names
+
+/// Parse object destructuring pattern: { x, y } or { x: a, y: b }
+/// Returns list of (propName, varName)
+and private parseObjectDestructPattern state : (string * string) list =
+    expect state TLBrace
+    let bindings = ResizeArray<string * string>()
+    while not (check state TRBrace) && not (atEnd state) do
+        match advance state with
+        | TIdent name ->
+            if matchTok state TColon then
+                // { prop: varName }
+                match advance state with
+                | TIdent varName -> bindings.Add((name, varName))
+                | _ -> failwith "Expected identifier after ':' in destructuring"
+            else
+                // { prop } shorthand (prop name = var name)
+                bindings.Add((name, name))
+        | _ -> failwith "Expected property name in destructuring pattern"
+        if not (check state TRBrace) then expect state TComma
+    expect state TRBrace
+    List.ofSeq bindings
+
+/// Desugar destructuring into multiple var/let/const declarations
+/// makeDecl: function to create a declaration statement from (name, initExpr)
+and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt =
+    destructTmpCounter <- destructTmpCounter + 1
+    let tmpName = sprintf "__destruct_%d" destructTmpCounter
+    match peek state with
+    | TLBracket ->
+        let names = parseArrayDestructPattern state
+        expect state TAssign
+        let initExpr = parseExpr state
+        matchTok state TSemi |> ignore
+        // Generate: var __tmp = expr; var a = __tmp[0]; var b = __tmp[1]; ...
+        let tmpDecl = makeDecl tmpName initExpr
+        let bindings =
+            names |> List.mapi (fun i nameOpt ->
+                match nameOpt with
+                | Some name -> Some (makeDecl name (EIndex(EVar tmpName, ENumber(float i))))
+                | None -> None
+            ) |> List.choose id
+        SBlock(tmpDecl :: bindings)
+    | TLBrace ->
+        let bindings = parseObjectDestructPattern state
+        expect state TAssign
+        let initExpr = parseExpr state
+        matchTok state TSemi |> ignore
+        let tmpDecl = makeDecl tmpName initExpr
+        let propDecls =
+            bindings |> List.map (fun (prop, varName) ->
+                makeDecl varName (EProperty(EVar tmpName, prop))
+            )
+        SBlock(tmpDecl :: propDecls)
+    | _ -> failwith "Expected destructuring pattern"
+
 and private parseVarDecl state =
     expect state TVar
-    match advance state with
-    | TIdent name ->
-        let init = optional state TAssign (fun () -> parseExpr state)
-        matchTok state TSemi |> ignore
-        SVar(name, init)
-    | _ -> failwith "Expected variable name"
+    match peek state with
+    | TLBracket | TLBrace ->
+        desugarDestructuring state (fun name expr -> SVar(name, Some expr))
+    | _ ->
+        match advance state with
+        | TIdent name ->
+            let init = optional state TAssign (fun () -> parseExpr state)
+            matchTok state TSemi |> ignore
+            SVar(name, init)
+        | _ -> failwith "Expected variable name"
 
 and private parseLetDecl state =
     expect state TLet
-    match advance state with
-    | TIdent name ->
-        let init = optional state TAssign (fun () -> parseExpr state)
-        matchTok state TSemi |> ignore
-        SLet(name, init)
-    | _ -> failwith "Expected variable name"
+    match peek state with
+    | TLBracket | TLBrace ->
+        desugarDestructuring state (fun name expr -> SLet(name, Some expr))
+    | _ ->
+        match advance state with
+        | TIdent name ->
+            let init = optional state TAssign (fun () -> parseExpr state)
+            matchTok state TSemi |> ignore
+            SLet(name, init)
+        | _ -> failwith "Expected variable name"
 
 and private parseConstDecl state =
     expect state TConst
-    match advance state with
-    | TIdent name ->
-        expect state TAssign  // const must have initializer
-        let init = parseExpr state
-        matchTok state TSemi |> ignore
-        SConst(name, init)
-    | _ -> failwith "Expected variable name"
+    match peek state with
+    | TLBracket | TLBrace ->
+        desugarDestructuring state (fun name expr -> SConst(name, expr))
+    | _ ->
+        match advance state with
+        | TIdent name ->
+            expect state TAssign  // const must have initializer
+            let init = parseExpr state
+            matchTok state TSemi |> ignore
+            SConst(name, init)
+        | _ -> failwith "Expected variable name"
 
 and private parseFunctionDecl state =
     expect state TFunction

@@ -1219,6 +1219,14 @@ let testLevel19() =
     test "Default param all" "function f(a = 1, b = 2) { return a + b; } f()" "3"
     test "Default param expr" "function f(x = 2 * 3) { return x; } f()" "6"
 
+    // --- Destructuring ---
+    test "Array destruct" "var arr = [10, 20, 30]; var [a, b, c] = arr; b" "20"
+    test "Array destruct first" "var [x, y] = [1, 2]; x" "1"
+    test "Array destruct let" "let [a, b] = [5, 10]; a + b" "15"
+    test "Object destruct" "var obj = { x: 1, y: 2 }; var { x, y } = obj; x + y" "3"
+    test "Object destruct let" "let { a, b } = { a: 10, b: 20 }; a + b" "30"
+    test "Object destruct rename" "var { x: a, y: b } = { x: 5, y: 10 }; a + b" "15"
+
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
 
