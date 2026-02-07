@@ -1009,15 +1009,49 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | EBinary(BinOp.Add, left, right)
         when (match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
              (match right with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
-        // String concatenation
+        // String concatenation — convert non-string side to string first
+        let isLeftString = match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false
+        let isRightString = match right with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false
         let (l, lPre) = compileExpr ctx left
         let (r, rPre) = compileExpr ctx right
         let lTmp = fresh ctx "concatL"
         let rTmp = fresh ctx "concatR"
-        let resultExpr = HL.Builtin("__str_concat", [HL.Var lTmp; HL.Var rTmp])
+        // Convert non-string operands to strings
+        let toStringStmts = ResizeArray<HL.Expr>()
+        let lStrTmp =
+            if isLeftString then
+                toStringStmts.Add(HL.Set(lTmp, l))
+                HL.Var lTmp
+            else
+                let strTmp = fresh ctx "toStr"
+                let tag = HL.Op(IAnd W64, [HL.Var lTmp; HL.Const 7L])
+                let isSmi = HL.Op(ICmp(W64, Eq), [tag; HL.Const Js.Value.Tagged.Tag.Smi])
+                toStringStmts.Add(HL.Set(lTmp, l))
+                toStringStmts.Add(HL.Set(strTmp,
+                    HL.If(isSmi,
+                        HL.Builtin("__smi_to_string", [HL.Var lTmp]),
+                        HL.Builtin("__to_string", [HL.Var lTmp]))))
+                ctx.StringVars <- Set.add strTmp ctx.StringVars
+                HL.Var strTmp
+        let rStrTmp =
+            if isRightString then
+                toStringStmts.Add(HL.Set(rTmp, r))
+                HL.Var rTmp
+            else
+                let strTmp = fresh ctx "toStr"
+                let tag = HL.Op(IAnd W64, [HL.Var rTmp; HL.Const 7L])
+                let isSmi = HL.Op(ICmp(W64, Eq), [tag; HL.Const Js.Value.Tagged.Tag.Smi])
+                toStringStmts.Add(HL.Set(rTmp, r))
+                toStringStmts.Add(HL.Set(strTmp,
+                    HL.If(isSmi,
+                        HL.Builtin("__smi_to_string", [HL.Var rTmp]),
+                        HL.Builtin("__to_string", [HL.Var rTmp]))))
+                ctx.StringVars <- Set.add strTmp ctx.StringVars
+                HL.Var strTmp
+        let resultExpr = HL.Builtin("__str_concat", [lStrTmp; rStrTmp])
         let resultTmp = fresh ctx "concatResult"
         ctx.StringVars <- Set.add resultTmp ctx.StringVars
-        (HL.Var resultTmp, lPre @ rPre @ [HL.Set(lTmp, l); HL.Set(rTmp, r); HL.Set(resultTmp, resultExpr)])
+        (HL.Var resultTmp, lPre @ rPre @ (toStringStmts |> Seq.toList) @ [HL.Set(resultTmp, resultExpr)])
 
     | EBinary((BinOp.StrictEq | BinOp.Eq) as op, EUnary(UnaryOp.TypeOf, operand), EString typeName)
     | EBinary((BinOp.StrictEq | BinOp.Eq) as op, EString typeName, EUnary(UnaryOp.TypeOf, operand)) ->

@@ -1289,6 +1289,11 @@ let testLevel19() =
     // Array.fill
     test "Array fill" "var a = [0, 0, 0]; a.fill(5); a[1]" "5"
     test "Array fill len" "var a = [0, 0, 0]; a.fill(7); a[0] + a[1] + a[2]" "21"
+    // String + number coercion
+    test "String plus num" "'val: ' + 42" "val: 42"
+    test "Num plus string" "42 + ' is it'" "42 is it"
+    test "String plus bool" "'is: ' + true" "is: true"
+    test "String plus null" "'x: ' + null" "x: null"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
