@@ -485,6 +485,53 @@ let initialize (jitCompiler: JitCompiler) =
             newAddr - heapBase()  // return offset from heap base
         @>
 
+        // Array.concat: concatenate two arrays
+        define "__method_arr_concat" <@ fun (arr: int64) (other: int64) ->
+            let absArr = arr + heapBase()
+            let absOther = other + heapBase()
+            let hdr1 = JsArray.header absArr
+            let hdr2 = JsArray.header absOther
+            let len1 = int64 (JsArray.length hdr1)
+            let len2 = int64 (JsArray.length hdr2)
+            let newLen = len1 + len2
+            // Allocate new array
+            let newAddr = allocPtr()
+            let rawSize = Sizes.ArrayHeader + newLen * Sizes.ArrayElem
+            let alignedSize = (rawSize + 7L) &&& ~~~7L
+            allocPtrSet (newAddr + alignedSize) |> ignore
+            let newHdr = JsArray.header newAddr
+            (newHdr .*-> fun h -> h.Tag) *<- 4  // HeapTag.Array = 4
+            JsArray.setLength newHdr (int32 newLen)
+            // Copy elements from first array
+            let mutable i = 0L
+            while i < len1 do
+                let srcCompressed = int64 ((JsArray.elemsN hdr1 (i + 1L) .@. i) |> deref).Value
+                let dstPtr = JsArray.elemsN newHdr (i + 1L) .@. i
+                (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
+                i <- i + 1L
+            // Copy elements from second array
+            let mutable j = 0L
+            while j < len2 do
+                let srcCompressed = int64 ((JsArray.elemsN hdr2 (j + 1L) .@. j) |> deref).Value
+                let dstPtr = JsArray.elemsN newHdr (len1 + j + 1L) .@. (len1 + j)
+                (dstPtr .*-> fun e -> e.Value) *<- int32 srcCompressed
+                j <- j + 1L
+            newAddr - heapBase()
+        @>
+
+        // Array.fill: fill array elements with a value (mutates, returns array)
+        define "__method_arr_fill" <@ fun (arr: int64) (value: int64) ->
+            let absArr = arr + heapBase()
+            let hdr = JsArray.header absArr
+            let len = int64 (JsArray.length hdr)
+            let mutable i = 0L
+            while i < len do
+                let dstPtr = JsArray.elemsN hdr (i + 1L) .@. i
+                (dstPtr .*-> fun e -> e.Value) *<- int32 value
+                i <- i + 1L
+            arr  // return original array
+        @>
+
         // =========================================================================
         // Array.isArray builtin
         // =========================================================================

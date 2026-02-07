@@ -1282,6 +1282,13 @@ let testLevel19() =
     // String.fromCharCode
     test "fromCharCode A" "String.fromCharCode(65)" "A"
     test "fromCharCode a" "String.fromCharCode(97)" "a"
+    // Array.concat
+    test "Array concat" "var a = [1, 2]; var b = [3, 4]; var c = a.concat(b); c.length" "4"
+    test "Array concat elem" "var a = [1, 2]; var b = [3, 4]; var c = a.concat(b); c[2]" "3"
+    test "Array concat last" "var a = [1, 2]; var b = [3, 4]; var c = a.concat(b); c[3]" "4"
+    // Array.fill
+    test "Array fill" "var a = [0, 0, 0]; a.fill(5); a[1]" "5"
+    test "Array fill len" "var a = [0, 0, 0]; a.fill(7); a[0] + a[1] + a[2]" "21"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)

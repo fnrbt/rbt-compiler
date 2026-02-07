@@ -1505,7 +1505,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ECall(EProperty(EArray _ as arrExpr, methodName), args)
         when (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
@@ -1520,7 +1520,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         when Set.contains arrName ctx.ArrayVars &&
              (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every" -> true
               | _ -> false) ->
@@ -1576,6 +1576,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | "join" ->
             // join(separator)
             (HL.Builtin("__method_arr_join", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+        | "concat" ->
+            // concat(other) - concatenate two arrays
+            (HL.Builtin("__method_arr_concat", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+        | "fill" ->
+            // fill(value) - fill array with value, returns array
+            (HL.Builtin("__method_arr_fill", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
 
         // =====================================================================
         // Higher-order array methods: inline expansion with CallIndirect
