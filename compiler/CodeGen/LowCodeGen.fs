@@ -375,6 +375,12 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             loadAtomTo ctx b Reg.RCX
             Instr(shrRegCl Reg.RAX)
         ]
+    | LowOp(IShrU _), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(shrRegCl Reg.RAX)
+        ]
     // Comparison operations
     | LowOp(ICmp(_, cmpOp)), [a; b] ->
         let setccBytes =

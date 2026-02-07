@@ -7,10 +7,12 @@ open Js.Lang.Lexer
 type ParserState = {
     Tokens: TokenInfo array
     mutable Pos: int
+    /// Tracks static methods: className -> Set<methodName>
+    mutable StaticMethods: Map<string, Set<string>>
 }
 
 let create (tokens: TokenInfo list) =
-    { Tokens = Array.ofList tokens; Pos = 0 }
+    { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty }
 
 let mutable private destructTmpCounter = 0
 let mutable private forOfTmpCounter = 0
@@ -146,23 +148,31 @@ and private parseTemplateLiteral state =
 and private parseObjectLiteral state =
     bracketed state TLBrace TRBrace (fun state ->
         sepByUntil state TRBrace TComma (fun state ->
-            let name =
-                match peek state with
-                | TIdent n | TString n -> advance state |> ignore; n
-                | TNumber n -> advance state |> ignore; string n
-                | _ -> failwith "Expected property name"
-            if peek state = TColon then
-                // Regular: { x: expr }
-                advance state |> ignore
-                (name, parseAssignment state)
-            elif peek state = TLParen then
-                // Method shorthand: { foo() { ... } } -> { foo: function() { ... } }
-                let (parameters, defaultStmts) = parseParametersWithDefaults state
-                let body = parseBlock state
-                (name, EFunction(None, parameters, defaultStmts @ body))
+            if peek state = TLBracket then
+                // Computed property name: { [expr]: value }
+                advance state |> ignore  // consume [
+                let keyExpr = parseAssignment state
+                expect state TRBracket
+                expect state TColon
+                (PropExpr keyExpr, parseAssignment state)
             else
-                // Property shorthand: { x } means { x: x }
-                (name, EVar name)
+                let name =
+                    match peek state with
+                    | TIdent n | TString n -> advance state |> ignore; n
+                    | TNumber n -> advance state |> ignore; string n
+                    | _ -> failwith "Expected property name"
+                if peek state = TColon then
+                    // Regular: { x: expr }
+                    advance state |> ignore
+                    (PropName name, parseAssignment state)
+                elif peek state = TLParen then
+                    // Method shorthand: { foo() { ... } } -> { foo: function() { ... } }
+                    let (parameters, defaultStmts) = parseParametersWithDefaults state
+                    let body = parseBlock state
+                    (PropName name, EFunction(None, parameters, defaultStmts @ body))
+                else
+                    // Property shorthand: { x } means { x: x }
+                    (PropName name, EVar name)
         )
     ) |> EObject
 
@@ -280,7 +290,15 @@ and private parseCall state =
             ECall(expr, args))
         TDot, (fun state expr ->
             match advance state with
-            | TIdent prop -> EProperty(expr, prop)
+            | TIdent prop ->
+                // Rewrite ClassName.staticMethod to ClassName$staticMethod
+                match expr with
+                | EVar className ->
+                    match Map.tryFind className state.StaticMethods with
+                    | Some methods when Set.contains prop methods ->
+                        EVar(className + "$" + prop)
+                    | _ -> EProperty(expr, prop)
+                | _ -> EProperty(expr, prop)
             | _ -> failwith "Expected property name after '.'")
         TQuestionDot, (fun state expr ->
             match advance state with
@@ -317,10 +335,18 @@ and private parsePostfix state =
     | _ -> expr
 
 // All binary operators factored out with JS precedence (low to high):
-// || → && → | → ^ → & → ==/!= → </> → <<>> → +- → */% → unary
-and private parseMul state = binaryOp state parseUnary [TStar, Mul; TSlash, Div; TPercent, Mod]
+// || → && → | → ^ → & → ==/!= → </> → <<>> → +- → */% → ** → unary
+and private parseExp state =
+    // ** is right-associative, so we recurse into parseExp for the right operand
+    let left = parseUnary state
+    if check state TStarStar then
+        advance state |> ignore
+        let right = parseExp state
+        EBinary(Exp, left, right)
+    else left
+and private parseMul state = binaryOp state parseExp [TStar, Mul; TSlash, Div; TPercent, Mod]
 and private parseAdd state = binaryOp state parseMul [TPlus, Add; TMinus, Sub]
-and private parseBitShift state = binaryOp state parseAdd [TLeftShift, Shl; TRightShift, Shr]
+and private parseBitShift state = binaryOp state parseAdd [TLeftShift, Shl; TRightShift, Shr; TUnsignedRightShift, UShr]
 and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge]
 and private parseEquality state = binaryOp state parseComparison [TEq, Eq; TNe, Ne; TStrictEq, StrictEq; TStrictNe, StrictNe]
 and private parseBitAnd state = binaryOp state parseEquality [TBitAnd, BitAnd]
@@ -353,11 +379,16 @@ and private parseAssignment state =
             | TStarAssign -> Some MulAssign
             | TSlashAssign -> Some DivAssign
             | TPercentAssign -> Some ModAssign
+            | TStarStarAssign -> Some ExpAssign
             | TBitAndAssign -> Some BitAndAssign
             | TBitOrAssign -> Some BitOrAssign
             | TBitXorAssign -> Some BitXorAssign
             | TLeftShiftAssign -> Some ShlAssign
             | TRightShiftAssign -> Some ShrAssign
+            | TUnsignedRightShiftAssign -> Some UShrAssign
+            | TAndAssign -> Some AndAssign
+            | TOrAssign -> Some OrAssign
+            | TQuestionQuestionAssign -> Some NullCoalesceAssign
             | _ -> None
         match compoundOp with
         | Some op ->
@@ -777,10 +808,10 @@ and private parseClassDecl state =
     let mutable constructorParams = []
     let mutable constructorBody = []
     let mutable methods: (string * string list * Stmt list) list = []
+    let mutable staticMethods: (string * string list * Stmt list) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
-        // Skip static keyword for now (not implemented)
-        let _isStatic = matchTok state TStatic
+        let isStatic = matchTok state TStatic
         let methodName =
             match advance state with
             | TIdent name -> name
@@ -790,6 +821,8 @@ and private parseClassDecl state =
         if methodName = "constructor" then
             constructorParams <- parameters
             constructorBody <- defaultStmts @ body
+        elif isStatic then
+            staticMethods <- staticMethods @ [(methodName, parameters, defaultStmts @ body)]
         else
             methods <- methods @ [(methodName, parameters, defaultStmts @ body)]
 
@@ -807,7 +840,9 @@ and private parseClassDecl state =
         | EIndex(obj, idx) -> EIndex(rewriteThisExpr selfVar obj, rewriteThisExpr selfVar idx)
         | ECall(fn, args) -> ECall(rewriteThisExpr selfVar fn, List.map (rewriteThisExpr selfVar) args)
         | ENew(ctor, args) -> ENew(rewriteThisExpr selfVar ctor, List.map (rewriteThisExpr selfVar) args)
-        | EObject props -> EObject(props |> List.map (fun (k, v) -> (k, rewriteThisExpr selfVar v)))
+        | EObject props -> EObject(props |> List.map (fun (k, v) ->
+            let k' = match k with PropExpr e -> PropExpr(rewriteThisExpr selfVar e) | _ -> k
+            (k', rewriteThisExpr selfVar v)))
         | EArray elems -> EArray(List.map (rewriteThisExpr selfVar) elems)
         | EAssign(lhs, rhs) -> EAssign(rewriteThisExpr selfVar lhs, rewriteThisExpr selfVar rhs)
         | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteThisExpr selfVar lhs, rewriteThisExpr selfVar rhs)
@@ -877,7 +912,20 @@ and private parseClassDecl state =
         | None -> constructorBody
 
     let fullBody = constructorBody' @ selfStmt @ methodStmts
-    SFunction(className, constructorParams, fullBody)
+
+    // Static methods: emit as standalone functions ClassName$methodName
+    // Register for property access rewriting
+    if not staticMethods.IsEmpty then
+        let methodNames = staticMethods |> List.map (fun (n, _, _) -> n) |> Set.ofList
+        state.StaticMethods <- Map.add className methodNames state.StaticMethods
+    let staticStmts =
+        staticMethods |> List.map (fun (name, parameters, body) ->
+            SFunction(className + "$" + name, parameters, body)
+        )
+
+    match staticStmts with
+    | [] -> SFunction(className, constructorParams, fullBody)
+    | _ -> SBlock(SFunction(className, constructorParams, fullBody) :: staticStmts)
 
 let parse (input: string) : Program =
     let tokens = Lexer.tokenize input

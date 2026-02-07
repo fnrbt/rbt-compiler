@@ -204,6 +204,14 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         ]
         freeArgs args; result
 
+    | POp(IShrU _), [a; b] ->
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(shrRegCl Reg.RAX)
+        ]
+        freeArgs args; result
+
     // Comparison operations
     | POp(ICmp(_, cmpOp)), [a; b] ->
         let setccBytes =

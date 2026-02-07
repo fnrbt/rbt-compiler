@@ -41,21 +41,18 @@ let getBuiltinRegistry () : Js.IR.Types.BuiltinRegistry =
 // ============================================================================
 
 /// Heap state passed to JIT code
-/// Layout: [0:8]  = allocation pointer (R12)
-///         [8:8]  = heap base (for special value computation)
-///         [16:8] = microtask queue head
-///         [24:8] = microtask queue tail
+/// Layout matches RuntimeContext offsets 0-40 for ShapeTableBase (16) and ShapeCount (24)
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type HeapState =
     val mutable AllocPtr: nativeint       // offset 0
     val mutable HeapBase: nativeint       // offset 8
     val mutable ShapeTableBase: nativeint // offset 16 (IC slow path reads this)
-    val mutable MicrotaskHead: nativeint  // offset 24
-    val mutable MicrotaskTail: nativeint  // offset 32
+    val mutable ShapeCount: nativeint     // offset 24 (obj_set_prop reads this)
+    val mutable MicrotaskHead: nativeint  // offset 32
+    val mutable MicrotaskTail: nativeint  // offset 40
 
 /// Global heap state stored as a pinned byte array for stable addressing
-/// Layout: [AllocPtr:8][HeapBase:8][ShapeTableBase:8][MicrotaskHead:8][MicrotaskTail:8]
-let private heapStateBuffer = Array.zeroCreate<byte> 40
+let private heapStateBuffer = Array.zeroCreate<byte> 48
 let private heapStateHandle = GCHandle.Alloc(heapStateBuffer, GCHandleType.Pinned)
 let private heapStatePtr = heapStateHandle.AddrOfPinnedObject()
 
@@ -89,8 +86,9 @@ let syncShapeTable () =
                 |> Seq.map (fun kv -> (Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value))
                 |> Seq.toList
             Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash
-    // Update ShapeTableBase at offset 16
+    // Update ShapeTableBase at offset 16 and ShapeCount at offset 24
     writeHeapStateField 16 (nativeint shapeTableBase)
+    writeHeapStateField 24 (nativeint (List.length allShapes))
 
 /// Get pointer to heap state (stable pinned address)
 let private getHeapStatePtr () = heapStatePtr
@@ -253,12 +251,43 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     | _ ->
         failwith "Expected exactly one function in IC slow path program"
 
+/// Compile the obj_set_prop intrinsic (runtime property setting by string name)
+let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
+    let backend = X64Backend() :> IBackend
+    let intrinsic = createObjSetPropIntrinsic ctxAddr
+    let funDef : HL.FunDef = {
+        Name = "__obj_set_prop"
+        Params = intrinsic.Parameters
+        ResultCount = 1
+        Body = intrinsic.Body
+    }
+    let prog : HL.Module = {
+        Functions = [funDef]
+        Main = HL.Return [HL.Const 0L]
+    }
+    let anfProg = ANF.anfModule prog
+    let cpsProg = CpsConvert.convertModule anfProg
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg
+    match lowProg.Functions with
+    | [lowFunc] ->
+        let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
+        let addr = jit.WriteCode(code)
+        let funcAddr = int64 addr
+        // Register as a builtin so HL.Builtin("__obj_set_prop", ...) can call it
+        Js.Runtime.BuiltinRegistry.registerByAddress "__obj_set_prop" funcAddr 3
+        printfn "obj_set_prop compiled at 0x%X" funcAddr
+        funcAddr
+    | _ ->
+        failwith "Expected exactly one function in obj_set_prop program"
+
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
     let ctxPtr = getHeapStatePtr()
     let ctxAddr = int64 ctxPtr
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
     compileICSlowPath jit ctxAddr |> ignore
+    compileObjSetProp jit ctxAddr |> ignore
 
 // ============================================================================
 // Demo
@@ -273,12 +302,12 @@ let initHeapState () =
     let allocPtr = heap.FreePtr()
     let heapBase = heap.FromSpaceBase()
     printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X" allocPtr heapBase
-    // Write to pinned buffer: [AllocPtr:8][HeapBase:8][ShapeTableBase:8][MicrotaskHead:8][MicrotaskTail:8]
     writeHeapStateField 0 allocPtr
     writeHeapStateField 8 heapBase
     writeHeapStateField 16 (nativeint shapeTableBase)
-    writeHeapStateField 24 0n  // MicrotaskHead
-    writeHeapStateField 32 0n  // MicrotaskTail
+    writeHeapStateField 24 0n  // ShapeCount (initialized by syncShapeTable)
+    writeHeapStateField 32 0n  // MicrotaskHead
+    writeHeapStateField 40 0n  // MicrotaskTail
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Heap pointers (tag=000, non-zero) are offsets from heapBase that need conversion.
@@ -308,17 +337,17 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // Queue node layout: [callback:8][arg:8][next:8]
     let mutable iterations = 0
     let maxIterations = 10000  // Prevent infinite loops
-    while readHeapStateField 24 <> 0n && iterations < maxIterations do
+    while readHeapStateField 32 <> 0n && iterations < maxIterations do
         iterations <- iterations + 1
-        let nodePtr = readHeapStateField 24  // MicrotaskHead
+        let nodePtr = readHeapStateField 32  // MicrotaskHead
         let callback = Marshal.ReadInt64(nodePtr, 0)
         let arg = Marshal.ReadInt64(nodePtr, 8)
         let next = Marshal.ReadInt64(nodePtr, 16)
 
         // Update queue head
-        writeHeapStateField 24 (nativeint next)  // MicrotaskHead
+        writeHeapStateField 32 (nativeint next)  // MicrotaskHead
         if next = 0L then
-            writeHeapStateField 32 0n  // MicrotaskTail
+            writeHeapStateField 40 0n  // MicrotaskTail
 
         // Call the callback with the argument
         // Callback signature: (heapState: nativeint, arg: int64) -> int64

@@ -993,6 +993,12 @@ let initialize (jitCompiler: JitCompiler) =
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 
+/// Register a pre-compiled builtin by address (for builtins compiled outside the registry)
+let registerByAddress (name: string) (address: int64) (paramCount: int) =
+    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None }
+    builtinsByName <- Map.add name builtin builtinsByName
+    printfn "  registered %s(%d params) @ 0x%X" name paramCount address
+
 /// Get address of a builtin by name (legacy API)
 let getAddress (name: string) : int64 =
     if not initialized then

@@ -49,7 +49,9 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
         Set.unionMany [freeVarsExpr cond; freeVarsExpr thenE; freeVarsExpr elseE]
     | EIndex(arr, idx) -> Set.union (freeVarsExpr arr) (freeVarsExpr idx)
     | EObject props ->
-        props |> List.map (fun (_, v) -> freeVarsExpr v) |> Set.unionMany
+        props |> List.map (fun (k, v) ->
+            let kVars = match k with PropExpr e -> freeVarsExpr e | PropName _ -> Set.empty
+            Set.union kVars (freeVarsExpr v)) |> Set.unionMany
     | EArray elems -> elems |> List.map freeVarsExpr |> Set.unionMany
     | ENew(ctor, args) ->
         let ctorVars = freeVarsExpr ctor
@@ -190,7 +192,8 @@ let rec usesThisExpr (expr: Expr) : bool =
     | ECompoundAssign(_, target, value) -> usesThisExpr target || usesThisExpr value
     | ETernary(c, t, e) -> usesThisExpr c || usesThisExpr t || usesThisExpr e
     | EIndex(arr, idx) -> usesThisExpr arr || usesThisExpr idx
-    | EObject props -> props |> List.exists (fun (_, v) -> usesThisExpr v)
+    | EObject props -> props |> List.exists (fun (k, v) ->
+        (match k with PropExpr e -> usesThisExpr e | PropName _ -> false) || usesThisExpr v)
     | EArray elems -> elems |> List.exists usesThisExpr
     | ENew(ctor, args) -> usesThisExpr ctor || List.exists usesThisExpr args
     | EFunction _ | EAsyncFunction _ -> false  // Don't recurse into nested functions
@@ -315,7 +318,8 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         escapeAnalysisExpr ctx idx
     | EObject props ->
         // Object properties cause escaping
-        for (_, v) in props do
+        for (k, v) in props do
+            match k with PropExpr e -> escapeAnalysisExpr ctx e | PropName _ -> ()
             match v with
             | EFunction(Some name, _, _) ->
                 ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
@@ -917,7 +921,9 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | ETernary(cond, thenE, elseE) ->
         Set.unionMany [assignedVarsExpr cond; assignedVarsExpr thenE; assignedVarsExpr elseE]
     | EIndex(arr, idx) -> Set.union (assignedVarsExpr arr) (assignedVarsExpr idx)
-    | EObject props -> props |> List.map (fun (_, v) -> assignedVarsExpr v) |> Set.unionMany
+    | EObject props -> props |> List.map (fun (k, v) ->
+        let kVars = match k with PropExpr e -> assignedVarsExpr e | PropName _ -> Set.empty
+        Set.union kVars (assignedVarsExpr v)) |> Set.unionMany
     | EArray elems -> elems |> List.map assignedVarsExpr |> Set.unionMany
     | ENew(ctor, args) ->
         Set.union (assignedVarsExpr ctor) (args |> List.map assignedVarsExpr |> Set.unionMany)
@@ -1178,8 +1184,42 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
                 let result = HL.Op(IShr W64, [untagL; untagR])
                 HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
+            | BinOp.UShr ->
+                // Unsigned right shift: untag, mask to 32-bit unsigned, shift, retag
+                let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+                let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+                // Mask to 32-bit unsigned: AND with 0xFFFFFFFF
+                let masked = HL.Op(IAnd W64, [untagL; HL.Const 0xFFFFFFFFL])
+                let result = HL.Op(IShrU W64, [masked; untagR])
+                HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
+            | BinOp.Exp ->
+                // Handled separately below (needs extra statements)
+                HL.Const 0L  // placeholder, not used
 
-        (result, lPre @ rPre)
+        if op = BinOp.Exp then
+            // Exponentiation: compute base ** exponent using loop
+            // Untag both operands, loop multiply, retag result
+            let baseTmp = fresh ctx "_expbase"
+            let expTmp = fresh ctx "_exp"
+            let resTmp = fresh ctx "_expres"
+            let untagBase = HL.Op(IShr W64, [l; HL.Const 3L])
+            let untagExp = HL.Op(IShr W64, [r; HL.Const 3L])
+            let loop = HL.While(
+                HL.Op(ICmp(W64, Gt), [HL.Var expTmp; HL.Const 0L]),
+                HL.seqList [
+                    HL.Set(resTmp, HL.Op(IMul W64, [HL.Var resTmp; HL.Var baseTmp]))
+                    HL.Set(expTmp, HL.Op(ISub W64, [HL.Var expTmp; HL.Const 1L]))
+                ])
+            let tagged = HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var resTmp; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi])
+            let stmts = [
+                HL.Set(baseTmp, untagBase)
+                HL.Set(expTmp, untagExp)
+                HL.Set(resTmp, HL.Const 1L)
+                loop
+            ]
+            (tagged, lPre @ rPre @ stmts)
+        else
+            (result, lPre @ rPre)
 
     | EUnary(UnaryOp.Void, operand) ->
         // void expr: evaluate operand for side effects, return undefined
@@ -2450,6 +2490,47 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | EAssign(_, _) ->
         (HL.Const 0L, [])  // TODO: other assignments
 
+    | ECompoundAssign(op, EVar name, value) when
+        (match op with AndAssign | OrAssign | NullCoalesceAssign -> true | _ -> false) ->
+        // Logical assignments: short-circuit semantics
+        if Set.contains name ctx.ConstVars then
+            failwithf "Cannot assign to const variable '%s'" name
+        let (v, vPre) = compileExpr ctx value
+        match op with
+        | AndAssign ->
+            // x &&= y → if (x is truthy) x = y
+            // JS falsy values: false(4), null(2), undefined(3), Smi 0(1)
+            // Check each falsy value; only assign if none match
+            let assignStmt = HL.seqList(vPre @ [HL.Set(name, v)])
+            let noop = HL.seqList []
+            // Nested: if x===false then noop else (if x===null then noop else (if x===undef then noop else (if x===0 then noop else assign)))
+            let innermost = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const 1L]), noop, assignStmt)
+            let check3 = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.undefinedValue())]), noop, innermost)
+            let check2 = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.nullValue())]), noop, check3)
+            let stmt = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.falseValue())]), noop, check2)
+            (HL.Var name, [stmt])
+        | OrAssign ->
+            // x ||= y → if (x is falsy) x = y
+            // JS falsy values: false(4), null(2), undefined(3), Smi 0(1)
+            let assignStmt = HL.seqList(vPre @ [HL.Set(name, v)])
+            let noop = HL.seqList []
+            // If x matches any falsy value, assign
+            let innermost = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const 1L]), assignStmt, noop)
+            let check3 = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.undefinedValue())]), assignStmt, innermost)
+            let check2 = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.nullValue())]), assignStmt, check3)
+            let stmt = HL.If(HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.falseValue())]), assignStmt, check2)
+            (HL.Var name, [stmt])
+        | NullCoalesceAssign ->
+            // x ??= y → if (x === null || x === undefined) x = y
+            let isNull = HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.nullValue())])
+            let isUndef = HL.JsOp(JsStrictEq, [HL.Var name; HL.Const(SpecialValues.undefinedValue())])
+            let isNullish = HL.JsOp(JsOr, [isNull; isUndef])
+            let stmt = HL.If(isNullish,
+                HL.seqList(vPre @ [HL.Set(name, v)]),
+                HL.seqList [])
+            (HL.Var name, [stmt])
+        | _ -> (HL.Const 0L, [])  // unreachable
+
     | ECompoundAssign(op, EVar name, value) ->
         // x op= value  →  x = x op value
         if Set.contains name ctx.ConstVars then
@@ -2462,11 +2543,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | MulAssign -> BinOp.Mul
             | DivAssign -> BinOp.Div
             | ModAssign -> BinOp.Mod
+            | ExpAssign -> BinOp.Exp
             | BitAndAssign -> BinOp.BitAnd
             | BitOrAssign -> BinOp.BitOr
             | BitXorAssign -> BinOp.BitXor
             | ShlAssign -> BinOp.Shl
             | ShrAssign -> BinOp.Shr
+            | UShrAssign -> BinOp.UShr
+            | AndAssign | OrAssign | NullCoalesceAssign -> BinOp.Add  // unreachable
         // Compile as x = x op value
         let (result, resultPre) = compileExpr ctx (EBinary(binOp, EVar name, value))
         // Return Var name to avoid duplicating the binary op expression
@@ -2492,11 +2576,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     | MulAssign -> BinOp.Mul
                     | DivAssign -> BinOp.Div
                     | ModAssign -> BinOp.Mod
+                    | ExpAssign -> BinOp.Exp
                     | BitAndAssign -> BinOp.BitAnd
                     | BitOrAssign -> BinOp.BitOr
                     | BitXorAssign -> BinOp.BitXor
                     | ShlAssign -> BinOp.Shl
                     | ShrAssign -> BinOp.Shr
+                    | UShrAssign -> BinOp.UShr
+                    | AndAssign | OrAssign | NullCoalesceAssign -> BinOp.Add  // unreachable
 
                 // Compute new value: oldVal op value
                 let (opResult, opPre) = compileExpr ctx (EBinary(binOp, EVar oldVal, value))
@@ -2530,11 +2617,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | MulAssign -> BinOp.Mul
             | DivAssign -> BinOp.Div
             | ModAssign -> BinOp.Mod
+            | ExpAssign -> BinOp.Exp
             | BitAndAssign -> BinOp.BitAnd
             | BitOrAssign -> BinOp.BitOr
             | BitXorAssign -> BinOp.BitXor
             | ShlAssign -> BinOp.Shl
             | ShrAssign -> BinOp.Shr
+            | UShrAssign -> BinOp.UShr
+            | AndAssign | OrAssign | NullCoalesceAssign -> BinOp.Add  // unreachable
 
         // Compute new value: oldVal op value
         let (opResult, opPre) = compileExpr ctx (EBinary(binOp, EVar oldVal, value))
@@ -2562,33 +2652,54 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Var tmp, cPre @ [stmt])
 
     | EObject props ->
-        // Object literal: {x: 1, y: 2}
-        // Build compile-time layout: prop name -> slot index
-        let layout =
-            props
-            |> List.mapi (fun i (name, _) -> (name, i))
-            |> Map.ofList
+        let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
+        if hasComputed then
+            // Computed property names: allocate empty object, set all properties via runtime builtin
+            let objTmp = fresh ctx "cobj"
+            let numSlots = int64 props.Length
+            let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
+            let (allocExpr, allocPre) = emitObjAlloc ctx numSlots emptyShape.Id
+            let propStmts =
+                props |> List.collect (fun (key, valueExpr) ->
+                    let (nameExpr, namePre) =
+                        match key with
+                        | PropName name -> emitStringAlloc ctx name
+                        | PropExpr keyExpr -> compileExpr ctx keyExpr
+                    let (valExpr, valPre) = compileExpr ctx valueExpr
+                    let resultTmp = fresh ctx "setProp"
+                    namePre @ valPre @ [
+                        HL.Set(resultTmp, HL.Builtin("__obj_set_prop", [HL.Var objTmp; nameExpr; valExpr]))
+                    ]
+                )
+            (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)] @ propStmts)
+        else
+            // Object literal: {x: 1, y: 2}
+            // Build compile-time layout: prop name -> slot index
+            let layout =
+                props
+                |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ -> ""), i)
+                |> Map.ofList
 
-        // Get or create shape for this layout
-        let shape = ctx.Shapes.GetOrCreate(layout)
+            // Get or create shape for this layout
+            let shape = ctx.Shapes.GetOrCreate(layout)
 
-        let objTmp = fresh ctx "obj"
-        let numSlots = if props.IsEmpty then 8L else int64 props.Length
+            let objTmp = fresh ctx "obj"
+            let numSlots = if props.IsEmpty then 8L else int64 props.Length
 
-        // Allocate object using bump pointer allocation with shape ID
-        let (allocExpr, allocPre) = emitObjAlloc ctx numSlots shape.Id
-        let objAlloc = allocPre @ [HL.Set(objTmp, allocExpr)]
+            // Allocate object using bump pointer allocation with shape ID
+            let (allocExpr, allocPre) = emitObjAlloc ctx numSlots shape.Id
+            let objAlloc = allocPre @ [HL.Set(objTmp, allocExpr)]
 
-        // Set each property using inlined IR
-        let propStmts =
-            props |> List.mapi (fun slotIdx (_, valueExpr) ->
-                let (valE, valPre) = compileExpr ctx valueExpr
-                let slotConst = HL.Const (int64 slotIdx)
-                let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) slotConst valE
-                valPre @ setStmts)
-            |> List.concat
+            // Set each property using inlined IR
+            let propStmts =
+                props |> List.mapi (fun slotIdx (_, valueExpr) ->
+                    let (valE, valPre) = compileExpr ctx valueExpr
+                    let slotConst = HL.Const (int64 slotIdx)
+                    let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) slotConst valE
+                    valPre @ setStmts)
+                |> List.concat
 
-        (HL.Var objTmp, objAlloc @ propStmts)
+            (HL.Var objTmp, objAlloc @ propStmts)
 
     | EArray elems ->
         let hasSpread = elems |> List.exists (function ESpread _ -> true | _ -> false)
@@ -3105,17 +3216,18 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         match init with
         | Some (EObject props) ->
             // Object literal: track the layout for property access
-            let layout =
-                props
-                |> List.mapi (fun i (propName, _) -> (propName, i))
-                |> Map.ofList
-            // For empty objects, preserve pre-scanned index slot reservations
-            // (e.g. arr[0]=v; arr[1]=v reserves slots 0,1 so arr.length avoids them)
-            let finalLayout =
-                if props.IsEmpty then
-                    defaultArg (Map.tryFind name ctx.ObjectLayouts) layout
-                else layout
-            ctx.ObjectLayouts <- Map.add name finalLayout ctx.ObjectLayouts
+            let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
+            if not hasComputed then
+                let layout =
+                    props
+                    |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ -> ""), i)
+                    |> Map.ofList
+                // For empty objects, preserve pre-scanned index slot reservations
+                let finalLayout =
+                    if props.IsEmpty then
+                        defaultArg (Map.tryFind name ctx.ObjectLayouts) layout
+                    else layout
+                ctx.ObjectLayouts <- Map.add name finalLayout ctx.ObjectLayouts
 
             let (e, pre) = compileExpr ctx (EObject props)
             HL.seqList(pre @ [HL.Set(name, e)])
@@ -3198,11 +3310,13 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         ctx.ConstVars <- Set.add name ctx.ConstVars
         match init with
         | EObject props ->
-            let layout =
-                props
-                |> List.mapi (fun i (propName, _) -> (propName, i))
-                |> Map.ofList
-            ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
+            let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
+            if not hasComputed then
+                let layout =
+                    props
+                    |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ -> ""), i)
+                    |> Map.ofList
+                ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
 
             let (e, pre) = compileExpr ctx (EObject props)
             HL.seqList(pre @ [HL.Set(name, e)])
@@ -3744,11 +3858,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 let rec private preRegisterShapesExpr (ctx: CompileCtx) (expr: Js.Lang.Ast.Expr) : unit =
     match expr with
     | Js.Lang.Ast.EObject props ->
-        // Register shape for this object literal
-        let layout = props |> List.mapi (fun i (name, _) -> (name, i)) |> Map.ofList
-        ctx.Shapes.GetOrCreate(layout) |> ignore
-        // Also scan property values
-        props |> List.iter (fun (_, v) -> preRegisterShapesExpr ctx v)
+        // Register shape for this object literal (only if all keys are PropName)
+        let hasComputed = props |> List.exists (fun (k, _) -> match k with Js.Lang.Ast.PropExpr _ -> true | Js.Lang.Ast.PropName _ -> false)
+        if not hasComputed then
+            let layout = props |> List.mapi (fun i (k, _) -> (match k with Js.Lang.Ast.PropName n -> n | Js.Lang.Ast.PropExpr _ -> ""), i) |> Map.ofList
+            ctx.Shapes.GetOrCreate(layout) |> ignore
+        // Also scan property keys and values
+        props |> List.iter (fun (k, v) ->
+            match k with Js.Lang.Ast.PropExpr e -> preRegisterShapesExpr ctx e | _ -> ()
+            preRegisterShapesExpr ctx v)
     | Js.Lang.Ast.EArray elems ->
         elems |> List.iter (preRegisterShapesExpr ctx)
     | Js.Lang.Ast.EBinary(_, l, r) ->
@@ -3841,6 +3959,12 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     // Pre-register shapes from all object literals
     // This ensures shapes exist before compiling functions (which are hoisted)
     program |> List.iter (preRegisterShapesStmt ctx)
+
+    // Flatten top-level SBlocks that start with SFunction (e.g. class with static methods)
+    let program =
+        program |> List.collect (function
+            | SBlock(stmts) when (match stmts with SFunction _ :: _ -> true | _ -> false) -> stmts
+            | s -> [s])
 
     // Separate function declarations from other statements
     let (funcStmts, mainStmts) =

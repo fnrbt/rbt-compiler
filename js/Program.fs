@@ -1349,6 +1349,54 @@ let testLevel19() =
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
 
+/// Level 20: New operators and features
+let testLevel20() =
+    printfn "\n=== Level 20: New Operators & Features ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Exponentiation operator
+    test "2 ** 10" "2 ** 10" "1024"
+    test "2 ** 0" "2 ** 0" "1"
+    test "3 ** 3" "3 ** 3" "27"
+    test "2 ** 3 ** 2 (right-assoc)" "2 ** 3 ** 2" "512"
+    test "Exp assign" "var x = 2; x **= 10; x" "1024"
+
+    // Unsigned right shift
+    test "32 >>> 1" "32 >>> 1" "16"
+    test "8 >>> 1" "8 >>> 1" "4"
+    test "16 >>> 2" "16 >>> 2" "4"
+    test "UShr assign" "var x = 16; x >>>= 2; x" "4"
+
+    // Logical assignment: &&=
+    test "&&= truthy" "var x = 1; x &&= 42; x" "42"
+    test "&&= falsy" "var x = 0; x &&= 42; x" "0"
+
+    // Logical assignment: ||=
+    test "||= falsy" "var x = 0; x ||= 42; x" "42"
+    test "||= truthy" "var x = 1; x ||= 42; x" "1"
+
+    // Logical assignment: ??=
+    test "??= null" "var x = null; x ??= 42; x" "42"
+    test "??= undefined" "var x = undefined; x ??= 42; x" "42"
+    test "??= value" "var x = 10; x ??= 42; x" "10"
+    test "??= zero" "var x = 0; x ??= 42; x" "0"
+
+    // Static class methods
+    test "Static method" "class Foo { constructor(x) { this.x = x; } static create(v) { return new Foo(v); } } var f = Foo.create(42); f.x" "42"
+    test "Static method no this" "class Counter { constructor() { this.n = 0; } static zero() { return new Counter(); } } var c = Counter.zero(); c.n" "0"
+
+    // Computed property names
+    test "Computed prop" "var key = 'x'; var o = {[key]: 42}; o.x" "42"
+    test "Computed prop expr" "var o = {['a' + 'b']: 10}; o.ab" "10"
+
+    printfn "  Level 20: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1376,6 +1424,7 @@ let runAllTests() =
         testLevel16()
         testLevel17()
         testLevel19()
+        testLevel20()
         // testLevel18()  // Requires advanced features
     ]
 

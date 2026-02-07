@@ -455,7 +455,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         | _ -> (argImp, TInt64, env')  // Already 64-bit or unknown
 
     // int32: 'T -> int32 (type conversion)
-    | Call(None, mi, [arg]) when mi.Name = "ToInt32" ->
+    | Call(None, mi, [arg]) when mi.Name = "ToInt32" || mi.Name = "ToInt" ->
         let (argImp, argType, env') = quotationToImpTyped env arg
         // Truncate to 32 bits by masking with 0xFFFFFFFF
         (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)]), TInt32, env')

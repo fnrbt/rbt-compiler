@@ -2518,6 +2518,87 @@ let createAddPropDescIntrinsic () : Intrinsic =
     @>
     defineIntrinsic "__add_prop_desc" quot.Raw
 
+/// Set a property on an object by string name at runtime
+/// Hashes the string, creates a new shape with the property, writes value
+/// Parameters: obj (heap offset), nameStr (tagged string ptr), value, slotIdx (which slot to use)
+/// ctxAddr is baked in as a constant
+/// Returns: the value
+let createObjSetPropIntrinsic (ctxAddr: int64) : Intrinsic =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let heapTagObject = 2L
+
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) (value: int64) ->
+            // 1. Hash the string property name (FNV-1a)
+            // String layout: [tag:4][length:4][bytes...]
+            // nameStr is tagged heap ptr, untag by masking off low 3 bits
+            let strPtr = (nameStr &&& ~~~7L) + QMarkers.heapBase()
+            let strLen = load32 (strPtr + 4L)  // length at offset 4
+            let mutable hash = (~~~0x340d631b7bdddcdaL)  // 0xcbf29ce484222325 as int64
+            let mutable i = 0L
+            while i < strLen do
+                let ch = load8 (strPtr + 8L + i)  // bytes start at offset 8
+                hash <- hash ^^^ ch
+                hash <- hash * 0x100000001b3L
+                i <- i + 1L
+
+            // 2. Get shape table and allocate a new shape
+            let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
+            let newShapeCounter = load64 (ctxAddr + shapeCountOffset)
+            let _ = store64 (ctxAddr + shapeCountOffset) (newShapeCounter + 1L)
+
+            // New shape ID: (counter << 8) | HeapTag.Object
+            let newShapeId = (newShapeCounter <<< 8) ||| heapTagObject
+
+            // 3. Read current shape to copy its descriptors
+            let absPtr = obj + QMarkers.heapBase()
+            let curShapeId = load32 absPtr
+            let curTableIdx = curShapeId >>> 8
+            let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
+            let curPropCount = load32 (curDescAddr + propCountFieldOffset)
+
+            // 4. Initialize new shape descriptor
+            // Slot index for new property = curPropCount (next available slot)
+            let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
+            let newPropCount = curPropCount + 1L
+            let _ = store32 (newDescAddr + propCountFieldOffset) newPropCount
+            let rawSize = 4L + newPropCount * 4L
+            let objSize = (rawSize + 7L) &&& ~~~7L
+            let _ = store32 (newDescAddr + objectSizeFieldOffset) objSize
+
+            // 5. Copy existing property descriptors from old shape
+            let mutable j = 0L
+            while j < curPropCount do
+                let srcDesc = curDescAddr + shapeHeaderSize + j * propDescSize
+                let dstDesc = newDescAddr + shapeHeaderSize + j * propDescSize
+                let _ = store64 (dstDesc + descNameHashOffset) (load64 (srcDesc + descNameHashOffset))
+                let _ = store32 (dstDesc + descSlotIndexOffset) (load32 (srcDesc + descSlotIndexOffset))
+                j <- j + 1L
+
+            // 6. Add new property descriptor (slot = curPropCount)
+            let newPropDesc = newDescAddr + shapeHeaderSize + curPropCount * propDescSize
+            let _ = store64 (newPropDesc + descNameHashOffset) hash
+            let _ = store32 (newPropDesc + descSlotIndexOffset) curPropCount
+
+            // 7. Update object's shape to new shape
+            let _ = store64 absPtr newShapeId
+
+            // 8. Write value to slot (slot offset = 8 + curPropCount * 4)
+            let slotAddr = absPtr + 8L + curPropCount * 4L
+            let _ = store32 slotAddr value
+
+            value
+    @>
+    defineIntrinsic "__obj_set_prop" quot.Raw
+
 /// Allocate IC data slot (System F# - compiles to native) - monomorphic version
 /// Parameters: ctxAddr, shapeId, slotIndex
 /// Returns: IC data address

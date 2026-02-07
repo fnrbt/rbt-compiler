@@ -3,24 +3,28 @@ module Js.Lang.Ast
 
 /// Binary operators
 type BinOp =
-    | Add | Sub | Mul | Div | Mod
+    | Add | Sub | Mul | Div | Mod | Exp
     | Lt | Gt | Le | Ge
     | Eq | Ne | StrictEq | StrictNe
     | And | Or | NullCoalesce
-    | BitAnd | BitOr | BitXor | Shl | Shr
+    | BitAnd | BitOr | BitXor | Shl | Shr | UShr
 
 /// Compound assignment operators
 type CompoundOp =
-    | AddAssign | SubAssign | MulAssign | DivAssign | ModAssign
-    | BitAndAssign | BitOrAssign | BitXorAssign | ShlAssign | ShrAssign
+    | AddAssign | SubAssign | MulAssign | DivAssign | ModAssign | ExpAssign
+    | BitAndAssign | BitOrAssign | BitXorAssign | ShlAssign | ShrAssign | UShrAssign
+    | AndAssign | OrAssign | NullCoalesceAssign
 
 /// Unary operators
 type UnaryOp =
     | Neg | Not | TypeOf | BitNot | Void
     | PreInc | PreDec | PostInc | PostDec
 
+/// Property key for object literals
+type PropKey = PropName of string | PropExpr of Expr
+
 /// Expression AST
-type Expr =
+and Expr =
     // Literals
     | ENumber of float
     | EString of string
@@ -42,7 +46,7 @@ type Expr =
     // New expression
     | ENew of Expr * Expr list           // new Ctor(args)
     // Object literal
-    | EObject of (string * Expr) list    // { a: 1, b: 2 }
+    | EObject of (PropKey * Expr) list    // { a: 1, b: 2, [expr]: 3 }
     // Array literal
     | EArray of Expr list                // [1, 2, 3]
     // Assignment expression
@@ -139,7 +143,9 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | ENew(ctor, args) ->
         args |> List.map exprFreeVars |> List.fold Set.union (exprFreeVars ctor)
     | EObject props ->
-        props |> List.map (snd >> exprFreeVars) |> List.fold Set.union Set.empty
+        props |> List.map (fun (k, v) ->
+            let kVars = match k with PropExpr e -> exprFreeVars e | PropName _ -> Set.empty
+            Set.union kVars (exprFreeVars v)) |> List.fold Set.union Set.empty
     | EArray items ->
         items |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | EAssign(lhs, rhs) -> Set.union (exprFreeVars lhs) (exprFreeVars rhs)

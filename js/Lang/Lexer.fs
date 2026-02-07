@@ -22,11 +22,14 @@ type Token =
     | TPlus | TMinus | TStar | TSlash | TPercent
     | TLt | TGt | TLe | TGe | TEq | TNe | TStrictEq | TStrictNe
     | TAnd | TOr | TNot
-    | TBitAnd | TBitOr | TBitXor | TBitNot | TLeftShift | TRightShift
+    | TBitAnd | TBitOr | TBitXor | TBitNot | TLeftShift | TRightShift | TUnsignedRightShift
+    | TStarStar  // **
     | TAssign
     // Compound assignment
     | TPlusAssign | TMinusAssign | TStarAssign | TSlashAssign | TPercentAssign
     | TBitAndAssign | TBitOrAssign | TBitXorAssign | TLeftShiftAssign | TRightShiftAssign
+    | TStarStarAssign | TUnsignedRightShiftAssign  // **=, >>>=
+    | TAndAssign | TOrAssign | TQuestionQuestionAssign  // &&=, ||=, ??=
     // Increment/Decrement
     | TPlusPlus | TMinusMinus
     // Punctuation
@@ -279,7 +282,12 @@ let nextToken state : TokenInfo =
                 else TMinus
             | '*' ->
                 advance state |> ignore
-                if peek state = '=' then
+                if peek state = '*' then
+                    advance state |> ignore
+                    if peek state = '=' then
+                        advance state |> ignore; TStarStarAssign
+                    else TStarStar
+                elif peek state = '=' then
                     advance state |> ignore; TStarAssign
                 else TStar
             | '/' ->
@@ -312,7 +320,12 @@ let nextToken state : TokenInfo =
                 advance state |> ignore
                 if peek state = '>' then
                     advance state |> ignore
-                    if peek state = '=' then
+                    if peek state = '>' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TUnsignedRightShiftAssign
+                        else TUnsignedRightShift
+                    elif peek state = '=' then
                         advance state |> ignore; TRightShiftAssign
                     else TRightShift
                 elif peek state = '=' then
@@ -339,14 +352,20 @@ let nextToken state : TokenInfo =
             | '&' ->
                 advance state |> ignore
                 if peek state = '&' then
-                    advance state |> ignore; TAnd
+                    advance state |> ignore
+                    if peek state = '=' then
+                        advance state |> ignore; TAndAssign
+                    else TAnd
                 elif peek state = '=' then
                     advance state |> ignore; TBitAndAssign
                 else TBitAnd
             | '|' ->
                 advance state |> ignore
                 if peek state = '|' then
-                    advance state |> ignore; TOr
+                    advance state |> ignore
+                    if peek state = '=' then
+                        advance state |> ignore; TOrAssign
+                    else TOr
                 elif peek state = '=' then
                     advance state |> ignore; TBitOrAssign
                 else TBitOr
@@ -384,7 +403,10 @@ let nextToken state : TokenInfo =
             | '?' ->
                 advance state |> ignore
                 if peek state = '?' then
-                    advance state |> ignore; TQuestionQuestion
+                    advance state |> ignore
+                    if peek state = '=' then
+                        advance state |> ignore; TQuestionQuestionAssign
+                    else TQuestionQuestion
                 elif peek state = '.' then
                     advance state |> ignore; TQuestionDot
                 else TQuestion
