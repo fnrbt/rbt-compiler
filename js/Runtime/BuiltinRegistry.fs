@@ -1446,6 +1446,52 @@ let initialize (jitCompiler: JitCompiler) =
                 value
         @>
 
+        // parseInt: parse string to integer, return as Smi
+        define "__parseInt" <@ fun (str: int64) ->
+            let tag = str &&& 7L
+            if tag = 1L then
+                // Already a Smi, return as-is
+                str
+            elif tag = 0L && str <> 0L then
+                // Heap pointer - should be a string
+                let absStr = str + heapBase()
+                let hdr = JsString.header absStr
+                let len = int64 (JsString.length hdr)
+                let mutable result = 0L
+                let mutable i = 0L
+                let mutable neg = 0L
+                // Check for leading minus
+                if len > 0L then
+                    let firstChar = load8i (absStr + 8L)
+                    if firstChar = 45L then // '-'
+                        neg <- 1L
+                        i <- 1L
+                // Parse digits
+                let mutable valid = 0L
+                while i < len do
+                    let c = load8i (absStr + 8L + i)
+                    if c >= 48L && c <= 57L then // '0'-'9'
+                        result <- result * 10L + (c - 48L)
+                        valid <- 1L
+                    else
+                        i <- len // stop at non-digit
+                    i <- i + 1L
+                if valid = 1L then
+                    let n = if neg = 1L then -result else result
+                    (n <<< 3) ||| 1L  // return as Smi
+                else
+                    3L  // NaN → undefined (approximate)
+            else
+                3L  // not a string, return undefined
+        @>
+
+        // Number: convert value to number (identity for Smi)
+        define "__to_number" <@ fun (value: int64) ->
+            let tag = value &&& 7L
+            if tag = 1L then value  // Already Smi
+            else 1L  // return 0 as Smi for non-numeric
+        @>
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 

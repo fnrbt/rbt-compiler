@@ -1314,6 +1314,20 @@ let testLevel19() =
     test "Array sort" "var a = [3, 1, 4, 1, 5]; a.sort(); a[0]" "1"
     test "Array sort last" "var a = [3, 1, 4, 1, 5]; a.sort(); a[4]" "5"
     test "Array sort returns" "var a = [5, 2, 8]; var r = a.sort(); r[0]" "2"
+    // Math methods
+    test "Math.abs positive" "Math.abs(5)" "5"
+    test "Math.abs negative" "Math.abs(-3)" "3"
+    test "Math.max" "Math.max(3, 7)" "7"
+    test "Math.min" "Math.min(3, 7)" "3"
+    test "Math.floor" "Math.floor(5)" "5"
+    // Ternary with complex expressions
+    test "Nested ternary" "var x = 5; x > 3 ? (x > 10 ? 'big' : 'medium') : 'small'" "medium"
+    // Chained method calls
+    test "Chained array methods" "var a = [3, 1, 4, 1, 5]; a.sort(); a.reverse(); a[0]" "5"
+    // parseInt
+    test "parseInt string" "parseInt('42')" "42"
+    test "parseInt negative" "parseInt('-7')" "-7"
+    test "parseInt number" "parseInt(99)" "99"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)

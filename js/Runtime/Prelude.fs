@@ -81,6 +81,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
 let isGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
+    | "parseInt" | "Number" | "String" -> true
     | "undefined" | "null" | "true" | "false" -> true
     | "globalThis" -> true
     | _ -> false

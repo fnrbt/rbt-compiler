@@ -1450,6 +1450,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | _ ->
             (HL.Const 0L, [])
 
+    | ECall(EVar "parseInt", [arg]) ->
+        // parseInt(str) - parse string to integer
+        let (argExpr, argPre) = compileExpr ctx arg
+        (HL.Builtin("__parseInt", [argExpr]), argPre)
+
+    | ECall(EVar "Number", [arg]) ->
+        // Number(val) - convert to number
+        let (argExpr, argPre) = compileExpr ctx arg
+        (HL.Builtin("__to_number", [argExpr]), argPre)
+
     | ECall(EVar name, args) when name.StartsWith("__") ->
         // Builtin call - emit HL.Builtin, resolved at codegen time
         let (argExprs, argPres) =
@@ -1540,6 +1550,47 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let resultTmp = fresh ctx "fromCC"
         ctx.StringVars <- Set.add resultTmp ctx.StringVars
         (HL.Var resultTmp, argPre @ [HL.Set(resultTmp, HL.Builtin("__str_fromCharCode", [argExpr]))])
+
+    | ECall(EProperty(EVar "Math", "abs"), [arg]) ->
+        // Math.abs(x) - absolute value for Smi
+        let (argExpr, argPre) = compileExpr ctx arg
+        let tmp = fresh ctx "abs"
+        let negTmp = fresh ctx "neg"
+        // For Smi: if value < 0, negate. abs(n) = n < 0 ? -n : n
+        // Smi negation: -(n<<3|1) + 2 = (-n<<3|1) (preserves tag)
+        (HL.Var tmp,
+         argPre @
+         [HL.Set(negTmp, HL.Op(IAdd W64, [HL.Op(ISub W64, [HL.Const 0L; argExpr]); HL.Const 2L]))
+          HL.Set(tmp, HL.JsOp(JsOp.JsGt, [argExpr; HL.Const 1L]))  // n > 0 ?
+          HL.Set(tmp, HL.If(HL.Var tmp, argExpr, HL.Var negTmp))])
+
+    | ECall(EProperty(EVar "Math", "max"), [a; b]) ->
+        // Math.max(a, b) for Smi
+        let (aExpr, aPre) = compileExpr ctx a
+        let (bExpr, bPre) = compileExpr ctx b
+        let cmpTmp = fresh ctx "cmp"
+        let resultTmp = fresh ctx "max"
+        (HL.Var resultTmp,
+         aPre @ bPre @
+         [HL.Set(cmpTmp, HL.JsOp(JsOp.JsGt, [aExpr; bExpr]))
+          HL.Set(resultTmp, HL.If(HL.Var cmpTmp, aExpr, bExpr))])
+
+    | ECall(EProperty(EVar "Math", "min"), [a; b]) ->
+        // Math.min(a, b) for Smi
+        let (aExpr, aPre) = compileExpr ctx a
+        let (bExpr, bPre) = compileExpr ctx b
+        let cmpTmp = fresh ctx "cmp"
+        let resultTmp = fresh ctx "min"
+        (HL.Var resultTmp,
+         aPre @ bPre @
+         [HL.Set(cmpTmp, HL.JsOp(JsOp.JsLt, [aExpr; bExpr]))
+          HL.Set(resultTmp, HL.If(HL.Var cmpTmp, aExpr, bExpr))])
+
+    | ECall(EProperty(EVar "Math", "floor"), [arg])
+    | ECall(EProperty(EVar "Math", "ceil"), [arg])
+    | ECall(EProperty(EVar "Math", "round"), [arg]) ->
+        // Math.floor/ceil/round for Smi: identity (integers are already whole)
+        compileExpr ctx arg
 
     | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
         // Method call on known global (Math.min, etc.)
