@@ -917,6 +917,31 @@ let initialize (jitCompiler: JitCompiler) =
                 if matches = 1L then 5L else 4L
         @>
 
+        define "__method_str_includes" <@ fun (str: int64) (search: int64) ->
+            let absStr = str + heapBase()
+            let absSearch = search + heapBase()
+            let len = load32i (absStr + 4L)
+            let searchLen = load32i (absSearch + 4L)
+            if searchLen > len then 4L  // false
+            elif searchLen = 0L then 5L  // empty string always found
+            else
+                let mutable found = 0L
+                let mutable pos = 0L
+                while pos <= len - searchLen do
+                    let mutable matches = 1L
+                    let mutable j = 0L
+                    while j < searchLen do
+                        if load8i (absStr + 8L + pos + j) <> load8i (absSearch + 8L + j) then
+                            matches <- 0L
+                            j <- searchLen
+                        j <- j + 1L
+                    if matches = 1L then
+                        found <- 1L
+                        pos <- len  // break
+                    pos <- pos + 1L
+                if found = 1L then 5L else 4L
+        @>
+
         define "__method_str_repeat" <@ fun (str: int64) (count: int64) ->
             let absStr = str + heapBase()
             let len = load32i (absStr + 4L)
@@ -1234,6 +1259,17 @@ let initialize (jitCompiler: JitCompiler) =
                 store8i (strPtr + 8L) 45L |> ignore  // '-'
             let aligned = ((8L + strLen) + 7L) &&& ~~~7L
             allocPtrSet (strPtr + aligned) |> ignore
+            strPtr - heapBase()
+        @>
+
+        // String.fromCharCode: create a 1-char string from char code (Smi)
+        define "__str_fromCharCode" <@ fun (code: int64) ->
+            let charVal = code >>> 3  // decode Smi
+            let strPtr = allocPtr()
+            store32i strPtr 1L |> ignore  // HeapTag.String = 1
+            store32i (strPtr + 4L) 1L |> ignore  // length = 1
+            store8i (strPtr + 8L) charVal |> ignore
+            allocPtrSet (strPtr + 16L) |> ignore  // aligned
             strPtr - heapBase()
         @>
 

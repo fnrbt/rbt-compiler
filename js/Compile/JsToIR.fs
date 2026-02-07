@@ -1459,6 +1459,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (argExpr, argPre) = compileExpr ctx arg
         (HL.Builtin("__arr_is_array", [argExpr]), argPre)
 
+    | ECall(EProperty(EVar "String", "fromCharCode"), [arg]) ->
+        // String.fromCharCode(code) - create 1-char string from code
+        let (argExpr, argPre) = compileExpr ctx arg
+        let resultTmp = fresh ctx "fromCC"
+        ctx.StringVars <- Set.add resultTmp ctx.StringVars
+        (HL.Var resultTmp, argPre @ [HL.Set(resultTmp, HL.Builtin("__str_fromCharCode", [argExpr]))])
+
     | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
         // Method call on known global (Math.min, etc.)
         // Use direct slot access since we know the shape at compile time
@@ -1818,7 +1825,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
              (match methodName with
               | "charAt" | "charCodeAt" | "substring" | "substr" | "slice"
-              | "indexOf" | "lastIndexOf" | "split" | "replace"
+              | "indexOf" | "lastIndexOf" | "includes" | "split" | "replace"
               | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
               | "startsWith" | "endsWith" | "repeat" | "padStart" | "padEnd" -> true
               | _ -> false) ->
@@ -1832,7 +1839,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" ->
                 // No args (unary)
                 [HL.Var strTmp]
-            | "charAt" | "charCodeAt" | "startsWith" | "endsWith" | "repeat" | "lastIndexOf" ->
+            | "charAt" | "charCodeAt" | "startsWith" | "endsWith" | "includes" | "repeat" | "lastIndexOf" ->
                 // One arg
                 let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L  // default Smi(0)
                 [HL.Var strTmp; arg0]

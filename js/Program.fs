@@ -1275,6 +1275,13 @@ let testLevel19() =
     test "Template null" "`${null}`" "null"
     test "Template undef" "`${undefined}`" "undefined"
     test "Template mixed" "`${1} ${true} ${null}`" "1 true null"
+    // String.includes
+    test "String includes true" "'hello world'.includes('world')" "true"
+    test "String includes false" "'hello world'.includes('xyz')" "false"
+    test "String includes empty" "'hello'.includes('')" "true"
+    // String.fromCharCode
+    test "fromCharCode A" "String.fromCharCode(65)" "A"
+    test "fromCharCode a" "String.fromCharCode(97)" "a"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
