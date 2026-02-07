@@ -18,7 +18,7 @@
 - [x] Arrow functions (with default params)
 - [x] Closures
 - [x] Objects (literals, property access, assignment, shorthand, method shorthand)
-- [x] Arrays (literals, indexing, 18 methods: push/pop/shift/unshift/indexOf/includes/reverse/slice/join/concat/fill + higher-order)
+- [x] Arrays (literals, indexing, 20 methods: push/pop/shift/unshift/indexOf/includes/reverse/slice/join/concat/fill/splice/sort + higher-order)
 - [x] Array higher-order (forEach, map, filter, reduce, find, findIndex, some, every)
 - [x] Strings (27+ methods, concat, equality, length, includes, fromCharCode)
 - [x] String + coercion (number, bool, null, undefined auto-convert)
@@ -28,23 +28,24 @@
 - [x] Object.keys/values/entries/assign
 - [x] typeof operator
 - [x] console.log
-- [x] Math.PI
+- [x] Math.PI, Math.abs, Math.max, Math.min, Math.floor, Math.ceil, Math.round
 - [x] Template literals (`hello ${name}` with toString for all types)
 - [x] Destructuring (array and object)
 - [x] Default parameters (functions and arrows)
 - [x] Spread operator (...arr in array literals)
+- [x] Spread in function calls f(...args) (with rest param functions)
+- [x] Rest parameters (...args)
 - [x] Classes (class, constructor, methods, default params)
+- [x] Class extends/super
 - [x] Nullish coalescing (??)
 - [x] Optional chaining (?.)
 - [x] for...of with arrays
 - [x] Array.isArray()
 - [x] String.fromCharCode()
+- [x] parseInt()
 
 ## Future
 - [ ] Computed property names ({ [expr]: val })
-- [ ] Rest parameters (...args)
-- [ ] Spread in function calls f(...args)
-- [ ] Class extends/super
 - [ ] Getters/setters
 - [ ] Regular expressions
 - [ ] Generators/yield
@@ -52,7 +53,7 @@
 - [ ] Promise constructor, Promise.all/race
 - [ ] import/export modules
 - [ ] arguments object
-- [ ] Array.splice, sort, flat
+- [ ] Array.flat
 - [ ] String.match, matchAll (needs regex)
 - [ ] Error types (TypeError, ReferenceError, etc.)
 - [ ] Proxy/Reflect
