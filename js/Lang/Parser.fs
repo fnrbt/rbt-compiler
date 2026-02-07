@@ -162,9 +162,9 @@ and private parseFunctionExpr state =
     let name = optional state (TIdent "_") (fun () ->
         match advance state with TIdent n -> n | _ -> failwith "unreachable"
     )
-    let parameters = parseParameters state
+    let (parameters, defaultStmts) = parseParametersWithDefaults state
     let body = parseBlock state
-    EFunction(name, parameters, body)
+    EFunction(name, parameters, defaultStmts @ body)
 
 and private parseAsyncFunctionExpr state =
     expect state TAsync
@@ -172,9 +172,9 @@ and private parseAsyncFunctionExpr state =
     let name = optional state (TIdent "_") (fun () ->
         match advance state with TIdent n -> n | _ -> failwith "unreachable"
     )
-    let parameters = parseParameters state
+    let (parameters, defaultStmts) = parseParametersWithDefaults state
     let body = parseBlock state
-    EAsyncFunction(name, parameters, body)
+    EAsyncFunction(name, parameters, defaultStmts @ body)
 
 /// Try to parse arrow function: (params) => body or ident => body
 and private tryParseArrowFunction state =
@@ -324,15 +324,34 @@ and private parseAssignment state =
 
 and private parseExpr state = parseAssignment state
 
-and private parseParameters state =
+/// Parse parameter list, returning (names, defaultStmts)
+/// Default params are desugared: function f(x = 10) -> f(x) with body prefix: if (x === undefined) x = 10;
+and private parseParametersWithDefaults state : string list * Stmt list =
     bracketed state TLParen TRParen (fun state ->
-        if check state TRParen then []
-        else sepByUntil state TRParen TComma (fun state ->
-            match advance state with
-            | TIdent p -> p
-            | _ -> failwith "Expected parameter name"
-        )
+        if check state TRParen then ([], [])
+        else
+            let names = ResizeArray<string>()
+            let defaults = ResizeArray<Stmt>()
+            let items = sepByUntil state TRParen TComma (fun state ->
+                match advance state with
+                | TIdent p ->
+                    names.Add(p)
+                    if matchTok state TAssign then
+                        let defaultExpr = parseAssignment state
+                        // if (p === undefined) p = defaultExpr;
+                        defaults.Add(SIf(
+                            EBinary(StrictEq, EVar p, EUndefined),
+                            SExpr(EAssign(EVar p, defaultExpr)),
+                            None))
+                    p
+                | _ -> failwith "Expected parameter name"
+            )
+            (items, List.ofSeq defaults)
     )
+
+and private parseParameters state =
+    let (names, _) = parseParametersWithDefaults state
+    names
 
 // ============================================================================
 // Statement parsing
@@ -399,9 +418,9 @@ and private parseFunctionDecl state =
     expect state TFunction
     match advance state with
     | TIdent name ->
-        let parameters = parseParameters state
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        SFunction(name, parameters, body)
+        SFunction(name, parameters, defaultStmts @ body)
     | _ -> failwith "Expected function name"
 
 and private parseAsyncFunctionDecl state =
@@ -409,9 +428,9 @@ and private parseAsyncFunctionDecl state =
     expect state TFunction
     match advance state with
     | TIdent name ->
-        let parameters = parseParameters state
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        SAsyncFunction(name, parameters, body)
+        SAsyncFunction(name, parameters, defaultStmts @ body)
     | _ -> failwith "Expected function name"
 
 and private parseIf state =

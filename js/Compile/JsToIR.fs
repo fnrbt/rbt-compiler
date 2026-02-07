@@ -571,6 +571,8 @@ type CompileCtx = {
     mutable ThisFunctions: Set<string>
     /// Constructor name -> final property layout (captured after compiling constructor body)
     mutable ConstructorLayouts: Map<string, Map<string, int>>
+    /// Function name -> parameter count (for padding missing args with undefined)
+    mutable FunctionParamCounts: Map<string, int>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -610,7 +612,8 @@ let makeCtx (escaping: Set<string>) =
       ArrayVars = Set.empty
       StringVars = Set.empty
       ThisFunctions = Set.empty
-      ConstructorLayouts = Map.empty }
+      ConstructorLayouts = Map.empty
+      FunctionParamCounts = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -1413,14 +1416,29 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Closure call: variable holds a closure object (e.g., var c = makeCounter(); c())
             // Load function pointer from closure, then call with closure as first arg
             let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+            // Pad missing arguments with undefined
+            let paddedArgs =
+                match Map.tryFind name ctx.FunctionParamCounts with
+                | Some paramCount when argExprs.Length < paramCount ->
+                    let undefinedVal = HL.Const(SpecialValues.undefinedValue())
+                    argExprs @ List.replicate (paramCount - argExprs.Length) undefinedVal
+                | _ -> argExprs
             let closureTmp = fresh ctx "closure"
             let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var closureTmp)
             let closureArg = HL.Var closureTmp  // Closure is passed as first arg
             let allStmts = List.concat argPres @ [HL.Set(closureTmp, HL.Var name)] @ funcPtrStmts
-            (HL.CallIndirect(funcPtr, closureArg :: argExprs), allStmts)
+            (HL.CallIndirect(funcPtr, closureArg :: paddedArgs), allStmts)
         else
             // Regular function call (lambda lifted)
             let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+
+            // Pad missing arguments with undefined
+            let paddedArgs =
+                match Map.tryFind name ctx.FunctionParamCounts with
+                | Some paramCount when argExprs.Length < paramCount ->
+                    let undefinedVal = HL.Const(SpecialValues.undefinedValue())
+                    argExprs @ List.replicate (paramCount - argExprs.Length) undefinedVal
+                | _ -> argExprs
 
             // Check for lambda-lifted captures
             let capturedArgs =
@@ -1429,7 +1447,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 | None -> []
 
             // Add captured variables to call
-            (HL.Call(name, argExprs @ capturedArgs), List.concat argPres)
+            (HL.Call(name, paddedArgs @ capturedArgs), List.concat argPres)
 
     | ECall(EProperty(EVar "Array", "isArray"), [arg]) ->
         // Array.isArray(x) - check if value is a JsArray
@@ -3154,6 +3172,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 HL.Return [HL.Const(SpecialValues.undefinedValue())]
 
     | SFunction(name, parameters, body) ->
+        // Record parameter count for missing-argument padding
+        ctx.FunctionParamCounts <- Map.add name (List.length parameters) ctx.FunctionParamCounts
+
         // Compute free variables (captured from enclosing scope)
         // Use freeVarsStmts to properly track local variable declarations
         let bodyFreeVars = freeVarsStmts body

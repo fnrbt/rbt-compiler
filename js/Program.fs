@@ -1212,6 +1212,13 @@ let testLevel19() =
     // Multiple interpolations
     test "Template multi interp" "var a = 1; var b = 2; `${a} + ${b} = ${a + b}`" "1 + 2 = 3"
 
+    // --- Default parameters ---
+    test "Default param unused" "function f(x = 10) { return x; } f(5)" "5"
+    test "Default param used" "function f(x = 10) { return x; } f()" "10"
+    test "Default param multi" "function f(a, b = 20) { return a + b; } f(1)" "21"
+    test "Default param all" "function f(a = 1, b = 2) { return a + b; } f()" "3"
+    test "Default param expr" "function f(x = 2 * 3) { return x; } f()" "6"
+
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
 
