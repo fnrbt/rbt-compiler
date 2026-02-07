@@ -1097,6 +1097,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Logical operators
             | BinOp.And -> HL.JsOp(JsAnd, [l; r])
             | BinOp.Or -> HL.JsOp(JsOr, [l; r])
+            | BinOp.NullCoalesce -> HL.JsOp(JsNullCoalesce, [l; r])
             // Bitwise operators with 3-bit tagging (Smi = (n << 3) | 1)
             // Need to untag, perform operation, retag
             | BinOp.BitAnd ->
@@ -2486,6 +2487,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Compile arguments
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
+        // Pad missing arguments with undefined
+        let paddedArgs =
+            match Map.tryFind ctorName ctx.FunctionParamCounts with
+            | Some paramCount when argExprs.Length < paramCount ->
+                let undefinedVal = HL.Const(SpecialValues.undefinedValue())
+                argExprs @ List.replicate (paramCount - argExprs.Length) undefinedVal
+            | _ -> argExprs
+
         // Allocate new object with empty shape (8 slots capacity)
         let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L (Js.Object.Shape.registry.EmptyShape.Id)
         let newObjTmp = fresh ctx "newobj"
@@ -2501,9 +2510,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let callResultTmp = fresh ctx "ctorret"
         let allArgs =
             if Set.contains ctorName ctx.ThisFunctions then
-                HL.Var newObjTmp :: argExprs @ capturedArgs
+                HL.Var newObjTmp :: paddedArgs @ capturedArgs
             else
-                argExprs @ capturedArgs
+                paddedArgs @ capturedArgs
         let callExpr = HL.Call(ctorName, allArgs)
 
         let allPre =
@@ -2960,9 +2969,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx (EVar v)
             HL.seqList(pre @ [HL.Set(name, e)])
 
-        | Some (EFunction _ | EAsyncFunction _ as expr) ->
+        | Some (EFunction(_, parameters, _) | EAsyncFunction(_, parameters, _) as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
+            ctx.FunctionParamCounts <- Map.add name (List.length parameters) ctx.FunctionParamCounts
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
         | Some expr ->
@@ -3125,61 +3135,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.seqList objPre
 
     | SForOf(varDecl, iterable, body) ->
-        // for-of for arrays: for (var x of arr) body
-        // Desugar to: for (var i = 0; i < arr.length; i++) { var x = arr[i]; body }
-        let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
-        let (arrExpr, arrPre) = compileExpr ctx iterable
-        let arrTmp = fresh ctx "arr"
-        let idxTmp = fresh ctx "idx"
-        let lenTmp = fresh ctx "len"
-
-        // Get array length (property access on "length")
-        let lenShape =
-            ctx.Shapes.All()
-            |> List.tryPick (fun shape ->
-                match Map.tryFind "length" shape.Slots with
-                | Some slotIdx -> Some (shape.Id, slotIdx)
-                | None -> None)
-        let (lenShapeId, lenSlotOffset) =
-            match lenShape with
-            | Some (id, slot) -> (id, slot)
-            | None ->
-                let newShape = ctx.Shapes.GetOrCreate(Map.ofList [("length", 0)])
-                (newShape.Id, 0)
-        let lenIcAddr = ctx.ICData.Allocate(lenShapeId, lenSlotOffset)
-        let lenPropHash = Builtins.hashPropertyName "length"
-
-        // Initialize: arr = iterable, idx = 0 (Smi with 3-bit tag), len = arr.length
-        let initStmts = arrPre @ [
-            HL.Set(arrTmp, arrExpr)
-            HL.Set(idxTmp, HL.Const Js.Value.Tagged.Tag.Smi)  // Smi 0 = (0 << 3) | 1 = 1
-            HL.Set(lenTmp, HL.ICGet(HL.Var arrTmp, lenPropHash, int64 lenIcAddr))
-        ]
-
-        // Condition: idx < len (both are Smis)
-        // Smi comparison: a < b when a < b (shift doesn't matter for <)
-        let condExpr = HL.Op(ICmp(W64, Lt), [HL.Var idxTmp; HL.Var lenTmp])
-
-        // Body: var x = arr[idx]; original body; idx = idx + 8 (Smi increment with 3-bit tag)
-        // Array index: slot = idx >> 3 (untag Smi)
-        let slotIdxTmp = fresh ctx "slotIdx"
-        let (getExpr, getStmts) = emitObjGet ctx (HL.Var arrTmp) (HL.Var slotIdxTmp)
-
-        let bodyStmt = compileStmt ctx body
-        let loopBody = HL.seqList [
-            // slotIdx = idx >> 3 (convert Smi to integer index with 3-bit untagging)
-            HL.Set(slotIdxTmp, HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L]))
-            // Get stmts set up the value
-            HL.seqList getStmts
-            // x = arr[slotIdx]
-            HL.Set(varName, getExpr)
-            // Original body
-            bodyStmt
-            // idx += 8 (Smi increment by 1 = add 8 to raw value with 3-bit tag)
-            HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; HL.Const 8L]))
-        ]
-
-        HL.seqList(initStmts @ [HL.While(condExpr, loopBody)])
+        // for-of is desugared to a regular for loop in the parser
+        failwith "SForOf should have been desugared by parser"
 
     | SReturn expr ->
         match ctx.AsyncPromiseVar with

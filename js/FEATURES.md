@@ -29,12 +29,18 @@
 - [x] console.log
 - [x] Math.PI
 
+- [x] Template literals (`hello ${name}`)
+- [x] Destructuring (array and object)
+- [x] Default parameters
+- [x] Rest/spread operator (...)
+- [x] Classes (class, constructor, methods)
+
 ## In Progress
-- [ ] Template literals (`hello ${name}`)
-- [ ] Destructuring (array and object)
-- [ ] Default parameters
-- [ ] Rest/spread operator (...)
-- [ ] Classes (class, extends, super, static)
+- [ ] Optional chaining (?.)
+- [ ] Nullish coalescing (??)
+- [ ] Computed property names ({ [expr]: val })
+- [ ] Rest parameters (...args)
+- [ ] for...of with arrays
 
 ## Future
 - [ ] Optional chaining (?.)

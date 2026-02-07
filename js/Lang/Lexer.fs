@@ -17,6 +17,7 @@ type Token =
     | TBreak | TContinue | TThrow | TTry | TCatch
     | TSwitch | TCase | TDefault | TFinally
     | TAsync | TAwait  // async/await
+    | TClass | TExtends | TSuper | TStatic  // classes
     // Operators
     | TPlus | TMinus | TStar | TSlash | TPercent
     | TLt | TGt | TLe | TGe | TEq | TNe | TStrictEq | TStrictNe
@@ -30,7 +31,7 @@ type Token =
     | TPlusPlus | TMinusMinus
     // Punctuation
     | TLParen | TRParen | TLBrace | TRBrace | TLBracket | TRBracket
-    | TComma | TColon | TSemi | TDot | TDotDotDot | TQuestion | TArrow
+    | TComma | TColon | TSemi | TDot | TDotDotDot | TQuestion | TQuestionDot | TQuestionQuestion | TArrow
     // Template literals: `hello ${expr} world`
     // Head = "hello " (before first ${), Tail = " world" (after last }), Middle = between
     // NoSub = no interpolation at all (e.g., `hello`)
@@ -239,6 +240,10 @@ let private readIdent state =
     | "catch" -> TCatch
     | "async" -> TAsync
     | "await" -> TAwait
+    | "class" -> TClass
+    | "extends" -> TExtends
+    | "super" -> TSuper
+    | "static" -> TStatic
     | _ -> TIdent ident
 
 /// Get next token
@@ -375,7 +380,13 @@ let nextToken state : TokenInfo =
                 if peek state = '.' && peekNext state = '.' then
                     advance state |> ignore; advance state |> ignore; TDotDotDot
                 else TDot
-            | '?' -> advance state |> ignore; TQuestion
+            | '?' ->
+                advance state |> ignore
+                if peek state = '?' then
+                    advance state |> ignore; TQuestionQuestion
+                elif peek state = '.' then
+                    advance state |> ignore; TQuestionDot
+                else TQuestion
             | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 
         { Token = token; Line = line; Column = column }

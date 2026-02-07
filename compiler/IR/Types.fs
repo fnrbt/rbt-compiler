@@ -41,7 +41,7 @@ type JsOp =
     | JsEq | JsNe | JsStrictEq | JsStrictNe
     | JsLt | JsLe | JsGt | JsGe
     // Logical
-    | JsAnd | JsOr | JsNot
+    | JsAnd | JsOr | JsNot | JsNullCoalesce
     // Type
     | JsTypeOf
 

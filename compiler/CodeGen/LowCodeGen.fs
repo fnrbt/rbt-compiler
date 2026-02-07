@@ -661,6 +661,20 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.cmove Reg.RAX Reg.RCX)
         ]
 
+    | LowJsOp(JsNullCoalesce), [a; b] ->
+        // Nullish coalescing: returns a unless a is null(2) or undefined(3)
+        // Check: (a == 2 || a == 3) ? b : a
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            // Check for null (2)
+            Instr(X64.cmpImm32 Reg.RAX 2)
+            Instr(X64.cmove Reg.RAX Reg.RCX)
+            // Check for undefined (3)
+            Instr(X64.cmpImm32 Reg.RAX 3)
+            Instr(X64.cmove Reg.RAX Reg.RCX)
+        ]
+
     | LowJsOp(jsOp), _ ->
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
 

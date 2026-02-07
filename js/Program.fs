@@ -1234,6 +1234,34 @@ let testLevel19() =
     test "Spread concat last" "var a = [1, 2]; var b = [3, 4]; var c = [...a, ...b]; c[3]" "4"
     test "Spread mixed" "var a = [1, 2]; var b = [0, ...a, 3]; b[1]" "1"
 
+    // --- Classes ---
+    test "Class basic" "class Foo { constructor(x) { this.x = x; } } var f = new Foo(42); f.x" "42"
+    test "Class method" "class Foo { constructor(x) { this.x = x; } getX() { return this.x; } } var f = new Foo(10); f.getX()" "10"
+    test "Class multi method" "class Point { constructor(x, y) { this.x = x; this.y = y; } sum() { return this.x + this.y; } } var p = new Point(3, 4); p.sum()" "7"
+    test "Class no constructor" "class Foo { greet() { return 42; } } var f = new Foo(); f.greet()" "42"
+    test "Class default param" "class Foo { constructor(x = 5) { this.x = x; } } var f = new Foo(); f.x" "5"
+    test "Class method with args" "class Calc { constructor(x) { this.x = x; } add(y) { return this.x + y; } } var c = new Calc(10); c.add(5)" "15"
+    test "Class two instances" "class Box { constructor(v) { this.v = v; } get() { return this.v; } } var a = new Box(1); var b = new Box(2); a.get() + b.get()" "3"
+    // Nullish coalescing
+    test "Nullish null" "var x = null; x ?? 42" "42"
+    test "Nullish undefined" "var x = undefined; x ?? 42" "42"
+    test "Nullish value" "var x = 10; x ?? 42" "10"
+    test "Nullish zero" "var x = 0; x ?? 42" "0"
+    test "Nullish false" "var x = false; x ?? 42" "false"
+    test "Nullish chain" "var x = null; var y = undefined; x ?? y ?? 5" "5"
+    // Optional chaining
+    test "OptChain value" "var o = { x: 42 }; o?.x" "42"
+    test "OptChain null" "var o = null; o?.x" "undefined"
+    test "OptChain undefined" "var o = undefined; o?.x" "undefined"
+    test "OptChain combo" "var o = null; o?.x ?? 99" "99"
+    // For-of
+    test "For-of sum" "var arr = [1, 2, 3]; var s = 0; for (var x of arr) { s = s + x; } s" "6"
+    test "For-of let" "var arr = [10, 20]; var s = 0; for (let x of arr) { s = s + x; } s" "30"
+    test "For-of single" "var arr = [42]; var r = 0; for (var x of arr) { r = x; } r" "42"
+    // Arrow function features
+    test "Arrow default param" "var f = (x = 10) => x; f()" "10"
+    test "Arrow default used" "var f = (x = 10) => x; f(5)" "5"
+
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
 

@@ -13,6 +13,7 @@ let create (tokens: TokenInfo list) =
     { Tokens = Array.ofList tokens; Pos = 0 }
 
 let mutable private destructTmpCounter = 0
+let mutable private forOfTmpCounter = 0
 
 let private atEnd state =
     state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
@@ -198,16 +199,21 @@ and private tryParseArrowFunction state =
             state.Pos <- startPos
             None
     | TLParen ->
-        // Try (params) => body
+        // Try (params) => body, with optional default values
         advance state |> ignore  // consume (
-        // Parse comma-separated identifiers
         let mutable params = []
+        let mutable defaults: (string * Expr) list = []
         let mutable valid = true
         while valid && peek state <> TRParen do
             match peek state with
             | TIdent name ->
                 advance state |> ignore
                 params <- params @ [name]
+                // Check for default value: = expr
+                if peek state = TAssign then
+                    advance state |> ignore
+                    let defaultVal = parseAssignment state
+                    defaults <- defaults @ [(name, defaultVal)]
                 if peek state = TComma then
                     advance state |> ignore
                 elif peek state <> TRParen then
@@ -218,8 +224,13 @@ and private tryParseArrowFunction state =
             advance state |> ignore  // consume )
             if peek state = TArrow then
                 advance state |> ignore
+                let defaultStmts =
+                    defaults |> List.map (fun (name, defaultVal) ->
+                        SIf(EBinary(StrictEq, EVar name, EUndefined),
+                            SExpr(EAssign(EVar name, defaultVal)),
+                            None))
                 let body = parseArrowBody state
-                Some (EFunction(None, params, body))
+                Some (EFunction(None, params, defaultStmts @ body))
             else
                 // Not arrow, restore and return None
                 state.Pos <- startPos
@@ -255,6 +266,15 @@ and private parseCall state =
             match advance state with
             | TIdent prop -> EProperty(expr, prop)
             | _ -> failwith "Expected property name after '.'")
+        TQuestionDot, (fun state expr ->
+            match advance state with
+            | TIdent prop ->
+                // a?.b desugars to: (a === null || a === undefined) ? undefined : a.b
+                let nullCheck = EBinary(StrictEq, expr, ENull)
+                let undefCheck = EBinary(StrictEq, expr, EUndefined)
+                let isNullish = EBinary(Or, nullCheck, undefCheck)
+                ETernary(isNullish, EUndefined, EProperty(expr, prop))
+            | _ -> failwith "Expected property name after '?.'")
         TLBracket, (fun state expr ->
             let index = parseExpr state
             expect state TRBracket
@@ -291,9 +311,10 @@ and private parseBitXor state = binaryOp state parseBitAnd [TBitXor, BitXor]
 and private parseBitOr state = binaryOp state parseBitXor [TBitOr, BitOr]
 and private parseAnd state = binaryOp state parseBitOr [TAnd, And]
 and private parseOr state = binaryOp state parseAnd [TOr, Or]
+and private parseNullCoalesce state = binaryOp state parseOr [TQuestionQuestion, NullCoalesce]
 
 and private parseTernary state =
-    let cond = parseOr state
+    let cond = parseNullCoalesce state
     if matchTok state TQuestion then
         let thenExpr = parseAssignment state
         expect state TColon
@@ -383,6 +404,7 @@ and private parseStmt state : Stmt =
     | TReturn -> parseReturn state
     | TThrow -> parseThrow state
     | TTry -> parseTryCatch state
+    | TClass -> parseClassDecl state
     | TBreak -> advance state |> ignore; matchTok state TSemi |> ignore; SBreak
     | TContinue -> advance state |> ignore; matchTok state TSemi |> ignore; SContinue
     | TLBrace -> SBlock (parseBlock state)
@@ -599,18 +621,23 @@ and private parseFor state =
                 let body = parseStmt state
                 SForIn(varDecl, obj, body)
             | TOf ->
-                // for-of: for (var x of arr)
+                // for-of: for (var x of arr) body
+                // Desugar to: for (var __i = 0; __i < arr.length; __i++) { var x = arr[__i]; body }
                 advance state |> ignore
-                let varDecl =
-                    match declKind with
-                    | TVar -> ForVar name
-                    | TLet -> ForLet name
-                    | TConst -> ForConst name
-                    | _ -> failwith "unreachable"
+                forOfTmpCounter <- forOfTmpCounter + 1
+                let idxTmp = sprintf "__forof_idx_%d" forOfTmpCounter
                 let iterable = parseExpr state
                 expect state TRParen
                 let body = parseStmt state
-                SForOf(varDecl, iterable, body)
+                SFor(
+                    Some (SVar(idxTmp, Some (ENumber 0.0))),
+                    Some (EBinary(Lt, EVar idxTmp, EProperty(iterable, "length"))),
+                    Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
+                    SBlock [
+                        SVar(name, Some (EIndex(iterable, EVar idxTmp)))
+                        body
+                    ]
+                )
             | _ ->
                 // Regular for: for (var x = ...; ...; ...)
                 let init =
@@ -681,6 +708,108 @@ and private parseTryCatch state =
         else
             None
     STry(tryBody, exnVar, catchBody, finallyBody)
+
+/// Parse class declaration and desugar to constructor function + method assignments
+/// class Foo { constructor(x) { this.x = x; } getX() { return this.x; } }
+/// becomes:
+/// function Foo(x) { this.x = x; this.getX = function() { return this.x; }; }
+and private parseClassDecl state =
+    expect state TClass
+    let className =
+        match advance state with
+        | TIdent name -> name
+        | _ -> failwith "Expected class name"
+
+    // Optional: extends ParentClass
+    let parentClass =
+        if matchTok state TExtends then
+            match advance state with
+            | TIdent name -> Some name
+            | _ -> failwith "Expected parent class name"
+        else None
+
+    // Parse class body { ... }
+    expect state TLBrace
+    let mutable constructorParams = []
+    let mutable constructorBody = []
+    let mutable methods: (string * string list * Stmt list) list = []
+
+    while not (check state TRBrace) && not (atEnd state) do
+        // Skip static keyword for now (not implemented)
+        let _isStatic = matchTok state TStatic
+        let methodName =
+            match advance state with
+            | TIdent name -> name
+            | _ -> failwith "Expected method name in class body"
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
+        let body = parseBlock state
+        if methodName = "constructor" then
+            constructorParams <- parameters
+            constructorBody <- defaultStmts @ body
+        else
+            methods <- methods @ [(methodName, parameters, defaultStmts @ body)]
+
+    expect state TRBrace
+
+    // Build method assignment statements to append to constructor body.
+    // Rewrite `this` references in methods to use `__self` captured from constructor scope.
+    // this.methodName = function(params) { /* body with this -> __self */ }
+    let rec rewriteThisExpr (selfVar: string) (expr: Expr) : Expr =
+        match expr with
+        | EThis -> EVar selfVar
+        | EBinary(op, l, r) -> EBinary(op, rewriteThisExpr selfVar l, rewriteThisExpr selfVar r)
+        | EUnary(op, e) -> EUnary(op, rewriteThisExpr selfVar e)
+        | EProperty(obj, prop) -> EProperty(rewriteThisExpr selfVar obj, prop)
+        | EIndex(obj, idx) -> EIndex(rewriteThisExpr selfVar obj, rewriteThisExpr selfVar idx)
+        | ECall(fn, args) -> ECall(rewriteThisExpr selfVar fn, List.map (rewriteThisExpr selfVar) args)
+        | ENew(ctor, args) -> ENew(rewriteThisExpr selfVar ctor, List.map (rewriteThisExpr selfVar) args)
+        | EObject props -> EObject(props |> List.map (fun (k, v) -> (k, rewriteThisExpr selfVar v)))
+        | EArray elems -> EArray(List.map (rewriteThisExpr selfVar) elems)
+        | EAssign(lhs, rhs) -> EAssign(rewriteThisExpr selfVar lhs, rewriteThisExpr selfVar rhs)
+        | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteThisExpr selfVar lhs, rewriteThisExpr selfVar rhs)
+        | ETernary(c, t, e) -> ETernary(rewriteThisExpr selfVar c, rewriteThisExpr selfVar t, rewriteThisExpr selfVar e)
+        | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, List.map (rewriteThisExpr selfVar) exprs)
+        | ESpread e -> ESpread(rewriteThisExpr selfVar e)
+        | EAwait e -> EAwait(rewriteThisExpr selfVar e)
+        | EFunction _ | EAsyncFunction _ -> expr  // Don't recurse into nested functions
+        | _ -> expr
+
+    let rec rewriteThisStmt selfVar stmt =
+        match stmt with
+        | SExpr e -> SExpr(rewriteThisExpr selfVar e)
+        | SVar(n, Some e) -> SVar(n, Some(rewriteThisExpr selfVar e))
+        | SLet(n, Some e) -> SLet(n, Some(rewriteThisExpr selfVar e))
+        | SConst(n, e) -> SConst(n, rewriteThisExpr selfVar e)
+        | SIf(c, t, e) -> SIf(rewriteThisExpr selfVar c, rewriteThisStmt selfVar t, Option.map (rewriteThisStmt selfVar) e)
+        | SReturn(Some e) -> SReturn(Some(rewriteThisExpr selfVar e))
+        | SWhile(c, b) -> SWhile(rewriteThisExpr selfVar c, rewriteThisStmt selfVar b)
+        | SBlock stmts -> SBlock(List.map (rewriteThisStmt selfVar) stmts)
+        | SFor(init, cond, incr, body) ->
+            SFor(Option.map (rewriteThisStmt selfVar) init, Option.map (rewriteThisExpr selfVar) cond, Option.map (rewriteThisExpr selfVar) incr, rewriteThisStmt selfVar body)
+        | _ -> stmt
+
+    let selfVar = "__self_" + className
+    let needsSelf = methods.Length > 0
+    let selfStmt = if needsSelf then [SVar(selfVar, Some EThis)] else []
+    let methodStmts =
+        methods |> List.map (fun (name, parameters, body) ->
+            let rewrittenBody = List.map (rewriteThisStmt selfVar) body
+            SExpr(EAssign(
+                EProperty(EThis, name),
+                EFunction(None, parameters, rewrittenBody)
+            ))
+        )
+
+    // If there's a parent class, call super() in constructor
+    // Desugar: at the start of constructor, call ParentClass.call(this, ...args)
+    // For simplicity: if extends, add parent constructor call at start
+    let superCallStmts =
+        match parentClass with
+        | Some _parent -> []  // TODO: super() calls
+        | None -> []
+
+    let fullBody = superCallStmts @ constructorBody @ selfStmt @ methodStmts
+    SFunction(className, constructorParams, fullBody)
 
 let parse (input: string) : Program =
     let tokens = Lexer.tokenize input

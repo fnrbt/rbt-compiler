@@ -527,6 +527,18 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         ]
         freeArgs args; result
 
+    | PJsOp(JsNullCoalesce), [a; b] ->
+        // Nullish coalescing: returns a unless a is null(2) or undefined(3)
+        let result = seqList [
+            loadToReg ctx a Reg.RAX
+            loadToReg ctx b Reg.RCX
+            Instr(X64.cmpImm32 Reg.RAX 2)
+            Instr(X64.cmove Reg.RAX Reg.RCX)
+            Instr(X64.cmpImm32 Reg.RAX 3)
+            Instr(X64.cmove Reg.RAX Reg.RCX)
+        ]
+        freeArgs args; result
+
     | PJsOp(jsOp), _ ->
         failwithf "JsOp %A not yet implemented in LinearCodeGen" jsOp
 

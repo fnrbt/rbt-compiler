@@ -6,7 +6,7 @@ type BinOp =
     | Add | Sub | Mul | Div | Mod
     | Lt | Gt | Le | Ge
     | Eq | Ne | StrictEq | StrictNe
-    | And | Or
+    | And | Or | NullCoalesce
     | BitAnd | BitOr | BitXor | Shl | Shr
 
 /// Compound assignment operators
