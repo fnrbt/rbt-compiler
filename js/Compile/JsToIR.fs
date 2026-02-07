@@ -2845,12 +2845,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let resultTmp = fresh ctx "tmplToStr"
                     let tag = HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 7L])
                     let isSmi = HL.Op(ICmp(W64, Eq), [tag; HL.Const Js.Value.Tagged.Tag.Smi])
+                    // Smi: use __smi_to_string builtin
+                    // Non-Smi: use __to_string builtin (handles bool, null, undefined, heap strings)
                     let toStrExpr =
                         HL.If(isSmi,
                             HL.Builtin("__smi_to_string", [HL.Var valTmp]),
-                            // Not Smi: assume it's a heap string (pass through)
-                            // TODO: handle other types (bool, null, undefined, objects)
-                            HL.Var valTmp)
+                            HL.Builtin("__to_string", [HL.Var valTmp]))
                     ctx.StringVars <- Set.add resultTmp ctx.StringVars
                     segments.Add((HL.Var resultTmp, exprPre @ [
                         HL.Set(valTmp, exprVal)

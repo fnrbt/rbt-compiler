@@ -1261,6 +1261,20 @@ let testLevel19() =
     // Arrow function features
     test "Arrow default param" "var f = (x = 10) => x; f()" "10"
     test "Arrow default used" "var f = (x = 10) => x; f(5)" "5"
+    // Shorthand object properties
+    test "Object shorthand" "var x = 1; var y = 2; var o = { x, y }; o.x + o.y" "3"
+    test "Object shorthand mixed" "var x = 10; var o = { x, y: 20 }; o.x + o.y" "30"
+    test "Object method shorthand" "var o = { get() { return 42; } }; o.get()" "42"
+    // typeof for objects
+    test "typeof object" "typeof {} === 'object'" "true"
+    test "typeof array" "typeof [] === 'object'" "true"
+    test "typeof function" "typeof function(){} === 'function'" "true"
+    // Template with bool
+    test "Template bool" "`val: ${true}`" "val: true"
+    test "Template false" "`${false}`" "false"
+    test "Template null" "`${null}`" "null"
+    test "Template undef" "`${undefined}`" "undefined"
+    test "Template mixed" "`${1} ${true} ${null}`" "1 true null"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)

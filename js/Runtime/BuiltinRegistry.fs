@@ -1237,6 +1237,64 @@ let initialize (jitCompiler: JitCompiler) =
             strPtr - heapBase()
         @>
 
+        // __to_string: convert non-Smi values to string representation
+        // value is NOT a Smi. Could be: true(5), false(4), null(2), undefined(3), or heap string(tag=0)
+        define "__to_string" <@ fun (value: int64) ->
+            if value = 5L then
+                // true -> "true"
+                let strPtr = allocPtr()
+                store32i strPtr 1L |> ignore  // HeapTag.String = 1
+                store32i (strPtr + 4L) 4L |> ignore  // length = 4
+                store8i (strPtr + 8L) 116L |> ignore   // 't'
+                store8i (strPtr + 9L) 114L |> ignore   // 'r'
+                store8i (strPtr + 10L) 117L |> ignore   // 'u'
+                store8i (strPtr + 11L) 101L |> ignore   // 'e'
+                allocPtrSet (strPtr + 16L) |> ignore
+                strPtr - heapBase()
+            elif value = 4L then
+                // false -> "false"
+                let strPtr = allocPtr()
+                store32i strPtr 1L |> ignore
+                store32i (strPtr + 4L) 5L |> ignore
+                store8i (strPtr + 8L) 102L |> ignore   // 'f'
+                store8i (strPtr + 9L) 97L |> ignore    // 'a'
+                store8i (strPtr + 10L) 108L |> ignore   // 'l'
+                store8i (strPtr + 11L) 115L |> ignore   // 's'
+                store8i (strPtr + 12L) 101L |> ignore   // 'e'
+                allocPtrSet (strPtr + 16L) |> ignore
+                strPtr - heapBase()
+            elif value = 2L then
+                // null -> "null"
+                let strPtr = allocPtr()
+                store32i strPtr 1L |> ignore
+                store32i (strPtr + 4L) 4L |> ignore
+                store8i (strPtr + 8L) 110L |> ignore   // 'n'
+                store8i (strPtr + 9L) 117L |> ignore   // 'u'
+                store8i (strPtr + 10L) 108L |> ignore   // 'l'
+                store8i (strPtr + 11L) 108L |> ignore   // 'l'
+                allocPtrSet (strPtr + 16L) |> ignore
+                strPtr - heapBase()
+            elif value = 3L then
+                // undefined -> "undefined"
+                let strPtr = allocPtr()
+                store32i strPtr 1L |> ignore
+                store32i (strPtr + 4L) 9L |> ignore
+                store8i (strPtr + 8L) 117L |> ignore   // 'u'
+                store8i (strPtr + 9L) 110L |> ignore   // 'n'
+                store8i (strPtr + 10L) 100L |> ignore   // 'd'
+                store8i (strPtr + 11L) 101L |> ignore   // 'e'
+                store8i (strPtr + 12L) 102L |> ignore   // 'f'
+                store8i (strPtr + 13L) 105L |> ignore   // 'i'
+                store8i (strPtr + 14L) 110L |> ignore   // 'n'
+                store8i (strPtr + 15L) 101L |> ignore   // 'e'
+                store8i (strPtr + 16L) 100L |> ignore   // 'd'
+                allocPtrSet (strPtr + 24L) |> ignore
+                strPtr - heapBase()
+            else
+                // Heap pointer (string) - pass through
+                value
+        @>
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 

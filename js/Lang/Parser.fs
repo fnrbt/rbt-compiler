@@ -150,8 +150,18 @@ and private parseObjectLiteral state =
                 | TIdent n | TString n -> advance state |> ignore; n
                 | TNumber n -> advance state |> ignore; string n
                 | _ -> failwith "Expected property name"
-            expect state TColon
-            (name, parseAssignment state)
+            if peek state = TColon then
+                // Regular: { x: expr }
+                advance state |> ignore
+                (name, parseAssignment state)
+            elif peek state = TLParen then
+                // Method shorthand: { foo() { ... } } -> { foo: function() { ... } }
+                let (parameters, defaultStmts) = parseParametersWithDefaults state
+                let body = parseBlock state
+                (name, EFunction(None, parameters, defaultStmts @ body))
+            else
+                // Property shorthand: { x } means { x: x }
+                (name, EVar name)
         )
     ) |> EObject
 
