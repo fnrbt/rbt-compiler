@@ -1227,6 +1227,13 @@ let testLevel19() =
     test "Object destruct let" "let { a, b } = { a: 10, b: 20 }; a + b" "30"
     test "Object destruct rename" "var { x: a, y: b } = { x: 5, y: 10 }; a + b" "15"
 
+    // --- Spread in arrays ---
+    test "Spread array" "var a = [1, 2]; var b = [...a, 3]; b.length" "3"
+    test "Spread array elem" "var a = [1, 2]; var b = [...a, 3]; b[2]" "3"
+    test "Spread concat" "var a = [1, 2]; var b = [3, 4]; var c = [...a, ...b]; c.length" "4"
+    test "Spread concat last" "var a = [1, 2]; var b = [3, 4]; var c = [...a, ...b]; c[3]" "4"
+    test "Spread mixed" "var a = [1, 2]; var b = [0, ...a, 3]; b[1]" "1"
+
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
 

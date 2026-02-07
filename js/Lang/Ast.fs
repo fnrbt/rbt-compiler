@@ -58,6 +58,8 @@ type Expr =
     | EAsyncFunction of string option * string list * Stmt list  // async function name(params) { body }
     // Template literal
     | ETemplateLiteral of string list * Expr list  // `hello ${expr} world` -> (["hello "; " world"], [expr])
+    // Spread expression (in array literals and call arguments)
+    | ESpread of Expr  // ...expr
 
 /// Statement AST
 and Stmt =
@@ -151,6 +153,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         Set.difference bodyVars (Set.ofList parameters)
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
+    | ESpread e -> exprFreeVars e
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with

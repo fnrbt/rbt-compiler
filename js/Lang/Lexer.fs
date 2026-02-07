@@ -30,7 +30,7 @@ type Token =
     | TPlusPlus | TMinusMinus
     // Punctuation
     | TLParen | TRParen | TLBrace | TRBrace | TLBracket | TRBracket
-    | TComma | TColon | TSemi | TDot | TQuestion | TArrow
+    | TComma | TColon | TSemi | TDot | TDotDotDot | TQuestion | TArrow
     // Template literals: `hello ${expr} world`
     // Head = "hello " (before first ${), Tail = " world" (after last }), Middle = between
     // NoSub = no interpolation at all (e.g., `hello`)
@@ -370,7 +370,11 @@ let nextToken state : TokenInfo =
             | ',' -> advance state |> ignore; TComma
             | ':' -> advance state |> ignore; TColon
             | ';' -> advance state |> ignore; TSemi
-            | '.' -> advance state |> ignore; TDot
+            | '.' ->
+                advance state |> ignore
+                if peek state = '.' && peekNext state = '.' then
+                    advance state |> ignore; advance state |> ignore; TDotDotDot
+                else TDot
             | '?' -> advance state |> ignore; TQuestion
             | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 

@@ -156,7 +156,11 @@ and private parseObjectLiteral state =
 
 and private parseArrayLiteral state =
     bracketed state TLBracket TRBracket (fun state ->
-        sepByUntil state TRBracket TComma (fun state -> parseAssignment state)
+        sepByUntil state TRBracket TComma (fun state ->
+            if matchTok state TDotDotDot then
+                ESpread(parseAssignment state)
+            else
+                parseAssignment state)
     ) |> EArray
 
 and private parseFunctionExpr state =

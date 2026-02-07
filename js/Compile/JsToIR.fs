@@ -74,6 +74,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
         Set.difference bodyVars boundVars
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
+    | ESpread e -> freeVarsExpr e
 
 /// Find free variables in a statement
 and freeVarsStmt (stmt: Stmt) : Set<string> =
@@ -190,6 +191,7 @@ let rec usesThisExpr (expr: Expr) : bool =
     | EFunction _ | EAsyncFunction _ -> false  // Don't recurse into nested functions
     | EAwait e -> usesThisExpr e
     | ETemplateLiteral(_, exprs) -> exprs |> List.exists usesThisExpr
+    | ESpread e -> usesThisExpr e
 
 /// Check if a list of statements uses 'this' keyword (top level only, not nested functions)
 and usesThisStmts (stmts: Stmt list) : bool =
@@ -343,6 +345,7 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
     | ETemplateLiteral(_, exprs) ->
         for e in exprs do escapeAnalysisExpr ctx e
+    | ESpread e -> escapeAnalysisExpr ctx e
 
 /// Check if a statement causes values to escape
 and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
@@ -909,6 +912,7 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | EAwait expr -> assignedVarsExpr expr
     | EAsyncFunction(_, _, body) -> assignedVarsStmts body
     | ETemplateLiteral(_, exprs) -> exprs |> List.map assignedVarsExpr |> Set.unionMany
+    | ESpread e -> assignedVarsExpr e
 
 /// Find all variables that are assigned in a list of statements
 and private assignedVarsStmt (stmt: Stmt) : Set<string> =
@@ -2399,20 +2403,60 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Var objTmp, objAlloc @ propStmts)
 
     | EArray elems ->
-        // Array literal: [1, 2, 3]
-        // Use JsArray format: [Tag:4][Length:4][elem0:4]...[elemN:4]
-        let arrTmp = fresh ctx "arr"
-        let numElems = int64 elems.Length
-        // Smi-encode the length: (n << 3) | 1
-        let smiLen = HL.Const ((numElems <<< 3) ||| 1L)
-        let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiLen]))
-        let elemStmts =
-            elems |> List.mapi (fun i elem ->
-                let (elemE, elemPre) = compileExpr ctx elem
-                let smiIdx = HL.Const ((int64 i <<< 3) ||| 1L)
-                elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_set", [HL.Var arrTmp; smiIdx; elemE]))])
-            |> List.concat
-        (HL.Var arrTmp, [allocStmt] @ elemStmts)
+        let hasSpread = elems |> List.exists (function ESpread _ -> true | _ -> false)
+        if not hasSpread then
+            // Array literal without spread: [1, 2, 3]
+            // Use JsArray format: [Tag:4][Length:4][elem0:4]...[elemN:4]
+            let arrTmp = fresh ctx "arr"
+            let numElems = int64 elems.Length
+            let smiLen = HL.Const ((numElems <<< 3) ||| 1L)
+            let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiLen]))
+            let elemStmts =
+                elems |> List.mapi (fun i elem ->
+                    let (elemE, elemPre) = compileExpr ctx elem
+                    let smiIdx = HL.Const ((int64 i <<< 3) ||| 1L)
+                    elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_set", [HL.Var arrTmp; smiIdx; elemE]))])
+                |> List.concat
+            (HL.Var arrTmp, [allocStmt] @ elemStmts)
+        else
+            // Array literal with spread: [...a, x, ...b]
+            // Allocate empty array and push elements
+            let arrTmp = fresh ctx "sarr"
+            let smiZero = HL.Const 1L  // Smi 0
+            let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiZero]))
+            let pushStmts =
+                elems |> List.collect (fun elem ->
+                    match elem with
+                    | ESpread inner ->
+                        // Spread: iterate through inner array and push each element
+                        let (innerE, innerPre) = compileExpr ctx inner
+                        let srcTmp = fresh ctx "spread"
+                        let idxTmp = fresh ctx "si"
+                        let lenTmp = fresh ctx "slen"
+                        let elemTmp = fresh ctx "se"
+                        let smiOne = HL.Const ((1L <<< 3) ||| 1L)  // Smi 1
+                        // Get length as Smi
+                        let lenExpr = HL.Builtin("__arr_len_smi", [HL.Var srcTmp])
+                        // Loop: for (i = 0; i < len; i++)
+                        let loop = HL.While(
+                            HL.Op(ICmp(W64, Lt), [HL.Var idxTmp; HL.Var lenTmp]),
+                            HL.seqList [
+                                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var srcTmp; HL.Var idxTmp]))
+                                HL.Set(fresh ctx "_", HL.Builtin("__arr_push", [HL.Var arrTmp; HL.Var elemTmp]))
+                                HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; smiOne]))
+                            ])
+                        innerPre @ [
+                            HL.Set(srcTmp, innerE)
+                            HL.Set(idxTmp, smiZero)
+                            HL.Set(lenTmp, lenExpr)
+                            loop
+                        ]
+                    | _ ->
+                        let (elemE, elemPre) = compileExpr ctx elem
+                        elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_push", [HL.Var arrTmp; elemE]))]
+                )
+            ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+            (HL.Var arrTmp, [allocStmt] @ pushStmts)
 
     | EIndex(EVar arrName, idx) when Set.contains arrName ctx.ArrayVars ->
         // JsArray access: arr[idx] using __arr_get builtin
@@ -2827,6 +2871,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 accExpr <- HL.Var resultTmp
                 ctx.StringVars <- Set.add resultTmp ctx.StringVars
             (accExpr, accPre)
+
+    | ESpread _ ->
+        failwith "Spread operator (...) is only valid inside array literals or function calls"
 
 /// Compile JS statement to HL.Expr
 /// Also collects function definitions into ctx.Functions
