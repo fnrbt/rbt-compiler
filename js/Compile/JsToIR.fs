@@ -152,7 +152,8 @@ and freeVarsStmt (stmt: Stmt) : Set<string> =
                 [testVars; bodyVars])
             |> Set.unionMany
         Set.union exprVars caseVars
-    | SBreak | SContinue | SEmpty -> Set.empty
+    | SBreak _ | SContinue _ | SEmpty -> Set.empty
+    | SLabel(_, inner) -> freeVarsStmt inner
 
 /// Find free variables in a list of statements, accounting for sequential binding
 and freeVarsStmts (stmts: Stmt list) : Set<string> =
@@ -224,7 +225,8 @@ and usesThisStmt (stmt: Stmt) : bool =
     | SForIn(_, obj, body) -> usesThisExpr obj || usesThisStmt body
     | SReturn(Some e) -> usesThisExpr e
     | SReturn None -> false
-    | SBreak | SContinue | SEmpty -> false
+    | SBreak _ | SContinue _ | SEmpty -> false
+    | SLabel(_, inner) -> usesThisStmt inner
     | SFunction _ | SAsyncFunction _ -> false  // Don't recurse into nested functions
     | STry(tryBody, _, catchBody, finallyBody) ->
         usesThisStmts tryBody || usesThisStmts catchBody ||
@@ -419,7 +421,8 @@ and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
         for case in cases do
             case.Test |> Option.iter (escapeAnalysisExpr ctx)
             for s in case.Body do escapeAnalysisStmt ctx s
-    | SBreak | SContinue | SEmpty -> ()
+    | SBreak _ | SContinue _ | SEmpty -> ()
+    | SLabel(_, inner) -> escapeAnalysisStmt ctx inner
 
 /// Analyze a program and return the set of escaping function names
 let analyzeEscaping (program: Js.Lang.Ast.Program) : Set<string> =
@@ -591,6 +594,10 @@ type CompileCtx = {
     mutable FunctionParamCounts: Map<string, int>
     /// Function name -> rest param start index (for packing trailing args into array)
     mutable RestParamFunctions: Map<string, int>
+    /// Current loop nesting depth (for labeled break/continue)
+    LoopDepth: int
+    /// Label -> (loop depth, optional increment expr for for-loop continue)
+    Labels: Map<string, int * HL.Expr option>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -633,7 +640,9 @@ let makeCtx (escaping: Set<string>) =
       ThisFunctions = Set.empty
       ConstructorLayouts = Map.empty
       FunctionParamCounts = Map.empty
-      RestParamFunctions = Map.empty }
+      RestParamFunctions = Map.empty
+      LoopDepth = 0
+      Labels = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -958,7 +967,8 @@ and private assignedVarsStmt (stmt: Stmt) : Set<string> =
     | SReturn None -> Set.empty
     | SFunction(_, _, body) -> assignedVarsStmts body
     | SAsyncFunction(_, _, body) -> assignedVarsStmts body
-    | SBreak | SContinue | SEmpty -> Set.empty
+    | SBreak _ | SContinue _ | SEmpty -> Set.empty
+    | SLabel(_, inner) -> assignedVarsStmt inner
     | SForIn(_, obj, body) -> Set.union (assignedVarsExpr obj) (assignedVarsStmt body)
     | SForOf(_, iter, body) -> Set.union (assignedVarsExpr iter) (assignedVarsStmt body)
     | SThrow expr -> assignedVarsExpr expr
@@ -1195,8 +1205,49 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | BinOp.Exp ->
                 // Handled separately below (needs extra statements)
                 HL.Const 0L  // placeholder, not used
+            | BinOp.In ->
+                // Handled separately below (needs builtin call)
+                HL.Const 0L  // placeholder, not used
 
-        if op = BinOp.Exp then
+        if op = BinOp.In then
+            // "prop" in obj -> check if object has property with given name
+            // l = property name (string), r = object
+            match left, right with
+            | EString propName, EVar objName ->
+                // Check compile-time object layout
+                match Map.tryFind objName ctx.ObjectLayouts with
+                | Some layout ->
+                    let found = Map.containsKey propName layout
+                    let result = if found then SpecialValues.trueValue() else SpecialValues.falseValue()
+                    (HL.Const result, lPre @ rPre)
+                | None ->
+                    // Object layout not known at compile time - use IC to check
+                    let propHash = Builtins.hashPropertyName propName
+                    // Try to get any shape for this property
+                    let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(propName, 0)])
+                    let icAddr = ctx.ICData.Allocate(newShape.Id, 0)
+                    let resTmp = fresh ctx "_in_res"
+                    let valTmp = fresh ctx "_in_val"
+                    // Use IC get: if result !== undefined, property exists
+                    let getExpr = HL.ICGet(r, propHash, int64 icAddr)
+                    let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+                    let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+                    (HL.Var resTmp, lPre @ rPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
+            | EString propName, _ ->
+                // Non-variable object - evaluate, then check
+                let propHash = Builtins.hashPropertyName propName
+                let newShape = ctx.Shapes.GetOrCreate(Map.ofList [(propName, 0)])
+                let icAddr = ctx.ICData.Allocate(newShape.Id, 0)
+                let resTmp = fresh ctx "_in_res"
+                let valTmp = fresh ctx "_in_val"
+                let getExpr = HL.ICGet(r, propHash, int64 icAddr)
+                let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+                let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+                (HL.Var resTmp, lPre @ rPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
+            | _ ->
+                // General case: return false for now
+                (HL.Const(SpecialValues.falseValue()), lPre @ rPre)
+        elif op = BinOp.Exp then
             // Exponentiation: compute base ** exponent using loop
             // Untag both operands, loop multiply, retag result
             let baseTmp = fresh ctx "_expbase"
@@ -2759,8 +2810,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EIndex(EVar arrName, idx) when Set.contains arrName ctx.ArrayVars ->
         // JsArray access: arr[idx] using __arr_get builtin
+        // For constant indices, add bounds check to return undefined for OOB
         let (idxExpr, idxPre) = compileExpr ctx idx
-        (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
+        match idx with
+        | ENumber n when n >= 0.0 ->
+            // Static index: emit bounds check (idx < length ? arr[idx] : undefined)
+            let resultTmp = fresh ctx "arrElem"
+            let lenTmp = fresh ctx "arrLen"
+            let check = HL.Op(ICmp(W64, Lt), [idxExpr; HL.Var lenTmp])
+            let getExpr = HL.Builtin("__arr_get", [HL.Var arrName; idxExpr])
+            let branch = HL.If(check, HL.Set(resultTmp, getExpr), HL.Set(resultTmp, HL.Const Js.Value.Tagged.jsUndefined))
+            (HL.Var resultTmp, idxPre @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName])); branch])
+        | _ ->
+            (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
 
     | EIndex(arr, idx) ->
         // Object-based array access: arr[idx]
@@ -3262,6 +3324,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (EVar v) when Set.contains v ctx.ArrayVars ->
+            // Propagate array variable tracking through variable assignment
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx (EVar v)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (EString _ as expr) ->
             // String literal: track as string variable
             ctx.StringVars <- Set.add name ctx.StringVars
@@ -3341,6 +3409,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | EVar v when Set.contains v ctx.ArrayVars ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx (EVar v)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | EString _ as expr ->
             ctx.StringVars <- Set.add name ctx.StringVars
             let (e, pre) = compileExpr ctx expr
@@ -3401,25 +3474,28 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         HL.seqList(cPre @ [HL.If(c, thenStmt, elseStmt)])
 
     | SWhile(cond, body) ->
-        let (c, cPre) = compileExpr ctx cond
-        let bodyStmt = compileStmt ctx body
+        let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+        let (c, cPre) = compileExpr loopCtx cond
+        let bodyStmt = compileStmt loopCtx body
         // For while, condition prefix needs to be inside loop
         HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])
 
     | SDoWhile(body, cond) ->
         // do { body } while (cond)  →  body; while(cond) { body }
-        let (c, cPre) = compileExpr ctx cond
-        let bodyStmt = compileStmt ctx body
+        let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+        let (c, cPre) = compileExpr loopCtx cond
+        let bodyStmt = compileStmt loopCtx body
         // Execute body once, then loop
         HL.seqList [bodyStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])]
 
     | SFor(init, cond, incr, body) ->
         // Desugar: init; while(cond) { body; incr }
-        let initStmt = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
-        let (c, cPre) = match cond with Some e -> compileExpr ctx e | None -> (HL.Const 1L, [])
-        let bodyStmt = compileStmt ctx body
+        let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+        let initStmt = match init with Some s -> compileStmt loopCtx s | None -> HL.seqList []
+        let (c, cPre) = match cond with Some e -> compileExpr loopCtx e | None -> (HL.Const 1L, [])
+        let bodyStmt = compileStmt loopCtx body
         let incrStmt = match incr with
-                       | Some e -> let (_, pre) = compileExpr ctx e in HL.seqList pre
+                       | Some e -> let (_, pre) = compileExpr loopCtx e in HL.seqList pre
                        | None -> HL.seqList []
         HL.seqList [initStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; incrStmt; HL.seqList cPre])]
 
@@ -3579,6 +3655,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
             | None -> ()
+            // Mark array-destructured params (__aparam_N) as ArrayVars
+            for p in parameters do
+                if p.StartsWith("__aparam_") then
+                    funcCtx.ArrayVars <- Set.add p funcCtx.ArrayVars
 
             // Generate capture loading preamble
             let captureLoads =
@@ -3681,6 +3761,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
             | None -> ()
+            // Mark array-destructured params (__aparam_N) as ArrayVars
+            for p in parameters do
+                if p.StartsWith("__aparam_") then
+                    funcCtx.ArrayVars <- Set.add p funcCtx.ArrayVars
 
             let bodyStmts = body |> List.map (compileStmt funcCtx)
             // Save constructor layout before restoring (use funcCtx since that's what the body modifies)
@@ -3845,8 +3929,31 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
         HL.seqList(switchPre @ [HL.Set(switchTmp, switchVal)] @ [buildChain 0])
 
-    | SBreak -> HL.Break(0, [])
-    | SContinue -> HL.Continue 0
+    | SBreak None -> HL.Break(0, [])
+    | SBreak(Some label) ->
+        match Map.tryFind label ctx.Labels with
+        | Some(labelDepth, _) -> HL.Break(ctx.LoopDepth - labelDepth - 1, [])
+        | None -> failwithf "Unknown label: %s" label
+    | SContinue None -> HL.Continue 0
+    | SContinue(Some label) ->
+        match Map.tryFind label ctx.Labels with
+        | Some(labelDepth, Some incrExpr) ->
+            // For labeled continue on for-loops: emit increment before continuing
+            HL.seqList [incrExpr; HL.Continue(ctx.LoopDepth - labelDepth - 1)]
+        | Some(labelDepth, None) ->
+            HL.Continue(ctx.LoopDepth - labelDepth - 1)
+        | None -> failwithf "Unknown label: %s" label
+    | SLabel(label, inner) ->
+        // For for-loops, capture the increment expression for labeled continue
+        let incrExpr =
+            match inner with
+            | SFor(_, _, Some incr, _) ->
+                let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+                let (_, pre) = compileExpr loopCtx incr
+                Some(HL.seqList pre)
+            | _ -> None
+        let labelCtx = { ctx with Labels = Map.add label (ctx.LoopDepth, incrExpr) ctx.Labels }
+        compileStmt labelCtx inner
     | SEmpty -> HL.seqList []
 
 // ============================================================================
@@ -3948,7 +4055,8 @@ and private preRegisterShapesStmt (ctx: CompileCtx) (stmt: Js.Lang.Ast.Stmt) : u
     | Js.Lang.Ast.SForOf(_, iterable, body) ->
         preRegisterShapesExpr ctx iterable
         preRegisterShapesStmt ctx body
-    | Js.Lang.Ast.SBreak | Js.Lang.Ast.SContinue | Js.Lang.Ast.SEmpty -> ()
+    | Js.Lang.Ast.SBreak _ | Js.Lang.Ast.SContinue _ | Js.Lang.Ast.SEmpty -> ()
+    | Js.Lang.Ast.SLabel(_, inner) -> preRegisterShapesStmt ctx inner
 
 /// Compile JS program to IR Module (functions + main)
 let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =

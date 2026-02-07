@@ -8,6 +8,7 @@ type BinOp =
     | Eq | Ne | StrictEq | StrictNe
     | And | Or | NullCoalesce
     | BitAnd | BitOr | BitXor | Shl | Shr | UShr
+    | In
 
 /// Compound assignment operators
 type CompoundOp =
@@ -95,9 +96,11 @@ and Stmt =
     | SAsyncFunction of string * string list * Stmt list  // async function name(params) { body }
     // Return
     | SReturn of Expr option             // return [expr];
-    // Break/Continue
-    | SBreak
-    | SContinue
+    // Break/Continue (optional label for labeled loops)
+    | SBreak of string option
+    | SContinue of string option
+    // Labeled statement
+    | SLabel of string * Stmt
     // Empty statement
     | SEmpty
     // Exception handling
@@ -210,7 +213,8 @@ and stmtFreeVars (stmt: Stmt) : string list =
         Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList
     | SReturn(Some e) -> exprFreeVars e |> Set.toList
     | SReturn None -> []
-    | SBreak | SContinue | SEmpty -> []
+    | SBreak _ | SContinue _ | SEmpty -> []
+    | SLabel(_, inner) -> stmtFreeVars inner
     | SThrow e -> exprFreeVars e |> Set.toList
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
         let tryVars = tryBody |> List.collect stmtFreeVars |> Set.ofList

@@ -347,7 +347,7 @@ and private parseExp state =
 and private parseMul state = binaryOp state parseExp [TStar, Mul; TSlash, Div; TPercent, Mod]
 and private parseAdd state = binaryOp state parseMul [TPlus, Add; TMinus, Sub]
 and private parseBitShift state = binaryOp state parseAdd [TLeftShift, Shl; TRightShift, Shr; TUnsignedRightShift, UShr]
-and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge]
+and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge; TIn, In]
 and private parseEquality state = binaryOp state parseComparison [TEq, Eq; TNe, Ne; TStrictEq, StrictEq; TStrictNe, StrictNe]
 and private parseBitAnd state = binaryOp state parseEquality [TBitAnd, BitAnd]
 and private parseBitXor state = binaryOp state parseBitAnd [TBitXor, BitXor]
@@ -420,6 +420,7 @@ and private parseExpr state =
 /// Default params are desugared: function f(x = 10) -> f(x) with body prefix: if (x === undefined) x = 10;
 /// Rest params are marked with "..." prefix: function f(a, ...rest) -> params = ["a"; "...rest"]
 and private parseParametersWithDefaults state : string list * Stmt list =
+    let mutable paramCounter = 0
     bracketed state TLParen TRParen (fun state ->
         if check state TRParen then ([], [])
         else
@@ -434,6 +435,18 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                         names.Add(restName)
                         restName
                     | _ -> failwith "Expected parameter name after ..."
+                elif peek state = TLBrace || peek state = TLBracket then
+                    // Parameter destructuring: function f({x, y}) or function f([a, b])
+                    paramCounter <- paramCounter + 1
+                    let isArray = peek state = TLBracket
+                    let syntheticName = sprintf (if isArray then "__aparam_%d" else "__oparam_%d") paramCounter
+                    names.Add(syntheticName)
+                    // Parse the destructuring pattern and generate body prefix
+                    let makeDecl name expr = SVar(name, Some expr)
+                    let stmts = ResizeArray<Stmt>()
+                    desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
+                    for s in stmts do defaults.Add(s)
+                    syntheticName
                 else
                     match advance state with
                     | TIdent p ->
@@ -480,84 +493,140 @@ and private parseStmt state : Stmt =
     | TThrow -> parseThrow state
     | TTry -> parseTryCatch state
     | TClass -> parseClassDecl state
-    | TBreak -> advance state |> ignore; matchTok state TSemi |> ignore; SBreak
-    | TContinue -> advance state |> ignore; matchTok state TSemi |> ignore; SContinue
+    | TBreak ->
+        advance state |> ignore
+        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
+        matchTok state TSemi |> ignore
+        SBreak label
+    | TContinue ->
+        advance state |> ignore
+        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
+        matchTok state TSemi |> ignore
+        SContinue label
     | TLBrace -> SBlock (parseBlock state)
     | TSemi -> advance state |> ignore; SEmpty
+    | TIdent _ when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TColon ->
+        // Labeled statement: label: stmt
+        let label = match advance state with TIdent n -> n | _ -> failwith "unreachable"
+        expect state TColon
+        let inner = parseStmt state
+        SLabel(label, inner)
     | _ ->
         let expr = parseExpr state
         matchTok state TSemi |> ignore
         SExpr expr
 
-/// Parse array destructuring pattern: [a, b, c]
-/// Returns list of names (None for holes like [a, , c])
-and private parseArrayDestructPattern state : string option list =
-    expect state TLBracket
-    let names = ResizeArray<string option>()
-    while not (check state TRBracket) && not (atEnd state) do
-        if check state TComma then
-            names.Add(None)  // hole
-        else
-            match advance state with
-            | TIdent name -> names.Add(Some name)
-            | _ -> failwith "Expected identifier in destructuring pattern"
-        if not (check state TRBracket) then expect state TComma
-    expect state TRBracket
-    List.ofSeq names
+/// Emit conditional default: if (val === undefined) val = defaultExpr
+/// Uses a temp to avoid double-evaluating the access expression
+and private emitDefault (makeDecl: string -> Expr -> Stmt) name accessExpr defaultExpr =
+    destructTmpCounter <- destructTmpCounter + 1
+    let valTmp = sprintf "__dval_%d" destructTmpCounter
+    // var valTmp = accessExpr; var name = valTmp === undefined ? defaultExpr : valTmp
+    [ makeDecl valTmp accessExpr
+      makeDecl name (ETernary(EBinary(StrictEq, EVar valTmp, EUndefined), defaultExpr, EVar valTmp)) ]
 
-/// Parse object destructuring pattern: { x, y } or { x: a, y: b }
-/// Returns list of (propName, varName)
-and private parseObjectDestructPattern state : (string * string) list =
-    expect state TLBrace
-    let bindings = ResizeArray<string * string>()
-    while not (check state TRBrace) && not (atEnd state) do
-        match advance state with
-        | TIdent name ->
-            if matchTok state TColon then
-                // { prop: varName }
+/// Recursively desugar a destructuring pattern, emitting decls into `stmts`.
+/// `tmpExpr` is the expression holding the current value being destructured.
+and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (tmpExpr: Expr) (stmts: ResizeArray<Stmt>) =
+    match peek state with
+    | TLBracket ->
+        // Array destructuring pattern: [a, b, c] or [a, [b, c]] or [a = 1, ...rest]
+        expect state TLBracket
+        let mutable idx = 0
+        while not (check state TRBracket) && not (atEnd state) do
+            if check state TDotDotDot then
+                // Rest element: ...rest
+                advance state |> ignore
                 match advance state with
-                | TIdent varName -> bindings.Add((name, varName))
-                | _ -> failwith "Expected identifier after ':' in destructuring"
+                | TIdent restName ->
+                    // var rest = tmp.slice(N)
+                    stmts.Add(makeDecl restName (ECall(EProperty(tmpExpr, "slice"), [ENumber(float idx)])))
+                | _ -> failwith "Expected identifier after '...' in destructuring"
+                // rest must be last element
+                if not (check state TRBracket) then failwith "Rest element must be last"
+            elif check state TComma then
+                // hole: skip
+                idx <- idx + 1
+            elif check state TLBracket || check state TLBrace then
+                // Nested destructuring
+                destructTmpCounter <- destructTmpCounter + 1
+                let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
+                stmts.Add(makeDecl nestedTmp (EIndex(tmpExpr, ENumber(float idx))))
+                desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                idx <- idx + 1
             else
-                // { prop } shorthand (prop name = var name)
-                bindings.Add((name, name))
-        | _ -> failwith "Expected property name in destructuring pattern"
-        if not (check state TRBrace) then expect state TComma
-    expect state TRBrace
-    List.ofSeq bindings
+                match advance state with
+                | TIdent name ->
+                    let accessExpr = EIndex(tmpExpr, ENumber(float idx))
+                    if check state TAssign then
+                        // Default value: a = defaultExpr
+                        advance state |> ignore
+                        let defaultExpr = parseAssignment state
+                        for s in emitDefault makeDecl name accessExpr defaultExpr do
+                            stmts.Add(s)
+                    else
+                        stmts.Add(makeDecl name accessExpr)
+                    idx <- idx + 1
+                | _ -> failwith "Expected identifier in destructuring pattern"
+            if not (check state TRBracket) then expect state TComma
+        expect state TRBracket
+
+    | TLBrace ->
+        // Object destructuring pattern: { x, y } or { x: a, y: b } or { x = 5 } or { x: {y} }
+        expect state TLBrace
+        while not (check state TRBrace) && not (atEnd state) do
+            match advance state with
+            | TIdent name ->
+                if matchTok state TColon then
+                    // { prop: target } where target may be nested pattern or identifier
+                    if check state TLBracket || check state TLBrace then
+                        // Nested: { prop: [a, b] } or { prop: {y} }
+                        destructTmpCounter <- destructTmpCounter + 1
+                        let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
+                        stmts.Add(makeDecl nestedTmp (EProperty(tmpExpr, name)))
+                        desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                    else
+                        match advance state with
+                        | TIdent varName ->
+                            let accessExpr = EProperty(tmpExpr, name)
+                            if check state TAssign then
+                                advance state |> ignore
+                                let defaultExpr = parseAssignment state
+                                for s in emitDefault makeDecl varName accessExpr defaultExpr do
+                                    stmts.Add(s)
+                            else
+                                stmts.Add(makeDecl varName accessExpr)
+                        | _ -> failwith "Expected identifier after ':' in destructuring"
+                elif check state TAssign then
+                    // { prop = defaultExpr } shorthand with default
+                    advance state |> ignore
+                    let defaultExpr = parseAssignment state
+                    let accessExpr = EProperty(tmpExpr, name)
+                    for s in emitDefault makeDecl name accessExpr defaultExpr do
+                        stmts.Add(s)
+                else
+                    // { prop } shorthand
+                    stmts.Add(makeDecl name (EProperty(tmpExpr, name)))
+            | _ -> failwith "Expected property name in destructuring pattern"
+            if not (check state TRBrace) then expect state TComma
+        expect state TRBrace
+
+    | _ -> failwith "Expected destructuring pattern"
 
 /// Desugar destructuring into multiple var/let/const declarations
 /// makeDecl: function to create a declaration statement from (name, initExpr)
 and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt =
     destructTmpCounter <- destructTmpCounter + 1
     let tmpName = sprintf "__destruct_%d" destructTmpCounter
-    match peek state with
-    | TLBracket ->
-        let names = parseArrayDestructPattern state
-        expect state TAssign
-        let initExpr = parseExpr state
-        matchTok state TSemi |> ignore
-        // Generate: var __tmp = expr; var a = __tmp[0]; var b = __tmp[1]; ...
-        let tmpDecl = makeDecl tmpName initExpr
-        let bindings =
-            names |> List.mapi (fun i nameOpt ->
-                match nameOpt with
-                | Some name -> Some (makeDecl name (EIndex(EVar tmpName, ENumber(float i))))
-                | None -> None
-            ) |> List.choose id
-        SBlock(tmpDecl :: bindings)
-    | TLBrace ->
-        let bindings = parseObjectDestructPattern state
-        expect state TAssign
-        let initExpr = parseExpr state
-        matchTok state TSemi |> ignore
-        let tmpDecl = makeDecl tmpName initExpr
-        let propDecls =
-            bindings |> List.map (fun (prop, varName) ->
-                makeDecl varName (EProperty(EVar tmpName, prop))
-            )
-        SBlock(tmpDecl :: propDecls)
-    | _ -> failwith "Expected destructuring pattern"
+    let stmts = ResizeArray<Stmt>()
+    // Parse the pattern (consumes [ ] or { })
+    let patternStart = peek state
+    desugarDestructRecursive state makeDecl (EVar tmpName) stmts
+    expect state TAssign
+    let initExpr = parseExpr state
+    matchTok state TSemi |> ignore
+    let tmpDecl = makeDecl tmpName initExpr
+    SBlock(tmpDecl :: List.ofSeq stmts)
 
 and private parseVarDecl state =
     expect state TVar

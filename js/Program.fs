@@ -1397,6 +1397,43 @@ let testLevel20() =
     printfn "  Level 20: %d/%d passed" passed total
     (passed, total)
 
+/// Level 21: Destructuring defaults, nested, rest, param destructuring, in operator, labeled break/continue
+let testLevel21() =
+    printfn "\n=== Level 21: Destructuring & New Features ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Destructuring defaults
+    test "Destruct default obj" "var {x = 10} = {}; x" "10"
+    test "Destruct default used" "var {x = 10} = {x: 42}; x" "42"
+    test "Destruct default arr" "var [a = 1, b = 2] = [10]; a + b" "12"
+
+    // Nested destructuring
+    test "Nested array destruct" "var [a, [b, c]] = [1, [2, 3]]; b" "2"
+    test "Nested obj destruct" "var {x: {y}} = {x: {y: 42}}; y" "42"
+
+    // Rest in array destructuring
+    test "Array rest" "var [a, ...r] = [1,2,3]; r.length" "2"
+
+    // Parameter destructuring
+    test "Param destruct obj" "function f({x, y}) { return x + y; } f({x: 1, y: 2})" "3"
+    test "Param destruct arr" "function f([a, b]) { return a + b; } f([10, 20])" "30"
+
+    // in operator
+    test "In found" "'x' in {x: 1}" "true"
+    test "In missing" "'y' in {x: 1}" "false"
+
+    // Labeled break
+    test "Labeled break" "var r=0; outer: for(var i=0;i<3;i++){for(var j=0;j<3;j++){if(j==1) break outer; r++}} r" "1"
+    test "Labeled continue" "var r=0; outer: for(var i=0;i<3;i++){for(var j=0;j<3;j++){if(j==1) continue outer; r++}} r" "3"
+
+    printfn "  Level 21: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1425,6 +1462,7 @@ let runAllTests() =
         testLevel17()
         testLevel19()
         testLevel20()
+        testLevel21()
         // testLevel18()  // Requires advanced features
     ]
 
