@@ -9,7 +9,7 @@ open Js.IR.CpsConvert
 module HL = Js.IR.HighLang
 
 /// When true, use the new CFG-based pipeline instead of ANF → CPS
-let mutable useNewPipeline = false
+let mutable useNewPipeline = true
 
 // ============================================================================
 // Per-function compilation
@@ -23,15 +23,13 @@ let private compileFunctionBlocks (name: string) (params: Var list) (entry: Bloc
               |> CFG.pruneUnreachable
               |> CFG.computePreds
 
-    // Dominator analysis
-    let dom = Dominators.computeDominators cfg
-              |> Dominators.computeDomFrontiers cfg
-
     // Boxing decision + rewrite
     let cfg = BoxingDecision.analyzeAndRewrite cfg
+              |> CFG.computePreds
 
-    // Recompute preds after boxing rewrite
-    let cfg = CFG.computePreds cfg
+    // Dominator analysis (after boxing, which may rewrite statements)
+    let dom = Dominators.computeDominators cfg
+              |> Dominators.computeDomFrontiers cfg
 
     // SSA construction
     let ssa = SSA.constructSSA cfg dom
@@ -44,10 +42,10 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
     let cfg = CFG.buildCFG "__main" [] entry blocks
               |> CFG.pruneUnreachable
               |> CFG.computePreds
+    let cfg = BoxingDecision.analyzeAndRewrite cfg
+              |> CFG.computePreds
     let dom = Dominators.computeDominators cfg
               |> Dominators.computeDomFrontiers cfg
-    let cfg = BoxingDecision.analyzeAndRewrite cfg
-    let cfg = CFG.computePreds cfg
     let ssa = SSA.constructSSA cfg dom
     CpsReadoff.readoffMain ssa dom
 
@@ -89,14 +87,14 @@ let dumpNewPipeline (m: HL.Module) : unit =
         let cfg = CFG.buildCFG f.Name f.Params f.Entry f.Blocks
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
+        let cfg = BoxingDecision.analyzeAndRewrite cfg
+                  |> CFG.computePreds
         printfn "=== CFG: %s ===" f.Name
         printfn "%s" (CFG.prettyCFG cfg)
         printfn ""
 
         let dom = Dominators.computeDominators cfg
                   |> Dominators.computeDomFrontiers cfg
-        let cfg = BoxingDecision.analyzeAndRewrite cfg
-        let cfg = CFG.computePreds cfg
         let ssa = SSA.constructSSA cfg dom
         printfn "=== SSA: %s ===" f.Name
         printfn "%s" (SSA.prettySSACFG ssa)
@@ -106,14 +104,14 @@ let dumpNewPipeline (m: HL.Module) : unit =
     let mainCfg = CFG.buildCFG "__main" [] core.MainEntry core.MainBlocks
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
+    let mainCfg = BoxingDecision.analyzeAndRewrite mainCfg
+                  |> CFG.computePreds
     printfn "=== CFG: main ==="
     printfn "%s" (CFG.prettyCFG mainCfg)
     printfn ""
 
     let mainDom = Dominators.computeDominators mainCfg
                   |> Dominators.computeDomFrontiers mainCfg
-    let mainCfg = BoxingDecision.analyzeAndRewrite mainCfg
-    let mainCfg = CFG.computePreds mainCfg
     let mainSsa = SSA.constructSSA mainCfg mainDom
     printfn "=== SSA: main ==="
     printfn "%s" (SSA.prettySSACFG mainSsa)

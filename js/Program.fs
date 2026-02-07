@@ -1524,10 +1524,10 @@ let main args =
     printfn "JavaScript Engine with Shape Caching"
     printfn "====================================\n"
 
-    // Check for new pipeline flag
-    if args |> Array.exists (fun a -> a = "--new-pipeline") then
-        Js.IR.NewPipeline.useNewPipeline <- true
-        printfn "*** Using NEW CFG-based pipeline ***\n"
+    // Pipeline selection: new CFG-based pipeline is now the default
+    if args |> Array.exists (fun a -> a = "--old-pipeline") then
+        Js.IR.NewPipeline.useNewPipeline <- false
+        printfn "*** Using OLD ANF-based pipeline ***\n"
 
     // Check for REPL mode early - skip demos to avoid state issues
     if args.Length > 0 && args.[0] = "--repl" then
