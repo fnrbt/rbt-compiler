@@ -1793,14 +1793,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
             let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
-            // Allocate empty result array (length 0)
-            let smiZero = HL.Const 1L  // Smi(0) = 1
+            // Allocate result array with same capacity as input (length set to 0)
+            // This prevents push from writing beyond allocated space
             let allPre =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
                 [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
-                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [smiZero]))] @
+                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [HL.Var lenTmp]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("__small_arr_set_len", [HL.Var resultArr; HL.Const 0L]))] @
                 [HL.Set(iTmp, HL.Const 1L)]
             ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
             (HL.Var resultArr, allPre @ [HL.While(cond, loopBody)])

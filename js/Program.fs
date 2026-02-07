@@ -1328,6 +1328,19 @@ let testLevel19() =
     test "parseInt string" "parseInt('42')" "42"
     test "parseInt negative" "parseInt('-7')" "-7"
     test "parseInt number" "parseInt(99)" "99"
+    // Integration: recursive algorithm
+    test "Fibonacci" "function fib(n) { if (n <= 1) return n; return fib(n - 1) + fib(n - 2); } fib(10)" "55"
+    // Integration: closure counter
+    test "Closure counter" "function make() { var c = 0; return function() { c = c + 1; return c; }; } var f = make(); f(); f(); f()" "3"
+    // Integration: class with method
+    test "Class method chain" "class Vec { constructor(x, y) { this.x = x; this.y = y; } len() { return this.x * this.x + this.y * this.y; } } var v = new Vec(3, 4); v.len()" "25"
+    // Integration: rest + spread
+    test "Rest spread combo" "function join(...parts) { var r = ''; for (var i = 0; i < parts.length; i++) { if (i > 0) r = r + '-'; r = r + parts[i]; } return r; } var a = ['a', 'b', 'c']; join(...a)" "a-b-c"
+    // Integration: map+filter chain
+    test "Filter then len" "var a = [1, 2, 3, 4, 5, 6]; var b = a.filter(x => x % 2 === 0); b.length" "3"
+    test "Filter then elem" "var a = [1, 2, 3, 4, 5, 6]; var b = a.filter(x => x % 2 === 0); b[0]" "2"
+    test "Map then elem" "var a = [1, 2, 3]; var b = a.map(x => x * 10); b[1]" "20"
+    test "Filter then map" "var a = [1, 2, 3, 4, 5, 6]; var b = a.filter(x => x % 2 === 0); var c = b.map(x => x * 10); c[0] + c[1] + c[2]" "120"
 
     printfn "  Level 19: %d/%d passed" passed total
     (passed, total)
