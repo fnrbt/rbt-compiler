@@ -41,7 +41,10 @@ let getBuiltinRegistry () : Js.IR.Types.BuiltinRegistry =
 // ============================================================================
 
 /// Heap state passed to JIT code
-/// Layout matches RuntimeContext offsets 0-40 for ShapeTableBase (16) and ShapeCount (24)
+/// Layout matches RuntimeContext offsets for fields used by JIT code.
+/// Fields at specific offsets: AllocPtr(0), HeapBase(8), ShapeTableBase(16), ShapeCount(24),
+/// MicrotaskHead(32), MicrotaskTail(40), ExceptionHandlerChain(112).
+/// Buffer sized to 136 bytes to cover all fields through offset 128.
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type HeapState =
     val mutable AllocPtr: nativeint       // offset 0
@@ -52,7 +55,8 @@ type HeapState =
     val mutable MicrotaskTail: nativeint  // offset 40
 
 /// Global heap state stored as a pinned byte array for stable addressing
-let private heapStateBuffer = Array.zeroCreate<byte> 48
+/// 136 bytes to cover ExceptionHandlerChain at offset 112 + MicrotaskQueue at 120/128
+let private heapStateBuffer = Array.zeroCreate<byte> 136
 let private heapStateHandle = GCHandle.Alloc(heapStateBuffer, GCHandleType.Pinned)
 let private heapStatePtr = heapStateHandle.AddrOfPinnedObject()
 

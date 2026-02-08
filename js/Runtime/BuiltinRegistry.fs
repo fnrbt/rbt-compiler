@@ -805,10 +805,15 @@ let initialize (jitCompiler: JitCompiler) =
             let sepLen = Str.length sp
             if sepLen = 0L then
                 // Split into individual characters
+                // Reserve array space first (8 header + len*4 elements, aligned to 8)
                 let newArr = Arr.create len
+                let totalBytes = 8L + len * 4L
+                let aligned = (totalBytes + 7L) &&& -8L
+                allocPtrSet (newArr + aligned) |> ignore
                 for i = 0 to int len - 1 do
                     Arr.set newArr (int64 i) (Str.char (Str.get s (int64 i)))
-                Arr.finish newArr
+                // Return array offset (already space-reserved)
+                newArr - heapBase()
             else
                 // Count occurrences first
                 let mutable count = 1L
@@ -820,8 +825,12 @@ let initialize (jitCompiler: JitCompiler) =
                     else
                         count <- count + 1L
                         pos <- idx + sepLen
-                // Allocate array and split
+                // Allocate array and reserve space for elements
                 let newArr = Arr.create count
+                let totalBytes = 8L + count * 4L
+                let aligned = (totalBytes + 7L) &&& -8L
+                allocPtrSet (newArr + aligned) |> ignore
+                // Now split and store substrings (alloc ptr is past the array)
                 let mutable segStart = 0L
                 let mutable arrIdx = 0L
                 let mutable splitting = 1L
@@ -834,7 +843,8 @@ let initialize (jitCompiler: JitCompiler) =
                         segStart <- idx + sepLen
                 // Last segment
                 Arr.set newArr arrIdx (Str.sub s segStart (len - segStart))
-                Arr.finish newArr
+                // Return array offset (space already reserved)
+                newArr - heapBase()
         @>
 
         // String equality: compare byte-by-byte, return tagged bool
@@ -952,6 +962,68 @@ let initialize (jitCompiler: JitCompiler) =
                     writeIdx <- writeIdx + 1L
                 j <- j + 1L
             Arr.finish newArr
+        @>
+
+        // =========================================================================
+        // Number check builtins (Round 4)
+        // =========================================================================
+
+        define "__number_isNaN" <@ fun (x: int64) ->
+            let tag = x &&& 7L
+            if tag = 1L then 4L  // Smi is never NaN -> false
+            elif tag = 0L && x <> 0L then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL && man <> 0L then 5L else 4L  // true/false
+                else 4L
+            else 4L
+        @>
+
+        define "__number_isFinite" <@ fun (x: int64) ->
+            let tag = x &&& 7L
+            if tag = 1L then 5L  // Smi is always finite -> true
+            elif tag = 0L && x <> 0L then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    if exp = 0x7FFL then 4L else 5L  // infinity/NaN -> false, else true
+                else 4L
+            else 4L
+        @>
+
+        define "__number_isInteger" <@ fun (x: int64) ->
+            let tag = x &&& 7L
+            if tag = 1L then 5L  // Smi is always integer -> true
+            elif tag = 0L && x <> 0L then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL then 4L  // NaN/Infinity -> false
+                    else
+                        // Check if float has no fractional bits using pure integer ops
+                        // Biased exponent: exp - 1023. If >= 52, all mantissa bits are integer part
+                        // If < 0, the number is < 1 (except 0) -> not integer (but ±0 handled by exponent check)
+                        let unbiased = exp - 1023L
+                        if unbiased >= 52L then 5L  // large enough that no fractional bits exist
+                        elif unbiased < 0L then
+                            // |value| < 1, only integer if ±0 (which has exp=0, man=0)
+                            if exp = 0L && man = 0L then 5L else 4L
+                        else
+                            // Check if fractional mantissa bits are zero
+                            let fracBits = 52L - unbiased
+                            let fracMask = (1L <<< int fracBits) - 1L
+                            if (man &&& fracMask) = 0L then 5L else 4L
+                else 4L
+            else 4L
         @>
 
         // parseInt: parse string to integer, return as Smi

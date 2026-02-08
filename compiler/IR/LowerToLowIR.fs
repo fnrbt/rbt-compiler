@@ -485,13 +485,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
     // Exception handling
     | LTry(body, catches, catchAll) ->
-        // Lower to PushCatchFrame
-        // For now, simplified: single catch-all handler
+        // Lower to PushCatchFrame for real exception handling
         let handlerLabel = sprintf "catch_%d" (fresh ctx)
-        let ctxReg = fresh ctx
 
-        // Build handler that dispatches based on tag
-        // For simplicity, use catch-all if present, otherwise first catch
+        // Build handler body (catch handler code)
         let handlerBody =
             match catchAll with
             | Some h -> lower ctx h
@@ -499,18 +496,17 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 match catches with
                 | (_, pars, h) :: _ ->
                     // Bind exception value to first param
-                    let exnReg = fresh ctx
-                    if List.isEmpty pars then
-                        lower ctx h
-                    else
+                    // After ThrowWithUnwind jumps to handler, RAX has exception value
+                    // __get_exn_payload will read it from RAX
+                    if not (List.isEmpty pars) then
                         let p = List.head pars
+                        let exnReg = fresh ctx
                         ctx.Vars.[p] <- exnReg
-                        lower ctx h
-                | [] -> Low.Return(Low.Lit 0L)  // No handler?
+                    lower ctx h
+                | [] -> Low.Return(Low.Lit 0L)
 
-        // For now, use a simple model: just inline the body
-        // Full EH would need PushCatchFrame
-        lower ctx body
+        let lowBody = lower ctx body
+        Low.PushCatchFrame(Low.Lit 0L, handlerLabel, lowBody, handlerBody)
 
     | LThrow(tag, payload) ->
         // Lower to ThrowWithUnwind

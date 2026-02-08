@@ -8,7 +8,7 @@ type BinOp =
     | Eq | Ne | StrictEq | StrictNe
     | And | Or | NullCoalesce
     | BitAnd | BitOr | BitXor | Shl | Shr | UShr
-    | In
+    | In | InstanceOf
 
 /// Compound assignment operators
 type CompoundOp =
@@ -18,7 +18,7 @@ type CompoundOp =
 
 /// Unary operators
 type UnaryOp =
-    | Neg | Not | TypeOf | BitNot | Void
+    | Neg | Not | TypeOf | BitNot | Void | Delete
     | PreInc | PreDec | PostInc | PostDec
 
 /// Property key for object literals

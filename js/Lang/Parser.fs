@@ -161,7 +161,14 @@ and private parseObjectLiteral state =
                     | TIdent n | TString n -> advance state |> ignore; n
                     | TNumber n -> advance state |> ignore; string n
                     | _ -> failwith "Expected property name"
-                if peek state = TColon then
+                // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
+                if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
+                    let propName = match advance state with TIdent n -> n | _ -> ""
+                    let prefix = if name = "get" then "__get_" else "__set_"
+                    let (parameters, defaultStmts) = parseParametersWithDefaults state
+                    let body = parseBlock state
+                    (PropName (prefix + propName), EFunction(None, parameters, defaultStmts @ body))
+                elif peek state = TColon then
                     // Regular: { x: expr }
                     advance state |> ignore
                     (PropName name, parseAssignment state)
@@ -325,6 +332,7 @@ and private parseUnary state =
     | TPlusPlus -> advance state |> ignore; EUnary(PreInc, parseUnary state)
     | TMinusMinus -> advance state |> ignore; EUnary(PreDec, parseUnary state)
     | TAwait -> advance state |> ignore; EAwait(parseUnary state)
+    | TDelete -> advance state |> ignore; EUnary(Delete, parseUnary state)
     | _ -> parsePostfix state
 
 and private parsePostfix state =
@@ -347,7 +355,7 @@ and private parseExp state =
 and private parseMul state = binaryOp state parseExp [TStar, Mul; TSlash, Div; TPercent, Mod]
 and private parseAdd state = binaryOp state parseMul [TPlus, Add; TMinus, Sub]
 and private parseBitShift state = binaryOp state parseAdd [TLeftShift, Shl; TRightShift, Shr; TUnsignedRightShift, UShr]
-and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge; TIn, In]
+and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge; TIn, In; TInstanceOf, InstanceOf]
 and private parseEquality state = binaryOp state parseComparison [TEq, Eq; TNe, Ne; TStrictEq, StrictEq; TStrictNe, StrictNe]
 and private parseBitAnd state = binaryOp state parseEquality [TBitAnd, BitAnd]
 and private parseBitXor state = binaryOp state parseBitAnd [TBitXor, BitXor]
@@ -368,8 +376,23 @@ and private parseTernary state =
 and private parseAssignment state =
     let expr = parseTernary state
     if matchTok state TAssign then
-        if not (Expr.isLValue expr) then failwith "Invalid assignment target"
-        EAssign(expr, parseAssignment state)
+        // Support destructuring assignment: [a, b] = expr
+        match expr with
+        | EArray targets ->
+            let rhs = parseAssignment state
+            destructTmpCounter <- destructTmpCounter + 1
+            let tmpName = sprintf "__destruct_assign_%d" destructTmpCounter
+            // Build: (function() { var __tmp = rhs; a = __tmp[0]; b = __tmp[1]; return __tmp; })()
+            let assignments =
+                targets |> List.mapi (fun i target ->
+                    match target with
+                    | EVar name -> SExpr(EAssign(EVar name, EIndex(EVar tmpName, ENumber(float i))))
+                    | _ -> SExpr(EAssign(target, EIndex(EVar tmpName, ENumber(float i)))))
+            let body = [SVar(tmpName, Some rhs)] @ assignments @ [SReturn(Some (EVar tmpName))]
+            ECall(EFunction(None, [], body), [])
+        | _ ->
+            if not (Expr.isLValue expr) then failwith "Invalid assignment target"
+            EAssign(expr, parseAssignment state)
     else
         // Check for compound assignment operators
         let compoundOp =
@@ -636,9 +659,22 @@ and private parseVarDecl state =
     | _ ->
         match advance state with
         | TIdent name ->
-            let init = optional state TAssign (fun () -> parseExpr state)
-            matchTok state TSemi |> ignore
-            SVar(name, init)
+            let init = optional state TAssign (fun () -> parseAssignment state)
+            // Check for multi-var: var a = 1, b = 2
+            if peek state = TComma then
+                let decls = ResizeArray<Stmt>()
+                decls.Add(SVar(name, init))
+                while matchTok state TComma do
+                    match advance state with
+                    | TIdent n2 ->
+                        let init2 = optional state TAssign (fun () -> parseAssignment state)
+                        decls.Add(SVar(n2, init2))
+                    | _ -> failwith "Expected variable name"
+                matchTok state TSemi |> ignore
+                SBlock(List.ofSeq decls)
+            else
+                matchTok state TSemi |> ignore
+                SVar(name, init)
         | _ -> failwith "Expected variable name"
 
 and private parseLetDecl state =
@@ -649,9 +685,21 @@ and private parseLetDecl state =
     | _ ->
         match advance state with
         | TIdent name ->
-            let init = optional state TAssign (fun () -> parseExpr state)
-            matchTok state TSemi |> ignore
-            SLet(name, init)
+            let init = optional state TAssign (fun () -> parseAssignment state)
+            if peek state = TComma then
+                let decls = ResizeArray<Stmt>()
+                decls.Add(SLet(name, init))
+                while matchTok state TComma do
+                    match advance state with
+                    | TIdent n2 ->
+                        let init2 = optional state TAssign (fun () -> parseAssignment state)
+                        decls.Add(SLet(n2, init2))
+                    | _ -> failwith "Expected variable name"
+                matchTok state TSemi |> ignore
+                SBlock(List.ofSeq decls)
+            else
+                matchTok state TSemi |> ignore
+                SLet(name, init)
         | _ -> failwith "Expected variable name"
 
 and private parseConstDecl state =
@@ -663,9 +711,22 @@ and private parseConstDecl state =
         match advance state with
         | TIdent name ->
             expect state TAssign  // const must have initializer
-            let init = parseExpr state
-            matchTok state TSemi |> ignore
-            SConst(name, init)
+            let init = parseAssignment state
+            if peek state = TComma then
+                let decls = ResizeArray<Stmt>()
+                decls.Add(SConst(name, init))
+                while matchTok state TComma do
+                    match advance state with
+                    | TIdent n2 ->
+                        expect state TAssign
+                        let init2 = parseAssignment state
+                        decls.Add(SConst(n2, init2))
+                    | _ -> failwith "Expected variable name"
+                matchTok state TSemi |> ignore
+                SBlock(List.ofSeq decls)
+            else
+                matchTok state TSemi |> ignore
+                SConst(name, init)
         | _ -> failwith "Expected variable name"
 
 and private parseFunctionDecl state =
@@ -674,7 +735,15 @@ and private parseFunctionDecl state =
     | TIdent name ->
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        SFunction(name, parameters, defaultStmts @ body)
+        // Inject arguments object if used in body (non-arrow functions only)
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
+        let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
+        let argumentsPreamble =
+            if usesArguments then
+                [SVar("arguments", Some (EArray (cleanParams |> List.map EVar)))]
+            else []
+        SFunction(name, parameters, argumentsPreamble @ defaultStmts @ body)
     | _ -> failwith "Expected function name"
 
 and private parseAsyncFunctionDecl state =
@@ -783,17 +852,32 @@ and private parseFor state =
                     ]
                 )
             | _ ->
-                // Regular for: for (var x = ...; ...; ...)
-                let init =
-                    let initExpr = optional state TAssign (fun () -> parseExpr state)
+                // Regular for: for (var x = ...; ...; ...) or multi-var for (var i=0, j=10; ...)
+                let makeDecl n initE =
                     match declKind with
-                    | TVar -> SVar(name, initExpr)
-                    | TLet -> SLet(name, initExpr)
+                    | TVar -> SVar(n, initE)
+                    | TLet -> SLet(n, initE)
                     | TConst ->
-                        match initExpr with
-                        | Some e -> SConst(name, e)
+                        match initE with
+                        | Some e -> SConst(n, e)
                         | None -> failwith "const requires initializer"
                     | _ -> failwith "unreachable"
+                let initExpr = optional state TAssign (fun () -> parseAssignment state)
+                let firstDecl = makeDecl name initExpr
+                let init =
+                    if peek state = TComma then
+                        // Multi-var: for (var i=0, j=10; ...)
+                        let decls = ResizeArray<Stmt>()
+                        decls.Add(firstDecl)
+                        while matchTok state TComma do
+                            match advance state with
+                            | TIdent n2 ->
+                                let init2 = optional state TAssign (fun () -> parseAssignment state)
+                                decls.Add(makeDecl n2 init2)
+                            | _ -> failwith "Expected variable name"
+                        SBlock(List.ofSeq decls)
+                    else
+                        firstDecl
                 expect state TSemi
                 let cond = if check state TSemi then None else Some (parseExpr state)
                 expect state TSemi
@@ -840,11 +924,16 @@ and private parseTryCatch state =
     expect state TTry
     let tryBody = parseBlock state
     expect state TCatch
-    let exnVar = bracketed state TLParen TRParen (fun state ->
-        match advance state with
-        | TIdent name -> name
-        | _ -> failwith "Expected exception variable name"
-    )
+    // Optional catch binding: catch { ... } without (e)
+    let exnVar =
+        if peek state = TLBrace then
+            "__unused_err"
+        else
+            bracketed state TLParen TRParen (fun state ->
+                match advance state with
+                | TIdent name -> name
+                | _ -> failwith "Expected exception variable name"
+            )
     let catchBody = parseBlock state
     let finallyBody =
         if matchTok state TFinally then
@@ -885,15 +974,26 @@ and private parseClassDecl state =
             match advance state with
             | TIdent name -> name
             | _ -> failwith "Expected method name in class body"
+        // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
+        let (actualName, isGetterSetter) =
+            if (methodName = "get" || methodName = "set") && (match peek state with TIdent _ | TLParen -> false | _ -> false) then
+                (methodName, false) // Not a getter/setter, just a method named "get" or "set"
+            elif (methodName = "get" || methodName = "set") && (match peek state with TIdent _ -> true | _ -> false) then
+                let propName = match advance state with TIdent n -> n | _ -> ""
+                let prefix = if methodName = "get" then "__get_" else "__set_"
+                (prefix + propName, true)
+            else
+                (methodName, false)
+        let _ = isGetterSetter // used for naming
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        if methodName = "constructor" then
+        if actualName = "constructor" then
             constructorParams <- parameters
             constructorBody <- defaultStmts @ body
         elif isStatic then
-            staticMethods <- staticMethods @ [(methodName, parameters, defaultStmts @ body)]
+            staticMethods <- staticMethods @ [(actualName, parameters, defaultStmts @ body)]
         else
-            methods <- methods @ [(methodName, parameters, defaultStmts @ body)]
+            methods <- methods @ [(actualName, parameters, defaultStmts @ body)]
 
     expect state TRBrace
 

@@ -684,6 +684,11 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     | LowJsOp(jsOp), _ ->
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
 
+    // Exception payload - after ThrowWithUnwind jumps to handler, RAX has the exception value
+    | LowBuiltin("__get_exn_payload"), _ ->
+        // RAX already contains the exception value from ThrowWithUnwind
+        seqList []
+
     // Pre-compiled builtins - look up address and generate call
     // Must save/restore caller-saved registers (R8-R11, RDX) since builtins clobber them
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
@@ -1021,9 +1026,11 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 ("catch_push", seqList [
                     Instr(X64.subImm32 Reg.RSP 24)
                     loadContextField Reg.RDX exnChainOffset
-                    Instr(movMemReg Reg.RSP Reg.RDX)
-                    Instr(movMemDisp8Reg Reg.RSP 16y Reg.RBP)
-                    storeContextField exnChainOffset Reg.RSP
+                    Instr(movMemReg Reg.RSP Reg.RDX)                  // frame[0] = old chain
+                    LeaLabel(Reg.RCX, handlerLabel)                    // RCX = handler address
+                    Instr(movMemDisp8Reg Reg.RSP 8y Reg.RCX)          // frame[8] = handler addr
+                    Instr(movMemDisp8Reg Reg.RSP 16y Reg.RBP)         // frame[16] = saved RBP
+                    storeContextField exnChainOffset Reg.RSP           // link frame
                     Js.Asm.StructuredAsm.Goto "catch_body"
                 ])
                 ("catch_body", compile ctx builtins body)
@@ -1039,7 +1046,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     Instr(X64.addImm32 Reg.RSP 24)
                     compile ctx builtins afterBody
                 ])
-                ("catch_after", compile ctx builtins afterBody)
+                ("catch_after", seqList [])
             ])
             running <- false
 

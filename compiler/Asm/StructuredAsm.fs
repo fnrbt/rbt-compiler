@@ -182,9 +182,8 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
             scope.[label] <- blockIdx
             created.Add(blockIdx)
 
-            // Record top-level labels for call resolution
-            if isTopLevel then
-                ctx.TopLevelLabels <- ctx.TopLevelLabels |> Map.add label blockIdx
+            // Record labels for call/LEA resolution (all scopes, not just top-level)
+            ctx.TopLevelLabels <- ctx.TopLevelLabels |> Map.add label blockIdx
 
         // Push scope
         ctx.LabelScopes.Push(scope)

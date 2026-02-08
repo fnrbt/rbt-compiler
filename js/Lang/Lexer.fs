@@ -18,6 +18,7 @@ type Token =
     | TSwitch | TCase | TDefault | TFinally
     | TAsync | TAwait  // async/await
     | TClass | TExtends | TSuper | TStatic  // classes
+    | TInstanceOf | TDelete  // instanceof, delete
     // Operators
     | TPlus | TMinus | TStar | TSlash | TPercent
     | TLt | TGt | TLe | TGe | TEq | TNe | TStrictEq | TStrictNe
@@ -248,6 +249,8 @@ let private readIdent state =
     | "extends" -> TExtends
     | "super" -> TSuper
     | "static" -> TStatic
+    | "instanceof" -> TInstanceOf
+    | "delete" -> TDelete
     | _ -> TIdent ident
 
 /// Get next token
