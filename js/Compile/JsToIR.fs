@@ -80,6 +80,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
         exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
     | ESpread e -> freeVarsExpr e
     | EComma exprs -> exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
+    | ERegex _ -> Set.empty
 
 /// Find free variables in a statement
 and freeVarsStmt (stmt: Stmt) : Set<string> =
@@ -202,6 +203,7 @@ let rec usesThisExpr (expr: Expr) : bool =
     | ETemplateLiteral(_, exprs) -> exprs |> List.exists usesThisExpr
     | ESpread e -> usesThisExpr e
     | EComma exprs -> exprs |> List.exists usesThisExpr
+    | ERegex _ -> false
 
 /// Check if a list of statements uses 'this' keyword (top level only, not nested functions)
 and usesThisStmts (stmts: Stmt list) : bool =
@@ -359,6 +361,7 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         for e in exprs do escapeAnalysisExpr ctx e
     | ESpread e -> escapeAnalysisExpr ctx e
     | EComma exprs -> for e in exprs do escapeAnalysisExpr ctx e
+    | ERegex _ -> ()
 
 /// Check if a statement causes values to escape
 and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
@@ -590,6 +593,8 @@ type CompileCtx = {
     mutable MapVars: Set<string>
     /// Variables known to hold Set objects (for Set method dispatch)
     mutable SetVars: Set<string>
+    /// Variables known to hold RegExp values (for regex method dispatch)
+    mutable RegExpVars: Set<string>
     /// Functions that use 'this' keyword (constructors) - need __this as extra param
     mutable ThisFunctions: Set<string>
     /// Constructor name -> final property layout (captured after compiling constructor body)
@@ -643,6 +648,7 @@ let makeCtx (escaping: Set<string>) =
       StringVars = Set.empty
       MapVars = Set.empty
       SetVars = Set.empty
+      RegExpVars = Set.empty
       ThisFunctions = Set.empty
       ConstructorLayouts = Map.empty
       FunctionParamCounts = Map.empty
@@ -948,6 +954,7 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | ETemplateLiteral(_, exprs) -> exprs |> List.map assignedVarsExpr |> Set.unionMany
     | ESpread e -> assignedVarsExpr e
     | EComma exprs -> exprs |> List.map assignedVarsExpr |> Set.unionMany
+    | ERegex _ -> Set.empty
 
 /// Find all variables that are assigned in a list of statements
 and private assignedVarsStmt (stmt: Stmt) : Set<string> =
@@ -2661,6 +2668,64 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | _ ->
             (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
 
+    // RegExp method dispatch: re.test(str), re.exec(str)
+    | ECall(EProperty(reExpr, "test"), [strArg])
+        when (match reExpr with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+        let (reE, rePre) = compileExpr ctx reExpr
+        let reTmp = fresh ctx "re"
+        let (strE, strPre) = compileExpr ctx strArg
+        let strTmp = fresh ctx "str"
+        let resultExpr = HL.Builtin("__regex_test", [HL.Var reTmp; HL.Var strTmp])
+        (resultExpr, rePre @ [HL.Set(reTmp, reE)] @ strPre @ [HL.Set(strTmp, strE)])
+
+    | ECall(EProperty(reExpr, "exec"), [strArg])
+        when (match reExpr with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+        let (reE, rePre) = compileExpr ctx reExpr
+        let reTmp = fresh ctx "re"
+        let (strE, strPre) = compileExpr ctx strArg
+        let strTmp = fresh ctx "str"
+        let resultTmp = fresh ctx "execResult"
+        let resultExpr = HL.Builtin("__regex_exec_from", [HL.Var reTmp; HL.Var strTmp; HL.Const 0L])
+        ctx.ArrayVars <- Set.add resultTmp ctx.ArrayVars
+        (HL.Var resultTmp, rePre @ [HL.Set(reTmp, reE)] @ strPre @ [HL.Set(strTmp, strE); HL.Set(resultTmp, resultExpr)])
+
+    // String methods with regex args: str.match(re), str.replace(re, repl), str.search(re)
+    | ECall(EProperty(strExpr, "match"), [reArg])
+        when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+             (match reArg with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+        let (strE, strPre) = compileExpr ctx strExpr
+        let strTmp = fresh ctx "str"
+        let (reE, rePre) = compileExpr ctx reArg
+        let reTmp = fresh ctx "re"
+        let resultTmp = fresh ctx "matchResult"
+        let resultExpr = HL.Builtin("__str_match_re", [HL.Var strTmp; HL.Var reTmp])
+        ctx.ArrayVars <- Set.add resultTmp ctx.ArrayVars
+        (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE)] @ rePre @ [HL.Set(reTmp, reE); HL.Set(resultTmp, resultExpr)])
+
+    | ECall(EProperty(strExpr, "replace"), [reArg; replArg])
+        when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+             (match reArg with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+        let (strE, strPre) = compileExpr ctx strExpr
+        let strTmp = fresh ctx "str"
+        let (reE, rePre) = compileExpr ctx reArg
+        let reTmp = fresh ctx "re"
+        let (replE, replPre) = compileExpr ctx replArg
+        let replTmp = fresh ctx "repl"
+        let resultTmp = fresh ctx "replResult"
+        let resultExpr = HL.Builtin("__str_replace_re", [HL.Var strTmp; HL.Var reTmp; HL.Var replTmp])
+        ctx.StringVars <- Set.add resultTmp ctx.StringVars
+        (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE)] @ rePre @ [HL.Set(reTmp, reE)] @ replPre @ [HL.Set(replTmp, replE); HL.Set(resultTmp, resultExpr)])
+
+    | ECall(EProperty(strExpr, "search"), [reArg])
+        when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+             (match reArg with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+        let (strE, strPre) = compileExpr ctx strExpr
+        let strTmp = fresh ctx "str"
+        let (reE, rePre) = compileExpr ctx reArg
+        let reTmp = fresh ctx "re"
+        let resultExpr = HL.Builtin("__str_search_re", [HL.Var strTmp; HL.Var reTmp])
+        (resultExpr, strPre @ [HL.Set(strTmp, strE)] @ rePre @ [HL.Set(reTmp, reE)])
+
     | ECall(EProperty(strExpr, methodName), args)
         when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
              (match methodName with
@@ -3544,6 +3609,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) (HL.Const 0L) smiZero
         (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)] @ setStmts)
 
+    // new RegExp(pattern) or new RegExp(pattern, flags)
+    | ENew(EVar "RegExp", args) when args.Length >= 1 && args.Length <= 2 ->
+        let patArg = args.[0]
+        let flagsArg = if args.Length > 1 then args.[1] else EString ""
+        let (patE, patPre) = compileExpr ctx patArg
+        let patTmp = fresh ctx "re_pat"
+        let (flagsE, flagsPre) = compileExpr ctx flagsArg
+        let flagsTmp = fresh ctx "re_flags"
+        let compiledTmp = fresh ctx "re_new"
+        let compileCall = HL.Builtin("__regex_compile", [HL.Var patTmp; HL.Var flagsTmp])
+        ctx.RegExpVars <- Set.add compiledTmp ctx.RegExpVars
+        (HL.Var compiledTmp, patPre @ [HL.Set(patTmp, patE)] @ flagsPre @ [HL.Set(flagsTmp, flagsE); HL.Set(compiledTmp, compileCall)])
+
     | ENew(EVar ctorName, args) when Set.contains ctorName ctx.KnownFunctions || Map.containsKey ctorName ctx.FunctionCaptures ->
         // new Ctor(args) for known lambda-lifted function:
         // 1. Allocate new object
@@ -3963,6 +4041,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 ctx.StringVars <- Set.add resultTmp ctx.StringVars
             (accExpr, accPre)
 
+    | ERegex(pattern, flags) ->
+        // Compile regex literal: allocate pattern+flags strings, call __regex_compile
+        // Cache the result in a fresh variable so it's compiled only once per literal site
+        let cacheTmp = fresh ctx "__regex_cache"
+        let (patExpr, patPre) = emitStringAlloc ctx pattern
+        let patTmp = fresh ctx "re_pat"
+        let (flagsExpr, flagsPre) = emitStringAlloc ctx flags
+        let flagsTmp = fresh ctx "re_flags"
+        let compiledTmp = fresh ctx "re_compiled"
+        let compileCall = HL.Builtin("__regex_compile", [HL.Var patTmp; HL.Var flagsTmp])
+        let allPre = patPre @ [HL.Set(patTmp, patExpr)] @ flagsPre @ [HL.Set(flagsTmp, flagsExpr); HL.Set(compiledTmp, compileCall)]
+        ctx.RegExpVars <- Set.add compiledTmp ctx.RegExpVars
+        (HL.Var compiledTmp, allPre)
+
     | ESpread _ ->
         failwith "Spread operator (...) is only valid inside array literals or function calls"
 
@@ -4085,6 +4177,44 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx (EVar v)
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (ERegex _ as expr) ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (ENew(EVar "RegExp", _) as expr) ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (EVar v) when Set.contains v ctx.RegExpVars ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx (EVar v)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        // str.match(regex) returns array
+        | Some (ECall(EProperty(strExpr, "match"), [reArg]) as expr)
+            when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+                 (match reArg with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        // regex.exec(str) returns array
+        | Some (ECall(EProperty(reExpr, "exec"), _) as expr)
+            when (match reExpr with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        // str.replace(regex, repl) returns string
+        | Some (ECall(EProperty(strExpr, "replace"), [reArg; _]) as expr)
+            when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+                 (match reArg with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+            ctx.StringVars <- Set.add name ctx.StringVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (EFunction(_, parameters, _) | EAsyncFunction(_, parameters, _) as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
@@ -4165,6 +4295,34 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | EVar v when Set.contains v ctx.StringVars ->
             ctx.StringVars <- Set.add name ctx.StringVars
             let (e, pre) = compileExpr ctx (EVar v)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ERegex _ as expr ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ENew(EVar "RegExp", _) as expr ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | EVar v when Set.contains v ctx.RegExpVars ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx (EVar v)
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ECall(EProperty(strExpr, "match"), [reArg]) as expr
+            when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
+                 (match reArg with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ECall(EProperty(reExpr, "exec"), _) as expr
+            when (match reExpr with ERegex _ -> true | EVar v -> Set.contains v ctx.RegExpVars | _ -> false) ->
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | EFunction _ | EAsyncFunction _ as expr ->

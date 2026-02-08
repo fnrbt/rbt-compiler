@@ -92,6 +92,33 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
         catchAll |> Option.exists (containsAppCont contName)
     | LThrow _ | LRethrow _ | LHalt _ -> false
 
+/// Count how many times a continuation name appears in AppCont calls within an expression
+let rec countAppCont (contName: string) (e: LExpr) : int =
+    match e with
+    | LAppCont(name, _) -> if name = contName then 1 else 0
+    | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+    | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, body)
+    | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+    | LLetThis(_, body) | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+    | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+    | LClosureCall(_, _, _, body)
+    | LJsCall(_, _, _, _, body) | LJsCallIndirect(_, _, _, _, body) ->
+        countAppCont contName body
+    | LLetCont(_, _, _, contBody, body) ->
+        countAppCont contName contBody + countAppCont contName body
+    | LIf(_, thn, els) ->
+        countAppCont contName thn + countAppCont contName els
+    | LTry(body, catches, catchAll) ->
+        countAppCont contName body +
+        (catches |> List.sumBy (fun (_, _, h) -> countAppCont contName h)) +
+        (catchAll |> Option.map (countAppCont contName) |> Option.defaultValue 0)
+    | LThrow _ | LRethrow _ | LHalt _ -> 0
+
 let fresh (ctx: LowerCtx) : Low.VReg =
     let v = ctx.NextVReg
     ctx.NextVReg <- ctx.NextVReg + 1
@@ -351,9 +378,23 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     // This is tricky - for now just emit body and hope it works
                     lowBody
             else
-                // Regular continuation: store for inlining at AppCont
-                ctx.PendingConts.[name] <- (pars, contBody)
-                lower ctx body
+                // Check if this continuation is called from multiple sites
+                let useCount = countAppCont name body
+                if useCount > 1 then
+                    // Multi-use join point: use Label/Goto to avoid code duplication
+                    let labelName = sprintf "join_%s" name
+                    let paramVregs = pars |> List.map (bindVar ctx)
+                    ctx.LoopConts.[name] <- (labelName, paramVregs)
+                    let lowContBody = lower ctx contBody
+                    let lowBody = lower ctx body
+                    Low.MultiLabel([
+                        (sprintf "__body_%s" name, [], lowBody)
+                        (labelName, paramVregs, lowContBody)
+                    ])
+                else
+                    // Single-use continuation: inline at AppCont
+                    ctx.PendingConts.[name] <- (pars, contBody)
+                    lower ctx body
 
         | Linearity.AwaitResume | Linearity.Escaping ->
             // Closure-converted continuation: emit as a separate function

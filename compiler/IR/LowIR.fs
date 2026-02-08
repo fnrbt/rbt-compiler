@@ -35,6 +35,10 @@ type Expr =
     // Loop label and jump (for while loops)
     | Label of name:string * body:Expr   // Define a label
     | Goto of name:string                // Jump to a label (loop back)
+    // Multi-block label (for join points with multiple callers)
+    // First block is entry, rest are jump targets
+    // VReg list = parameter VRegs to pre-allocate (empty for entry block)
+    | MultiLabel of blocks:(string * VReg list * Expr) list
 
     // Loop with parameters (while loop)
     // Loop(loopVars, initValues, condition, body, after)

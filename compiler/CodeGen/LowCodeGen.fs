@@ -24,6 +24,8 @@ type AllocCtx = {
     /// True for main entry point (saves R12 to heapState on return)
     /// False for internal functions (R12 is preserved across calls)
     IsMainEntry: bool
+    /// Track which caller-saved registers have been allocated (avoids O(n) scan of VRegLoc)
+    AllocatedCallerSaved: System.Collections.Generic.HashSet<Reg>
 }
 
 let private isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
@@ -147,6 +149,9 @@ let icMovsxdRaxR8 () = movsxdRegMemSib Reg.RAX Reg.RAX Reg.R8
 /// Sign-extend load dword from [rax+r11]: movsxd rax, dword [rax+r11]
 let icMovsxdRaxR11 () = movsxdRegMemSib Reg.RAX Reg.RAX Reg.R11
 
+/// Caller-saved registers that need save/restore around calls
+let private callerSavedRegSet = System.Collections.Generic.HashSet([Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX])
+
 /// Get or allocate location for a vreg
 let allocate (ctx: AllocCtx) (vr: VReg) : Location =
     // Check if already allocated (for loop variable reassignment)
@@ -159,6 +164,8 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
             ctx.FreeRegs <- rest
             let loc = InReg reg
             ctx.VRegLoc.[vr] <- loc
+            if callerSavedRegSet.Contains(reg) then
+                ctx.AllocatedCallerSaved.Add(reg) |> ignore
             loc
         | [] ->
             let offset = ctx.StackOffset
@@ -694,14 +701,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
         let addr = BuiltinRegistry.getAddress builtins name
         // Find allocated caller-saved registers to save
-        let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
-        let allocatedCallerSaved =
-            ctx.VRegLoc
-            |> Seq.choose (fun kv ->
-                match kv.Value with
-                | InReg reg when List.contains reg callerSavedRegs -> Some reg
-                | _ -> None)
-            |> Seq.distinct |> Seq.toList
+        let allocatedCallerSaved = ctx.AllocatedCallerSaved |> Seq.toList
         // Push args in reverse order (stack calling convention)
         // Use RCX for loading args to avoid clobbering saved registers
         let pushArgs = args |> List.rev |> List.map (fun arg ->
@@ -727,28 +727,22 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
 
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
 
-/// Compile LowIR to structured assembly
-/// Uses iterative accumulation for linear sequences to avoid stack overflow
-let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
-    // Accumulator for linear sequences (avoids deep recursion on let-chains)
-    let acc = ResizeArray<S>()
-    let mutable current = expr
+/// Process linear LowIR nodes in a tight loop, returning the first non-linear node.
+let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<S>) (startExpr: Expr) : Expr =
+    let mutable current = startExpr
     let mutable running = true
     while running do
         match current with
-        // === Linear cases: accumulate and continue ===
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
             acc.Add(loadAtom ctx atom)
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetPrim(vr, primop, args, body) ->
             let loc = allocate ctx vr
             acc.Add(genPrimop ctx builtins primop args)
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetLoad(vr, width, ptr, body) ->
             let loc = allocate ctx vr
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
@@ -758,7 +752,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     | W64 -> Instr(movRegMem Reg.RAX Reg.RAX))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | Store(width, ptr, value, body) ->
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
             acc.Add(loadAtomTo ctx value Reg.RCX)
@@ -767,7 +760,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
                     | W64 -> Instr(movMemReg Reg.RAX Reg.RCX))
             current <- body
-
         | LetPtrAdd(vr, ptr, offset, body) ->
             let loc = allocate ctx vr
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
@@ -775,77 +767,56 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             acc.Add(Instr(X64.addRegReg Reg.RAX Reg.RCX))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetAllocPtr(vr, body) ->
             ctx.VRegLoc.[vr] <- InReg allocPtrReg
             current <- body
-
         | SetAllocPtr(value, body) ->
             acc.Add(loadAtomTo ctx value allocPtrReg)
             current <- body
-
         | LetFuncAddr(vr, funcName, body) ->
             let loc = allocate ctx vr
             acc.Add(Js.Asm.StructuredAsm.LeaLabel(Reg.RAX, funcName))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetThis(vr, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(movRegMemDisp8 Reg.RAX Reg.RBP 16y))  // mov rax, [rbp+16]
+            acc.Add(Instr(movRegMemDisp8 Reg.RAX Reg.RBP 16y))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetJsPropGet(vr, _, _, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))  // Placeholder
+            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetJsPropGetDyn(vr, _, _, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))  // Placeholder
+            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LowIR.JsPropSet(_, _, _, body) ->
             current <- body
-
         | LowIR.JsPropSetDyn(_, _, _, body) ->
             current <- body
-
         | LetJsArrayGet(vr, _, _, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))  // Placeholder
+            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LowIR.JsArraySet(_, _, _, body) ->
             current <- body
-
         | LetJsNewArray(vr, _, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))  // Placeholder
+            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | LetJsNewObject(vr, _, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))  // Placeholder
+            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
-
-        // === Call cases: generate call, accumulate, continue ===
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
-            let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
-            let allocatedCallerSaved =
-                ctx.VRegLoc
-                |> Seq.choose (fun kv ->
-                    match kv.Value with
-                    | InReg reg when List.contains reg callerSavedRegs -> Some reg
-                    | _ -> None)
-                |> Seq.distinct |> Seq.toList
+            let allocatedCallerSaved = ctx.AllocatedCallerSaved |> Seq.toList
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
@@ -855,32 +826,19 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | CallIndirect(vr, addr, args, body) ->
-            // Use same stack-based calling convention as Call (internal functions)
             let loc = allocate ctx vr
-            let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RDX]
-            let allocatedCallerSaved =
-                ctx.VRegLoc
-                |> Seq.choose (fun kv ->
-                    match kv.Value with
-                    | InReg reg when List.contains reg callerSavedRegs -> Some reg
-                    | _ -> None)
-                |> Seq.distinct |> Seq.toList
+            let allocatedCallerSaved = ctx.AllocatedCallerSaved |> Seq.toList
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
-            // Push args in reverse order (stack-based convention)
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
                 acc.Add(Instr(X64.push Reg.RCX))
-            // Load function address and call
             acc.Add(loadAtomTo ctx addr Reg.RAX)
             acc.Add(Instr(callReg Reg.RAX))
-            // Clean up stack
             if args.Length > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP (args.Length * 8)))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | CallDirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
             let argRegs = [Reg.RCX; Reg.RDX; Reg.R8; Reg.R9]
@@ -888,7 +846,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             for arg in List.rev stackArgs do
                 acc.Add(loadAtomTo ctx arg Reg.RAX)
                 acc.Add(Instr(X64.push Reg.RAX))
-            acc.Add(Instr(X64.subImm32 Reg.RSP 32))  // shadow space
+            acc.Add(Instr(X64.subImm32 Reg.RSP 32))
             for i, arg in args |> List.truncate 4 |> List.indexed do
                 acc.Add(loadAtomTo ctx arg argRegs.[i])
             acc.Add(CallAddr addr)
@@ -896,7 +854,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             if stackArgs.Length > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP (stackArgs.Length * 8)))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | JsCall(vr, funcName, thisArg, args, body) ->
             let loc = allocate ctx vr
             let argCount = List.length args
@@ -912,7 +869,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             acc.Add(storeTo ctx loc)
             current <- body
-
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             let loc = allocate ctx vr
             let argCount = List.length args
@@ -929,7 +885,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             acc.Add(storeTo ctx loc)
             current <- body
+        | _ ->
+            running <- false
+    current
 
+/// Compile LowIR to structured assembly
+let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
+    let acc = ResizeArray<S>()
+    // Process the linear prefix
+    let current = compileLinear ctx builtins acc expr
+    // Handle the terminal/branching node
+    match current with
         // === Terminal cases: accumulate final code, stop ===
         | Return(atom) ->
             if ctx.IsMainEntry then
@@ -950,21 +916,28 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 acc.Add(Instr(X64.movRegReg Reg.RSP Reg.RBP))
                 acc.Add(Instr(X64.pop Reg.RBP))
                 acc.Add(Ret)
-            running <- false
 
         | Throw(contLabel, value) ->
             acc.Add(loadAtom ctx value)
             acc.Add(Js.Asm.StructuredAsm.Goto contLabel)
-            running <- false
 
         | LowIR.Goto(name) ->
             acc.Add(Js.Asm.StructuredAsm.Goto name)
-            running <- false
 
         | Label(name, body) ->
             // Compile body (recurses for tree structure, OK)
             acc.Add(LabelBlock [(name, compile ctx builtins body)])
-            running <- false
+
+        | MultiLabel(blocks) ->
+            // Multiple named blocks (join points): first is entry, rest are jump targets
+            // Pre-allocate parameter VRegs for all blocks so they're visible everywhere
+            for (_, paramVregs, _) in blocks do
+                for vr in paramVregs do
+                    allocate ctx vr |> ignore
+            // Compile all blocks sharing the same allocation context
+            let compiled = blocks |> List.map (fun (name, _, body) ->
+                (name, compile ctx builtins body))
+            acc.Add(LabelBlock compiled)
 
         | Loop(_, _, _, _, _) ->
             failwith "Loop construct not yet implemented"
@@ -989,6 +962,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     cur_else <- e
                 | _ -> flattening <- false
             // cur_else is the final else branch
+            // VRegs are unique (SSA), so branches can share the allocation context
+            // This avoids O(n) dictionary copy per branch (major perf win for large functions)
             let blocks = ResizeArray<string * S>()
             for (i, c, t) in cases do
                 let checkLabel = if i = 0 then "if_check" else sprintf "if_check_%d" i
@@ -997,28 +972,15 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     if i < cases.Count - 1 then
                         sprintf "if_check_%d" (i + 1)
                     else "if_else"
-                let branchCtx = {
-                    FreeRegs = List.ofSeq ctx.FreeRegs
-                    VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
-                    StackOffset = ctx.StackOffset
-                    IsMainEntry = ctx.IsMainEntry
-                }
                 blocks.Add((checkLabel, seqList [
                     loadAtom ctx c
                     Instr(X64.orImm32 Reg.RAX 4)
                     Instr(X64.movImm64 Reg.RCX 4UL)
                     Br(Cond.CEqual(Reg.RAX, Reg.RCX), nextLabel, thenLabel)
                 ]))
-                blocks.Add((thenLabel, compile branchCtx builtins t))
-            let elseCtx = {
-                FreeRegs = List.ofSeq ctx.FreeRegs
-                VRegLoc = System.Collections.Generic.Dictionary(ctx.VRegLoc)
-                StackOffset = ctx.StackOffset
-                IsMainEntry = ctx.IsMainEntry
-            }
-            blocks.Add(("if_else", compile elseCtx builtins cur_else))
+                blocks.Add((thenLabel, compile ctx builtins t))
+            blocks.Add(("if_else", compile ctx builtins cur_else))
             acc.Add(LabelBlock (List.ofSeq blocks))
-            running <- false
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = 112
@@ -1048,7 +1010,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 ])
                 ("catch_after", seqList [])
             ])
-            running <- false
 
         | ThrowWithUnwind(ctxAddr, value) ->
             let exnChainOffset = 112
@@ -1076,21 +1037,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     Ret
                 ])
             ])
-            running <- false
 
         | LetICGet(vr, obj, propHash, icDataAddr, body) ->
             let loc = allocate ctx vr
             if not usePolymorphicIC then
                 // Determine which allocatable regs are in use and need saving
                 // The slow path (and even the hit path) clobber R8-R11
-                let callerSavedRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11]
-                let regsToSave =
-                    ctx.VRegLoc
-                    |> Seq.choose (fun kv ->
-                        match kv.Value with
-                        | InReg reg when List.contains reg callerSavedRegs -> Some reg
-                        | _ -> None)
-                    |> Seq.distinct |> Seq.toList
+                let regsToSave = ctx.AllocatedCallerSaved |> Seq.toList
                 let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
                 let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
 
@@ -1249,10 +1202,21 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         ])
                     ("pic_done", compile ctx builtins body)
                 ])
-            running <- false
 
-    // End of while loop - return accumulated code
-    seqList (acc |> Seq.toList)
+        | other ->
+            failwithf "compileLinear returned unexpected node: %A" other
+
+    // Return accumulated code
+    // Build Seq chain iteratively (right to left) - avoids seqList + Seq.toList overhead
+    if acc.Count = 0 then Nil
+    elif acc.Count = 1 then acc.[0]
+    else
+        let mutable result = acc.[acc.Count - 1]
+        for i = acc.Count - 2 downto 0 do
+            match acc.[i] with
+            | Nil -> ()
+            | s -> result <- Seq(s, result)
+        result
 
 /// Compile to executable bytes
 /// Generated function signature: nativeint (heapStatePtr) -> int64
@@ -1266,6 +1230,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         VRegLoc = System.Collections.Generic.Dictionary()
         StackOffset = -16  // Reserve space for heapStatePtr at -8
         IsMainEntry = true  // Main entry: handle R12 save/restore
+        AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
 
     let body = compile ctx builtins expr
@@ -1305,6 +1270,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         VRegLoc = System.Collections.Generic.Dictionary()
         StackOffset = -16
         IsMainEntry = true
+        AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
 
     let body = compile ctx builtins expr
@@ -1338,6 +1304,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         VRegLoc = System.Collections.Generic.Dictionary()
         StackOffset = -8
         IsMainEntry = false  // Internal function calling convention
+        AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
 
     // Function prologue
@@ -1368,12 +1335,10 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
                 ]
         ) |> seqList
 
-    // Function body
     let body = compile ctx builtins func.Body
 
     // Full function
     let full = seqList [prologue; loadParams; body]
-
     Js.Asm.StructuredAsm.compile backend func.Name full
 
 /// Compile a program with function definitions
@@ -1386,6 +1351,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 VRegLoc = System.Collections.Generic.Dictionary()
                 StackOffset = -8
                 IsMainEntry = false  // Internal function: R12 preserved by caller
+                AllocatedCallerSaved = System.Collections.Generic.HashSet()
             }
 
             // Function prologue
@@ -1433,6 +1399,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         VRegLoc = System.Collections.Generic.Dictionary()
         StackOffset = -24  // Reserve space (adjusted for R13 push)
         IsMainEntry = true  // Main entry: handle R12/R13 save/restore
+        AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
     let argReg = if isWindows then Reg.RCX else Reg.RDI
     let mainPrologue = seqList [

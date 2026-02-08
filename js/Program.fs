@@ -1580,6 +1580,80 @@ let testLevel25() =
     printfn "  Level 25: %d/%d passed" passed total
     (passed, total)
 
+/// Level 26: Regular Expressions
+let testLevel26() =
+    printfn "\n=== Level 26: Regular Expressions ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Basic regex test
+    test "Regex test literal" "/hello/.test('hello world')" "true"
+    test "Regex test no match" "/xyz/.test('hello')" "false"
+
+    // Character classes
+    test "Regex digit class" "/\\d+/.test('abc123')" "true"
+
+    // Quantifiers
+    test "Regex star" "/a*b/.test('aaab')" "true"
+    test "Regex plus" "/a+b/.test('ab')" "true"
+    test "Regex plus no match" "/a+b/.test('b')" "false"
+    test "Regex question" "/colou?r/.test('color')" "true"
+    test "Regex question 2" "/colou?r/.test('colour')" "true"
+
+    // Alternation
+    test "Regex alternation" "/cat|dog/.test('dog')" "true"
+    test "Regex alt no match" "/cat|dog/.test('bird')" "false"
+
+    // Case insensitive
+    test "Regex case insens" "/hello/i.test('HELLO')" "true"
+
+    // Anchors
+    test "Regex start anchor" "/^hello/.test('hello world')" "true"
+    test "Regex start no match" "/^world/.test('hello world')" "false"
+    test "Regex end anchor" "/world$/.test('hello world')" "true"
+
+    // Dot (any)
+    test "Regex dot" "/h.llo/.test('hello')" "true"
+
+    // Exec with captures
+    test "Regex exec match" "var m = /(\\d+)-(\\d+)/.exec('2024-01'); m[0]" "2024-01"
+    test "Regex exec group1" "var m = /(\\d+)-(\\d+)/.exec('2024-01'); m[1]" "2024"
+    test "Regex exec group2" "var m = /(\\d+)-(\\d+)/.exec('2024-01'); m[2]" "01"
+    test "Regex exec null" "/(\\d+)/.exec('abc')" "null"
+
+    // String.match with regex
+    test "Str match non-g" "var m = 'hello 123'.match(/(\\d+)/); m[0]" "123"
+
+    // Global match
+    test "Str match global" "var r = 'aaa'.match(/a/g); r.length" "3"
+    test "Str match global 2" "var r = 'abc'.match(/[a-c]/g); r.length" "3"
+
+    // String.replace with regex
+    test "Str replace re" "'hello world'.replace(/o/, '0')" "hell0 world"
+    test "Str replace re g" "'hello world'.replace(/o/g, '0')" "hell0 w0rld"
+
+    // String.search
+    test "Str search found" "'hello world'.search(/world/)" "6"
+    test "Str search none" "'hello world'.search(/xyz/)" "-1"
+
+    // new RegExp
+    test "New RegExp test" "var re = new RegExp('\\\\d+'); re.test('123')" "true"
+    test "New RegExp flags" "var re = new RegExp('hello', 'i'); re.test('HELLO')" "true"
+
+    // Non-capturing group
+    test "Non-capture group" "/(?:a|b)c/.test('ac')" "true"
+    test "Non-capture group2" "/(?:a|b)c/.test('bc')" "true"
+
+    // Word boundary
+    test "Word boundary" "/\\bworld\\b/.test('hello world')" "true"
+
+    printfn "  Level 26: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1613,6 +1687,7 @@ let runAllTests() =
         testLevel23()
         testLevel24()
         testLevel25()
+        testLevel26()
         // testLevel18()  // Requires advanced features
     ]
 

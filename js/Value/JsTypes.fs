@@ -55,6 +55,18 @@ type ArrayHeader =
     val mutable Reserved: uint16
     val mutable Length: int32
 
+/// RegExp header: [tag=6][flags][numGroups:u16][lastIndex:i32][bytecodeLen:i32][sourceOffset:i32]
+/// Bytecode bytes follow immediately after header (16 bytes).
+/// Flags byte: g=0x01, i=0x02, m=0x04, s=0x08
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=1)>]
+type RegExpHeader =
+    val mutable Tag: byte          // 6
+    val mutable Flags: byte        // g=0x01, i=0x02, m=0x04, s=0x08
+    val mutable NumGroups: uint16  // capturing groups (excluding group 0)
+    val mutable LastIndex: int32   // for g/y flag stateful matching
+    val mutable BytecodeLen: int32 // bytecode length in bytes
+    val mutable SourceOffset: int32 // compressed ptr to source string
+
 // ============================================================================
 // Main Value Type (discriminated by 3 low tag bits)
 // ============================================================================
@@ -85,6 +97,7 @@ type HeapVal =
     | Object of shapeId:int32 * Ptr<ObjectHeader>
     | Function of funcId:int32 * Ptr<FunctionHeader>
     | Array of len:int32 * Ptr<ArrayHeader>
+    | RegExp of Ptr<RegExpHeader>
 
 // ============================================================================
 // Discriminator Functions (intrinsics compiled by QuoteLang)
@@ -129,6 +142,8 @@ module HeapObjTag =
     let Function = 3uy
     [<Literal>]
     let Array = 4uy
+    [<Literal>]
+    let RegExp = 6uy
 
 // ============================================================================
 // Helper functions for working with JsVal

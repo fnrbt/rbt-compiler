@@ -17,6 +17,10 @@ type DomInfo = {
     DomChildren: Map<BlockId, BlockId list>
     /// Pre-order traversal of dominator tree
     DomPreorder: BlockId list
+    /// DFS in-number for O(1) dominance queries
+    DomIn: Map<BlockId, int>
+    /// DFS out-number for O(1) dominance queries
+    DomOut: Map<BlockId, int>
 }
 
 // ============================================================================
@@ -118,10 +122,26 @@ let computeDominators (cfg: FunCFG) : DomInfo =
     // Dom tree preorder
     let preorder = domTreePreorder cfg.Entry domChildren
 
+    // Compute DFS in/out numbers for O(1) dominance queries
+    let mutable domIn: Map<BlockId, int> = Map.empty
+    let mutable domOut: Map<BlockId, int> = Map.empty
+    let mutable clock = 0
+    let rec dfsNumber bid =
+        domIn <- Map.add bid clock domIn
+        clock <- clock + 1
+        match Map.tryFind bid domChildren with
+        | Some kids -> for k in kids do dfsNumber k
+        | None -> ()
+        domOut <- Map.add bid clock domOut
+        clock <- clock + 1
+    dfsNumber cfg.Entry
+
     { IDom = idomClean
       DomFrontier = Map.empty  // computed separately
       DomChildren = domChildren
-      DomPreorder = preorder }
+      DomPreorder = preorder
+      DomIn = domIn
+      DomOut = domOut }
 
 // ============================================================================
 // Cytron dominance frontiers
@@ -155,19 +175,15 @@ let computeDomFrontiers (cfg: FunCFG) (dom: DomInfo) : DomInfo =
 // Queries
 // ============================================================================
 
-/// Check if block A dominates block B
-let dominates (dom: DomInfo) (entry: BlockId) (a: BlockId) (b: BlockId) : bool =
+/// Check if block A dominates block B (O(1) using DFS in/out numbers)
+let dominates (dom: DomInfo) (_entry: BlockId) (a: BlockId) (b: BlockId) : bool =
     if a = b then true
     else
-        let mutable current = b
-        let mutable found = false
-        while not found && current <> entry do
-            match Map.tryFind current dom.IDom with
-            | Some parent ->
-                if parent = a then found <- true
-                else current <- parent
-            | None -> current <- entry
-        found
+        match Map.tryFind a dom.DomIn, Map.tryFind a dom.DomOut,
+              Map.tryFind b dom.DomIn with
+        | Some aIn, Some aOut, Some bIn ->
+            aIn <= bIn && bIn < aOut
+        | _ -> false
 
 /// Get all blocks dominated by a given block
 let dominatedBy (dom: DomInfo) (bid: BlockId) : BlockId list =

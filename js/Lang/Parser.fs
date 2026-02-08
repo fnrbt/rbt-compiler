@@ -9,10 +9,15 @@ type ParserState = {
     mutable Pos: int
     /// Tracks static methods: className -> Set<methodName>
     mutable StaticMethods: Map<string, Set<string>>
+    /// Original input for regex re-lexing
+    OriginalInput: string
 }
 
 let create (tokens: TokenInfo list) =
-    { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty }
+    { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = "" }
+
+let createWithInput (tokens: TokenInfo list) (input: string) =
+    { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
 
 let mutable private destructTmpCounter = 0
 let mutable private forOfTmpCounter = 0
@@ -121,7 +126,73 @@ let rec private parsePrimary state =
         | TFunction -> parseFunctionExpr state
         | TNew -> parseNewExpr state
         | TAsync -> parseAsyncFunctionExpr state
+        | TSlash | TSlashAssign ->
+            // Re-lex as regex literal from original input
+            parseRegexLiteral state
+        | TRegex(pattern, flags) ->
+            advance state |> ignore
+            ERegex(pattern, flags)
         | _ -> failwithf "Unexpected token %A" (peek state)
+
+and private parseRegexLiteral state =
+    // We've peeked TSlash or TSlashAssign in expression-start position.
+    // Re-lex from the token's source position as a regex.
+    let tokInfo = state.Tokens.[state.Pos]
+    advance state |> ignore  // consume TSlash/TSlashAssign
+    // Find position in original input: scan for the '/' at (line, column)
+    // The '/' was at tokInfo.Line, tokInfo.Column. We need to find it in the original input.
+    let input = state.OriginalInput
+    if input.Length = 0 then failwith "Cannot parse regex without original input"
+    // Find the character position in the input corresponding to this token
+    let mutable pos = 0
+    let mutable line = 1
+    let mutable col = 1
+    while pos < input.Length && (line < tokInfo.Line || (line = tokInfo.Line && col < tokInfo.Column)) do
+        if input.[pos] = '\n' then
+            line <- line + 1
+            col <- 1
+        else
+            col <- col + 1
+        pos <- pos + 1
+    // pos now points at the '/' character. Skip past it to get to the pattern.
+    if pos < input.Length && input.[pos] = '/' then
+        pos <- pos + 1
+    else
+        failwithf "Expected '/' at position %d for regex literal" pos
+    // If the original token was TSlashAssign (/=), 'pos' is past '/', skip '=' too
+    // Actually TSlashAssign consumed both '/' and '=', but regex /=pattern/  starts with '='
+    // So for TSlashAssign, the '=' is part of the pattern
+    let startPos = if tokInfo.Token = TSlashAssign then pos - 1 else pos
+    // Create a lexer state starting at startPos (after the '/')
+    let lexerState = { Input = input; Pos = startPos; Line = tokInfo.Line; Column = tokInfo.Column + 1
+                       TemplateBraceDepth = System.Collections.Generic.Stack<int>() }
+    let regexToken = Lexer.readRegexBody lexerState
+    match regexToken with
+    | TRegex(pattern, flags) ->
+        // Skip any tokens that overlap with the regex in the source.
+        // The lexer state position is now past the closing / and flags.
+        let endPos = lexerState.Pos
+        let mutable skipping = true
+        while skipping && state.Pos < state.Tokens.Length &&
+              state.Tokens.[state.Pos].Token <> TEof do
+            let curTok = state.Tokens.[state.Pos]
+            // Find source position of current token
+            let mutable cPos = 0
+            let mutable cLine = 1
+            let mutable cCol = 1
+            while cPos < input.Length && (cLine < curTok.Line || (cLine = curTok.Line && cCol < curTok.Column)) do
+                if input.[cPos] = '\n' then
+                    cLine <- cLine + 1
+                    cCol <- 1
+                else
+                    cCol <- cCol + 1
+                cPos <- cPos + 1
+            if cPos < endPos then
+                state.Pos <- state.Pos + 1  // skip tokens within the regex span
+            else
+                skipping <- false  // past regex, stop
+        ERegex(pattern, flags)
+    | _ -> failwith "Expected TRegex from readRegexBody"
 
 and private parseTemplateLiteral state =
     // TTemplateHead has already been peeked, consume it
@@ -1098,6 +1169,6 @@ and private parseClassDecl state =
 
 let parse (input: string) : Program =
     let tokens = Lexer.tokenize input
-    let state = create tokens
+    let state = createWithInput tokens input
     let stmts = manyUntil state TEof (fun state -> parseStmt state)
     stmts

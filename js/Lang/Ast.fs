@@ -67,6 +67,8 @@ and Expr =
     | ESpread of Expr  // ...expr
     // Comma operator (evaluate all, return last)
     | EComma of Expr list  // (a, b, c) -> evaluates all, returns c
+    // Regex literal
+    | ERegex of string * string  // /pattern/flags
 
 /// Statement AST
 and Stmt =
@@ -168,6 +170,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ESpread e -> exprFreeVars e
     | EComma exprs -> exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
+    | ERegex _ -> Set.empty
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with

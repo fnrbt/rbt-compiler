@@ -79,6 +79,7 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         VRegLoc = System.Collections.Generic.Dictionary()
         StackOffset = -8
         IsMainEntry = true  // For standalone function demo
+        AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
 
     // Allocate locations for parameter vregs

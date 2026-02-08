@@ -14,7 +14,7 @@ open Js.IR.Dominators
 type Phi = {
     Var: Var                         // original variable
     Result: Var                      // SSA name (v_N)
-    mutable Args: (BlockId * Atom) list  // (predecessor block, value from that pred)
+    mutable Args: Map<BlockId, Atom>  // predecessor block → value from that pred
 }
 
 /// SSA-transformed block
@@ -93,7 +93,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                 if not (Set.contains d hasPhiAt) then
                     hasPhiAt <- Set.add d hasPhiAt
                     let phiName = freshSSA v
-                    let phi = { Var = v; Result = phiName; Args = [] }
+                    let phi = { Var = v; Result = phiName; Args = Map.empty }
                     let blockPhis = Map.find d phis
                     phis <- Map.add d (Map.add v phi blockPhis) phis
 
@@ -245,12 +245,11 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         let blockPhis = Map.tryFind bid phiMap |> Option.defaultValue []
 
         // Track pushes for cleanup
-        let mutable pushed: (Var * int) list = []
+        let pushed = System.Collections.Generic.Dictionary<Var, int>()
         let trackPush (v: Var) =
-            let existing = pushed |> List.tryFind (fun (v', _) -> v' = v)
-            match existing with
-            | Some(_, n) -> pushed <- pushed |> List.map (fun (v', n') -> if v' = v then (v', n' + 1) else (v', n'))
-            | None -> pushed <- (v, 1) :: pushed
+            match pushed.TryGetValue(v) with
+            | true, n -> pushed.[v] <- n + 1
+            | false, _ -> pushed.[v] <- 1
 
         // Process phis: define new SSA names for phi results
         let phis' = blockPhis |> List.map (fun phi ->
@@ -295,7 +294,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
                         AVar(List.head stacks.[phi.Var])
                     else
                         AUndefined
-                phi.Args <- phi.Args @ [(bid, value)]
+                phi.Args <- Map.add bid value phi.Args
 
         // Also fill for exception successor
         match block.ExnSucc with
@@ -307,7 +306,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
                         AVar(List.head stacks.[phi.Var])
                     else
                         AUndefined
-                phi.Args <- phi.Args @ [(bid, value)]
+                phi.Args <- Map.add bid value phi.Args
         | None -> ()
 
         // Store result block
@@ -327,7 +326,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             walkBlock child
 
         // Pop all pushed names
-        for (v, count) in pushed do
+        for KeyValue(v, count) in pushed do
             for _ in 1..count do popVar v
 
     walkBlock cfg.Entry
@@ -351,7 +350,7 @@ let constructSSA (cfg: FunCFG) (dom: DomInfo) : SSACFG =
 // ============================================================================
 
 let prettyPhi (phi: Phi) : string =
-    let args = phi.Args |> List.map (fun (bid, a) ->
+    let args = phi.Args |> Map.toList |> List.map (fun (bid, a) ->
         sprintf "B%d: %s" bid (Core.prettyAtom a)) |> String.concat ", "
     sprintf "%s = phi(%s)" phi.Result args
 

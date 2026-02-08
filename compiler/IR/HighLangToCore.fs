@@ -162,6 +162,9 @@ let rec convertExpr (ctx: ConvertCtx) (e: HL.Expr) : Atom =
         let loopHead = bb.NewBlock()
         let breakTarget = bb.NewBlock()
         let resultVar = bb.FreshVar("loop_r")
+        // Initialize loop result to undefined before entering loop
+        // (ensures SSA has a definition even if loop never breaks)
+        bb.Emit(SSet(resultVar, AUndefined))
         let frame = LoopFrame(loopHead, breakTarget, resultVar)
         let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
 

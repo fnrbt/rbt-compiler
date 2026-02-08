@@ -188,3 +188,19 @@ module Num =
     let create (bits: int64) : int64 = 0L
     /// Read float64 bits from absolute pointer to HeapNumber
     let bits (absPtr: int64) : int64 = 0L
+
+// ============================================================================
+// High-level Utf8 module: code-point-level string access
+// All pointers are absolute data base addresses (string header + 8)
+// ============================================================================
+
+module Utf8 =
+    /// Decode one code point at byte position.
+    /// Returns packed (codePoint << 3) | byteWidth
+    /// byteWidth is 1-4, fits in 3 bits. Caller unpacks:
+    ///   cp = result >>> 3;  width = result &&& 7
+    let decode (dataBase: int64) (bytePos: int64) : int64 = 0L
+
+    /// Encode code point to bytes at position.
+    /// Returns number of bytes written (1-4).
+    let encode (dataBase: int64) (bytePos: int64) (codePoint: int64) : int64 = 0L

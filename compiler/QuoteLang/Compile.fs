@@ -1129,6 +1129,113 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             HL.Seq(storeTag, HL.Seq(storeLen, HL.Seq(storeByte, HL.Seq(bump, offset))))), TInt64, env')
 
     // ========================================================================
+    // Utf8 module: code-point-level UTF-8 operations
+    // ========================================================================
+
+    // Utf8.decode: dataBase → bytePos → (codePoint << 3) | byteWidth
+    | Call(None, mi, [baseExpr; posExpr]) when mi.Name = "decode" && mi.DeclaringType.Name = "Utf8" ->
+        let (baseImp, _, e1) = quotationToImpTyped env baseExpr
+        let (posImp, _, e2) = quotationToImpTyped e1 posExpr
+        let lit n = HL.Lit (HL.LInt n)
+        let b0Var = "__utf8_b0"
+        let b1Var = "__utf8_b1"
+        let b2Var = "__utf8_b2"
+        let b3Var = "__utf8_b3"
+        let cpVar = "__utf8_cp"
+        let addr0 = HL.Op(IAdd W64, [baseImp; posImp])
+        let addr1 = HL.Op(IAdd W64, [addr0; lit 1L])
+        let addr2 = HL.Op(IAdd W64, [addr0; lit 2L])
+        let addr3 = HL.Op(IAdd W64, [addr0; lit 3L])
+        // b0 = load8(base + pos)
+        // if b0 < 0x80: return (b0 << 3) | 1
+        // if b0 < 0xE0: b1; cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F); return (cp << 3) | 2
+        // if b0 < 0xF0: b1,b2; cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F); return (cp << 3) | 3
+        // else: b1,b2,b3; cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F); return (cp << 3) | 4
+        let result4byte =
+            HL.Let([b1Var], HL.Load(W8, addr1),
+                HL.Let([b2Var], HL.Load(W8, addr2),
+                    HL.Let([b3Var], HL.Load(W8, addr3),
+                        HL.Let([cpVar],
+                            HL.Op(IOr W64, [
+                                HL.Op(IOr W64, [
+                                    HL.Op(IShl W64, [HL.Op(IAnd W64, [HL.Var b0Var; lit 0x07L]); lit 18L]);
+                                    HL.Op(IShl W64, [HL.Op(IAnd W64, [HL.Var b1Var; lit 0x3FL]); lit 12L])]);
+                                HL.Op(IOr W64, [
+                                    HL.Op(IShl W64, [HL.Op(IAnd W64, [HL.Var b2Var; lit 0x3FL]); lit 6L]);
+                                    HL.Op(IAnd W64, [HL.Var b3Var; lit 0x3FL])])]),
+                            HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var cpVar; lit 3L]); lit 4L])))))
+        let result3byte =
+            HL.Let([b1Var], HL.Load(W8, addr1),
+                HL.Let([b2Var], HL.Load(W8, addr2),
+                    HL.Let([cpVar],
+                        HL.Op(IOr W64, [
+                            HL.Op(IShl W64, [HL.Op(IAnd W64, [HL.Var b0Var; lit 0x0FL]); lit 12L]);
+                            HL.Op(IOr W64, [
+                                HL.Op(IShl W64, [HL.Op(IAnd W64, [HL.Var b1Var; lit 0x3FL]); lit 6L]);
+                                HL.Op(IAnd W64, [HL.Var b2Var; lit 0x3FL])])]),
+                        HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var cpVar; lit 3L]); lit 3L]))))
+        let result2byte =
+            HL.Let([b1Var], HL.Load(W8, addr1),
+                HL.Let([cpVar],
+                    HL.Op(IOr W64, [
+                        HL.Op(IShl W64, [HL.Op(IAnd W64, [HL.Var b0Var; lit 0x1FL]); lit 6L]);
+                        HL.Op(IAnd W64, [HL.Var b1Var; lit 0x3FL])]),
+                    HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var cpVar; lit 3L]); lit 2L])))
+        let result1byte =
+            HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var b0Var; lit 3L]); lit 1L])
+        let decodeBody =
+            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var b0Var; lit 0x80L]),
+                result1byte,
+                HL.If(HL.Op(ICmp(W64, Lt), [HL.Var b0Var; lit 0xE0L]),
+                    result2byte,
+                    HL.If(HL.Op(ICmp(W64, Lt), [HL.Var b0Var; lit 0xF0L]),
+                        result3byte,
+                        result4byte)))
+        (HL.Let([b0Var], HL.Load(W8, addr0), decodeBody), TInt64, e2)
+
+    // Utf8.encode: dataBase → bytePos → codePoint → bytesWritten (1-4)
+    | Call(None, mi, [baseExpr; posExpr; cpExpr]) when mi.Name = "encode" && mi.DeclaringType.Name = "Utf8" ->
+        let (baseImp, _, e1) = quotationToImpTyped env baseExpr
+        let (posImp, _, e2) = quotationToImpTyped e1 posExpr
+        let (cpImp, _, e3) = quotationToImpTyped e2 cpExpr
+        let lit n = HL.Lit (HL.LInt n)
+        let cpVar = "__utf8e_cp"
+        let addr0 = HL.Op(IAdd W64, [baseImp; posImp])
+        let addr1 = HL.Op(IAdd W64, [addr0; lit 1L])
+        let addr2 = HL.Op(IAdd W64, [addr0; lit 2L])
+        let addr3 = HL.Op(IAdd W64, [addr0; lit 3L])
+        // 1-byte: cp < 0x80: store cp; return 1
+        let enc1 =
+            HL.Seq(HL.Store(W8, addr0, HL.Var cpVar), lit 1L)
+        // 2-byte: cp < 0x800: store (0xC0 | (cp >> 6)), (0x80 | (cp & 0x3F)); return 2
+        let enc2 =
+            HL.Seq(HL.Store(W8, addr0, HL.Op(IOr W64, [lit 0xC0L; HL.Op(IShr W64, [HL.Var cpVar; lit 6L])])),
+                HL.Seq(HL.Store(W8, addr1, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Var cpVar; lit 0x3FL])])),
+                    lit 2L))
+        // 3-byte: cp < 0x10000
+        let enc3 =
+            HL.Seq(HL.Store(W8, addr0, HL.Op(IOr W64, [lit 0xE0L; HL.Op(IShr W64, [HL.Var cpVar; lit 12L])])),
+                HL.Seq(HL.Store(W8, addr1, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Op(IShr W64, [HL.Var cpVar; lit 6L]); lit 0x3FL])])),
+                    HL.Seq(HL.Store(W8, addr2, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Var cpVar; lit 0x3FL])])),
+                        lit 3L)))
+        // 4-byte: cp >= 0x10000
+        let enc4 =
+            HL.Seq(HL.Store(W8, addr0, HL.Op(IOr W64, [lit 0xF0L; HL.Op(IShr W64, [HL.Var cpVar; lit 18L])])),
+                HL.Seq(HL.Store(W8, addr1, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Op(IShr W64, [HL.Var cpVar; lit 12L]); lit 0x3FL])])),
+                    HL.Seq(HL.Store(W8, addr2, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Op(IShr W64, [HL.Var cpVar; lit 6L]); lit 0x3FL])])),
+                        HL.Seq(HL.Store(W8, addr3, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Var cpVar; lit 0x3FL])])),
+                            lit 4L))))
+        let encodeBody =
+            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var cpVar; lit 0x80L]),
+                enc1,
+                HL.If(HL.Op(ICmp(W64, Lt), [HL.Var cpVar; lit 0x800L]),
+                    enc2,
+                    HL.If(HL.Op(ICmp(W64, Lt), [HL.Var cpVar; lit 0x10000L]),
+                        enc3,
+                        enc4)))
+        (HL.Let([cpVar], cpImp, encodeBody), TInt64, e3)
+
+    // ========================================================================
     // Arr module: high-level array operations
     // ========================================================================
 

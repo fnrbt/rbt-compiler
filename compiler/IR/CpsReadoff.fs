@@ -116,11 +116,9 @@ let private emitStmts (stmts: Stmt list) (termCps: CpsExpr) : CpsExpr =
 let private phiArgsForEdge (ssa: SSACFG) (srcBlock: BlockId) (targetBlock: BlockId) : CpsValue list =
     let target = Map.find targetBlock ssa.Blocks
     target.Phis |> List.map (fun phi ->
-        match phi.Args |> List.tryFind (fun (pred, _) -> pred = srcBlock) with
-        | Some(_, atom) -> atomToValue atom
-        | None ->
-            // No phi arg from this predecessor — use undefined
-            CpsConst Tag.Undefined)
+        match Map.tryFind srcBlock phi.Args with
+        | Some atom -> atomToValue atom
+        | None -> CpsConst Tag.Undefined)
 
 // ============================================================================
 // Terminator → CpsExpr

@@ -55,7 +55,7 @@ type CTerm =
     | CRet
 
 type CBlock = {
-    mutable Insns: CInstr list
+    Insns: ResizeArray<CInstr>
     mutable Term: CTerm option
 }
 
@@ -79,7 +79,7 @@ type private LowerCtx = {
 
 let private newBlock (ctx: LowerCtx) =
     let idx = ctx.Blocks.Count
-    ctx.Blocks.Add({ Insns = []; Term = None })
+    ctx.Blocks.Add({ Insns = ResizeArray(); Term = None })
     idx
 
 let private newDeadBlock (ctx: LowerCtx) = newBlock ctx
@@ -88,7 +88,7 @@ let private appendInstr (ctx: LowerCtx) (blockIdx: int) (instr: CInstr) =
     let block = ctx.Blocks.[blockIdx]
     if block.Term.IsSome then
         failwithf "Cannot emit after block terminated in %s" ctx.FuncName
-    block.Insns <- block.Insns @ [instr]
+    block.Insns.Add(instr)
 
 let private setTerm (ctx: LowerCtx) (blockIdx: int) (term: CTerm) =
     let block = ctx.Blocks.[blockIdx]
@@ -260,14 +260,14 @@ let private branchFolding (func: CFunc) : bool =
 
     // Helper: is block an empty forwarder? (no insns, just CJmp)
     let isEmptyForwarder idx =
-        blocks.[idx].Insns.IsEmpty &&
+        blocks.[idx].Insns.Count = 0 &&
         match blocks.[idx].Term with
         | Some (CJmp _) -> true
         | _ -> false
 
     // Helper: is block just a ret? (no insns, CRet)
     let isJustRet idx =
-        blocks.[idx].Insns.IsEmpty &&
+        blocks.[idx].Insns.Count = 0 &&
         match blocks.[idx].Term with
         | Some CRet -> true
         | _ -> false
@@ -454,8 +454,11 @@ type AddrPatch = {
 
 let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list =
     // Run optimization passes
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     runBranchFolding func
+    let t0 = sw.ElapsedMilliseconds
     let ordering = blockPlacement func
+    let t1 = sw.ElapsedMilliseconds
     let jumpSizes = jumpRelaxation func ordering
 
     let code = ResizeArray<byte>()
@@ -601,6 +604,9 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
             failwithf "Undefined call target label '%s'" patch.TargetLabel
 
     // Return code and address patches
+    let t2 = sw.ElapsedMilliseconds
+    if t2 > 1000L then
+        eprintfn "      [emit] blocks=%d branchFold=%dms placement=%dms emitCode=%dms codeSize=%d" func.Blocks.Length t0 (t1-t0) (t2-t1) code.Count
     let resultPatches = addrPatches |> Seq.map (fun p -> { Offset = p.Pos; Target = p.TargetAddr }) |> List.ofSeq
     (code.ToArray(), resultPatches)
 
@@ -620,5 +626,11 @@ let compileWithPatches (backend: IBackend) (funcName: string) (body: S) : byte[]
 
 /// Compile structured assembly to machine code (single function)
 let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let cfg = lowerToCfg funcName Map.empty body
-    emit backend cfg
+    let t0 = sw.ElapsedMilliseconds
+    let code = emit backend cfg
+    let t1 = sw.ElapsedMilliseconds
+    if t1 > 1000L then
+        eprintfn "    [asm] %s: blocks=%d lowerCfg=%dms emit=%dms codeSize=%d" funcName cfg.Blocks.Length t0 (t1-t0) code.Length
+    code

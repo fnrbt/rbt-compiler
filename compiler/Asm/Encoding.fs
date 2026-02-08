@@ -27,17 +27,26 @@ let inline modrm md reg rm =
 module X64 =
     /// MOV r64, imm64 (movabs)
     let movImm64 (dst: Reg) (imm: uint64) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
-            b.WriteByte(byte (0xB8 + Reg.low3 dst))
-            b.WriteUInt64LE(imm))
+        let arr = Array.zeroCreate 10
+        arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
+        arr.[1] <- byte (0xB8 + Reg.low3 dst)
+        arr.[2] <- byte imm
+        arr.[3] <- byte (imm >>> 8)
+        arr.[4] <- byte (imm >>> 16)
+        arr.[5] <- byte (imm >>> 24)
+        arr.[6] <- byte (imm >>> 32)
+        arr.[7] <- byte (imm >>> 40)
+        arr.[8] <- byte (imm >>> 48)
+        arr.[9] <- byte (imm >>> 56)
+        arr
 
     /// MOV r64, r64
     let movRegReg (dst: Reg) (src: Reg) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst))
-            b.WriteByte(0x89uy)
-            b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
+        let arr = Array.zeroCreate 3
+        arr.[0] <- rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
+        arr.[1] <- 0x89uy
+        arr.[2] <- modrm 0b11 (Reg.low3 src) (Reg.low3 dst)
+        arr
 
     /// MOV r32, imm32 (zero-extends to r64)
     let movImm32 (dst: Reg) (imm: uint32) =

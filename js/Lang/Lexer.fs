@@ -43,6 +43,8 @@ type Token =
     | TTemplateMiddle of string  // } middle ${ -> " middle "
     | TTemplateTail of string    // } world`  -> " world"
     | TTemplateNoSub of string   // `hello`   -> "hello"
+    // Regex literal
+    | TRegex of string * string  // /pattern/flags
     // End of file
     | TEof
 
@@ -413,9 +415,45 @@ let nextToken state : TokenInfo =
                 elif peek state = '.' then
                     advance state |> ignore; TQuestionDot
                 else TQuestion
+            | '\\' ->
+                // Backslash outside strings: usually inside a regex literal that will be re-lexed.
+                // Consume backslash + next char to avoid crashing the lexer pass.
+                advance state |> ignore
+                if not (atEnd state) then advance state |> ignore
+                TIdent("\\")
             | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 
         { Token = token; Line = line; Column = column }
+
+/// Read regex body from current position (called after '/' was consumed as TSlash).
+/// The lexer state Pos is pointing at the character after '/'.
+/// Reads pattern until unescaped '/', then reads flag characters.
+/// Returns TRegex(pattern, flags).
+let readRegexBody (state: LexerState) : Token =
+    let sb = StringBuilder()
+    let mutable inCharClass = false
+    while not (atEnd state) && (peek state <> '/' || inCharClass) do
+        let c = advance state
+        if c = '\\' && not (atEnd state) then
+            sb.Append(c) |> ignore
+            sb.Append(advance state) |> ignore
+        elif c = '[' then
+            inCharClass <- true
+            sb.Append(c) |> ignore
+        elif c = ']' then
+            inCharClass <- false
+            sb.Append(c) |> ignore
+        else
+            sb.Append(c) |> ignore
+    if atEnd state then
+        failwith "Unterminated regex literal"
+    advance state |> ignore  // consume closing '/'
+    let pattern = sb.ToString()
+    // Read flags
+    let flags = StringBuilder()
+    while not (atEnd state) && (let c = peek state in c >= 'a' && c <= 'z') do
+        flags.Append(advance state) |> ignore
+    TRegex(pattern, flags.ToString())
 
 /// Tokenize entire input
 let tokenize (input: string) : TokenInfo list =
