@@ -4117,6 +4117,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (ENew(EVar "RegExp", _) as expr) ->
+            ctx.RegExpVars <- Set.add name ctx.RegExpVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (ENew(EVar ctorName, _) as expr) ->
             // Constructor call: track the object layout from constructor
             match Map.tryFind ctorName ctx.ConstructorLayouts with
@@ -4178,11 +4183,6 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | Some (ERegex _ as expr) ->
-            ctx.RegExpVars <- Set.add name ctx.RegExpVars
-            let (e, pre) = compileExpr ctx expr
-            HL.seqList(pre @ [HL.Set(name, e)])
-
-        | Some (ENew(EVar "RegExp", _) as expr) ->
             ctx.RegExpVars <- Set.add name ctx.RegExpVars
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])

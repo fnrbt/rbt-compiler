@@ -1834,7 +1834,10 @@ let initialize (jitCompiler: JitCompiler) =
 
                 if matched = 1L then
                     // Build result array
+                    // Reserve array space immediately so Str.sub doesn't clobber it
                     let resultArr = Arr.create (numGroups + 1L)
+                    let arrSlots = numGroups + 1L
+                    allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
                     let mutable gi = 0L
                     while gi <= numGroups do
                         let gs = load32i (capsBase + gi * 2L * 4L)
@@ -1848,8 +1851,7 @@ let initialize (jitCompiler: JitCompiler) =
                     if flags &&& 1L <> 0L then
                         let endPos = load32i (capsBase + 4L)
                         store32i (re + 4L) endPos |> ignore
-                    allocPtrSet scratch |> ignore
-                    resultVal <- Arr.finish resultArr
+                    resultVal <- resultArr - heapBase()
                     searching <- 0L
                 else
                     allocPtrSet scratch |> ignore
@@ -2532,6 +2534,8 @@ let initialize (jitCompiler: JitCompiler) =
                             else pc <- pc + 1L
                     if matched = 1L then
                         let resultArr = Arr.create (numGroups + 1L)
+                        let arrSlots = numGroups + 1L
+                        allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
                         let mutable gi = 0L
                         while gi <= numGroups do
                             let gs = load32i (capsBase + gi * 2L * 4L)
@@ -2540,8 +2544,7 @@ let initialize (jitCompiler: JitCompiler) =
                                 Arr.set resultArr gi (Str.sub s gs (ge - gs))
                             else Arr.set resultArr gi 3L
                             gi <- gi + 1L
-                        allocPtrSet scratch |> ignore
-                        resultVal <- Arr.finish resultArr
+                        resultVal <- resultArr - heapBase()
                         searching <- 0L
                     else
                         allocPtrSet scratch |> ignore
@@ -2789,13 +2792,14 @@ let initialize (jitCompiler: JitCompiler) =
                 if matchCount = 0L then 2L  // null
                 else
                     let resultArr = Arr.create matchCount
+                    allocPtrSet (resultArr + ((8L + matchCount * 4L + 7L) &&& (~~~7L))) |> ignore
                     let mutable mi = 0L
                     while mi < matchCount do
                         let ms = load32i (posBase + mi * 8L)
                         let me = load32i (posBase + mi * 8L + 4L)
                         Arr.set resultArr mi (Str.sub s ms (me - ms))
                         mi <- mi + 1L
-                    Arr.finish resultArr
+                    resultArr - heapBase()
         @>
 
         // __str_replace_re: string offset -> RegExp offset -> replacement string offset -> result string offset
