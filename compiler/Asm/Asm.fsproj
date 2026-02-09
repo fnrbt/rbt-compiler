@@ -17,8 +17,5 @@
     <Compile Include="Jit.fs" />
   </ItemGroup>
 
-  <ItemGroup>
-    <ProjectReference Include="..\..\lib\BinStruct\BinStruct.fsproj" />
-  </ItemGroup>
 
 </Project>

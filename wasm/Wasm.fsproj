@@ -7,28 +7,15 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Codec: WASM binary format -->
-    <Compile Include="WasmCodec.Core.fs" />
-    <Compile Include="WasmCodec.Extended.fs" />
-    <Compile Include="WasmCodec.SIMD.fs" />
-    <Compile Include="WasmCodec.Atomic.fs" />
-    <Compile Include="WasmCodec.fs" />
-
-    <!-- Parser: WASM → AST -->
     <Compile Include="WasmAst.fs" />
     <Compile Include="WasmParser.fs" />
-
-    <!-- ToIR: WASM → HighLang -->
     <Compile Include="WasmToIR.fs" />
     <Compile Include="WasmGen.fs" />
-
-    <!-- Compile: orchestration -->
     <Compile Include="Compile.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\lib\BinStruct\BinStruct.fsproj" />
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
   </ItemGroup>
 
