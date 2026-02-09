@@ -235,158 +235,58 @@ let rec freeVarsL (e: LExpr) : Set<string> =
 // Use counting
 // ============================================================================
 
-/// Count uses of each variable in an expression (iterative for sequential cases)
+/// Count uses of each variable in an expression using a single mutable dictionary.
+/// Simple recursive walk — O(n) with O(1) amortized per variable reference.
 let countUses (e: CpsExpr) : Map<string, int> =
-    let addUse var counts =
-        match Map.tryFind var counts with
-        | Some n -> Map.add var (n + 1) counts
-        | None -> Map.add var 1 counts
+    let counts = System.Collections.Generic.Dictionary<string, int>()
+    let inline addUse (var: string) =
+        match counts.TryGetValue(var) with
+        | true, n -> counts.[var] <- n + 1
+        | _ -> counts.[var] <- 1
+    let countValue = function CpsVar x -> addUse x | CpsConst _ -> ()
+    let countValues vs = List.iter countValue vs
 
-    let countValue v counts =
-        match v with
-        | CpsVar x -> addUse x counts
-        | CpsConst _ -> counts
-
-    let countValues vs counts =
-        vs |> List.fold (fun acc v -> countValue v acc) counts
-
-    // Use explicit stack for sequential cases
-    let rec loop (e: CpsExpr) (pending: (CpsValue list) list) (counts: Map<string, int>) : Map<string, int> =
+    let rec loop (e: CpsExpr) : unit =
         match e with
-        // Sequential cases - continue with body, accumulate values to count
-        | CpsLetVal(_, v, body) ->
-            loop body ([v] :: pending) counts
-
-        | CpsLetPrim(_, _, args, body) ->
-            loop body (args :: pending) counts
-
-        | CpsLetLoad(_, _, ptr, body) ->
-            loop body ([ptr] :: pending) counts
-
-        | CpsStore(_, ptr, value, body) ->
-            loop body ([ptr; value] :: pending) counts
-
-        | CpsLetAllocBox(_, initial, body) ->
-            loop body ([initial] :: pending) counts
-
-        | CpsLetLoadBox(_, box, body) ->
-            loop body ([box] :: pending) counts
-
-        | CpsStoreBox(box, value, body) ->
-            loop body ([box; value] :: pending) counts
-
-        | CpsLetMakeClosure(_, _, captures, body) ->
-            loop body (captures :: pending) counts
-
-        | CpsLetEnvGet(_, _, body) ->
-            loop body pending counts
-
-        | CpsLetJsPropGet(_, obj, _, body) ->
-            loop body ([obj] :: pending) counts
-
-        | CpsJsPropSet(obj, _, value, body) ->
-            loop body ([obj; value] :: pending) counts
-
-        | CpsLetJsPropGetDyn(_, obj, key, body) ->
-            loop body ([obj; key] :: pending) counts
-
-        | CpsJsPropSetDyn(obj, key, value, body) ->
-            loop body ([obj; key; value] :: pending) counts
-
-        | CpsLetJsArrayGet(_, arr, idx, body) ->
-            loop body ([arr; idx] :: pending) counts
-
-        | CpsJsArraySet(arr, idx, value, body) ->
-            loop body ([arr; idx; value] :: pending) counts
-
-        | CpsLetJsNewArray(_, elems, body) ->
-            loop body (elems :: pending) counts
-
-        | CpsLetJsNewObject(_, props, body) ->
-            let vs = props |> List.map snd
-            loop body (vs :: pending) counts
-
-        | CpsLetThis(_, body) ->
-            loop body pending counts
-
-        | CpsLetFuncAddr(_, _, body) ->
-            loop body pending counts
-
-        | CpsLetICGet(_, obj, _, _, body) ->
-            loop body ([obj] :: pending) counts
-
-        | CpsCall(_, _, args, body) ->
-            loop body (args :: pending) counts
-
-        | CpsCallIndirect(_, addr, args, body) ->
-            loop body ((addr :: args) :: pending) counts
-
-        | CpsClosureCall(_, closure, args, body) ->
-            loop body ((closure :: args) :: pending) counts
-
-        | CpsJsCall(_, _, thisArg, args, body) ->
-            loop body ((thisArg :: args) :: pending) counts
-
-        | CpsJsCallIndirect(_, addr, thisArg, args, body) ->
-            loop body ((addr :: thisArg :: args) :: pending) counts
-
-        // Branching cases - recurse then apply pending
-        | CpsLetCont(_, _, _, contBody, body) ->
-            let contCounts = loop contBody [] Map.empty
-            let bodyCounts = loop body [] Map.empty
-            let merged = Map.fold (fun acc k v ->
-                match Map.tryFind k acc with
-                | Some n -> Map.add k (n + v) acc
-                | None -> Map.add k v acc) bodyCounts contCounts
-            applyPending pending merged
-
-        | CpsIf(cond, thn, els) ->
-            let thnCounts = loop thn [] Map.empty
-            let elsCounts = loop els [] Map.empty
-            let branchCounts = Map.fold (fun acc k v ->
-                let other = Map.tryFind k thnCounts |> Option.defaultValue 0
-                Map.add k (max v other) acc) thnCounts elsCounts
-            let withCond = countValue cond branchCounts
-            applyPending pending withCond
-
-        | CpsLetRec(funs, body) ->
-            let funCounts = funs |> List.map (fun f -> loop f.Body [] Map.empty)
-            let bodyCounts = loop body [] Map.empty
-            let merge a b = Map.fold (fun acc k v ->
-                match Map.tryFind k acc with
-                | Some n -> Map.add k (n + v) acc
-                | None -> Map.add k v acc) a b
-            let merged = funCounts |> List.fold merge bodyCounts
-            applyPending pending merged
-
+        | CpsLetVal(_, v, body) -> countValue v; loop body
+        | CpsLetPrim(_, _, args, body) -> countValues args; loop body
+        | CpsLetLoad(_, _, ptr, body) -> countValue ptr; loop body
+        | CpsStore(_, ptr, value, body) -> countValue ptr; countValue value; loop body
+        | CpsLetAllocBox(_, initial, body) -> countValue initial; loop body
+        | CpsLetLoadBox(_, box, body) -> countValue box; loop body
+        | CpsStoreBox(box, value, body) -> countValue box; countValue value; loop body
+        | CpsLetMakeClosure(_, _, captures, body) -> countValues captures; loop body
+        | CpsLetEnvGet(_, _, body) -> loop body
+        | CpsLetJsPropGet(_, obj, _, body) -> countValue obj; loop body
+        | CpsJsPropSet(obj, _, value, body) -> countValue obj; countValue value; loop body
+        | CpsLetJsPropGetDyn(_, obj, key, body) -> countValue obj; countValue key; loop body
+        | CpsJsPropSetDyn(obj, key, value, body) -> countValue obj; countValue key; countValue value; loop body
+        | CpsLetJsArrayGet(_, arr, idx, body) -> countValue arr; countValue idx; loop body
+        | CpsJsArraySet(arr, idx, value, body) -> countValue arr; countValue idx; countValue value; loop body
+        | CpsLetJsNewArray(_, elems, body) -> countValues elems; loop body
+        | CpsLetJsNewObject(_, props, body) -> List.iter (snd >> countValue) props; loop body
+        | CpsLetThis(_, body) -> loop body
+        | CpsLetFuncAddr(_, _, body) -> loop body
+        | CpsLetICGet(_, obj, _, _, body) -> countValue obj; loop body
+        | CpsCall(_, _, args, body) -> countValues args; loop body
+        | CpsCallIndirect(_, addr, args, body) -> countValue addr; countValues args; loop body
+        | CpsClosureCall(_, closure, args, body) -> countValue closure; countValues args; loop body
+        | CpsJsCall(_, _, thisArg, args, body) -> countValue thisArg; countValues args; loop body
+        | CpsJsCallIndirect(_, addr, thisArg, args, body) -> countValue addr; countValue thisArg; countValues args; loop body
+        | CpsLetCont(_, _, _, contBody, body) -> loop contBody; loop body
+        | CpsIf(cond, thn, els) -> countValue cond; loop thn; loop els
+        | CpsLetRec(funs, body) -> funs |> List.iter (fun f -> loop f.Body); loop body
         | CpsTry(body, catches, catchAll) ->
-            let bodyCounts = loop body [] Map.empty
-            let catchCounts = catches |> List.map (fun (_, _, h) -> loop h [] Map.empty)
-            let catchAllCounts = catchAll |> Option.map (fun c -> loop c [] Map.empty) |> Option.defaultValue Map.empty
-            let merge a b = Map.fold (fun acc k v ->
-                match Map.tryFind k acc with
-                | Some n -> Map.add k (n + v) acc
-                | None -> Map.add k v acc) a b
-            let merged = catchCounts |> List.fold merge (merge bodyCounts catchAllCounts)
-            applyPending pending merged
+            loop body
+            catches |> List.iter (fun (_, _, h) -> loop h)
+            catchAll |> Option.iter loop
+        | CpsAppCont(_, args) -> countValues args
+        | CpsThrow(_, payload) -> countValues payload
+        | CpsRethrow _ -> ()
+        | CpsHalt v -> countValue v
 
-        // Terminal cases - apply pending
-        | CpsAppCont(_, args) ->
-            applyPending pending (countValues args Map.empty)
-
-        | CpsThrow(_, payload) ->
-            applyPending pending (countValues payload Map.empty)
-
-        | CpsRethrow _ ->
-            applyPending pending Map.empty
-
-        | CpsHalt v ->
-            applyPending pending (countValue v Map.empty)
-
-    and applyPending (pending: (CpsValue list) list) (counts: Map<string, int>) : Map<string, int> =
-        pending |> List.fold (fun acc vals -> countValues vals acc) counts
-
-    loop e [] Map.empty
+    loop e
+    counts |> Seq.fold (fun m kv -> Map.add kv.Key kv.Value m) Map.empty
 
 // ============================================================================
 // Linearization transformation
@@ -443,8 +343,11 @@ let linearizePrim (p: CpsPrim) : LPrim =
     | CpsIntrinsic intr -> LIntrinsic intr
 
 /// Linearize an expression (iterative for sequential cases, stack-safe)
-/// For each binding, we compute use counts and insert LetDup as needed
+/// For each binding, we look up pre-computed use counts and insert LetDup as needed
 let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
+    linearizeWithCounts ctx (countUses e) e
+
+and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsExpr) : LExpr =
     // Use an explicit stack for tail-recursive sequential cases
     // This prevents stack overflow on deeply nested let-chains
     let rec loop (ctx: LinearCtx) (e: CpsExpr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
@@ -452,7 +355,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         // Sequential binding cases - push frame and continue with body
         | CpsLetVal(var, value, body) ->
             let lv, ctx' = linearizeValue ctx value
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetVal(var, lv, wrapper result)
@@ -460,7 +363,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetPrim(var, prim, args, body) ->
             let largs, ctx' = linearizeValues ctx args
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetPrim(var, linearizePrim prim, largs, wrapper result)
@@ -468,7 +371,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetLoad(var, width, ptr, body) ->
             let lptr, ctx' = linearizeValue ctx ptr
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetLoad(var, width, lptr, wrapper result)
@@ -482,7 +385,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetAllocBox(var, initial, body) ->
             let linitial, ctx' = linearizeValue ctx initial
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetAllocBox(var, linitial, wrapper result)
@@ -490,7 +393,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetLoadBox(var, box, body) ->
             let lbox, ctx' = linearizeValue ctx box
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetLoadBox(var, lbox, wrapper result)
@@ -504,14 +407,14 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetMakeClosure(var, funcName, captures, body) ->
             let lcaptures, ctx' = linearizeValues ctx captures
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)
             loop ctx''' body ((ctx''', frame) :: stack)
 
         | CpsLetEnvGet(var, slot, body) ->
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx', wrapper = createCopies ctx var uses
             let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
             let frame = fun result -> LLetEnvGet(var, slot, wrapper result)
@@ -519,7 +422,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetJsPropGet(var, obj, prop, body) ->
             let lobj, ctx' = linearizeValue ctx obj
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetJsPropGet(var, lobj, prop, wrapper result)
@@ -534,7 +437,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsLetJsPropGetDyn(var, obj, key, body) ->
             let lobj, ctx' = linearizeValue ctx obj
             let lkey, ctx'' = linearizeValue ctx' key
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LLetJsPropGetDyn(var, lobj, lkey, wrapper result)
@@ -550,7 +453,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsLetJsArrayGet(var, arr, idx, body) ->
             let larr, ctx' = linearizeValue ctx arr
             let lidx, ctx'' = linearizeValue ctx' idx
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LLetJsArrayGet(var, larr, lidx, wrapper result)
@@ -565,7 +468,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetJsNewArray(var, elems, body) ->
             let lelems, ctx' = linearizeValues ctx elems
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetJsNewArray(var, lelems, wrapper result)
@@ -578,21 +481,21 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                     let lv, ctx' = linearizeValue ctx v
                     linearizeProps ctx' ((name, lv) :: acc) rest
             let lprops, ctx' = linearizeProps ctx [] props
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetJsNewObject(var, lprops, wrapper result)
             loop ctx''' body ((ctx''', frame) :: stack)
 
         | CpsLetThis(var, body) ->
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx', wrapper = createCopies ctx var uses
             let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
             let frame = fun result -> LLetThis(var, wrapper result)
             loop ctx'' body ((ctx'', frame) :: stack)
 
         | CpsLetFuncAddr(var, funcName, body) ->
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx', wrapper = createCopies ctx var uses
             let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
             let frame = fun result -> LLetFuncAddr(var, funcName, wrapper result)
@@ -600,7 +503,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsLetICGet(var, obj, propHash, icDataAddr, body) ->
             let lobj, ctx' = linearizeValue ctx obj
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)
@@ -608,7 +511,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsCall(var, func, args, body) ->
             let largs, ctx' = linearizeValues ctx args
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx'', wrapper = createCopies ctx' var uses
             let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
             let frame = fun result -> LCall(var, func, largs, wrapper result)
@@ -617,7 +520,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsCallIndirect(var, addr, args, body) ->
             let laddr, ctx' = linearizeValue ctx addr
             let largs, ctx'' = linearizeValues ctx' args
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LCallIndirect(var, laddr, largs, wrapper result)
@@ -626,7 +529,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsClosureCall(var, closure, args, body) ->
             let lclosure, ctx' = linearizeValue ctx closure
             let largs, ctx'' = linearizeValues ctx' args
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LClosureCall(var, lclosure, largs, wrapper result)
@@ -635,7 +538,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsJsCall(var, func, thisArg, args, body) ->
             let lthis, ctx' = linearizeValue ctx thisArg
             let largs, ctx'' = linearizeValues ctx' args
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx''', wrapper = createCopies ctx'' var uses
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LJsCall(var, func, lthis, largs, wrapper result)
@@ -645,7 +548,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
             let laddr, ctx' = linearizeValue ctx addr
             let lthis, ctx'' = linearizeValue ctx' thisArg
             let largs, ctx''' = linearizeValues ctx'' args
-            let uses = countUses body |> Map.tryFind var |> Option.defaultValue 0
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx4, wrapper = createCopies ctx''' var uses
             let ctx5 = { ctx4 with Copies = Map.add var copies ctx4.Copies }
             let frame = fun result -> LJsCallIndirect(var, laddr, lthis, largs, wrapper result)
@@ -655,8 +558,8 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsLetCont(name, pars, kind, contBody, body) ->
             // Continuations are tricky - params are bound in contBody
             let contCtx = { ctx with Copies = Map.empty }
-            let lcontBody = linearize contCtx contBody
-            let lbody = linearize ctx body
+            let lcontBody = linearizeWithCounts contCtx useCounts contBody
+            let lbody = linearizeWithCounts ctx useCounts body
 
             // Convert CpsConvert.LambdaKind to Linearity.LambdaKind
             let lkind = match kind with
@@ -700,7 +603,7 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                                 (vals @ [lval], c')
                             ) ([], ctx)
 
-                        let lbody' = linearize ctx' body
+                        let lbody' = linearizeWithCounts ctx' useCounts body
                         LLetCont(name, envParams, Escaping, lcontBodyFinal,
                             LLetMakeClosure(name, name, captureVals, lbody'))
 
@@ -708,25 +611,25 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
 
         | CpsIf(cond, thn, els) ->
             let lcond, ctx' = linearizeValue ctx cond
-            let lthn = linearize ctx' thn
-            let lels = linearize ctx' els
+            let lthn = linearizeWithCounts ctx' useCounts thn
+            let lels = linearizeWithCounts ctx' useCounts els
             applyStack (LIf(lcond, lthn, lels)) stack
 
         | CpsLetRec(funs, body) ->
             // LetRec: linearize each function body and the main body independently
             let lfuns = funs |> List.map (fun f ->
                 let funCtx = { ctx with Copies = Map.empty }
-                { Name = f.Name; Params = f.Params; Body = linearize funCtx f.Body } : LFunDef)
-            let lbody = linearize ctx body
+                { Name = f.Name; Params = f.Params; Body = linearizeWithCounts funCtx useCounts f.Body } : LFunDef)
+            let lbody = linearizeWithCounts ctx useCounts body
             // For now, hoist letrec funs to top-level by failing gracefully
             // (the pipeline doesn't currently produce CpsLetRec)
             applyStack lbody stack
 
         | CpsTry(body, catches, catchAll) ->
-            let lbody = linearize ctx body
+            let lbody = linearizeWithCounts ctx useCounts body
             let lcatches = catches |> List.map (fun (tag, pars, h) ->
-                (tag, pars, linearize ctx h))
-            let lcatchAll = catchAll |> Option.map (linearize ctx)
+                (tag, pars, linearizeWithCounts ctx useCounts h))
+            let lcatchAll = catchAll |> Option.map (linearizeWithCounts ctx useCounts)
             applyStack (LTry(lbody, lcatches, lcatchAll)) stack
 
         // Terminal cases - apply stack

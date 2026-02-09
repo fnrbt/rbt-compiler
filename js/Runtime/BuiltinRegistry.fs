@@ -64,35 +64,86 @@ let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
 // Compilation Pipeline
 // ============================================================================
 
-/// Compile a QuoteLang body to machine code as a callable function
-/// Uses internal calling convention (args on stack at [rbp+16], [rbp+24], ...)
-let private compileBuiltin (jitCompiler: JitCompiler) (backend: IBackend) (name: string) (parameters: string list) (body: HL.Expr) : int64 =
+/// Pending builtin definitions to be batch-compiled
+let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * MethodInfo option>()
+
+/// Rewrite HL.Builtin(name, args) → HL.Call(name, args) for intra-module references
+let private rewriteBuiltinCalls (names: Set<string>) (expr: HL.Expr) : HL.Expr =
+    let rec rw e =
+        match e with
+        | HL.Builtin(name, args) when Set.contains name names -> HL.Call(name, List.map rw args)
+        | HL.Builtin(name, args) -> HL.Builtin(name, List.map rw args)
+        | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _ | HL.Continue _ | HL.Rethrow _ -> e
+        | HL.Let(ns, v, b) -> HL.Let(ns, rw v, rw b)
+        | HL.Set(n, v) -> HL.Set(n, rw v)
+        | HL.LetRec(bs, b) -> HL.LetRec(bs |> List.map (fun (n, ps, b) -> (n, ps, rw b)), rw b)
+        | HL.Lambda(ps, b) -> HL.Lambda(ps, rw b)
+        | HL.Seq(a, b) -> HL.Seq(rw a, rw b)
+        | HL.If(c, t, el) -> HL.If(rw c, rw t, rw el)
+        | HL.Block b -> HL.Block(rw b)
+        | HL.Loop b -> HL.Loop(rw b)
+        | HL.Break(d, vs) -> HL.Break(d, List.map rw vs)
+        | HL.Return vs -> HL.Return(List.map rw vs)
+        | HL.Op(op, args) -> HL.Op(op, List.map rw args)
+        | HL.Load(w, p) -> HL.Load(w, rw p)
+        | HL.Store(w, p, v) -> HL.Store(w, rw p, rw v)
+        | HL.JsOp(op, args) -> HL.JsOp(op, List.map rw args)
+        | HL.JsPropGet(o, p) -> HL.JsPropGet(rw o, p)
+        | HL.JsPropSet(o, p, v) -> HL.JsPropSet(rw o, p, rw v)
+        | HL.JsPropGetDyn(o, k) -> HL.JsPropGetDyn(rw o, rw k)
+        | HL.JsPropSetDyn(o, k, v) -> HL.JsPropSetDyn(rw o, rw k, rw v)
+        | HL.JsArrayGet(a, i) -> HL.JsArrayGet(rw a, rw i)
+        | HL.JsArraySet(a, i, v) -> HL.JsArraySet(rw a, rw i, rw v)
+        | HL.JsNewArray es -> HL.JsNewArray(List.map rw es)
+        | HL.JsNewObject ps -> HL.JsNewObject(ps |> List.map (fun (k, v) -> (k, rw v)))
+        | HL.Call(f, args) -> HL.Call(f, List.map rw args)
+        | HL.CallIndirect(a, args) -> HL.CallIndirect(rw a, List.map rw args)
+        | HL.Intrinsic(i, args) -> HL.Intrinsic(i, List.map rw args)
+        | HL.Throw(t, ps) -> HL.Throw(t, List.map rw ps)
+        | HL.Try(b, cs, ca) -> HL.Try(rw b, cs |> List.map (fun (t, bs, h) -> (t, bs, rw h)), ca |> Option.map rw)
+        | HL.JsCall(f, th, args) -> HL.JsCall(f, rw th, List.map rw args)
+        | HL.JsCallIndirect(a, th, args) -> HL.JsCallIndirect(rw a, rw th, List.map rw args)
+        | HL.ICGet(o, h, a) -> HL.ICGet(rw o, h, a)
+        | HL.Await(p, ap) -> HL.Await(rw p, ap)
+        | HL.Yield(v, gs) -> HL.Yield(rw v, gs)
+    rw expr
+
+/// Compile all pending builtins as a single HL.Module
+let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
+    if pendingBuiltins.Count = 0 then ()
+    else
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let funDef: HL.FunDef = {
-        Name = name
-        Params = parameters
-        ResultCount = 1
-        Body = body
-    }
+    // Deduplicate: later registration overrides earlier (same name)
+    let deduped =
+        let seen = System.Collections.Generic.Dictionary<string, int>()
+        for i = 0 to pendingBuiltins.Count - 1 do
+            let (name, _, _, _) = pendingBuiltins.[i]
+            seen.[name] <- i
+        [| for i = 0 to pendingBuiltins.Count - 1 do
+               let (name, _, _, _) = pendingBuiltins.[i]
+               if seen.[name] = i then yield pendingBuiltins.[i] |]
+    let nameSet = deduped |> Array.map (fun (name, _, _, _) -> name) |> Set.ofArray
+    let funDefs = deduped |> Array.map (fun (name, pars, body, _) ->
+        { HL.FunDef.Name = name; HL.FunDef.Params = pars; HL.FunDef.ResultCount = 1;
+          HL.FunDef.Body = rewriteBuiltinCalls nameSet body }) |> Array.toList
     let hlModule: HL.Module = {
-        Functions = [funDef]
+        Functions = funDefs
         Main = HL.Return [HL.Const 0L]
     }
-    let t0 = sw.ElapsedMilliseconds
     let cpsModule = NewPipeline.compileNew hlModule
-    let t1 = sw.ElapsedMilliseconds
     let linearModule = Linearity.linearizeProgram cpsModule
-    let t2 = sw.ElapsedMilliseconds
     let lowModule = LowerToLowIR.lowerProgram linearModule
-    let t3 = sw.ElapsedMilliseconds
-    let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = name)
     let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
-    let code = Js.IR.LowCodeGen.compileFunctionToBytes backend registry lowFun
-    let t4 = sw.ElapsedMilliseconds
-    let result = int64 (jitCompiler.WriteCode(code))
-    if t4 > 100L then
-        eprintfn "  [slow] %s: pipeline=%dms linear=%dms lower=%dms codegen=%dms total=%dms" name (t1-t0) (t2-t1) (t3-t2) (t4-t3) t4
-    result
+    let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule
+    let codeBase = jitCompiler.WriteCode(code)
+    for (name, pars, _, mi) in deduped do
+        let offset = Map.tryFind name labelOffsets |> Option.defaultValue 0
+        let addr = int64 codeBase + int64 offset
+        let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi }
+        builtinsByName <- Map.add name builtin builtinsByName
+        mi |> Option.iter (fun m -> builtinsByMethod.[m] <- builtin)
+    eprintfn "[builtins] compiled %d builtins in %dms" deduped.Length sw.ElapsedMilliseconds
+    pendingBuiltins.Clear()
 
 /// Extract parameters and body from a quotation
 let private extractParams (expr: Expr) : string list * Expr =
@@ -109,21 +160,13 @@ let private extractParams (expr: Expr) : string list * Expr =
 /// Register a builtin by its marker function quotation and implementation quotation
 /// The marker is the function signature, the impl is the actual code
 let registerBuiltin (marker: Expr) (impl: Expr) =
-    match jit, backend with
-    | Some jitCompiler, Some be ->
-        let mi = getMethodInfo marker
-        let name = mi.Name
-        let (parameters, body) = extractParams impl
-        let hlBody = QLang.compileTypedQuotation body
-        let addr = compileBuiltin jitCompiler be name parameters hlBody
-        let builtin = { Name = name; Address = addr; ParamCount = parameters.Length; MethodInfo = Some mi }
-        builtinsByMethod.[mi] <- builtin
-        builtinsByName <- Map.add name builtin builtinsByName
-        // Register with QuoteLang compiler for builtin call recognition
-        QLang.registerBuiltinMethod mi
-        printfn "  compiled %s(%d params) @ 0x%X" name parameters.Length addr
-    | _ ->
-        failwith "BuiltinRegistry not initialized - call initialize first"
+    let mi = getMethodInfo marker
+    let name = mi.Name
+    let (parameters, body) = extractParams impl
+    let hlBody = QLang.compileTypedQuotation body
+    pendingBuiltins.Add((name, parameters, hlBody, Some mi))
+    // Register with QuoteLang compiler for builtin call recognition
+    QLang.registerBuiltinMethod mi
 
 /// Register a builtin with typed marker
 let registerBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
@@ -151,20 +194,15 @@ let getAddressByMethod (mi: MethodInfo) : int64 =
 
 /// Define a builtin by name (legacy API)
 let private define (name: string) (quotation: Expr<_>) =
-    match jit, backend with
-    | Some jitCompiler, Some be ->
-        let (parameters, body) = extractParams quotation.Raw
-        let hlBody = QLang.compileTypedQuotation body
-        let addr = compileBuiltin jitCompiler be name parameters hlBody
-        let builtin = { Name = name; Address = addr; ParamCount = parameters.Length; MethodInfo = None }
-        builtinsByName <- Map.add name builtin builtinsByName
-        printfn "  compiled %s(%d params) @ 0x%X" name parameters.Length addr
-    | _ ->
-        failwith "BuiltinRegistry not initialized"
+    let (parameters, body) = extractParams quotation.Raw
+    let hlBody = QLang.compileTypedQuotation body
+    pendingBuiltins.Add((name, parameters, hlBody, None))
 
 /// Initialize the builtin registry
-/// Must be called before any builtin lookup
-let initialize (jitCompiler: JitCompiler) =
+/// Must be called before any builtin lookup.
+/// registerExtra is called to register additional builtins (e.g. SpecBuiltins)
+/// before the single batch compilation.
+let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
     if initialized then ()
     else
         jit <- Some jitCompiler
@@ -3140,6 +3178,12 @@ let initialize (jitCompiler: JitCompiler) =
                 3L                                        // return undefined
         @>
 
+        // Register extra builtins (SpecBuiltins etc.) into same batch
+        registerExtra()
+
+        // Compile all builtins in one batch
+        compileAllPending jitCompiler (backend.Value)
+
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 
@@ -3169,8 +3213,3 @@ let isBuiltin (name: string) : bool =
 let getAllNames () : string list =
     builtinsByName |> Map.toList |> List.map fst
 
-/// Get JIT compiler (for spec builtins registration)
-let getJit () : JitCompiler option = jit
-
-/// Get backend (for spec builtins registration)
-let getBackend () : IBackend option = backend

@@ -21,23 +21,28 @@ let private ensureJitInitialized() =
     match globalTestJit with
     | Some jit -> jit
     | None ->
+        let sw = System.Diagnostics.Stopwatch.StartNew()
         if Js.Runtime.Heap.globalHeap.IsNone then
             Js.Runtime.Heap.initDefault()
         initHeapState()
         let jit = new JitCompiler(4 * 1024 * 1024)  // 4 MB
+        let t0 = sw.ElapsedMilliseconds
 
-        // Initialize builtin registry (compiled promise operations, etc.)
-        Js.Runtime.BuiltinRegistry.initialize jit
+        // Initialize builtin registry (all builtins compiled in one batch)
+        Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
+        let t1 = sw.ElapsedMilliseconds
 
         // Initialize IC slow path (needed for dynamic property access)
         Js.Compile.Compile.initializeIC jit
-
-        // Register spec-like builtins (strictEqual, typeof, etc.)
-        Js.Runtime.SpecBuiltins.register()
+        let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
         Js.Runtime.Builtins.initGlobalThis() |> ignore
         Js.Runtime.Prelude.load jit
+        let t3 = sw.ElapsedMilliseconds
+
+        eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
+            t0 (t1-t0) (t2-t1) (t3-t2) t3
 
         globalTestJit <- Some jit
         jit
@@ -1998,6 +2003,7 @@ let main args =
         // Full test suite
         runAllTests()
 
+        Js.Compile.Compile.dumpTimingStats()
         printfn "=== Done ==="
         printfn "(Run with --repl for interactive mode)"
         0

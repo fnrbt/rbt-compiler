@@ -113,18 +113,32 @@ type CompiledFunc = delegate of unit -> int64
 // Full Compilation Pipeline
 // ============================================================================
 
-/// Run a function on a thread with a large stack (64MB) to avoid stack overflow
-/// on deeply nested IR from complex JS programs and builtins
+/// Reusable large-stack worker thread to avoid creating 64MB threads per compilation.
+/// The thread blocks on a semaphore waiting for work, executes it, and signals completion.
+let private workerWork = System.Threading.SemaphoreSlim(0, 1)
+let private workerDone = System.Threading.SemaphoreSlim(0, 1)
+let mutable private workerFunc: (unit -> unit) = fun () -> ()
+let private workerThread =
+    let t = System.Threading.Thread(
+        (fun () ->
+            while true do
+                workerWork.Wait()
+                workerFunc()
+                workerDone.Release() |> ignore
+        ), 64 * 1024 * 1024)
+    t.IsBackground <- true
+    t.Start()
+    t
+
+/// Run a function on the reusable large-stack thread
 let private runWithLargeStack (f: unit -> 'T) : 'T =
     let mutable result = Unchecked.defaultof<'T>
     let mutable exn: System.Exception = null
-    let thread = System.Threading.Thread(
-        (fun () ->
-            try result <- f()
-            with e -> exn <- e
-        ), 64 * 1024 * 1024)
-    thread.Start()
-    thread.Join()
+    workerFunc <- fun () ->
+        try result <- f()
+        with e -> exn <- e
+    workerWork.Release() |> ignore
+    workerDone.Wait()
     if exn <> null then raise exn
     result
 
@@ -136,15 +150,37 @@ let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
         let anfProg = ANF.anfModule prog
         CpsConvert.convertModule anfProg
 
+/// Accumulated timing stats for compilation phases (milliseconds)
+let mutable private timeCps = 0L
+let mutable private timeLinearity = 0L
+let mutable private timeLower = 0L
+let mutable private timeCodegen = 0L
+let mutable private timeTotal = 0L
+let mutable private compileCount = 0
+
+let dumpTimingStats () =
+    if compileCount > 0 then
+        eprintfn "[compile-stats] %d compilations: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms"
+            compileCount timeCps timeLinearity timeLower timeCodegen timeTotal
+
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
     runWithLargeStack (fun () ->
         LowerToLowIR.heapBaseAddr <- int64 (readHeapStateField 8)
+        let sw = System.Diagnostics.Stopwatch.StartNew()
         let prog: HL.Module = { Functions = []; Main = ir }
         let cpsProg = compileModuleToCps prog
+        let t1 = sw.ElapsedMilliseconds
         let linearProg = Linearity.linearizeProgram cpsProg
+        let t2 = sw.ElapsedMilliseconds
         let lowProg = LowerToLowIR.lowerProgram linearProg
+        let t3 = sw.ElapsedMilliseconds
         let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
+        let t4 = sw.ElapsedMilliseconds
+        compileCount <- compileCount + 1
+        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+        timeTotal <- timeTotal + t4
         jit.WriteCode(code)
     )
 
@@ -156,10 +192,19 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- int64 (readHeapStateField 8)  // HeapBase at offset 8
+        let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
+        let t1 = sw.ElapsedMilliseconds
         let linearProg = Linearity.linearizeProgram cpsProg
+        let t2 = sw.ElapsedMilliseconds
         let lowProg = LowerToLowIR.lowerProgram linearProg
+        let t3 = sw.ElapsedMilliseconds
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg
+        let t4 = sw.ElapsedMilliseconds
+        compileCount <- compileCount + 1
+        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+        timeTotal <- timeTotal + t4
         let codeBase = jit.WriteCode(code)
         // Patch FuncTable entries with absolute function addresses
         // JsToIR closure funcTable entries
