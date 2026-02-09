@@ -1,5 +1,5 @@
 /// Two-space copying garbage collector
-/// Uses new 3-bit tagging and JsVal/HeapVal discriminated unions
+/// Uses uniform 4-byte headers: [tag:8][gc:8][slotCount:16]
 module Js.Runtime.Gc
 
 open System.Runtime.InteropServices
@@ -9,20 +9,22 @@ open Js.Object.JsObject
 open Js.Runtime.Heap
 
 // ============================================================================
-// Heap Object Layout Constants
+// Heap Object Layout
 // ============================================================================
 
-/// Header size in bytes (8-byte header: tag, flags, reserved, payload)
-let HEADER_BYTES = 8
+/// Uniform header: [tag:8][gc:8][slotCount:16] = 4 bytes
+/// Tags: 0=Number, 1=String, 2=Object, 3=Closure, 4=Array, 6=RegExp
+/// Scannable types (contain JS value slots): Object(2), Closure(3), Array(4)
+/// Raw types (opaque bytes after header): Number(0), String(1), RegExp(6)
 
-/// Slot size in bytes (4-byte compressed pointers)
-let SLOT_BYTES = 4
-
-/// Maximum slots per object (for copy sizing)
-let MAX_OBJECT_SLOTS = 32
-
-/// Maximum copy size (header + max slots)
-let COPY_SIZE = HEADER_BYTES + SLOT_BYTES * MAX_OBJECT_SLOTS
+/// Compute the allocated size of a heap object from its 4-byte header
+let objectSize (objPtr: nativeint) : int =
+    let tag = int (Marshal.ReadByte(objPtr))
+    let slotCount = int (Marshal.ReadInt16(objPtr + 2n))
+    match tag with
+    | 0 -> 16                                     // Number: 4 header + 8 float = 12, pad to 16
+    | 1 | 6 -> (4 + slotCount + 7) &&& ~~~7       // String/RegExp: 4 header + bytes, align to 8
+    | _ -> (4 + slotCount * 4 + 7) &&& ~~~7        // Object/Closure/Array: 4 header + slots*4, align to 8
 
 // ============================================================================
 // Value Classification (using 3-bit tagging)
@@ -31,31 +33,20 @@ let COPY_SIZE = HEADER_BYTES + SLOT_BYTES * MAX_OBJECT_SLOTS
 /// Check if a raw value is a heap pointer in the given region
 /// Uses 3-bit tagging: tag=000 means heap pointer (8-byte aligned)
 let isHeapPointerInRegion (value: int64) (regionBase: nativeint) (regionLimit: nativeint) : bool =
-    // Check tag=000 (heap pointer) and non-zero
     if getTag value <> Tag.Heap || value = 0L then
         false
     else
-        // With 3-bit tagging, heap pointers are the raw address (already 8-byte aligned)
         let ptr = nativeint value
         ptr >= regionBase && ptr < regionLimit
-
-/// Read the heap object tag byte from a pointer
-let readHeapTag (ptr: nativeint) : byte =
-    Marshal.ReadByte(ptr)
-
-/// Read the payload (upper 32 bits of header) - used for length/shapeId
-let readHeaderPayload (ptr: nativeint) : int32 =
-    Marshal.ReadInt32(ptr + nativeint 4)
 
 // ============================================================================
 // Object Copying
 // ============================================================================
 
-/// Copy an object from from-space to to-space
+/// Copy an object from from-space to to-space (variable size)
 /// Returns the new location
-let copyObject (fromPtr: nativeint) (toPtr: nativeint) : nativeint =
-    // Copy fixed size (simple but wasteful - could optimize by object type)
-    for i = 0 to COPY_SIZE - 1 do
+let copyObject (fromPtr: nativeint) (toPtr: nativeint) (size: int) : nativeint =
+    for i = 0 to size - 1 do
         Marshal.WriteByte(toPtr + nativeint i, Marshal.ReadByte(fromPtr + nativeint i))
 
     // Write forwarding pointer in old location (negative value = forwarded)
@@ -72,7 +63,7 @@ let tryGetForwardingPtr (objPtr: nativeint) : nativeint option =
         None
 
 // ============================================================================
-// Slot Scanning (by heap object type)
+// Slot Scanning (generic, driven by uniform header)
 // ============================================================================
 
 /// Scan and update a single compressed slot if it contains a heap pointer
@@ -89,10 +80,8 @@ let scanAndUpdateSlot
     let slotValue =
         let tag = slotOffset &&& 0b111L
         if tag = 0L && slotOffset <> 0L then
-            // Heap pointer offset: convert to absolute
             int64 heapBase + slotOffset
         else
-            // Smi, null, undefined, true, false - just the tag value
             slotOffset
 
     // Check if it's a heap pointer in from-space
@@ -101,69 +90,31 @@ let scanAndUpdateSlot
 
         match tryGetForwardingPtr oldObjPtr with
         | Some newPtr ->
-            // Already copied, update slot with new offset from heapBase
             Marshal.WriteInt32(slotAddr, int32 (int64 newPtr - int64 heapBase))
         | None ->
-            // Not copied yet, copy now
             let newPtr = !toFree
-            copyObject oldObjPtr newPtr |> ignore
-            toFree := newPtr + nativeint COPY_SIZE
+            let size = objectSize oldObjPtr
+            copyObject oldObjPtr newPtr size |> ignore
+            toFree := newPtr + nativeint size
 
-            // Update slot with new offset from heapBase
             Marshal.WriteInt32(slotAddr, int32 (int64 newPtr - int64 heapBase))
 
-/// Scan an object's slots and update any heap pointers
-/// Uses HeapObjTag constants for type discrimination
+/// Scan an object's slots generically using the uniform header
+/// Scannable types (tag >= 2 and tag != 6): scan slotCount 32-bit slots at offset 4
 let scanObject
     (objPtr: nativeint)
     (fromBase: nativeint)
     (fromLimit: nativeint)
     (toFree: nativeint ref)
     : unit =
-    let heapTag = readHeapTag objPtr
-
-    match heapTag with
-    | tag when tag = HeapObjTag.Number ->
-        // Number - no slots to scan (just float64 data at offset 8)
-        ()
-
-    | tag when tag = HeapObjTag.String ->
-        // String - no slots to scan (just UTF-8 bytes at offset 8)
-        ()
-
-    | tag when tag = HeapObjTag.Object ->
-        // Object - scan property slots based on shape
-        let shapeId = readHeaderPayload objPtr
-        let shape = Js.Object.Shape.registry.GetShape(int64 shapeId)
-
-        match shape with
-        | Some s ->
-            let maxSlot =
-                if s.PropertyMap.Count = 0 then -1
-                else s.PropertyMap.Values |> Seq.max
-
-            // Scan each slot
-            for i = 0 to maxSlot do
-                let slotAddr = objPtr + nativeint (HEADER_BYTES + i * SLOT_BYTES)
-                scanAndUpdateSlot slotAddr fromBase fromLimit toFree
-        | None -> ()
-
-    | tag when tag = HeapObjTag.Function ->
-        // Function - may have closure slots
-        // TODO: Scan closure captures if stored as slots
-        ()
-
-    | tag when tag = HeapObjTag.Array ->
-        // Array - scan element slots
-        let length = readHeaderPayload objPtr
-
-        for i = 0 to length - 1 do
-            let slotAddr = objPtr + nativeint (HEADER_BYTES + i * SLOT_BYTES)
+    let tag = int (Marshal.ReadByte(objPtr))
+    // Scannable types: Object(2), Closure(3), Array(4)
+    // Non-scannable: Number(0), String(1), RegExp(6)
+    if tag >= 2 && tag <> 6 then
+        let slotCount = int (Marshal.ReadInt16(objPtr + 2n))
+        for i = 0 to slotCount - 1 do
+            let slotAddr = objPtr + nativeint (4 + i * 4)
             scanAndUpdateSlot slotAddr fromBase fromLimit toFree
-
-    | _ ->
-        // Unknown heap type - skip
-        ()
 
 // ============================================================================
 // Main GC Entry Point
@@ -187,7 +138,6 @@ let collect (heap: Heap) (stackBase: nativeint) (stackTop: nativeint) : unit =
         let rawValue = Marshal.ReadInt64(stackPtr)
 
         // Stack values are 32-bit offsets (upper bits zero)
-        // Convert offset to absolute address for heap pointer check
         let tag = rawValue &&& 0b111L
         let absValue =
             if tag = 0L && rawValue <> 0L then
@@ -195,32 +145,30 @@ let collect (heap: Heap) (stackBase: nativeint) (stackTop: nativeint) : unit =
             else
                 rawValue
 
-        // Check if this stack slot contains a heap pointer
         if isHeapPointerInRegion absValue fromBase fromLimit then
             let objPtr = nativeint absValue
 
             match tryGetForwardingPtr objPtr with
             | Some newPtr ->
-                // Already copied, update stack slot with new offset
                 Marshal.WriteInt64(stackPtr, int64 newPtr - int64 heapBase)
             | None ->
-                // Copy object to to-space
+                let size = objectSize objPtr
                 let newPtr = toFree
-                copyObject objPtr newPtr |> ignore
-                toFree <- toFree + nativeint COPY_SIZE
+                copyObject objPtr newPtr size |> ignore
+                toFree <- toFree + nativeint size
 
-                // Update stack slot with new offset from heapBase
                 Marshal.WriteInt64(stackPtr, int64 newPtr - int64 heapBase)
 
         stackPtr <- stackPtr + nativeint 8
 
     // =========================================================================
-    // Phase 2: Cheney scan - process copied objects
+    // Phase 2: Cheney scan - process copied objects (variable-size advance)
     // =========================================================================
     let toFreeRef = ref toFree
     while scanPtr < !toFreeRef do
+        let size = objectSize scanPtr
         scanObject scanPtr fromBase fromLimit toFreeRef
-        scanPtr <- scanPtr + nativeint COPY_SIZE
+        scanPtr <- scanPtr + nativeint size
 
     let toFree = !toFreeRef
 
@@ -229,4 +177,3 @@ let collect (heap: Heap) (stackBase: nativeint) (stackTop: nativeint) : unit =
     // =========================================================================
     let bytesUsed = int (toFree - toBase)
     heap.FlipSpaces(bytesUsed)
-

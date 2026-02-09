@@ -661,8 +661,12 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 | AwaitResume | Escaping ->
                     let bodyFreeVars = freeVarsL lcontBody
                     let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
+                    // Self-reference: if name appears in freeVars (e.g. loop cont calling itself),
+                    // exclude it from captures and bind name = envParam inside the body
+                    let isSelfRef = List.contains name freeVars
+                    let captureVars = if isSelfRef then List.filter (fun v -> v <> name) freeVars else freeVars
 
-                    if List.isEmpty freeVars then
+                    if List.isEmpty captureVars && not isSelfRef then
                         LLetCont(name, pars, Escaping, lcontBody, lbody)
                     else
                         let envParam = ctx.Fresh.Fresh "env"
@@ -674,16 +678,20 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                             | fv :: rest ->
                                 LLetEnvGet(fv, slot, addEnvGets (slot + 1) rest innerBody)
 
-                        let lcontBodyWithEnv = addEnvGets 0 freeVars lcontBody
+                        let lcontBodyWithEnv = addEnvGets 0 captureVars lcontBody
+                        // If self-referential, bind name = env param (the closure IS the env)
+                        let lcontBodyFinal =
+                            if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
+                            else lcontBodyWithEnv
 
                         let captureVals, ctx' =
-                            freeVars |> List.fold (fun (vals, c) fv ->
+                            captureVars |> List.fold (fun (vals, c) fv ->
                                 let lval, c' = linearizeValue c (CpsVar fv)
                                 (vals @ [lval], c')
                             ) ([], ctx)
 
                         let lbody' = linearize ctx' body
-                        LLetCont(name, envParams, Escaping, lcontBodyWithEnv,
+                        LLetCont(name, envParams, Escaping, lcontBodyFinal,
                             LLetMakeClosure(name, name, captureVals, lbody'))
 
             applyStack terminal stack

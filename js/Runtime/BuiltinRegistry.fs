@@ -176,40 +176,38 @@ let initialize (jitCompiler: JitCompiler) =
         // Promise builtins
         // =========================================================================
 
+        // Promise layout (uniform header):
+        // [header:4][shapeId:4][state:4][value:4][continuation:4] = 24 bytes
         define "__promise_create" <@ fun (unitVar0: int64) ->
             let baseAddr = allocPtr()
             allocPtrSet (baseAddr + PromiseSize) |> ignore
-            let p: Ptr<PromiseHeader> = ptr baseAddr
-            (p .*-> fun h -> h.State) *<- StatePending
-            (p .*-> fun h -> h.Value) *<- 0
-            (p .*-> fun h -> h.Continuation) *<- 0L
+            store32i baseAddr PromiseHeaderVal |> ignore           // header: tag=2(Object), slotCount=4
+            store32i (baseAddr + 4L) 0L |> ignore                 // shapeId = 0
+            store32i (baseAddr + PromiseStateOffset) (int64 StatePending) |> ignore
+            store32i (baseAddr + PromiseValueOffset) 0L |> ignore
+            store32i (baseAddr + PromiseContinuationOffset) 0L |> ignore
             baseAddr - heapBase()  // return offset from heap base
         @>
 
         define "__promise_get_state" <@ fun (promise: int64) ->
             let absP = promise + heapBase()
-            let p: Ptr<PromiseHeader> = ptr absP
-            int64 ((p .*-> fun h -> h.State) |> deref)
+            load32i (absP + PromiseStateOffset)
         @>
 
         define "__promise_get_value" <@ fun (promise: int64) ->
             let absP = promise + heapBase()
-            let p: Ptr<PromiseHeader> = ptr absP
-            let value = int64 ((p .*-> fun h -> h.Value) |> deref)
-            value
+            load32i (absP + PromiseValueOffset)
         @>
 
         define "__promise_set_continuation" <@ fun (promise: int64) (cont: int64) ->
             let absP = promise + heapBase()
-            let p: Ptr<PromiseHeader> = ptr absP
-            (p .*-> fun h -> h.Continuation) *<- cont
+            store32i (absP + PromiseContinuationOffset) cont |> ignore
             0L
         @>
 
         define "__promise_get_continuation" <@ fun (promise: int64) ->
             let absP = promise + heapBase()
-            let p: Ptr<PromiseHeader> = ptr absP
-            (p .*-> fun h -> h.Continuation) |> deref
+            load32i (absP + PromiseContinuationOffset)
         @>
 
         // =========================================================================
@@ -495,7 +493,7 @@ let initialize (jitCompiler: JitCompiler) =
             let len = Arr.length a
             // Allocate output string buffer (generous estimate)
             let strAddr = allocPtr()
-            let dataStart = strAddr + 8L
+            let dataStart = strAddr + 4L
             // Determine separator
             let sepTag = sep &&& 7L
             let mutable sepLen = 1L
@@ -541,9 +539,9 @@ let initialize (jitCompiler: JitCompiler) =
                             temp <- temp / 10L
                         writePos <- writePos + digitCount
                 i <- i + 1L
-            store32i strAddr 1L |> ignore
-            store32i (strAddr + 4L) writePos |> ignore
-            let alignedSize = (8L + writePos + 7L) &&& ~~~7L
+            // Write uniform header: tag=1 | (writePos << 16)
+            store32i strAddr (1L ||| (writePos <<< 16)) |> ignore
+            let alignedSize = (4L + writePos + 7L) &&& ~~~7L
             allocPtrSet (strAddr + alignedSize) |> ignore
             strAddr - heapBase()
         @>
@@ -1426,7 +1424,7 @@ let initialize (jitCompiler: JitCompiler) =
                     else  // literal character
                         store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
                         // Copy UTF-8 bytes of this character
-                        let decoded = Utf8.decode (patStr + 8L) ppos
+                        let decoded = Utf8.decode (patStr + 4L) ppos
                         let width = decoded &&& 7L
                         let mutable bi = 0L
                         while bi < width do
@@ -1553,7 +1551,7 @@ let initialize (jitCompiler: JitCompiler) =
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let bcLen = load32i (re + 8L)
             let bcBase = re + 16L
-            let sBase = s + 8L
+            let sBase = s + 4L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
 
@@ -1868,7 +1866,7 @@ let initialize (jitCompiler: JitCompiler) =
             let flags = load8i (re + 1L)
             let bcLen = load32i (re + 8L)
             let bcBase = re + 16L
-            let sBase = s + 8L
+            let sBase = s + 4L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -2105,7 +2103,7 @@ let initialize (jitCompiler: JitCompiler) =
             let flags = load8i (re + 1L)
             let bcLen = load32i (re + 8L)
             let bcBase = re + 16L
-            let sBase = s + 8L
+            let sBase = s + 4L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -2301,7 +2299,7 @@ let initialize (jitCompiler: JitCompiler) =
             let flags = load8i (re + 1L)
             let bcLen = load32i (re + 8L)
             let bcBase = re + 16L
-            let sBase = s + 8L
+            let sBase = s + 4L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -2810,7 +2808,7 @@ let initialize (jitCompiler: JitCompiler) =
             let flags = load8i (re + 1L)
             let bcLen = load32i (re + 8L)
             let bcBase = re + 16L
-            let sBase = s + 8L
+            let sBase = s + 4L
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -3093,6 +3091,53 @@ let initialize (jitCompiler: JitCompiler) =
                 let tailLen = sLen - prevEnd
                 if tailLen > 0L then Str.copy result wp s prevEnd tailLen
                 Str.finish result
+        @>
+
+        // =========================================================================
+        // Generator builtins
+        // =========================================================================
+
+        // Allocate generator state: [header:4][shapeId:4][status:4][continuation:4][exception:4] = 24 bytes
+        // status: Smi(0)=active, Smi(1)=done
+        // continuation: 32-bit heap-relative closure offset (0 = none)
+        // exception: JS value (undefined normally, error value when .throw() called)
+        define "__gen_create" <@ fun (_: int64) ->
+            let p = allocPtr()
+            allocPtrSet (p + 24L) |> ignore
+            store32i p (2L ||| (4L <<< 16)) |> ignore  // header: tag=2(Object), slotCount=4
+            store32i (p + 4L) 2L |> ignore              // shapeId = empty shape (2)
+            store32i (p + 8L) 1L |> ignore              // status = Smi(0) = active
+            store32i (p + 12L) 0L |> ignore             // continuation = 0 (no cont)
+            store32i (p + 16L) 3L |> ignore             // exception = undefined
+            p - heapBase()
+        @>
+
+        // Save continuation closure to generator state
+        // cont is already heap-relative (Linearity closures use heap-relative offsets)
+        define "__gen_save_cont" <@ fun (genState: int64) (cont: int64) ->
+            let p = genState + heapBase()
+            store32i (p + 8L) 1L |> ignore              // status = Smi(0) = active
+            store32i (p + 12L) cont |> ignore            // continuation = heap-relative closure offset
+            0L
+        @>
+
+        // Mark generator as done
+        define "__gen_set_done" <@ fun (genState: int64) ->
+            let p = genState + heapBase()
+            store32i (p + 8L) 9L |> ignore              // status = Smi(1) = done
+            store32i (p + 12L) 0L |> ignore             // clear continuation
+            0L
+        @>
+
+        // Check throwPending: if not undefined (3), clear and return the error; else return undefined
+        define "__gen_check_throw" <@ fun (genState: int64) ->
+            let p = genState + heapBase()
+            let throwVal = load32i (p + 16L)             // throwPending at offset 16
+            if throwVal <> 3L then                        // 3 = undefined tag
+                store32i (p + 16L) 3L |> ignore           // clear throwPending
+                throwVal
+            else
+                3L                                        // return undefined
         @>
 
         printfn "Compiled %d builtins" builtinsByName.Count

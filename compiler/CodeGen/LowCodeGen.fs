@@ -119,8 +119,8 @@ let mutable usePolymorphicIC = false
 /// Mask 3 low tag bits: and rax, 0xFFFFFFF8
 let icMaskTags () = andImm32 Reg.RAX -8
 
-/// Load 32-bit shape ID from [rax]: mov ecx, [rax]
-let icLoadShapeRax () = movReg32Mem Reg.RCX Reg.RAX
+/// Load 32-bit shape ID from [rax+4]: mov ecx, [rax+4] (after uniform header)
+let icLoadShapeRax () = movReg32MemDisp8 Reg.RCX Reg.RAX 4y
 
 /// Load 32-bit value from [rdx]: mov edx, [rdx]
 let icLoadDwordRdx () = movReg32Mem Reg.RDX Reg.RDX
@@ -1427,3 +1427,69 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
     let result = Js.Asm.StructuredAsm.compile backend "main" full
     result
+
+/// Compile a program to machine code bytes, also returning label→byte-offset map
+let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) : byte[] * Map<string, int> =
+    let funcBlocks =
+        prog.Functions |> List.map (fun func ->
+            let ctx = {
+                FreeRegs = allocatableRegs
+                VRegLoc = System.Collections.Generic.Dictionary()
+                StackOffset = -8
+                IsMainEntry = false
+                AllocatedCallerSaved = System.Collections.Generic.HashSet()
+            }
+            let prologue = seqList [
+                Instr(X64.push Reg.RBP)
+                Instr(X64.movRegReg Reg.RBP Reg.RSP)
+                Instr(X64.subImm32 Reg.RSP 2048)
+            ]
+            let loadParams =
+                [0 .. func.Params - 1] |> List.map (fun i ->
+                    let offset = 16 + i * 8
+                    let loc = allocate ctx i
+                    match loc with
+                    | InReg reg ->
+                        if offset <= 127 then
+                            Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                        else
+                            Instr(movRegMemDisp32 reg Reg.RBP offset)
+                    | Stack stackOffset ->
+                        seqList [
+                            if offset <= 127 then
+                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                            else
+                                Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                            storeTo ctx (Stack stackOffset)
+                        ]
+                ) |> seqList
+            let body =
+                try compile ctx builtins func.Body
+                with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
+            (func.Name, seqList [prologue; loadParams; body]))
+    let mainCtx = {
+        FreeRegs = allocatableRegs
+        VRegLoc = System.Collections.Generic.Dictionary()
+        StackOffset = -24
+        IsMainEntry = true
+        AllocatedCallerSaved = System.Collections.Generic.HashSet()
+    }
+    let argReg = if isWindows then Reg.RCX else Reg.RDI
+    let mainPrologue = seqList [
+        Instr(X64.push Reg.RBP)
+        Instr(X64.movRegReg Reg.RBP Reg.RSP)
+        Instr(X64.push Reg.R12)
+        Instr(X64.push Reg.R13)
+        Instr(X64.push Reg.R14)
+        Instr(X64.subImm32 Reg.RSP 4096)
+        Instr(X64.movRegReg Reg.R13 argReg)
+        Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
+    ]
+    let mainBody = compile mainCtx builtins prog.Main
+    let full = LabelBlock (
+        ("main", seqList [mainPrologue; mainBody]) :: funcBlocks
+    )
+    let cfg = Js.Asm.StructuredAsm.lowerToCfg "main" Map.empty full
+    let (code, _, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfg
+    (code, labelOffsets)

@@ -48,6 +48,7 @@ let stmtReads (s: Stmt) : Set<Var> =
     | SBuiltin(_, _, args) -> args |> List.map atomReads |> Set.unionMany
     | SIntrinsic(_, _, args) -> args |> List.map atomReads |> Set.unionMany
     | SAwait(_, p, _) -> atomReads p
+    | SYield(_, v, _) -> atomReads v
 
 /// Variables written (defined via SSet) in a block
 let blockSets (block: Block) : Set<Var> =

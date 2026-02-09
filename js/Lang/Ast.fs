@@ -61,6 +61,10 @@ and Expr =
     // Async/await
     | EAwait of Expr                     // await expr
     | EAsyncFunction of string option * string list * Stmt list  // async function name(params) { body }
+    // Generators
+    | EYield of Expr                     // yield expr
+    | EYieldStar of Expr                 // yield* expr
+    | EGeneratorFunction of string option * string list * Stmt list  // function* name(params) { body }
     // Template literal
     | ETemplateLiteral of string list * Expr list  // `hello ${expr} world` -> (["hello "; " world"], [expr])
     // Spread expression (in array literals and call arguments)
@@ -96,6 +100,8 @@ and Stmt =
     | SFunction of string * string list * Stmt list  // function name(params) { body }
     // Async function declaration
     | SAsyncFunction of string * string list * Stmt list  // async function name(params) { body }
+    // Generator function declaration
+    | SGeneratorFunction of string * string list * Stmt list  // function* name(params) { body }
     // Return
     | SReturn of Expr option             // return [expr];
     // Break/Continue (optional label for labeled loops)
@@ -166,6 +172,12 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         Set.difference bodyVars (Set.ofList cleanParams)
+    | EYield expr -> exprFreeVars expr
+    | EYieldStar expr -> exprFreeVars expr
+    | EGeneratorFunction(_, parameters, body) ->
+        let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList cleanParams)
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ESpread e -> exprFreeVars e
@@ -214,6 +226,10 @@ and stmtFreeVars (stmt: Stmt) : string list =
     | SAsyncFunction(name, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList
+    | SGeneratorFunction(name, parameters, body) ->
+        let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList (name :: cleanParams)) |> Set.toList
     | SReturn(Some e) -> exprFreeVars e |> Set.toList
     | SReturn None -> []
     | SBreak _ | SContinue _ | SEmpty -> []

@@ -452,7 +452,7 @@ type AddrPatch = {
     Target: int64    // Absolute target address
 }
 
-let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list =
+let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> =
     // Run optimization passes
     let sw = System.Diagnostics.Stopwatch.StartNew()
     runBranchFolding func
@@ -608,11 +608,16 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     if t2 > 1000L then
         eprintfn "      [emit] blocks=%d branchFold=%dms placement=%dms emitCode=%dms codeSize=%d" func.Blocks.Length t0 (t1-t0) (t2-t1) code.Count
     let resultPatches = addrPatches |> Seq.map (fun p -> { Offset = p.Pos; Target = p.TargetAddr }) |> List.ofSeq
-    (code.ToArray(), resultPatches)
+    // Build label → byte-offset map from func.LabelMap and blockOffsets
+    let labelOffsets =
+        func.LabelMap
+        |> Map.map (fun _ blockIdx -> blockOffsets.[blockIdx])
+    (code.ToArray(), resultPatches, labelOffsets)
 
 let emit (backend: IBackend) (func: CFunc) : byte[] =
-    let (code, _) = emitWithAddrPatches backend func
+    let (code, _, _) = emitWithAddrPatches backend func
     code
+
 
 // ============================================================================
 // Public API
@@ -622,7 +627,8 @@ let emit (backend: IBackend) (func: CFunc) : byte[] =
 /// Returns (code bytes, list of address patches)
 let compileWithPatches (backend: IBackend) (funcName: string) (body: S) : byte[] * AddrPatch list =
     let cfg = lowerToCfg funcName Map.empty body
-    emitWithAddrPatches backend cfg
+    let (code, patches, _) = emitWithAddrPatches backend cfg
+    (code, patches)
 
 /// Compile structured assembly to machine code (single function)
 let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =

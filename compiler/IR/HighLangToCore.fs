@@ -356,6 +356,12 @@ let rec convertExpr (ctx: ConvertCtx) (e: HL.Expr) : Atom =
         bb.Emit(SAwait(r, p, asyncPromise))
         AVar r
 
+    | HL.Yield(value, genState) ->
+        let v = convertExprToAtom ctx value
+        let r = bb.FreshVar("yielded")
+        bb.Emit(SYield(r, v, genState))
+        AVar r
+
 and convertExprToAtom (ctx: ConvertCtx) (e: HL.Expr) : Atom =
     match e with
     | HL.Lit lit -> litToAtom lit
@@ -436,6 +442,10 @@ and convertLetBinding (ctx: ConvertCtx) (names: string list) (rhs: HL.Expr) =
         let p = convertExprToAtom ctx promise
         let r = if names.IsEmpty then ctx.Gen.FreshVar("r") else List.head names
         bb.Emit(SAwait(r, p, asyncPromise))
+    | HL.Yield(value, genState) ->
+        let v = convertExprToAtom ctx value
+        let r = if names.IsEmpty then ctx.Gen.FreshVar("r") else List.head names
+        bb.Emit(SYield(r, v, genState))
     | _ ->
         let v = convertExpr ctx rhs
         bb.Emit(SLet(names, EAtom v))

@@ -87,13 +87,12 @@ type Heap(size: int) =
     /// Layout matches JsStringHeader: tag=1 (HeapTag.String), length, then UTF-8 bytes
     member this.AllocString(s: string) : nativeint =
         let bytes = System.Text.Encoding.UTF8.GetBytes(s)
-        let ptr = this.AllocRaw(8 + bytes.Length)  // 4 (tag) + 4 (length) + bytes
-        // Write tag (HeapTag.String = 1)
-        Marshal.WriteInt32(ptr, 1)
-        // Write length at offset 4
-        Marshal.WriteInt32(ptr + nativeint 4, bytes.Length)
-        // Write bytes at offset 8
-        Marshal.Copy(bytes, 0, ptr + nativeint 8, bytes.Length)
+        let ptr = this.AllocRaw(4 + bytes.Length)  // 4 (uniform header) + bytes
+        // Write uniform header: [tag:8=1][gc:8=0][slotCount:16=byteLen]
+        let header = 1 ||| (bytes.Length <<< 16)
+        Marshal.WriteInt32(ptr, header)
+        // Write bytes at offset 4
+        Marshal.Copy(bytes, 0, ptr + nativeint 4, bytes.Length)
         ptr
 
     /// Allocate a string and return as JsValue
@@ -104,11 +103,12 @@ type Heap(size: int) =
     /// Read a string from a string pointer
     /// Layout: [tag:4][length:4][bytes...]
     member _.ReadString(ptr: nativeint) : string =
-        // Skip tag (4 bytes), read length at offset 4
-        let length = Marshal.ReadInt32(ptr + nativeint 4)
+        // Read length from uniform header (upper 16 bits at offset 0)
+        let header = Marshal.ReadInt32(ptr)
+        let length = (header >>> 16) &&& 0xFFFF
         let bytes = Array.zeroCreate<byte> length
-        // Read bytes starting at offset 8
-        Marshal.Copy(ptr + nativeint 8, bytes, 0, length)
+        // Read bytes starting at offset 4
+        Marshal.Copy(ptr + nativeint 4, bytes, 0, length)
         System.Text.Encoding.UTF8.GetString(bytes)
 
     /// Get used memory
@@ -174,10 +174,9 @@ let allocStringValue (s: string) =
 let allocNumber (d: float) : Js.Value.Tagged.JsValue =
     let heap = get()
     let ptr = heap.AllocRaw(16)
-    Marshal.WriteInt32(ptr, 0)  // HeapTag.Number = 0
-    Marshal.WriteInt32(ptr + 4n, 0)  // padding
+    Marshal.WriteInt32(ptr, 0)  // uniform header: tag=0 (Number), slotCount=0
     let bits = System.BitConverter.DoubleToInt64Bits(d)
-    Marshal.WriteInt64(ptr + 8n, bits)
+    Marshal.WriteInt64(ptr + 4n, bits)  // float at offset 4
     Js.Value.Tagged.JsValue.FromBits(int64 ptr)  // heap pointer (tag=000, already aligned)
 
 /// Read a string from pointer

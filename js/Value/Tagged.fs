@@ -156,9 +156,9 @@ let initHeapBase (base_: nativeint) =
 // HeapNumber operations
 // ============================================================================
 
-/// Read float64 value from HeapNumber (stored at offset 8)
+/// Read float64 value from HeapNumber (stored at offset 4, after uniform header)
 let inline readHeapNumber (ptr: int64) : float =
-    Marshal.ReadInt64(nativeint ptr + 8n) |> BitConverter.Int64BitsToDouble
+    Marshal.ReadInt64(nativeint ptr + 4n) |> BitConverter.Int64BitsToDouble
 
 // ============================================================================
 // Type checking helpers

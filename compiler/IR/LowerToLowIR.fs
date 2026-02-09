@@ -24,11 +24,41 @@ module BoxLayout =
 /// funcPtr points to the lifted function code
 /// numCaptures tells how many captured values follow
 module ClosureLayout =
-    let FuncPtrOffset = 0L
-    let NumCapturesOffset = 8L
-    let CapturesOffset = 16L
-    let captureOffset (i: int) = CapturesOffset + (int64 i * 8L)
-    let size (numCaptures: int) = 16L + (int64 numCaptures * 8L)
+    /// Uniform header at offset 0 (tag=3 Closure, slotCount=1+numCaptures)
+    let HeaderOffset = 0L
+    /// FuncTable Smi index at offset 4 (slot 0)
+    let FuncIdxOffset = 4L
+    /// Captures start at offset 8 (slot 1+)
+    let CapturesOffset = 8L
+    let captureOffset (i: int) = CapturesOffset + (int64 i * 4L)
+    let size (numCaptures: int) =
+        let raw = 8L + (int64 numCaptures * 4L)
+        (raw + 7L) &&& ~~~7L  // align to 8
+
+/// FuncTable callbacks (set by js/Compile before lowering)
+let mutable funcTableBaseAddr: int64 = 0L
+let mutable funcTableRegister: (int64 -> int) = fun _ -> 0
+let mutable funcTablePatch: (int -> int64 -> unit) = fun _ _ -> ()
+
+/// Heap base address (set by js/Compile before lowering)
+/// Linearity closures use heap-relative offsets (32-bit) for GC safety.
+let mutable heapBaseAddr: int64 = 0L
+
+/// Track funcTable indices for Linearity continuation functions
+let mutable private linearityFuncTableIndices = System.Collections.Generic.Dictionary<string, int>()
+
+/// Get all Linearity funcTable indices for patching after compilation
+let getLinearityFuncTableIndices() =
+    linearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
+
+/// Reserve a funcTable slot for a Linearity function and return the Smi-encoded index
+let private reserveFuncTableSlot (funcName: string) : int64 =
+    match linearityFuncTableIndices.TryGetValue(funcName) with
+    | true, idx -> (int64 idx <<< 3) ||| 1L  // already reserved, return Smi
+    | false, _ ->
+        let idx = funcTableRegister 0L  // reserve slot with dummy address
+        linearityFuncTableIndices.[funcName] <- idx
+        (int64 idx <<< 3) ||| 1L  // Smi-encode
 
 // ============================================================================
 // Lowering context
@@ -236,45 +266,52 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
         // Allocate closure
         let allocPtrReg = fresh ctx
+        let absClosureReg = fresh ctx  // Saved copy of absolute address (allocPtrReg aliases R12)
         let newAllocPtrReg = fresh ctx
-        let funcAddrReg = fresh ctx
 
-        // Build the store chain for captures
-        let rec storeCaptures idx caps cont =
+        // Reserve funcTable slot and get Smi-encoded index
+        let smiIdx = reserveFuncTableSlot funcName
+
+        // Build the store chain for captures (W32) using saved absolute address
+        let rec storeCaptures absReg idx caps cont =
             match caps with
             | [] -> cont
             | cap :: rest ->
                 let capAtom = lowerValue ctx cap
                 let offsetReg = fresh ctx
-                Low.LetPtrAdd(offsetReg, Low.Vreg vreg, Low.Lit (ClosureLayout.captureOffset idx),
-                    Low.Store(W64, Low.Vreg offsetReg, capAtom,
-                        storeCaptures (idx + 1) rest cont))
+                Low.LetPtrAdd(offsetReg, Low.Vreg absReg, Low.Lit (ClosureLayout.captureOffset idx),
+                    Low.Store(W32, Low.Vreg offsetReg, capAtom,
+                        storeCaptures absReg (idx + 1) rest cont))
+
+        // Header: tag=3 (Closure), slotCount=1+numCaptures
+        let headerVal = 3L ||| ((1L + int64 numCaptures) <<< 16)
 
         Low.LetAllocPtr(allocPtrReg,
-            // closure address = current alloc ptr
-            Low.LetAtom(vreg, Low.Vreg allocPtrReg,
-                // bump alloc ptr
-                Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
-                    Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                        // get function address
-                        Low.LetFuncAddr(funcAddrReg, funcName,
-                            // store funcPtr at closure[0]
-                            Low.Store(W64, Low.Vreg vreg, Low.Vreg funcAddrReg,
-                                // store numCaptures at closure[8]
-                                let numCapturesOffsetReg = fresh ctx
-                                Low.LetPtrAdd(numCapturesOffsetReg, Low.Vreg vreg, Low.Lit ClosureLayout.NumCapturesOffset,
-                                    Low.Store(W64, Low.Vreg numCapturesOffsetReg, Low.Lit (int64 numCaptures),
-                                        // store captures
-                                        storeCaptures 0 captures (lower ctx body)))))))))
+            // Save absolute address before bumping alloc ptr (allocPtrReg aliases R12)
+            Low.LetAtom(absClosureReg, Low.Vreg allocPtrReg,
+                // vreg = heap-relative offset (absClosureReg - heapBase)
+                Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg absClosureReg; Low.Lit heapBaseAddr],
+                    // bump alloc ptr
+                    Low.LetPtrAdd(newAllocPtrReg, Low.Vreg absClosureReg, Low.Lit closureSize,
+                        Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                            // store header at offset 0 (W32) - use saved absolute address
+                            Low.Store(W32, Low.Vreg absClosureReg, Low.Lit headerVal,
+                                // store funcTable Smi at offset 4 (W32)
+                                let funcIdxOffReg = fresh ctx
+                                Low.LetPtrAdd(funcIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
+                                    Low.Store(W32, Low.Vreg funcIdxOffReg, Low.Lit smiIdx,
+                                        // store captures at offset 8+ (W32) using saved absolute address
+                                        storeCaptures absClosureReg 0 captures (lower ctx body)))))))))
 
     | LLetEnvGet(var, slot, body) ->
-        // Assuming 'env' is the first parameter (vreg 0 in closure body)
-        // Load from env[CapturesOffset + slot * 8]
+        // env (vreg 0) is a heap-relative offset; convert to absolute for memory access
         let vreg = bindVar ctx var
-        let envReg = 0  // Convention: env is first param
+        let envReg = 0  // Convention: env is first param (heap-relative)
+        let absEnvReg = fresh ctx
         let offsetReg = fresh ctx
-        Low.LetPtrAdd(offsetReg, Low.Vreg envReg, Low.Lit (ClosureLayout.captureOffset slot),
-            Low.LetLoad(vreg, W64, Low.Vreg offsetReg, lower ctx body))
+        Low.LetPrim(absEnvReg, Low.LowOp(IAdd W64), [Low.Vreg envReg; Low.Lit heapBaseAddr],
+            Low.LetPtrAdd(offsetReg, Low.Vreg absEnvReg, Low.Lit (ClosureLayout.captureOffset slot),
+                Low.LetLoad(vreg, W32, Low.Vreg offsetReg, lower ctx body)))
 
     // JS structural operations
     | LLetJsPropGet(var, obj, prop, body) ->
@@ -452,20 +489,27 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             // Check if this is a closure-converted continuation
             match ctx.ClosureConts.TryGetValue(cont) with
             | true, _ ->
-                // Closure call: the continuation is a closure value bound to variable 'cont'
-                // LClosureCall loads funcPtr from closure, calls with closure as env + args
+                // Closure call: closure is heap-relative; convert to absolute for funcIdx read
                 let closureAtom = lowerValue ctx (LVar cont)
                 let argAtoms = args |> List.map (lowerValue ctx)
-                // ClosureCall is a tail call (no result binding, no body)
-                // We need a result register but it's for the halted value
                 let resultReg = fresh ctx
+                let absClosureReg = fresh ctx
+                let fIdxOffReg = fresh ctx
+                let fIdxReg = fresh ctx
+                let idxReg = fresh ctx
+                let entryAddrReg = fresh ctx
                 let funcPtrReg = fresh ctx
-                // Load function pointer from closure[0]
-                Low.LetLoad(funcPtrReg, W64, closureAtom,
-                    // Call with closure as env (first arg) + original args
-                    // This is a tail call - it should end execution
-                    Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
-                        Low.Return(Low.Vreg resultReg)))
+                let funcTableBase = funcTableBaseAddr
+                // Convert heap-relative closure to absolute
+                Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
+                    Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
+                        Low.LetLoad(fIdxReg, W32, Low.Vreg fIdxOffReg,
+                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                        // Pass heap-relative closure as env (first arg)
+                                        Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
+                                            Low.Return(Low.Vreg resultReg))))))))
             | false, _ ->
                 // Check pending continuations for inlining
                 match ctx.PendingConts.TryGetValue(cont) with
@@ -501,15 +545,30 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         Low.CallIndirect(vreg, addrAtom, argAtoms, lower ctx body)
 
     | LClosureCall(var, closure, args, body) ->
-        // Closure call: load funcPtr from closure, call with closure as first arg (env)
+        // Closure call: closure is heap-relative offset; convert to absolute for funcIdx read
         let vreg = bindVar ctx var
         let closureAtom = lowerValue ctx closure
         let argAtoms = lowerValues ctx args
+        let absClosureReg = fresh ctx
+        let fIdxOffReg = fresh ctx
+        let fIdxReg = fresh ctx
+        let idxReg = fresh ctx
+        let entryAddrReg = fresh ctx
         let funcPtrReg = fresh ctx
-        // Load function pointer from closure[0]
-        Low.LetLoad(funcPtrReg, W64, closureAtom,
-            // Call with closure as env (first arg) + original args
-            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, lower ctx body))
+        let funcTableBase = funcTableBaseAddr
+        // Convert heap-relative closure to absolute for memory access
+        Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
+            // Load funcIdx Smi from absolute closure+4
+            Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
+                Low.LetLoad(fIdxReg, W32, Low.Vreg fIdxOffReg,
+                    // Untag+scale: (smi >> 3) * 8 = smi & ~7
+                    Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                        // funcTableBase + scaledIdx
+                        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                            // Load 64-bit code address
+                            Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                // Call with heap-relative closure as env (first arg)
+                                Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, lower ctx body)))))))
 
     | LJsCall(var, func, thisArg, args, body) ->
         let vreg = bindVar ctx var
@@ -572,6 +631,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
 /// Lower a linear program to LowIR
 let lowerProgram (prog: LProgram) : Low.Program =
+    // Reset Linearity funcTable tracking for fresh compilation
+    linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 

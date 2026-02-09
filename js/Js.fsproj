@@ -21,6 +21,7 @@
     <Compile Include="Runtime\Microtask.fs" />
 
     <!-- Runtime -->
+    <Compile Include="Runtime\FuncTable.fs" />
     <Compile Include="Runtime\Heap.fs" />
     <Compile Include="Runtime\BuiltinRegistry.fs" />
     <Compile Include="Runtime\SpecBuiltins.fs" />

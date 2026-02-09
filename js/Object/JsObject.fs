@@ -26,13 +26,13 @@ let SLOT_SIZE = 4
 [<Literal>]
 let MAX_SLOTS = 32
 
-/// Read the shape ID from an object pointer
+/// Read the shape ID from an object pointer (32-bit at offset 4, after uniform header)
 let readShapeId (objPtr: nativeint) : int64 =
-    Marshal.ReadInt64(objPtr)
+    int64 (Marshal.ReadInt32(objPtr + 4n))
 
-/// Write the shape ID to an object pointer
+/// Write the shape ID to an object pointer (32-bit at offset 4, after uniform header)
 let writeShapeId (objPtr: nativeint) (shapeId: int64) =
-    Marshal.WriteInt64(objPtr, shapeId)
+    Marshal.WriteInt32(objPtr + 4n, int32 shapeId)
 
 /// Get the shape from an object pointer
 let getShape (objPtr: nativeint) : Shape option =

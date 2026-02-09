@@ -17,6 +17,7 @@ type Token =
     | TBreak | TContinue | TThrow | TTry | TCatch
     | TSwitch | TCase | TDefault | TFinally
     | TAsync | TAwait  // async/await
+    | TYield  // generators
     | TClass | TExtends | TSuper | TStatic  // classes
     | TInstanceOf | TDelete  // instanceof, delete
     // Operators
@@ -247,6 +248,7 @@ let private readIdent state =
     | "catch" -> TCatch
     | "async" -> TAsync
     | "await" -> TAwait
+    | "yield" -> TYield
     | "class" -> TClass
     | "extends" -> TExtends
     | "super" -> TSuper

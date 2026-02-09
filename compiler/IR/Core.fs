@@ -72,6 +72,7 @@ type Stmt =
     | SBuiltin of Var * string * Atom list
     | SIntrinsic of Var * Intrinsic * Atom list
     | SAwait of Var * Atom * string
+    | SYield of Var * Atom * string   // resultVar, yieldedValue, genStateVar
 
 // ============================================================================
 // Block terminators (control flow)
@@ -162,6 +163,7 @@ let prettyStmt (s: Stmt) : string =
     | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" r name (atoms args)
     | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" r intr (atoms args)
     | SAwait(r, p, ap) -> sprintf "let %s = await(%s, %s)" r (prettyAtom p) ap
+    | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" r (prettyAtom v) gs
 
 let prettyTerm (t: Term) : string =
     let atoms xs = xs |> List.map prettyAtom |> String.concat ", "

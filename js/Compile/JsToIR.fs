@@ -76,6 +76,16 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
             | Some n -> Set.add n (Set.ofList cleanParams)
             | None -> Set.ofList cleanParams
         Set.difference bodyVars boundVars
+    | EYield expr -> freeVarsExpr expr
+    | EYieldStar expr -> freeVarsExpr expr
+    | EGeneratorFunction(name, params', body) ->
+        let bodyVars = freeVarsStmts body
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        let boundVars =
+            match name with
+            | Some n -> Set.add n (Set.ofList cleanParams)
+            | None -> Set.ofList cleanParams
+        Set.difference bodyVars boundVars
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
     | ESpread e -> freeVarsExpr e
@@ -135,6 +145,11 @@ and freeVarsStmt (stmt: Stmt) : Set<string> =
         let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         let localVars = Set.ofList (name :: cleanParams)
         Set.difference bodyVars localVars
+    | SGeneratorFunction(name, params', body) ->
+        let bodyVars = freeVarsStmts body
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        let localVars = Set.ofList (name :: cleanParams)
+        Set.difference bodyVars localVars
     | SThrow expr -> freeVarsExpr expr
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
         // Use freeVarsStmts to properly track local variable declarations
@@ -172,6 +187,7 @@ and freeVarsStmts (stmts: Stmt list) : Set<string> =
                 | SConst(name, _) -> Set.add name bound
                 | SFunction(name, _, _) -> Set.add name bound
                 | SAsyncFunction(name, _, _) -> Set.add name bound
+                | SGeneratorFunction(name, _, _) -> Set.add name bound
                 | _ -> bound
             loop newBound (Set.union free newFree) rest
     loop Set.empty Set.empty stmts
@@ -198,8 +214,10 @@ let rec usesThisExpr (expr: Expr) : bool =
         (match k with PropExpr e -> usesThisExpr e | PropName _ -> false) || usesThisExpr v)
     | EArray elems -> elems |> List.exists usesThisExpr
     | ENew(ctor, args) -> usesThisExpr ctor || List.exists usesThisExpr args
-    | EFunction _ | EAsyncFunction _ -> false  // Don't recurse into nested functions
+    | EFunction _ | EAsyncFunction _ | EGeneratorFunction _ -> false  // Don't recurse into nested functions
     | EAwait e -> usesThisExpr e
+    | EYield e -> usesThisExpr e
+    | EYieldStar e -> usesThisExpr e
     | ETemplateLiteral(_, exprs) -> exprs |> List.exists usesThisExpr
     | ESpread e -> usesThisExpr e
     | EComma exprs -> exprs |> List.exists usesThisExpr
@@ -229,7 +247,7 @@ and usesThisStmt (stmt: Stmt) : bool =
     | SReturn None -> false
     | SBreak _ | SContinue _ | SEmpty -> false
     | SLabel(_, inner) -> usesThisStmt inner
-    | SFunction _ | SAsyncFunction _ -> false  // Don't recurse into nested functions
+    | SFunction _ | SAsyncFunction _ | SGeneratorFunction _ -> false  // Don't recurse into nested functions
     | STry(tryBody, _, catchBody, finallyBody) ->
         usesThisStmts tryBody || usesThisStmts catchBody ||
         (match finallyBody with Some stmts -> usesThisStmts stmts | None -> false)
@@ -357,6 +375,12 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
         let innerCtx = { ctx with CurrentFunction = name }
         for stmt in body do escapeAnalysisStmt innerCtx stmt
         ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
+    | EYield expr -> escapeAnalysisExpr ctx expr
+    | EYieldStar expr -> escapeAnalysisExpr ctx expr
+    | EGeneratorFunction(name, params', body) ->
+        let innerCtx = { ctx with CurrentFunction = name }
+        for stmt in body do escapeAnalysisStmt innerCtx stmt
+        ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
     | ETemplateLiteral(_, exprs) ->
         for e in exprs do escapeAnalysisExpr ctx e
     | ESpread e -> escapeAnalysisExpr ctx e
@@ -413,6 +437,10 @@ and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
         let innerCtx = { ctx with CurrentFunction = Some name }
         for s in body do escapeAnalysisStmt innerCtx s
         // Merge escaping functions found in inner scope back to parent
+        ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
+    | SGeneratorFunction(name, params', body) ->
+        let innerCtx = { ctx with CurrentFunction = Some name }
+        for s in body do escapeAnalysisStmt innerCtx s
         ctx.EscapingFunctions <- Set.union ctx.EscapingFunctions innerCtx.EscapingFunctions
     | SThrow expr -> escapeAnalysisExpr ctx expr
     | STry(tryBody, _, catchBody, finallyBody) ->
@@ -577,6 +605,8 @@ type CompileCtx = {
     mutable ClosureVars: Set<string>
     /// In async function context: Some(promiseVar) means return should resolve the promise
     AsyncPromiseVar: string option
+    /// In generator function context: Some(genStateVar) means yield should suspend
+    GeneratorStateVar: string option
     /// Whether we're inside a function that uses 'this' (has __this param)
     InThisFunction: bool
     /// Global values from prelude (Array, Math, Promise, etc.)
@@ -607,6 +637,8 @@ type CompileCtx = {
     LoopDepth: int
     /// Label -> (loop depth, optional increment expr for for-loop continue)
     Labels: Map<string, int * HL.Expr option>
+    /// Function name -> FuncTable index (pre-allocated, patched after JIT)
+    mutable FuncTableIndices: Map<string, int>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -641,6 +673,7 @@ let makeCtx (escaping: Set<string>) =
       ConstVars = Set.empty
       ClosureVars = Set.empty
       AsyncPromiseVar = None
+      GeneratorStateVar = None
       InThisFunction = false
       Globals = getPreludeGlobals()
       BoxedVars = Map.empty
@@ -654,7 +687,8 @@ let makeCtx (escaping: Set<string>) =
       FunctionParamCounts = Map.empty
       RestParamFunctions = Map.empty
       LoopDepth = 0
-      Labels = Map.empty }
+      Labels = Map.empty
+      FuncTableIndices = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -666,6 +700,12 @@ module HeapTags =
     let String = 1L      // string
     let Object = 2L      // object
     let Function = 3L    // function/closure
+    let Array = 4L       // array
+    let RegExp = 6L      // regexp
+
+    /// Build a uniform 4-byte header: [tag:8][gc:8][slotCount:16]
+    let mkHeader (tag: int64) (slotCount: int64) : int64 =
+        tag ||| (slotCount <<< 16)
 
 // ============================================================================
 // Inlined Object Operations (always available, not user-exposed)
@@ -679,27 +719,27 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "strptr"
     let newPtrTmp = fresh ctx "newptr"
     let numChars = int64 str.Length
-    // Size = 8 (header: tag + len) + numChars, rounded up to 8-byte alignment
-    let rawSize = 8L + numChars
+    // Size = 4 (uniform header) + numChars, rounded up to 8-byte alignment
+    let rawSize = 4L + numChars
     let size = (rawSize + 7L) &&& ~~~7L
+    // Uniform header: [tag:8=1][gc:8=0][slotCount:16=numChars]
+    let header = HeapTags.mkHeader HeapTags.String numChars
 
     // Build statements to allocate and initialize
     let allocStmts = [
         // Capture current alloc pointer
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize tag field (4 bytes at offset 0)
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const HeapTags.String))
-        // Initialize length field (4 bytes at offset 4)
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const numChars))
+        // Initialize uniform header (4 bytes at offset 0)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const header))
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
 
-    // Generate stores for each character (1 byte each starting at offset 8)
+    // Generate stores for each character (1 byte each starting at offset 4)
     let charStmts =
         str.ToCharArray()
         |> Array.mapi (fun i ch ->
-            let offset = 8L + int64 i
+            let offset = 4L + int64 i
             HL.Set(fresh ctx "_", HL.Store(W8, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (byte ch)))))
         |> Array.toList
 
@@ -707,28 +747,27 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
     (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), allocStmts @ charStmts)
 
 /// Emit IR for heap number allocation (for floats and large integers)
-/// HeapNumber layout: [header:8][value:8] where header = [tag:8][flags:8][reserved:16][payload:32]
+/// HeapNumber layout: [header:4][value:8] = 12 bytes (padded to 16)
 /// Returns: (resultExpr, prefixStmts) where result is tagged pointer
 let emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "numptr"
     let newPtrTmp = fresh ctx "newptr"
-    // Size = 8 (header) + 8 (float) = 16 bytes
+    // Size = 4 (header) + 8 (float) = 12, rounded to 16
     let size = 16L
 
     // Convert double to int64 bits
     let valueBits = System.BitConverter.DoubleToInt64Bits(value)
 
-    // Build 64-bit header: [tag:8][flags:8][reserved:16][payload:32]
-    // HeapTag.Number = 0, so header is just 0L for a simple HeapNumber
-    let header = int64 HeapTags.HeapNumber  // tag in lowest byte
+    // Uniform header: [tag:8=0][gc:8=0][slotCount:16=0]
+    let header = HeapTags.mkHeader HeapTags.HeapNumber 0L
 
     let stmts = [
         // Capture current alloc pointer
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize 64-bit header at offset 0
-        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var ptrTmp, HL.Const header))
-        // Store float value at offset 8 (as 64-bit integer bits)
-        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const valueBits))
+        // Initialize uniform header at offset 0 (W32)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const header))
+        // Store float value at offset 4 (as 64-bit integer bits)
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const valueBits))
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
@@ -737,23 +776,29 @@ let emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr lis
     (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
 /// Emit IR for promise allocation
-/// Promise layout: [State:4][Value:4][Continuation:8] = 16 bytes
+/// Promise layout (uniform header):
+/// [header:4][shapeId:4][state:4][value:4][continuation:4] = 24 bytes
 /// State: 0=resolved, 1=pending, 2=rejected
-/// Returns: (resultExpr, prefixStmts) where result is heap pointer
+/// Returns: (resultExpr, prefixStmts) where result is heap-relative offset
 let emitPromiseAlloc (ctx: CompileCtx) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "promptr"
     let newPtrTmp = fresh ctx "newptr"
-    let size = 16L  // 4 + 4 + 8 = 16 bytes
+    let size = 24L  // header(4) + shapeId(4) + state(4) + value(4) + continuation(4) + pad(4)
+    let headerVal = 2L ||| (4L <<< 16)  // tag=2(Object), slotCount=4
 
     let stmts = [
         // Capture current alloc pointer
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize State = 1 (pending) at offset 0
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const 1L))
-        // Initialize Value = 0 at offset 4
+        // Write header at offset 0
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const headerVal))
+        // Write shapeId = 0 at offset 4
         HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const 0L))
-        // Initialize Continuation = 0 at offset 8
-        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const 0L))
+        // Initialize State = 1 (pending) at offset 8
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const 1L))
+        // Initialize Value = 0 at offset 12
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 12L]), HL.Const 0L))
+        // Initialize Continuation = 0 at offset 16
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 16L]), HL.Const 0L))
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
@@ -778,14 +823,20 @@ let canBeSmi (n: float) : bool =
 let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "ptr"
     let newPtrTmp = fresh ctx "newptr"
-    // Size = 8 (shape) + numSlots * 4, rounded up to 8-byte alignment
+    let addrTmp = fresh ctx "saddr"
+    // Size = 4 (header) + 4 (shapeId) + numSlots * 4, rounded up to 8-byte alignment
     let rawSize = 8L + numSlots * 4L
     let size = (rawSize + 7L) &&& ~~~7L  // Round up to 8
+    // slotCount = 1 + numSlots (shapeId is slot 0, properties are slots 1..numSlots)
+    let header = HeapTags.mkHeader HeapTags.Object (1L + numSlots)
     let stmts = [
         // Capture current alloc pointer (reads R12) - absolute address
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize shape with the shape ID (64-bit to match JsObject.readShapeId)
-        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var ptrTmp, HL.Const shapeId))
+        // Store 4-byte uniform header at offset 0: [tag=2][gc=0][slotCount=1+numSlots]
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const header))
+        // Store 4-byte shapeId at offset 4
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Const shapeId))
         // Bump alloc pointer for next allocation (writes R12)
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
@@ -829,6 +880,57 @@ let emitObjSet (ctx: CompileCtx) (objExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valu
     ]
     (HL.Var valTmp, stmts)
 
+/// Emit IR for generic indexed read: checks heap tag at runtime
+/// For JsArrays (tag=4): elements at offset 4 + slotIdx*4
+/// For Objects (tag=2): slots at offset 8 + slotIdx*4
+let emitGenericIndexGet (ctx: CompileCtx) (arrExpr: HL.Expr) (slotIdxExpr: HL.Expr) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "ptr"
+    let tagTmp = fresh ctx "htag"
+    let resultTmp = fresh ctx "ixval"
+    let addrTmp = fresh ctx "iaddr"
+    let stmts = [
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [arrExpr; HL.HeapBase]))
+        HL.Set(tagTmp, HL.Load(W8, HL.Var ptrTmp))
+        HL.If(
+            HL.Op(ICmp(W64, Eq), [HL.Var tagTmp; HL.Const 4L]),
+            // JsArray: elements at offset 4
+            HL.seqList [
+                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+                HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
+            ],
+            // Object: slots at offset 8
+            HL.seqList [
+                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+                HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
+            ]
+        )
+    ]
+    (HL.Var resultTmp, stmts)
+
+/// Emit IR for generic indexed write: checks heap tag at runtime
+let emitGenericIndexSet (ctx: CompileCtx) (arrExpr: HL.Expr) (slotIdxExpr: HL.Expr) (valueExpr: HL.Expr) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "ptr"
+    let tagTmp = fresh ctx "htag"
+    let valTmp = fresh ctx "val"
+    let addrTmp = fresh ctx "iaddr"
+    let stmts = [
+        HL.Set(valTmp, valueExpr)
+        HL.Set(ptrTmp, HL.Op(IAdd W64, [arrExpr; HL.HeapBase]))
+        HL.Set(tagTmp, HL.Load(W8, HL.Var ptrTmp))
+        HL.If(
+            HL.Op(ICmp(W64, Eq), [HL.Var tagTmp; HL.Const 4L]),
+            HL.seqList [
+                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+                HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
+            ],
+            HL.seqList [
+                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+                HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
+            ]
+        )
+    ]
+    (HL.Var valTmp, stmts)
+
 /// Get next available slot index for a layout (handles non-contiguous slot assignments)
 let nextSlot (layout: Map<string, int>) =
     if layout.IsEmpty then 0
@@ -838,50 +940,67 @@ let nextSlot (layout: Map<string, int>) =
 // Closure Object Operations
 // ============================================================================
 
-/// Shape ID for closure objects (special marker)
-/// Closures have shape 0xFFFFFFFF (distinguished from regular objects)
-/// Shape ID for closure objects.
-/// Uses HeapTag.Function (3) in low byte so readHeapTag identifies closures correctly.
-/// Format: 0x7FFFFF03 - high bytes are unique, low byte is HeapTag.Function
-let closureShapeId = 0x7FFFFF03L
-
 /// Emit IR for closure allocation (bump pointer)
-/// Closure layout: [shape:4][pad:4][funcPtr:8][captured0:4][captured1:4]...
-/// Function pointer is stored as 64-bit at offset 8 (for alignment)
+/// Closure layout: [header:4][funcIdx:4][cap0:4][cap1:4]...
+/// header: tag=3 (Function), slotCount = 1 + numCaptures
+/// funcIdx is an SMI function-table index (stored at offset 4)
 /// Returns: (resultExpr, prefixStmts) where result is offset from heap base
 let emitClosureAlloc (ctx: CompileCtx) (numCaptures: int) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "closptr"
     let newPtrTmp = fresh ctx "newptr"
-    // Size = 4 (shape) + 4 (pad) + 8 (funcPtr) + numCaptures * 4, rounded up to 8
-    let rawSize = 4L + 4L + 8L + (int64 numCaptures) * 4L
+    let slotCount = 1L + int64 numCaptures  // funcIdx + captures
+    // Size = 4 (header) + slotCount * 4, rounded up to 8
+    let rawSize = 4L + slotCount * 4L
     let size = (rawSize + 7L) &&& ~~~7L
+    let header = HeapTags.mkHeader HeapTags.Function slotCount
     let stmts = [
         HL.Set(ptrTmp, HL.AllocPtr)
-        // Initialize shape with closure shape ID
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const closureShapeId))
+        // Write uniform 4-byte header at offset 0
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const header))
         // Bump alloc pointer
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
     // Return offset from heap base (convert absolute address to offset)
     (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
-/// Emit IR to set closure function pointer (at offset 8, 64-bit)
+/// Get or allocate a FuncTable index for a function name.
+/// Returns an SMI-encoded index constant.
+let getFuncTableSmi (ctx: CompileCtx) (funcName: string) : int64 =
+    let idx =
+        match Map.tryFind funcName ctx.FuncTableIndices with
+        | Some i -> i
+        | None ->
+            let i = Js.Runtime.FuncTable.allocSlot()
+            ctx.FuncTableIndices <- Map.add funcName i ctx.FuncTableIndices
+            i
+    // SMI encode: (idx << 3) | 1
+    (int64 idx <<< 3) ||| 1L
+
+/// Emit IR to set closure function index (SMI at offset 4, 32-bit)
+/// funcAddrExpr should be HL.FuncAddr — but we only use the name to allocate
+/// a FuncTable slot. The actual address is patched after JIT.
 let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcAddrExpr: HL.Expr) : HL.Expr list =
+    let funcName =
+        match funcAddrExpr with
+        | HL.FuncAddr name -> name
+        | _ -> failwith "emitClosureSetFunc requires HL.FuncAddr"
+    let smiIdx = getFuncTableSmi ctx funcName
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "faddr"
     [
         // Convert closure offset to absolute address
         HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
-        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))
-        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var addrTmp, funcAddrExpr))
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]))
+        // Store SMI funcIdx at offset 4 (32-bit constant)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Const smiIdx))
     ]
 
-/// Emit IR to set closure captured variable (slot starts at offset 16)
+/// Emit IR to set closure captured variable (captures start at offset 8)
 let emitClosureSetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: int) (valueExpr: HL.Expr) : HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "caddr"
     let valTmp = fresh ctx "cval"
-    let offset = 16L + (int64 captureIdx) * 4L
+    let offset = 8L + (int64 captureIdx) * 4L
     [
         HL.Set(valTmp, valueExpr)
         // Convert offset to absolute address
@@ -891,25 +1010,37 @@ let emitClosureSetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: 
         HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
     ]
 
-/// Emit IR to get closure function pointer (64-bit at offset 8)
+/// Emit IR to get closure function pointer (load SMI funcIdx at offset 4, lookup in FuncTable)
 let emitClosureGetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "faddr"
+    let smiTmp = fresh ctx "smi"
+    let idxTmp = fresh ctx "fidx"
+    let ftAddrTmp = fresh ctx "ftaddr"
     let resultTmp = fresh ctx "funcptr"
+    let funcTableBase = int64 (Js.Runtime.FuncTable.baseAddress())
     let stmts = [
         // Convert closure offset to absolute address
         HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
-        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))
-        HL.Set(resultTmp, HL.Load(W64, HL.Var addrTmp))
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]))
+        // Load 32-bit SMI funcIdx
+        HL.Set(smiTmp, HL.Load(W32, HL.Var addrTmp))
+        // Decode SMI: idx = smi >> 3 (arithmetic shift), then multiply by 8 for byte offset
+        // (smi >> 3) * 8 = smi & ~7 (clear low 3 bits) — equivalent and simpler
+        HL.Set(idxTmp, HL.Op(IAnd W64, [HL.Var smiTmp; HL.Const ~~~7L]))
+        // funcTableBase + idx*8 → load W64
+        HL.Set(ftAddrTmp, HL.Op(IAdd W64, [HL.Const funcTableBase; HL.Var idxTmp]))
+        // Load 64-bit code address from func table
+        HL.Set(resultTmp, HL.Load(W64, HL.Var ftAddrTmp))
     ]
     (HL.Var resultTmp, stmts)
 
-/// Emit IR to get closure captured variable (captures start at offset 16)
+/// Emit IR to get closure captured variable (captures start at offset 8)
 let emitClosureGetCapture (ctx: CompileCtx) (closureExpr: HL.Expr) (captureIdx: int) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "caddr"
     let resultTmp = fresh ctx "capval"
-    let offset = 16L + (int64 captureIdx) * 4L
+    let offset = 8L + (int64 captureIdx) * 4L
     let stmts = [
         // Convert offset to absolute address
         HL.Set(ptrTmp, HL.Op(IAdd W64, [closureExpr; HL.HeapBase]))
@@ -951,6 +1082,9 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | EFunction(_, _, body) -> assignedVarsStmts body
     | EAwait expr -> assignedVarsExpr expr
     | EAsyncFunction(_, _, body) -> assignedVarsStmts body
+    | EYield expr -> assignedVarsExpr expr
+    | EYieldStar expr -> assignedVarsExpr expr
+    | EGeneratorFunction(_, _, body) -> assignedVarsStmts body
     | ETemplateLiteral(_, exprs) -> exprs |> List.map assignedVarsExpr |> Set.unionMany
     | ESpread e -> assignedVarsExpr e
     | EComma exprs -> exprs |> List.map assignedVarsExpr |> Set.unionMany
@@ -980,6 +1114,7 @@ and private assignedVarsStmt (stmt: Stmt) : Set<string> =
     | SReturn None -> Set.empty
     | SFunction(_, _, body) -> assignedVarsStmts body
     | SAsyncFunction(_, _, body) -> assignedVarsStmts body
+    | SGeneratorFunction(_, _, body) -> assignedVarsStmts body
     | SBreak _ | SContinue _ | SEmpty -> Set.empty
     | SLabel(_, inner) -> assignedVarsStmt inner
     | SForIn(_, obj, body) -> Set.union (assignedVarsExpr obj) (assignedVarsStmt body)
@@ -2799,8 +2934,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let negCheck = fresh ctx "strAtNeg"
             let strResult = fresh ctx "strAtResult"
             ctx.StringVars <- Set.add strResult ctx.StringVars
-            // Read string length inline (same pattern as string .length property)
-            let readLen = HL.Load(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var strTmp; HL.HeapBase]); HL.Const 4L]))
+            // Read string length from uniform header (upper 16 bits at offset 0)
+            let readLen = HL.Op(IShrU W64, [HL.Load(W32, HL.Op(IAdd W64, [HL.Var strTmp; HL.HeapBase])); HL.Const 16L])
             let smiLen = HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var rawLenTmp; HL.Const 3L]); HL.Const 1L])
             let pre = allPre @ [
                 HL.Set(idxTmp, idxExpr)
@@ -2889,8 +3024,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [getMethodStmt] @
             funcPtrStmts
 
+        // Pad with undefined if no user args (ensures gen_next gets its __input param)
+        let paddedArgs = if List.isEmpty argExprs then [HL.Const(SpecialValues.undefinedValue())] else argExprs
         // Call with closure as first argument (closure-based functions expect it)
-        (HL.CallIndirect(funcPtr, HL.Var methodTmp :: argExprs), allPre)
+        (HL.CallIndirect(funcPtr, HL.Var methodTmp :: paddedArgs), allPre)
 
     | ECall(EFunction(_, _, _) as funcExpr, args) ->
         // IIFE: immediately invoked function expression
@@ -2969,8 +3106,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (strE, strPre) = compileExpr ctx strExpr
         let strTmp = fresh ctx "strLen"
         let lenTmp = fresh ctx "rawLen"
-        // Convert string offset to absolute address, read raw length from offset 4, convert to Smi
-        let readLen = HL.Load(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var strTmp; HL.HeapBase]); HL.Const 4L]))
+        // Convert string offset to absolute address, read length from uniform header (upper 16 bits)
+        let readLen = HL.Op(IShrU W64, [HL.Load(W32, HL.Op(IAdd W64, [HL.Var strTmp; HL.HeapBase])); HL.Const 16L])
         let smiLen = HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var lenTmp; HL.Const 3L]); HL.Const 1L])
         let resultTmp = fresh ctx "smiLen"
         (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE); HL.Set(lenTmp, readLen); HL.Set(resultTmp, smiLen)])
@@ -3173,7 +3310,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 // Update shape ID to reflect new property layout
                 // Use GetOrCreateShape to get the shape without creating intermediates
                 let newShape = ctx.Shapes.GetOrCreate(newLayout)
-                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var objName; HL.HeapBase]), HL.Const newShape.Id))
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var objName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
                 (setExpr, valPre @ setStmts @ [shapeWriteStmt])
         | None ->
             // No known layout: create one starting at slot 0
@@ -3183,7 +3320,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (setExpr, setStmts) = emitObjSet ctx (HL.Var objName) (HL.Const 0L) valExpr
             // Update shape ID to reflect new property
             let newShape = ctx.Shapes.GetOrCreate(layout)
-            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var objName; HL.HeapBase]), HL.Const newShape.Id))
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var objName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
             (setExpr, valPre @ setStmts @ [shapeWriteStmt])
 
     | EAssign(EProperty(EThis, prop), value) ->
@@ -3208,7 +3345,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let slotConst = HL.Const (int64 slotIdx)
                 let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") slotConst valExpr
                 let newShape = ctx.Shapes.GetOrCreate(newLayout)
-                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var "__this"; HL.HeapBase]), HL.Const newShape.Id))
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var "__this"; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
                 (setExpr, valPre @ setStmts @ [shapeWriteStmt])
         | None ->
             // First property on this - create layout
@@ -3217,7 +3354,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (valExpr, valPre) = compileExpr ctx value
             let (setExpr, setStmts) = emitObjSet ctx (HL.Var "__this") (HL.Const 0L) valExpr
             let newShape = ctx.Shapes.GetOrCreate(layout)
-            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var "__this"; HL.HeapBase]), HL.Const newShape.Id))
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var "__this"; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
             (setExpr, valPre @ setStmts @ [shapeWriteStmt])
 
     | EAssign(EProperty(obj, prop), value) ->
@@ -3265,7 +3402,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let idxTmp = fresh ctx "idx"
         // Convert Smi index to slot: idx >> 3 (matching EIndex read path)
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
-        let (_, setStmts) = emitObjSet ctx (HL.Var arrTmp) slotIdx valExpr
+        let (_, setStmts) = emitGenericIndexSet ctx (HL.Var arrTmp) slotIdx valExpr
         (valExpr, arrPre @ idxPre @ valPre @
             [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @ setStmts)
 
@@ -3556,13 +3693,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
 
     | EIndex(arr, idx) ->
-        // Object-based array access: arr[idx]
-        // Index is a Smi with 3-bit tag, convert to slot index: idx >> 3
+        // Generic indexed access: arr[idx]
+        // Runtime type check: JsArray (tag=4) has elements at offset 4, Object (tag=2) at offset 8
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
         let slotIdxTmp = fresh ctx "slotIdx"
         let slotIdxStmt = HL.Set(slotIdxTmp, HL.Op(IShr W64, [idxExpr; HL.Const 3L]))
-        let (getExpr, getStmts) = emitObjGet ctx arrExpr (HL.Var slotIdxTmp)
+        let (getExpr, getStmts) = emitGenericIndexGet ctx arrExpr (HL.Var slotIdxTmp)
         (getExpr, arrPre @ idxPre @ [slotIdxStmt] @ getStmts)
 
     | EThis ->
@@ -3788,6 +3925,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Merge any functions added by inner functions back to parent
         ctx.Functions <- funcCtx.Functions
+        ctx.FuncTableIndices <- funcCtx.FuncTableIndices
 
         let funDef: HL.FunDef = {
             Name = funcName
@@ -3969,6 +4107,440 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // At runtime, allocate closure and store function pointer + captures
         let closureTmp = fresh ctx "asyncClos"
+        let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
+        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr funcName)
+        let captureStmts =
+            captured |> List.mapi (fun i capturedVar ->
+                emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
+            ) |> List.concat
+
+        let allStmts = allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts
+        (HL.Var closureTmp, allStmts)
+
+    | EYield(expr) ->
+        match ctx.GeneratorStateVar with
+        | Some genStateVar ->
+            let (valueExpr, valuePre) = compileExpr ctx expr
+            let resultTmp = fresh ctx "yieldResult"
+            (HL.Var resultTmp,
+             valuePre @ [HL.Set(resultTmp, HL.Yield(valueExpr, genStateVar))])
+        | None -> failwith "yield outside generator function"
+
+    | EYieldStar(expr) ->
+        // Desugar yield* to a loop: compile equivalent AST
+        // var __ys_N = expr; var __ysval_N;
+        // while(true) { var __yr_N = __ys_N.next(); if(__yr_N.done) { __ysval_N = __yr_N.value; break; } yield __yr_N.value; }
+        // result = __ysval_N
+        let n = ctx.FreshCounter
+        ctx.FreshCounter <- ctx.FreshCounter + 1
+        let iterName = sprintf "__ys_%d" n
+        let resultName = sprintf "__yr_%d" n
+        let valName = sprintf "__ysval_%d" n
+        let desugared = SBlock [
+            SVar(iterName, Some expr)
+            SVar(valName, None)
+            SWhile(EBool true, SBlock [
+                SVar(resultName, Some (ECall(EProperty(EVar iterName, "next"), [])))
+                SIf(EProperty(EVar resultName, "done"),
+                    SBlock [SExpr(EAssign(EVar valName, EProperty(EVar resultName, "value"))); SBreak None],
+                    None)
+                SExpr(EYield(EProperty(EVar resultName, "value")))
+            ])
+        ]
+        let stmts = compileStmt ctx desugared
+        let (valExpr, valPre) = compileExpr ctx (EVar valName)
+        (valExpr, [stmts] @ valPre)
+
+    | EGeneratorFunction(maybeName, parameters, body) ->
+        // Generator function expression: creates a generator object with .next() method
+        let funcName =
+            match maybeName with
+            | Some n -> "gen_" + n + "_" + string ctx.FreshCounter
+            | None -> fresh ctx "gen_anon"
+
+        let bodyFreeVars = freeVarsStmts body
+        let paramSet = Set.ofList parameters
+        let captured =
+            bodyFreeVars
+            |> Set.remove funcName
+            |> fun s -> Set.difference s paramSet
+            |> fun s -> Set.difference s ctx.KnownFunctions
+            |> Set.toList
+            |> List.sort
+
+        // The outer function (called when user calls gen(args)) sets up state
+        let closureParam = "__closure"
+        let liftedParams = closureParam :: parameters
+
+        let closureLayout =
+            captured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
+        ctx.ClosureLayouts <- Map.add funcName closureLayout ctx.ClosureLayouts
+
+        let genStateTmp = fresh ctx "genState"
+
+        // Body function name (the inner function that gets saved as continuation)
+        let bodyFuncName = funcName + "_body"
+
+        // The body function takes (__closure) and runs the generator body
+        // It captures genState + all captured vars from outer scope + parameters
+        let bodyCaptured = genStateTmp :: parameters @ captured
+        let bodyClosureParam = "__closure"
+        let bodyLiftedParams = [bodyClosureParam; "_genInput"]
+
+        let bodyClosureLayout =
+            bodyCaptured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
+        ctx.ClosureLayouts <- Map.add bodyFuncName bodyClosureLayout ctx.ClosureLayouts
+
+        let funcCtx = { ctx with
+                          Params = Set.ofList bodyLiftedParams
+                          Locals = Set.empty
+                          KnownFunctions = Set.add funcName (Set.add bodyFuncName ctx.KnownFunctions)
+                          GeneratorStateVar = Some genStateTmp
+                          AsyncPromiseVar = None }
+
+        // Generate capture loading for body function
+        let bodyCaptureLoads =
+            bodyCaptured |> List.mapi (fun i capturedVar ->
+                let (loadExpr, loadStmts) = emitClosureGetCapture funcCtx (HL.Var bodyClosureParam) i
+                loadStmts @ [HL.Set(capturedVar, loadExpr)]
+            ) |> List.concat
+
+        let bodyStmts = body |> List.map (compileStmt funcCtx)
+
+        // Body: load captures, run body, mark done at the end, return undefined
+        let bodyExpr = HL.seqList (
+            bodyCaptureLoads @
+            bodyStmts @
+            [HL.Set(fresh funcCtx "_done", HL.Builtin("__gen_set_done", [HL.Var genStateTmp]))
+             HL.Return [HL.Const(SpecialValues.undefinedValue())]]
+        )
+
+        let bodyFunDef: HL.FunDef = {
+            Name = bodyFuncName
+            Params = bodyLiftedParams
+            ResultCount = 1
+            Body = bodyExpr
+        }
+        ctx.Functions <- bodyFunDef :: ctx.Functions
+
+        // Forward-declare body closure variable (used by gen_next closure layout)
+        let bodyClosureTmp = fresh ctx "bodyClos"
+
+        // gen_next function: reads continuation from genState, calls it
+        // First call (contPtr==0): invoke body function (JsToIR closure convention)
+        // Subsequent calls (contPtr!=0): invoke Linearity continuation
+        let nextFuncName = funcName + "_next"
+        let nextClosureParam = "__closure"
+        let nextInputParam = "__input"
+        let nextLiftedParams = [nextClosureParam; nextInputParam]
+
+        // gen_next captures genState (slot 0) and bodyClosureTmp (slot 1)
+        let nextClosureLayout = Map.ofList [(genStateTmp, 0); (bodyClosureTmp, 1)]
+        ctx.ClosureLayouts <- Map.add nextFuncName nextClosureLayout ctx.ClosureLayouts
+
+        let nextCtx = { ctx with
+                          Params = Set.ofList nextLiftedParams
+                          Locals = Set.empty
+                          KnownFunctions = ctx.KnownFunctions }
+
+        // Load genState and bodyClosOff from closure captures
+        let (genStateLoad, genStateLoadStmts) = emitClosureGetCapture nextCtx (HL.Var nextClosureParam) 0
+        let (bodyClosLoad, bodyClosLoadStmts) = emitClosureGetCapture nextCtx (HL.Var nextClosureParam) 1
+        let gsVar = fresh nextCtx "gs"
+        let bodyClosVar = fresh nextCtx "bodyClos"
+        let genPtrVar = fresh nextCtx "genPtr"
+        let statusVar = fresh nextCtx "status"
+        let contOffVar = fresh nextCtx "contOff"
+        let contAbsVar = fresh nextCtx "contAbs"
+        let contFuncIdxVar = fresh nextCtx "cfidx"
+        let contFuncIdxScaled = fresh nextCtx "cfscale"
+        let contFuncTableAddr = fresh nextCtx "cftaddr"
+        let funcPtrVar = fresh nextCtx "fptr"
+        let resultVar = fresh nextCtx "result"
+        let bodyAbsPtrVar = fresh nextCtx "bodyAbsPtr"
+        let funcPtrVar2 = fresh nextCtx "fptr2"
+        let resultVar2 = fresh nextCtx "result2"
+
+        // {value, done} iterator result object helpers
+        let iterResultLayout = Map.ofList [("value", 0); ("done", 1)]
+        let iterResultShape = ctx.Shapes.GetOrCreate(iterResultLayout)
+
+        // Helper: build {value: valExpr, done: doneExpr} and return it
+        let emitIterResult (nCtx: CompileCtx) valExpr doneExpr =
+            let irObj = fresh nCtx "iterRes"
+            let (irAlloc, irAllocPre) = emitObjAlloc nCtx 2L iterResultShape.Id
+            let (_, irSetVal) = emitObjSet nCtx (HL.Var irObj) (HL.Const 0L) valExpr
+            let (_, irSetDone) = emitObjSet nCtx (HL.Var irObj) (HL.Const 1L) doneExpr
+            (irObj, irAllocPre @ [HL.Set(irObj, irAlloc)] @ irSetVal @ irSetDone)
+
+        // Re-read status after call, convert to tagged bool
+        // status at offset 8 (W32): Smi(0)=1=active, Smi(1)=9=done
+        let emitDoneCheck (nCtx: CompileCtx) genPtrE =
+            let rereadStatus = fresh nCtx "rereadStatus"
+            let doneBool = fresh nCtx "doneBool"
+            ([HL.Set(rereadStatus, HL.Load(W32, HL.Op(IAdd W64, [genPtrE; HL.Const 8L])))
+              HL.Set(doneBool, HL.If(HL.Op(ICmp(W64, Eq), [HL.Var rereadStatus; HL.Const 1L]),
+                                     HL.Const(SpecialValues.falseValue()),
+                                     HL.Const(SpecialValues.trueValue())))],
+             HL.Var doneBool)
+
+        let nextBody = HL.seqList (
+            genStateLoadStmts @
+            bodyClosLoadStmts @
+            [HL.Set(gsVar, genStateLoad)
+             HL.Set(bodyClosVar, bodyClosLoad)
+             // genPtr = genState + HeapBase (genState is heap-relative offset)
+             HL.Set(genPtrVar, HL.Op(IAdd W64, [HL.Var gsVar; HL.HeapBase]))
+             // status = Load(W32, genPtr + 8) -- Smi(0)=1=active, Smi(1)=9=done
+             HL.Set(statusVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L])))
+             // if status != Smi(0), generator is not active → return {value: undefined, done: true}
+             HL.If(HL.Op(ICmp(W64, Eq), [HL.Var statusVar; HL.Const 1L]),
+                   // active
+                   HL.seqList [
+                       // contOff = Load(W32, genPtr + 12) -- heap-relative continuation offset
+                       HL.Set(contOffVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L])))
+                       HL.If(HL.Var contOffVar,
+                             // contOff != 0: has Linearity continuation (subsequent calls)
+                             HL.seqList [
+                                 // Tentatively mark done
+                                 HL.Set(fresh nextCtx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L]), HL.Const 9L))
+                                 HL.Set(fresh nextCtx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L]), HL.Const 0L))
+                                 // contAbs = contOff + HeapBase (convert to absolute for reading funcIdx)
+                                 HL.Set(contAbsVar, HL.Op(IAdd W64, [HL.Var contOffVar; HL.HeapBase]))
+                                 // Load funcIdx Smi from closure+4, lookup funcTable
+                                 HL.Set(contFuncIdxVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var contAbsVar; HL.Const 4L])))
+                                 // (smi >> 3) * 8 = smi & ~7
+                                 HL.Set(contFuncIdxScaled, HL.Op(IAnd W64, [HL.Var contFuncIdxVar; HL.Const ~~~7L]))
+                                 HL.Set(contFuncTableAddr, HL.Op(IAdd W64, [HL.Const(int64 (Js.Runtime.FuncTable.baseAddress())); HL.Var contFuncIdxScaled]))
+                                 HL.Set(funcPtrVar, HL.Load(W64, HL.Var contFuncTableAddr))
+                                 // result = CallIndirect(funcPtr, [contOff, inputVal]) -- pass heap-relative as env
+                                 HL.Set(resultVar, HL.CallIndirect(HL.Var funcPtrVar, [HL.Var contOffVar; HL.Var nextInputParam]))
+                                 // Re-read status, wrap in {value, done}
+                                 (let (doneStmts, doneBoolE) = emitDoneCheck nextCtx (HL.Var genPtrVar)
+                                  let (irObj, irStmts) = emitIterResult nextCtx (HL.Var resultVar) doneBoolE
+                                  HL.seqList (doneStmts @ irStmts @ [HL.Return [HL.Var irObj]]))
+                             ],
+                             // contOff == 0: initial call, invoke body function (JsToIR convention)
+                             (let (bodyFuncPtr, bodyFuncPtrStmts) = emitClosureGetFunc nextCtx (HL.Var bodyClosVar)
+                              HL.seqList (
+                                 bodyFuncPtrStmts @
+                                 [// result = CallIndirect(funcPtr, [bodyClosOff, undefined]) -- first next() ignores input
+                                  HL.Set(resultVar2, HL.CallIndirect(bodyFuncPtr, [HL.Var bodyClosVar; HL.Const(SpecialValues.undefinedValue())]))
+                                  // Re-read status, wrap in {value, done}
+                                  (let (doneStmts, doneBoolE) = emitDoneCheck nextCtx (HL.Var genPtrVar)
+                                   let (irObj, irStmts) = emitIterResult nextCtx (HL.Var resultVar2) doneBoolE
+                                   HL.seqList (doneStmts @ irStmts @ [HL.Return [HL.Var irObj]]))
+                                 ]))
+                             )
+                   ],
+                   // not active (done) → return {value: undefined, done: true}
+                   (let (irObj, irStmts) = emitIterResult nextCtx (HL.Const(SpecialValues.undefinedValue())) (HL.Const(SpecialValues.trueValue()))
+                    HL.seqList (irStmts @ [HL.Return [HL.Var irObj]]))
+                   )
+            ]
+        )
+
+        let nextFunDef: HL.FunDef = {
+            Name = nextFuncName
+            Params = nextLiftedParams
+            ResultCount = 1
+            Body = nextBody
+        }
+        ctx.Functions <- nextFunDef :: ctx.Functions
+
+        // gen_return function: marks generator done, returns {value: val, done: true}
+        let returnFuncName = funcName + "_return"
+        let returnClosureParam = "__closure"
+        let returnValParam = "__val"
+        let returnLiftedParams = [returnClosureParam; returnValParam]
+
+        let returnClosureLayout = Map.ofList [(genStateTmp, 0)]
+        ctx.ClosureLayouts <- Map.add returnFuncName returnClosureLayout ctx.ClosureLayouts
+
+        let returnCtx = { ctx with
+                            Params = Set.ofList returnLiftedParams
+                            Locals = Set.empty
+                            KnownFunctions = ctx.KnownFunctions }
+
+        let (retGenStateLoad, retGenStateLoadStmts) = emitClosureGetCapture returnCtx (HL.Var returnClosureParam) 0
+        let retGsVar = fresh returnCtx "gs"
+        let retDoneObj = fresh returnCtx "retIterRes"
+        let (retDoneAlloc, retDoneAllocPre) = emitObjAlloc returnCtx 2L iterResultShape.Id
+        let (_, retSetVal) = emitObjSet returnCtx (HL.Var retDoneObj) (HL.Const 0L) (HL.Var returnValParam)
+        let (_, retSetDone) = emitObjSet returnCtx (HL.Var retDoneObj) (HL.Const 1L) (HL.Const(SpecialValues.trueValue()))
+
+        let returnBody = HL.seqList (
+            retGenStateLoadStmts @
+            [HL.Set(retGsVar, retGenStateLoad)
+             HL.Set(fresh returnCtx "_", HL.Builtin("__gen_set_done", [HL.Var retGsVar]))] @
+            retDoneAllocPre @ [HL.Set(retDoneObj, retDoneAlloc)] @
+            retSetVal @ retSetDone @
+            [HL.Return [HL.Var retDoneObj]]
+        )
+
+        let returnFunDef: HL.FunDef = {
+            Name = returnFuncName
+            Params = returnLiftedParams
+            ResultCount = 1
+            Body = returnBody
+        }
+        ctx.Functions <- returnFunDef :: ctx.Functions
+
+        // gen_throw function: stores error in throwPending, resumes continuation
+        // Similar to gen_next but writes error to genState.throwPending (offset 16)
+        let throwFuncName = funcName + "_throw"
+        let throwClosureParam = "__closure"
+        let throwErrorParam = "__error"
+        let throwLiftedParams = [throwClosureParam; throwErrorParam]
+
+        let throwClosureLayout = Map.ofList [(genStateTmp, 0)]
+        ctx.ClosureLayouts <- Map.add throwFuncName throwClosureLayout ctx.ClosureLayouts
+
+        let throwCtx = { ctx with
+                           Params = Set.ofList throwLiftedParams
+                           Locals = Set.empty
+                           KnownFunctions = ctx.KnownFunctions }
+
+        let (throwGenStateLoad, throwGenStateLoadStmts) = emitClosureGetCapture throwCtx (HL.Var throwClosureParam) 0
+        let throwGsVar = fresh throwCtx "gs"
+        let throwGenPtrVar = fresh throwCtx "genPtr"
+        let throwStatusVar = fresh throwCtx "status"
+        let throwContOffVar = fresh throwCtx "contOff"
+        let throwContAbsVar = fresh throwCtx "contAbs"
+        let throwContFuncIdxVar = fresh throwCtx "cfidx"
+        let throwContFuncIdxScaled = fresh throwCtx "cfscale"
+        let throwContFuncTableAddr = fresh throwCtx "cftaddr"
+        let throwFuncPtrVar = fresh throwCtx "fptr"
+        let throwResultVar = fresh throwCtx "result"
+
+        let throwBody = HL.seqList (
+            throwGenStateLoadStmts @
+            [HL.Set(throwGsVar, throwGenStateLoad)
+             HL.Set(throwGenPtrVar, HL.Op(IAdd W64, [HL.Var throwGsVar; HL.HeapBase]))
+             HL.Set(throwStatusVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var throwGenPtrVar; HL.Const 8L])))
+             HL.If(HL.Op(ICmp(W64, Eq), [HL.Var throwStatusVar; HL.Const 1L]),
+                   // active
+                   HL.seqList [
+                       HL.Set(throwContOffVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var throwGenPtrVar; HL.Const 12L])))
+                       HL.If(HL.Var throwContOffVar,
+                             // Has continuation: store error in throwPending, resume
+                             HL.seqList [
+                                 // Store error in throwPending (offset 16)
+                                 HL.Store(W32, HL.Op(IAdd W64, [HL.Var throwGenPtrVar; HL.Const 16L]),
+                                          HL.Op(IAnd W64, [HL.Var throwErrorParam; HL.Const 0xFFFFFFFFL]))
+                                 // Tentatively mark done
+                                 HL.Set(fresh throwCtx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var throwGenPtrVar; HL.Const 8L]), HL.Const 9L))
+                                 HL.Set(fresh throwCtx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var throwGenPtrVar; HL.Const 12L]), HL.Const 0L))
+                                 // Call continuation
+                                 HL.Set(throwContAbsVar, HL.Op(IAdd W64, [HL.Var throwContOffVar; HL.HeapBase]))
+                                 HL.Set(throwContFuncIdxVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var throwContAbsVar; HL.Const 4L])))
+                                 HL.Set(throwContFuncIdxScaled, HL.Op(IAnd W64, [HL.Var throwContFuncIdxVar; HL.Const ~~~7L]))
+                                 HL.Set(throwContFuncTableAddr, HL.Op(IAdd W64, [HL.Const(int64 (Js.Runtime.FuncTable.baseAddress())); HL.Var throwContFuncIdxScaled]))
+                                 HL.Set(throwFuncPtrVar, HL.Load(W64, HL.Var throwContFuncTableAddr))
+                                 HL.Set(throwResultVar, HL.CallIndirect(HL.Var throwFuncPtrVar, [HL.Var throwContOffVar; HL.Const(SpecialValues.undefinedValue())]))
+                                 // Re-read status, wrap in {value, done}
+                                 (let (doneStmts, doneBoolE) = emitDoneCheck throwCtx (HL.Var throwGenPtrVar)
+                                  let (irObj, irStmts) = emitIterResult throwCtx (HL.Var throwResultVar) doneBoolE
+                                  HL.seqList (doneStmts @ irStmts @ [HL.Return [HL.Var irObj]]))
+                             ],
+                             // No continuation (not started): mark done, return {value: undefined, done: true}
+                             HL.seqList [
+                                 HL.Set(fresh throwCtx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var throwGenPtrVar; HL.Const 8L]), HL.Const 9L))
+                                 (let (irObj, irStmts) = emitIterResult throwCtx (HL.Const(SpecialValues.undefinedValue())) (HL.Const(SpecialValues.trueValue()))
+                                  HL.seqList (irStmts @ [HL.Return [HL.Var irObj]]))
+                             ])
+                   ],
+                   // Done: return {value: undefined, done: true}
+                   (let (irObj, irStmts) = emitIterResult throwCtx (HL.Const(SpecialValues.undefinedValue())) (HL.Const(SpecialValues.trueValue()))
+                    HL.seqList (irStmts @ [HL.Return [HL.Var irObj]]))
+                   )
+            ]
+        )
+
+        let throwFunDef: HL.FunDef = {
+            Name = throwFuncName
+            Params = throwLiftedParams
+            ResultCount = 1
+            Body = throwBody
+        }
+        ctx.Functions <- throwFunDef :: ctx.Functions
+
+        // Outer function body: create genState, body closure, next/return/throw closures, return {next, return, throw}
+        let outerCaptureLoads =
+            captured |> List.mapi (fun i capturedVar ->
+                let (loadExpr, loadStmts) = emitClosureGetCapture ctx (HL.Var closureParam) i
+                loadStmts @ [HL.Set(capturedVar, loadExpr)]
+            ) |> List.concat
+
+        // Create genState
+        let genStateCreate = HL.Builtin("__gen_create", [HL.Const 0L])
+
+        // Create body closure (captures genState + params + outer captures)
+        let (bodyClosureAlloc, bodyAllocStmts) = emitClosureAlloc ctx (List.length bodyCaptured)
+        let bodyFuncPtrStmts = emitClosureSetFunc ctx (HL.Var bodyClosureTmp) (HL.FuncAddr bodyFuncName)
+        let bodyCaptureStmts =
+            bodyCaptured |> List.mapi (fun i capturedVar ->
+                emitClosureSetCapture ctx (HL.Var bodyClosureTmp) i (HL.Var capturedVar)
+            ) |> List.concat
+
+        // Create next closure (captures genState at slot 0, bodyClosureTmp at slot 1)
+        let nextClosureTmp = fresh ctx "nextClos"
+        let (nextClosureAlloc, nextAllocStmts) = emitClosureAlloc ctx 2
+        let nextFuncPtrStmts = emitClosureSetFunc ctx (HL.Var nextClosureTmp) (HL.FuncAddr nextFuncName)
+        let nextCaptureStmts =
+            emitClosureSetCapture ctx (HL.Var nextClosureTmp) 0 (HL.Var genStateTmp) @
+            emitClosureSetCapture ctx (HL.Var nextClosureTmp) 1 (HL.Var bodyClosureTmp)
+
+        // Create return closure (captures genState at slot 0)
+        let returnClosureTmp = fresh ctx "retClos"
+        let (returnClosureAlloc, returnAllocStmts) = emitClosureAlloc ctx 1
+        let returnFuncPtrStmts = emitClosureSetFunc ctx (HL.Var returnClosureTmp) (HL.FuncAddr returnFuncName)
+        let returnCaptureStmts =
+            emitClosureSetCapture ctx (HL.Var returnClosureTmp) 0 (HL.Var genStateTmp)
+
+        // Create throw closure (captures genState at slot 0)
+        let throwClosureTmp = fresh ctx "throwClos"
+        let (throwClosureAlloc, throwAllocStmts) = emitClosureAlloc ctx 1
+        let throwFuncPtrStmts = emitClosureSetFunc ctx (HL.Var throwClosureTmp) (HL.FuncAddr throwFuncName)
+        let throwCaptureStmts =
+            emitClosureSetCapture ctx (HL.Var throwClosureTmp) 0 (HL.Var genStateTmp)
+
+        // Create generator object {next: nextClosure, return: returnClosure, throw: throwClosure}
+        let objTmp = fresh ctx "genObj"
+
+        let genObjLayout = Map.ofList [("next", 0); ("return", 1); ("throw", 2)]
+        let genObjShape = ctx.Shapes.GetOrCreate(genObjLayout)
+        let (genObjAlloc, genObjAllocPre) = emitObjAlloc ctx 3L genObjShape.Id
+        let (_, genObjSetNext) = emitObjSet ctx (HL.Var objTmp) (HL.Const 0L) (HL.Var nextClosureTmp)
+        let (_, genObjSetReturn) = emitObjSet ctx (HL.Var objTmp) (HL.Const 1L) (HL.Var returnClosureTmp)
+        let (_, genObjSetThrow) = emitObjSet ctx (HL.Var objTmp) (HL.Const 2L) (HL.Var throwClosureTmp)
+
+        let outerBody = HL.seqList (
+            outerCaptureLoads @
+            [HL.Set(genStateTmp, genStateCreate)] @
+            bodyAllocStmts @ [HL.Set(bodyClosureTmp, bodyClosureAlloc)] @
+            bodyFuncPtrStmts @ bodyCaptureStmts @
+            nextAllocStmts @ [HL.Set(nextClosureTmp, nextClosureAlloc)] @
+            nextFuncPtrStmts @ nextCaptureStmts @
+            returnAllocStmts @ [HL.Set(returnClosureTmp, returnClosureAlloc)] @
+            returnFuncPtrStmts @ returnCaptureStmts @
+            throwAllocStmts @ [HL.Set(throwClosureTmp, throwClosureAlloc)] @
+            throwFuncPtrStmts @ throwCaptureStmts @
+            genObjAllocPre @ [HL.Set(objTmp, genObjAlloc)] @
+            genObjSetNext @ genObjSetReturn @ genObjSetThrow @
+            [HL.Return [HL.Var objTmp]]
+        )
+
+        let outerFunDef: HL.FunDef = {
+            Name = funcName
+            Params = liftedParams
+            ResultCount = 1
+            Body = outerBody
+        }
+        ctx.Functions <- outerFunDef :: ctx.Functions
+
+        // At call site: allocate closure for the outer function
+        let closureTmp = fresh ctx "genClos"
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
         let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr funcName)
         let captureStmts =
@@ -4215,7 +4787,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
-        | Some (EFunction(_, parameters, _) | EAsyncFunction(_, parameters, _) as expr) ->
+        | Some (EFunction(_, parameters, _) | EAsyncFunction(_, parameters, _) | EGeneratorFunction(_, parameters, _) as expr) ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
             ctx.FunctionParamCounts <- Map.add name (List.length parameters) ctx.FunctionParamCounts
@@ -4325,7 +4897,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
-        | EFunction _ | EAsyncFunction _ as expr ->
+        | EFunction _ | EAsyncFunction _ | EGeneratorFunction _ as expr ->
             // Function expression: track that this variable holds a closure
             ctx.ClosureVars <- Set.add name ctx.ClosureVars
             let (e, pre) = compileExpr ctx expr
@@ -4423,6 +4995,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         failwith "SForOf should have been desugared by parser"
 
     | SReturn expr ->
+        match ctx.GeneratorStateVar with
+        | Some genStateVar ->
+            // In generator function: mark done, return the value directly
+            let (value, pre) =
+                match expr with
+                | Some e -> compileExpr ctx e
+                | None -> (HL.Const(SpecialValues.undefinedValue()), [])
+            let doneTmp = fresh ctx "_done"
+            HL.seqList(pre @ [
+                HL.Set(doneTmp, HL.Builtin("__gen_set_done", [HL.Var genStateVar]))
+                HL.Return [value]
+            ])
+        | None ->
         match ctx.AsyncPromiseVar with
         | Some promiseVar ->
             // In async function: resolve the promise and return it
@@ -4432,8 +5017,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | None -> (HL.Const(SpecialValues.undefinedValue()), [])
 
             // Promise resolution: set state=0 (resolved) and value
-            // Promise layout is: [state:W32 @ 0][value:W32 @ 4][continuation:W64 @ 8]
-            // Note: promises have different layout than regular objects - no shape header
+            // Promise layout (uniform header):
+            // [header:4][shapeId:4][state:4][value:4][continuation:4] = 24 bytes
             let ptrTmp = fresh ctx "promisePtr"
             let valTmp = fresh ctx "resolveVal"
             let resolveStmts = [
@@ -4441,10 +5026,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 HL.Set(valTmp, valueExpr)
                 // Convert promise offset to absolute address for memory access
                 HL.Set(ptrTmp, HL.Op(IAdd W64, [HL.Var promiseVar; HL.HeapBase]))
-                // Store state=0 (resolved) at offset 0
-                HL.Store(W32, HL.Var ptrTmp, HL.Const 0L)
-                // Store value at offset 4 (ptr + 4)
-                HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]),
+                // Store state=0 (resolved) at offset 8
+                HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const 0L)
+                // Store value at offset 12 (ptr + 12)
+                HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 12L]),
                          HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 0xFFFFFFFFL]))
             ]
 
@@ -4569,6 +5154,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
+            ctx.FuncTableIndices <- funcCtx.FuncTableIndices
 
             let funDef: HL.FunDef = {
                 Name = name
@@ -4663,6 +5249,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
+            ctx.FuncTableIndices <- funcCtx.FuncTableIndices
 
             // Add to function list with lifted parameters
             let funDef: HL.FunDef = {
@@ -4748,6 +5335,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ) |> List.concat
 
         HL.seqList (allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts @ [HL.Set(name, HL.Var closureTmp)])
+
+    | SGeneratorFunction(name, parameters, body) ->
+        // Generator function declaration: compile as EGeneratorFunction then bind to name
+        let (genExpr, genStmts) = compileExpr ctx (EGeneratorFunction(Some name, parameters, body))
+        ctx.ClosureVars <- Set.add name ctx.ClosureVars
+        HL.seqList(genStmts @ [HL.Set(name, genExpr)])
 
     | SThrow expr ->
         let (e, pre) = compileExpr ctx expr
@@ -4922,6 +5515,7 @@ and private preRegisterShapesStmt (ctx: CompileCtx) (stmt: Js.Lang.Ast.Stmt) : u
     | Js.Lang.Ast.SReturn None -> ()
     | Js.Lang.Ast.SFunction(_, _, body) -> body |> List.iter (preRegisterShapesStmt ctx)
     | Js.Lang.Ast.SAsyncFunction(_, _, body) -> body |> List.iter (preRegisterShapesStmt ctx)
+    | Js.Lang.Ast.SGeneratorFunction(_, _, body) -> body |> List.iter (preRegisterShapesStmt ctx)
     | Js.Lang.Ast.SThrow e -> preRegisterShapesExpr ctx e
     | Js.Lang.Ast.STry(tryBody, _, catchBody, finallyBody) ->
         tryBody |> List.iter (preRegisterShapesStmt ctx)
@@ -4942,6 +5536,12 @@ and private preRegisterShapesStmt (ctx: CompileCtx) (stmt: Js.Lang.Ast.Stmt) : u
     | Js.Lang.Ast.SLabel(_, inner) -> preRegisterShapesStmt ctx inner
 
 /// Compile JS program to IR Module (functions + main)
+/// Last compilation's function name → FuncTable index mapping
+let mutable private lastFuncTableIndices: Map<string, int> = Map.empty
+
+/// Get the FuncTable indices from the last compileProgramToIR call
+let getLastFuncTableIndices () = lastFuncTableIndices
+
 let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     // Run escape analysis first to determine which functions need closures
     let escaping = analyzeEscaping program
@@ -4993,6 +5593,8 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     let mainBody = HL.seqList (funcInitCode @ [compileMainStmts mainStmts])
 
     let funcs = List.rev ctx.Functions
+    // Save FuncTable indices for post-JIT patching
+    lastFuncTableIndices <- ctx.FuncTableIndices
     { Functions = funcs; Main = mainBody }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)

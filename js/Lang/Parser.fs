@@ -265,12 +265,21 @@ and private parseArrayLiteral state =
 
 and private parseFunctionExpr state =
     expect state TFunction
-    let name = optional state (TIdent "_") (fun () ->
-        match advance state with TIdent n -> n | _ -> failwith "unreachable"
-    )
-    let (parameters, defaultStmts) = parseParametersWithDefaults state
-    let body = parseBlock state
-    EFunction(name, parameters, defaultStmts @ body)
+    // Check for generator: function* ...
+    if matchTok state TStar then
+        let name = optional state (TIdent "_") (fun () ->
+            match advance state with TIdent n -> n | _ -> failwith "unreachable"
+        )
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
+        let body = parseBlock state
+        EGeneratorFunction(name, parameters, defaultStmts @ body)
+    else
+        let name = optional state (TIdent "_") (fun () ->
+            match advance state with TIdent n -> n | _ -> failwith "unreachable"
+        )
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
+        let body = parseBlock state
+        EFunction(name, parameters, defaultStmts @ body)
 
 and private parseAsyncFunctionExpr state =
     expect state TAsync
@@ -367,9 +376,53 @@ and private parseCall state =
             expect state TRParen
             ECall(expr, args))
         TDot, (fun state expr ->
-            match advance state with
-            | TIdent prop ->
-                // Rewrite ClassName.staticMethod to ClassName$staticMethod
+            let tok = advance state
+            let propOpt =
+                match tok with
+                | TIdent p -> Some p
+                | TReturn -> Some "return"
+                | TDelete -> Some "delete"
+                | TNew -> Some "new"
+                | TThis -> Some "this"
+                | TTypeOf -> Some "typeof"
+                | TVoid -> Some "void"
+                | TVar -> Some "var"
+                | TLet -> Some "let"
+                | TConst -> Some "const"
+                | TFunction -> Some "function"
+                | TIf -> Some "if"
+                | TElse -> Some "else"
+                | TWhile -> Some "while"
+                | TFor -> Some "for"
+                | TDo -> Some "do"
+                | TIn -> Some "in"
+                | TOf -> Some "of"
+                | TTrue -> Some "true"
+                | TFalse -> Some "false"
+                | TNull -> Some "null"
+                | TUndefined -> Some "undefined"
+                | TThrow -> Some "throw"
+                | TTry -> Some "try"
+                | TCatch -> Some "catch"
+                | TFinally -> Some "finally"
+                | TBreak -> Some "break"
+                | TContinue -> Some "continue"
+                | TSwitch -> Some "switch"
+                | TCase -> Some "case"
+                | TDefault -> Some "default"
+                | TClass -> Some "class"
+                | TExtends -> Some "extends"
+                | TSuper -> Some "super"
+                | TStatic -> Some "static"
+                | TInstanceOf -> Some "instanceof"
+                | TYield -> Some "yield"
+                | TAsync -> Some "async"
+                | TAwait -> Some "await"
+                | TGet -> Some "get"
+                | TSet -> Some "set"
+                | _ -> None
+            match propOpt with
+            | Some prop ->
                 match expr with
                 | EVar className ->
                     match Map.tryFind className state.StaticMethods with
@@ -377,7 +430,7 @@ and private parseCall state =
                         EVar(className + "$" + prop)
                     | _ -> EProperty(expr, prop)
                 | _ -> EProperty(expr, prop)
-            | _ -> failwith "Expected property name after '.'")
+            | None -> failwith "Expected property name after '.'")
         TQuestionDot, (fun state expr ->
             match advance state with
             | TIdent prop ->
@@ -403,6 +456,14 @@ and private parseUnary state =
     | TPlusPlus -> advance state |> ignore; EUnary(PreInc, parseUnary state)
     | TMinusMinus -> advance state |> ignore; EUnary(PreDec, parseUnary state)
     | TAwait -> advance state |> ignore; EAwait(parseUnary state)
+    | TYield ->
+        advance state |> ignore
+        match peek state with
+        | TStar ->
+            advance state |> ignore
+            EYieldStar(parseAssignment state)
+        | TSemi | TRBrace | TRParen | TEof -> EYield(EUndefined)
+        | _ -> EYield(parseAssignment state)
     | TDelete -> advance state |> ignore; EUnary(Delete, parseUnary state)
     | _ -> parsePostfix state
 
@@ -802,20 +863,29 @@ and private parseConstDecl state =
 
 and private parseFunctionDecl state =
     expect state TFunction
-    match advance state with
-    | TIdent name ->
-        let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
-        // Inject arguments object if used in body (non-arrow functions only)
-        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
-        let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
-        let argumentsPreamble =
-            if usesArguments then
-                [SVar("arguments", Some (EArray (cleanParams |> List.map EVar)))]
-            else []
-        SFunction(name, parameters, argumentsPreamble @ defaultStmts @ body)
-    | _ -> failwith "Expected function name"
+    // Check for generator: function* name() { ... }
+    if matchTok state TStar then
+        match advance state with
+        | TIdent name ->
+            let (parameters, defaultStmts) = parseParametersWithDefaults state
+            let body = parseBlock state
+            SGeneratorFunction(name, parameters, defaultStmts @ body)
+        | _ -> failwith "Expected generator function name"
+    else
+        match advance state with
+        | TIdent name ->
+            let (parameters, defaultStmts) = parseParametersWithDefaults state
+            let body = parseBlock state
+            // Inject arguments object if used in body (non-arrow functions only)
+            let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+            let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
+            let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
+            let argumentsPreamble =
+                if usesArguments then
+                    [SVar("arguments", Some (EArray (cleanParams |> List.map EVar)))]
+                else []
+            SFunction(name, parameters, argumentsPreamble @ defaultStmts @ body)
+        | _ -> failwith "Expected function name"
 
 and private parseAsyncFunctionDecl state =
     expect state TAsync
@@ -905,23 +975,40 @@ and private parseFor state =
                 let body = parseStmt state
                 SForIn(varDecl, obj, body)
             | TOf ->
-                // for-of: for (var x of arr) body
-                // Desugar to: for (var __i = 0; __i < arr.length; __i++) { var x = arr[__i]; body }
+                // for-of: for (var/let/const x of iterable) body
+                // Desugar to iterator protocol:
+                //   { var __of_iter_N = iterable;
+                //     while (true) { var __of_r_N = __of_iter_N.next();
+                //                    if (__of_r_N.done) break;
+                //                    var x = __of_r_N.value; body; } }
                 advance state |> ignore
                 forOfTmpCounter <- forOfTmpCounter + 1
-                let idxTmp = sprintf "__forof_idx_%d" forOfTmpCounter
+                let n = forOfTmpCounter
+                let iterTmp = sprintf "__of_iter_%d" n
+                let resultTmp = sprintf "__of_r_%d" n
                 let iterable = parseExpr state
                 expect state TRParen
                 let body = parseStmt state
-                SFor(
-                    Some (SVar(idxTmp, Some (ENumber 0.0))),
-                    Some (EBinary(Lt, EVar idxTmp, EProperty(iterable, "length"))),
-                    Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
-                    SBlock [
-                        SVar(name, Some (EIndex(iterable, EVar idxTmp)))
+                let varDeclOf =
+                    match declKind with
+                    | TVar -> ForVar name
+                    | TLet -> ForLet name
+                    | TConst -> ForConst name
+                    | _ -> failwith "unreachable"
+                let declToSVar vd expr =
+                    match vd with
+                    | ForVar nm -> SVar(nm, Some expr)
+                    | ForLet nm -> SLet(nm, Some expr)
+                    | ForConst nm -> SConst(nm, expr)
+                SBlock [
+                    SVar(iterTmp, Some iterable)
+                    SWhile(EBool true, SBlock [
+                        SVar(resultTmp, Some (ECall(EProperty(EVar iterTmp, "next"), [])))
+                        SIf(EProperty(EVar resultTmp, "done"), SBreak None, None)
+                        declToSVar varDeclOf (EProperty(EVar resultTmp, "value"))
                         body
-                    ]
-                )
+                    ])
+                ]
             | _ ->
                 // Regular for: for (var x = ...; ...; ...) or multi-var for (var i=0, j=10; ...)
                 let makeDecl n initE =

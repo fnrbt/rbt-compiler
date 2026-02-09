@@ -139,6 +139,7 @@ let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
     runWithLargeStack (fun () ->
+        LowerToLowIR.heapBaseAddr <- int64 (readHeapStateField 8)
         let prog: HL.Module = { Functions = []; Main = ir }
         let cpsProg = compileModuleToCps prog
         let linearProg = Linearity.linearizeProgram cpsProg
@@ -150,11 +151,41 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
+        // Set up funcTable callbacks and heap base for Linearity closure format
+        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+        LowerToLowIR.heapBaseAddr <- int64 (readHeapStateField 8)  // HeapBase at offset 8
         let cpsProg = compileModuleToCps prog
         let linearProg = Linearity.linearizeProgram cpsProg
         let lowProg = LowerToLowIR.lowerProgram linearProg
-        let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
-        jit.WriteCode(code)
+        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg
+        let codeBase = jit.WriteCode(code)
+        // Patch FuncTable entries with absolute function addresses
+        // JsToIR closure funcTable entries
+        let funcTableIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
+        for KeyValue(funcName, ftIdx) in funcTableIndices do
+            match Map.tryFind funcName labelOffsets with
+            | Some byteOffset ->
+                let absAddr = int64 codeBase + int64 byteOffset
+                Js.Runtime.FuncTable.patch ftIdx absAddr
+            | None -> ()
+        // Linearity continuation funcTable entries
+        let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
+        let mutable patchCount = 0
+        let mutable missCount = 0
+        for KeyValue(funcName, ftIdx) in linearityFtIndices do
+            match Map.tryFind funcName labelOffsets with
+            | Some byteOffset ->
+                let absAddr = int64 codeBase + int64 byteOffset
+                Js.Runtime.FuncTable.patch ftIdx absAddr
+                patchCount <- patchCount + 1
+            | None ->
+                eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
+                missCount <- missCount + 1
+        if missCount > 0 then
+            eprintfn "  Linearity funcTable: %d patched, %d missing (of %d)" patchCount missCount linearityFtIndices.Count
+        codeBase
     )
 
 /// Compile JS source to executable function (with heap state)

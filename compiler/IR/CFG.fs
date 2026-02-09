@@ -41,7 +41,7 @@ let rec stmtMayThrow (s: Stmt) : bool =
     | SCall _ | SCallIndirect _ | SJsCall _ | SJsCallIndirect _
     | SClosureCall _ | SBuiltin _ -> true
     | SLet(_, expr) -> exprMayThrow expr
-    | SAwait _ -> true
+    | SAwait _ | SYield _ -> true
     // Pure statements don't throw
     | SSet _ | SStore _ | SStoreBox _ -> false
     | SJsPropSet _ | SJsPropSetDyn _ | SJsArraySet _ -> true
@@ -83,7 +83,7 @@ let blockDefs (b: CoreBlock) : Var list =
         | SCall(r, _, _) | SCallIndirect(r, _, _)
         | SJsCall(r, _, _, _) | SJsCallIndirect(r, _, _, _)
         | SClosureCall(r, _, _) | SBuiltin(r, _, _)
-        | SIntrinsic(r, _, _) | SAwait(r, _, _) -> [r]
+        | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [r]
         | SStore _ | SJsPropSet _ | SJsPropSetDyn _
         | SJsArraySet _ | SStoreBox _ -> [])
 

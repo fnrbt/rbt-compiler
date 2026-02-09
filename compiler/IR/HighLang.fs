@@ -84,6 +84,9 @@ type Expr =
     // Async/await
     | Await of promise:Expr * asyncPromise:string       // await promise; asyncPromise is the async function's own promise to return if pending
 
+    // Generators
+    | Yield of value:Expr * generatorState:string       // yield value; generatorState is the generator's state variable
+
 // ============================================================================
 // Module structure
 // ============================================================================
@@ -250,6 +253,8 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
     | Await(promise, asyncPromise) ->
         sprintf "await %s (asyncPromise=%s)" (prettyPrint promise) asyncPromise
+    | Yield(value, genState) ->
+        sprintf "yield %s (genState=%s)" (prettyPrint value) genState
 
 // ============================================================================
 // Analysis: find modified variables
@@ -301,3 +306,4 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | FuncAddr _ -> Set.empty
     | ICGet(obj, _, _) -> modifiedVars obj
     | Await(promise, _) -> modifiedVars promise
+    | Yield(value, _) -> modifiedVars value

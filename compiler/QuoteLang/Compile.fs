@@ -939,41 +939,42 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (argImp, _, env') = quotationToImpTyped env arg
         (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
-    // Str.length: int64 → int64 (load32 at offset 4)
+    // Str.length: int64 → int64 (upper 16 bits of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Str" ->
         let (argImp, _, env') = quotationToImpTyped env arg
-        (HL.Load(W32, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 4L)])), TInt64, env')
+        (HL.Op(IShrU W64, [HL.Load(W32, argImp); HL.Lit (HL.LInt 16L)]), TInt64, env')
 
-    // Str.get: int64 → int64 → int64 (load8 at offset 8 + i)
+    // Str.get: int64 → int64 → int64 (load8 at offset 4 + i)
     | Call(None, mi, [sExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Str" ->
         let (sImp, _, env') = quotationToImpTyped env sExpr
         let (iImp, _, env'') = quotationToImpTyped env' iExpr
-        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); iImp])])
+        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); iImp])])
         (HL.Load(W8, addr), TInt64, env'')
 
-    // Str.set: int64 → int64 → int64 → unit (store8 at offset 8 + i)
+    // Str.set: int64 → int64 → int64 → unit (store8 at offset 4 + i)
     | Call(None, mi, [sExpr; iExpr; chExpr]) when mi.Name = "set" && mi.DeclaringType.Name = "Str" ->
         let (sImp, _, env') = quotationToImpTyped env sExpr
         let (iImp, _, env'') = quotationToImpTyped env' iExpr
         let (chImp, _, env''') = quotationToImpTyped env'' chExpr
-        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); iImp])])
+        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); iImp])])
         (HL.Store(W8, addr, chImp), TInt64, env''')
 
-    // Str.create: int64 → int64 (alloc + write tag=1 + length, return absolute ptr)
+    // Str.create: int64 → int64 (alloc + write uniform header, return absolute ptr)
     | Call(None, mi, [lenExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Str" ->
         let (lenImp, _, env') = quotationToImpTyped env lenExpr
         let v = "__str_alloc"
+        // header = tag(1) | (len << 16)
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 1L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 1L)),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), lenImp),
-                    HL.Var v))), TInt64, env')
+            HL.Seq(HL.Store(W32, HL.Var v, header),
+                HL.Var v)), TInt64, env')
 
-    // Str.finish: int64 → int64 (read len from header, align(8+len), bump alloc, return offset)
+    // Str.finish: int64 → int64 (read len from uniform header, align(4+len), bump alloc, return offset)
     | Call(None, mi, [sExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Str" ->
         let (sImp, _, env') = quotationToImpTyped env sExpr
-        // len = load32(s + 4); total = 8 + len; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
-        let len = HL.Load(W32, HL.Op(IAdd W64, [sImp; HL.Lit (HL.LInt 4L)]))
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); len])
+        // len = load32(s) >>> 16; total = 4 + len; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
+        let len = HL.Op(IShrU W64, [HL.Load(W32, sImp); HL.Lit (HL.LInt 16L)])
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); len])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [sImp; aligned])])
         let offset = HL.Op(ISub W64, [sImp; HL.Builtin("HeapBase", [])])
@@ -987,11 +988,11 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (srcImp, _, e3) = quotationToImpTyped e2 srcExpr
         let (srcOffImp, _, e4) = quotationToImpTyped e3 srcOffExpr
         let (lenImp, _, e5) = quotationToImpTyped e4 lenExpr
-        // let __i = 0 in let __len = len in loop { if __i < __len then store8(dst+8+dstOff+__i, load8(src+8+srcOff+__i)); __i++; continue else break }
+        // let __i = 0 in let __len = len in loop { if __i < __len then store8(dst+4+dstOff+__i, load8(src+4+srcOff+__i)); __i++; continue else break }
         let iVar = "__copy_i"
         let endVar = "__copy_len"
-        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IAdd W64, [srcOffImp; HL.Var iVar])])])
-        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IAdd W64, [dstOffImp; HL.Var iVar])])])
+        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IAdd W64, [srcOffImp; HL.Var iVar])])])
+        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IAdd W64, [dstOffImp; HL.Var iVar])])])
         let copyOne = HL.Store(W8, dstAddr, HL.Load(W8, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var iVar; HL.Var endVar]),
@@ -1009,17 +1010,17 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let bytes = System.Text.Encoding.UTF8.GetBytes(s)
         let len = bytes.Length
         let v = "__str_lit"
-        // allocPtr, write header, write each byte, align, bump, return offset
+        // allocPtr, write uniform header, write each byte, align, bump, return offset
         let mutable body : HL.Expr = HL.Var v  // will be wrapped
         // Build byte stores from end to start (so we can nest Seq right-associatively)
+        let header = 1L ||| (int64 len <<< 16)  // tag=1 | slotCount=len
         let stores = [
-            yield HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 1L))  // tag = String
-            yield HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt (int64 len)))
+            yield HL.Store(W32, HL.Var v, HL.Lit (HL.LInt header))  // uniform header
             for i = 0 to len - 1 do
-                let addr = HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt (int64 (8 + i)))])
+                let addr = HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt (int64 (4 + i)))])
                 yield HL.Store(W8, addr, HL.Lit (HL.LInt (int64 bytes.[i])))
         ]
-        let alignedSize = (8 + len + 7) &&& ~~~7
+        let alignedSize = (4 + len + 7) &&& ~~~7
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt (int64 alignedSize))])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
         let allStmts = stores @ [bump; offset]
@@ -1032,12 +1033,12 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (sImp, _, e1) = quotationToImpTyped env sExpr
         let (startImp, _, e2) = quotationToImpTyped e1 startExpr
         let (lenImp, _, e3) = quotationToImpTyped e2 lenExpr
-        // newStr = allocPtr(); write tag=1, length=len; copy bytes; align+bump; return offset
+        // newStr = allocPtr(); write uniform header; copy bytes; align+bump; return offset
         let v = "__str_sub"
         let iVar = "__sub_i"
         let endVar = "__sub_len"
-        let srcAddr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IAdd W64, [startImp; HL.Var iVar])])])
-        let dstAddr = HL.Op(IAdd W64, [HL.Var v; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Var iVar])])
+        let srcAddr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IAdd W64, [startImp; HL.Var iVar])])])
+        let dstAddr = HL.Op(IAdd W64, [HL.Var v; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Var iVar])])
         let copyOne = HL.Store(W8, dstAddr, HL.Load(W8, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var iVar; HL.Var endVar]),
@@ -1045,18 +1046,19 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
                     HL.Seq(HL.Set(iVar, HL.Op(IAdd W64, [HL.Var iVar; HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
                 HL.Break(0, []))
-        let readLen = HL.Load(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]))
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); readLen])
+        let readLen = HL.Op(IShrU W64, [HL.Load(W32, HL.Var v); HL.Lit (HL.LInt 16L)])
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); readLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; aligned])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
+        // header = tag(1) | (len << 16)
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 1L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 1L)),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), lenImp),
-                    HL.Let([iVar], HL.Lit (HL.LInt 0L),
-                        HL.Let([endVar], lenImp,
-                            HL.Seq(HL.Loop(loopBody),
-                                HL.Seq(bump, offset))))))), TInt64, e3)
+            HL.Seq(HL.Store(W32, HL.Var v, header),
+                HL.Let([iVar], HL.Lit (HL.LInt 0L),
+                    HL.Let([endVar], lenImp,
+                        HL.Seq(HL.Loop(loopBody),
+                            HL.Seq(bump, offset)))))), TInt64, e3)
 
     // Str.find: int64 → int64 → int64 → int64 (find substring, return index or -1)
     | Call(None, mi, [sExpr; searchExpr; fromExpr])
@@ -1078,8 +1080,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let sLenVar = "__find_slen"
         let srLenVar = "__find_srlen"
         let lit n = HL.Lit (HL.LInt n)
-        let sGet idx = HL.Load(W8, HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [lit 8L; idx])]))
-        let srGet idx = HL.Load(W8, HL.Op(IAdd W64, [searchImp; HL.Op(IAdd W64, [lit 8L; idx])]))
+        let sGet idx = HL.Load(W8, HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [lit 4L; idx])]))
+        let srGet idx = HL.Load(W8, HL.Op(IAdd W64, [searchImp; HL.Op(IAdd W64, [lit 4L; idx])]))
         // Inner loop: compare bytes
         let innerBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var kVar; HL.Var srLenVar]),
@@ -1106,8 +1108,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
                                 HL.Seq(HL.Set(iVar, HL.Op(IAdd W64, [HL.Var iVar; lit 1L])),
                                     HL.Continue 0))))),
                 HL.Break(0, []))
-        let sLen = HL.Load(W32, HL.Op(IAdd W64, [sImp; lit 4L]))
-        let srLen = HL.Load(W32, HL.Op(IAdd W64, [searchImp; lit 4L]))
+        let sLen = HL.Op(IShrU W64, [HL.Load(W32, sImp); lit 16L])
+        let srLen = HL.Op(IShrU W64, [HL.Load(W32, searchImp); lit 16L])
         (HL.Let([foundVar], lit -1L,
             HL.Let([iVar], fromImp,
                 HL.Let([kVar], lit 0L,
@@ -1120,13 +1122,13 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     | Call(None, mi, [codeExpr]) when mi.Name = "char" && mi.DeclaringType.Name = "Str" ->
         let (codeImp, _, env') = quotationToImpTyped env codeExpr
         let v = "__str_char"
-        let storeTag = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 1L))
-        let storeLen = HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt 1L))
-        let storeByte = HL.Store(W8, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 8L)]), codeImp)
-        let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 16L)])])  // 8+1 aligned to 16
+        let header = 1L ||| (1L <<< 16)  // tag=1, slotCount=1
+        let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt header))
+        let storeByte = HL.Store(W8, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), codeImp)
+        let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 8L)])])  // 4+1 aligned to 8
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(storeTag, HL.Seq(storeLen, HL.Seq(storeByte, HL.Seq(bump, offset))))), TInt64, env')
+            HL.Seq(storeHeader, HL.Seq(storeByte, HL.Seq(bump, offset)))), TInt64, env')
 
     // ========================================================================
     // Utf8 module: code-point-level UTF-8 operations
@@ -1244,46 +1246,50 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (argImp, _, env') = quotationToImpTyped env arg
         (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
-    // Arr.length: int64 → int64 (load32 at offset 4)
+    // Arr.length: int64 → int64 (upper 16 bits of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Arr" ->
         let (argImp, _, env') = quotationToImpTyped env arg
-        (HL.Load(W32, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 4L)])), TInt64, env')
+        (HL.Op(IShrU W64, [HL.Load(W32, argImp); HL.Lit (HL.LInt 16L)]), TInt64, env')
 
-    // Arr.get: int64 → int64 → int64 (load32 at offset 8 + i*4)
+    // Arr.get: int64 → int64 → int64 (load32 at offset 4 + i*4)
     | Call(None, mi, [aExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = quotationToImpTyped env aExpr
         let (iImp, _, env'') = quotationToImpTyped env' iExpr
-        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
+        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
         (HL.Load(W32, addr), TInt64, env'')
 
-    // Arr.set: int64 → int64 → int64 → unit (store32 at offset 8 + i*4)
+    // Arr.set: int64 → int64 → int64 → unit (store32 at offset 4 + i*4)
     | Call(None, mi, [aExpr; iExpr; vExpr]) when mi.Name = "set" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = quotationToImpTyped env aExpr
         let (iImp, _, env'') = quotationToImpTyped env' iExpr
         let (vImp, _, env''') = quotationToImpTyped env'' vExpr
-        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
+        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
         (HL.Store(W32, addr, vImp), TInt64, env''')
 
-    // Arr.setLength: int64 → int64 → unit (store32 at offset 4)
+    // Arr.setLength: int64 → int64 → unit (update upper 16 bits of header)
     | Call(None, mi, [aExpr; nExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = quotationToImpTyped env aExpr
         let (nImp, _, env'') = quotationToImpTyped env' nExpr
-        (HL.Store(W32, HL.Op(IAdd W64, [aImp; HL.Lit (HL.LInt 4L)]), nImp), TInt64, env'')
+        // header = (load32(a) & 0xFFFF) | (n << 16)
+        let oldLow = HL.Op(IAnd W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 0xFFFFL)])
+        let newHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nImp; HL.Lit (HL.LInt 16L)])])
+        (HL.Store(W32, aImp, newHeader), TInt64, env'')
 
-    // Arr.create: int64 → int64 (alloc + write tag=4 + length, return absolute ptr)
+    // Arr.create: int64 → int64 (alloc + write uniform header, return absolute ptr)
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
         let (countImp, _, env') = quotationToImpTyped env countExpr
         let v = "__arr_alloc"
+        // header = tag(4) | (count << 16)
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 4L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 4L)),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), countImp),
-                    HL.Var v))), TInt64, env')
+            HL.Seq(HL.Store(W32, HL.Var v, header),
+                HL.Var v)), TInt64, env')
 
-    // Arr.finish: int64 → int64 (read len, align(8+len*4), bump alloc, return offset)
+    // Arr.finish: int64 → int64 (read len from header, align(4+len*4), bump alloc, return offset)
     | Call(None, mi, [aExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = quotationToImpTyped env aExpr
-        let len = HL.Load(W32, HL.Op(IAdd W64, [aImp; HL.Lit (HL.LInt 4L)]))
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
+        let len = HL.Op(IShrU W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 16L)])
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [aImp; aligned])])
         let offset = HL.Op(ISub W64, [aImp; HL.Builtin("HeapBase", [])])
@@ -1299,8 +1305,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let (lenImp, _, e5) = quotationToImpTyped e4 lenExpr
         let iVar = "__arrcopy_i"
         let endVar = "__arrcopy_len"
-        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
-        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
+        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
+        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
         let copyOne = HL.Store(W32, dstAddr, HL.Load(W32, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var iVar; HL.Var endVar]),
@@ -1316,22 +1322,21 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // Num module: HeapNumber operations
     // ========================================================================
 
-    // Num.create: int64 → int64 (alloc 16 bytes, write header + bits, return offset)
+    // Num.create: int64 → int64 (alloc 16 bytes, write uniform header + bits, return offset)
     | Call(None, mi, [bitsExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Num" ->
         let (bitsImp, _, env') = quotationToImpTyped env bitsExpr
         let v = "__num_alloc"
-        let storeTag = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 0L))  // tag=0 (Number)
-        let storePad = HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt 0L))
-        let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 8L)]), bitsImp)
+        let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 0L))  // uniform header: tag=0, slotCount=0
+        let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), bitsImp)
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 16L)])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(storeTag, HL.Seq(storePad, HL.Seq(storeBits, HL.Seq(bump, offset))))), TInt64, env')
+            HL.Seq(storeHeader, HL.Seq(storeBits, HL.Seq(bump, offset)))), TInt64, env')
 
-    // Num.bits: int64 → int64 (load64 at offset 8)
+    // Num.bits: int64 → int64 (load64 at offset 4)
     | Call(None, mi, [arg]) when mi.Name = "bits" && mi.DeclaringType.Name = "Num" ->
         let (argImp, _, env') = quotationToImpTyped env arg
-        (HL.Load(W64, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 8L)])), TInt64, env')
+        (HL.Load(W64, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 4L)])), TInt64, env')
 
     // ========================================================================
     // Lambda and Application (local helper functions)

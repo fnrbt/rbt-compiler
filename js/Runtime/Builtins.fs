@@ -1378,12 +1378,12 @@ let rec quotationToExpr (expr: Expr) : HL.Expr =
     // objectShape: JsObject -> int32
     | Patterns.Call(None, mi, [objExpr]) when mi.Name = "objectShape" ->
         let obj = quotationToExpr objExpr
-        HL.Load(W32, obj)  // Shape at offset 0
+        HL.Load(W32, HL.Op(IAdd W64, [obj; HL.Lit(HL.LInt 4L)]))  // ShapeId at offset 4
 
     // stringLen: JsString -> int32
     | Patterns.Call(None, mi, [strExpr]) when mi.Name = "stringLen" ->
         let str = quotationToExpr strExpr
-        HL.Load(W32, HL.Op(IAdd W64, [str; HL.Lit(HL.LInt 4L)]))  // Length at offset 4
+        HL.Op(IShrU W64, [HL.Load(W32, str); HL.Lit(HL.LInt 16L)])  // Length from header upper 16 bits
 
     | _ -> failwithf "Unsupported expression in intrinsic: %A" expr
 
@@ -2089,46 +2089,43 @@ let createRegistry () : IntrinsicRegistry =
     // With 3-bit tagging: heap pointers have tag=000 (no untagging needed)
     // =========================================================================
 
+    // Promise layout (uniform header):
+    // [header:4][shapeId:4][state:4][value:4][continuation:4] = 24 bytes
     def "__promise_create" <@ fun () ->
         let baseAddr = allocPtr()
-        let newPtr = baseAddr + PromiseSize
-        allocPtrSet newPtr |> ignore
-        let p: Ptr<PromiseHeader> = ptr baseAddr
-        (p .*-> fun h -> h.State) *<- StatePending
-        (p .*-> fun h -> h.Value) *<- 0
-        (p .*-> fun h -> h.Continuation) *<- 0L
+        allocPtrSet (baseAddr + PromiseSize) |> ignore
+        store32 baseAddr PromiseHeaderVal |> ignore            // header: tag=2(Object), slotCount=4
+        store32 (baseAddr + 4L) 0L |> ignore                  // shapeId = 0
+        store32 (baseAddr + PromiseStateOffset) (int64 StatePending) |> ignore
+        store32 (baseAddr + PromiseValueOffset) 0L |> ignore
+        store32 (baseAddr + PromiseContinuationOffset) 0L |> ignore
         baseAddr  // Return heap pointer (tag=000, 8-byte aligned)
     @>
 
     def "__promise_get_state" <@ fun (promise: int64) ->
-        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
-        int64 ((p .*-> fun h -> h.State) |> deref)
+        load32 (promise + PromiseStateOffset)
     @>
 
     def "__promise_get_value" <@ fun (promise: int64) ->
-        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
-        let compressed = int64 ((p .*-> fun h -> h.Value) |> deref)
+        let compressed = load32 (promise + PromiseValueOffset)
         let signbit = (compressed >>> 31) &&& 1L
         compressed ||| (signbit * 0xFFFFFFFF00000000L)
     @>
 
     def "__promise_set_continuation" <@ fun (promise: int64) (cont: int64) ->
-        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
-        (p .*-> fun h -> h.Continuation) *<- cont
+        store32 (promise + PromiseContinuationOffset) cont |> ignore
         0L
     @>
 
     def "__promise_get_continuation" <@ fun (promise: int64) ->
-        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
-        (p .*-> fun h -> h.Continuation) |> deref
+        load32 (promise + PromiseContinuationOffset)
     @>
 
     def "__promise_reject" <@ fun (promise: int64) (error: int64) ->
-        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
-        let state = (p .*-> fun h -> h.State) |> deref
-        if state = StatePending then
-            (p .*-> fun h -> h.State) *<- StateRejected
-            (p .*-> fun h -> h.Value) *<- int32 (error &&& 0xFFFFFFFFL)
+        let state = load32 (promise + PromiseStateOffset)
+        if state = (int64 StatePending) then
+            store32 (promise + PromiseStateOffset) (int64 StateRejected) |> ignore
+            store32 (promise + PromiseValueOffset) (error &&& 0xFFFFFFFFL) |> ignore
             1L
         else
             0L
@@ -2136,12 +2133,11 @@ let createRegistry () : IntrinsicRegistry =
 
     // Resolve promise - enqueues continuation to microtask queue
     def "__promise_resolve" <@ fun (ctxPtr: int64) (promise: int64) (value: int64) ->
-        let p: Ptr<PromiseHeader> = ptr promise  // promise is raw address with tag=000
-        let state = (p .*-> fun h -> h.State) |> deref
-        if state = StatePending then
-            (p .*-> fun h -> h.State) *<- StateResolved
-            (p .*-> fun h -> h.Value) *<- int32 (value &&& 0xFFFFFFFFL)
-            let cont = (p .*-> fun h -> h.Continuation) |> deref
+        let state = load32 (promise + PromiseStateOffset)
+        if state = (int64 StatePending) then
+            store32 (promise + PromiseStateOffset) (int64 StateResolved) |> ignore
+            store32 (promise + PromiseValueOffset) (value &&& 0xFFFFFFFFL) |> ignore
+            let cont = load32 (promise + PromiseContinuationOffset)
             if cont <> 0L then
                 let headPtr = ctxPtr + QueueOffsets.Head
                 let tailPtr = ctxPtr + QueueOffsets.Tail
@@ -2283,7 +2279,7 @@ let createICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             // Convert offset to absolute address for heap access
             let ptr = obj + QMarkers.heapBase()
-            let shapeIdRaw = load32 ptr
+            let shapeIdRaw = load32 (ptr + 4L)  // shapeId at offset 4 (after uniform header)
 
             // Shape table lookup
             let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
@@ -2364,7 +2360,7 @@ let createPolyICSlowPathIntrinsic (ctxAddr: int64) : Intrinsic =
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             // Convert offset to absolute address for heap access
             let ptr = obj + QMarkers.heapBase()
-            let shapeIdRaw = load32 ptr
+            let shapeIdRaw = load32 (ptr + 4L)  // shapeId at offset 4 (after uniform header)
 
             // Get shape table base from context
             let shapeTableBase = load64 (ctxAddr + shapeTableOffset)
@@ -2538,14 +2534,14 @@ let createObjSetPropIntrinsic (ctxAddr: int64) : Intrinsic =
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
             // 1. Hash the string property name (FNV-1a)
-            // String layout: [tag:4][length:4][bytes...]
+            // String layout: [header:4][bytes...] where header upper 16 bits = length
             // nameStr is tagged heap ptr, untag by masking off low 3 bits
             let strPtr = (nameStr &&& ~~~7L) + QMarkers.heapBase()
-            let strLen = load32 (strPtr + 4L)  // length at offset 4
+            let strLen = load32 strPtr >>> 16  // length from header upper 16 bits
             let mutable hash = (~~~0x340d631b7bdddcdaL)  // 0xcbf29ce484222325 as int64
             let mutable i = 0L
             while i < strLen do
-                let ch = load8 (strPtr + 8L + i)  // bytes start at offset 8
+                let ch = load8 (strPtr + 4L + i)  // bytes start at offset 4
                 hash <- hash ^^^ ch
                 hash <- hash * 0x100000001b3L
                 i <- i + 1L
@@ -2560,7 +2556,7 @@ let createObjSetPropIntrinsic (ctxAddr: int64) : Intrinsic =
 
             // 3. Read current shape to copy its descriptors
             let absPtr = obj + QMarkers.heapBase()
-            let curShapeId = load32 absPtr
+            let curShapeId = load32 (absPtr + 4L)  // shapeId at offset 4 (after uniform header)
             let curTableIdx = curShapeId >>> 8
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
             let curPropCount = load32 (curDescAddr + propCountFieldOffset)
@@ -2588,8 +2584,8 @@ let createObjSetPropIntrinsic (ctxAddr: int64) : Intrinsic =
             let _ = store64 (newPropDesc + descNameHashOffset) hash
             let _ = store32 (newPropDesc + descSlotIndexOffset) curPropCount
 
-            // 7. Update object's shape to new shape
-            let _ = store64 absPtr newShapeId
+            // 7. Update object's shape to new shape (32-bit at offset 4)
+            let _ = store32 (absPtr + 4L) newShapeId
 
             // 8. Write value to slot (slot offset = 8 + curPropCount * 4)
             let slotAddr = absPtr + 8L + curPropCount * 4L

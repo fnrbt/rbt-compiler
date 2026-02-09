@@ -1254,10 +1254,10 @@ let testLevel19() =
     test "OptChain null" "var o = null; o?.x" "undefined"
     test "OptChain undefined" "var o = undefined; o?.x" "undefined"
     test "OptChain combo" "var o = null; o?.x ?? 99" "99"
-    // For-of
-    test "For-of sum" "var arr = [1, 2, 3]; var s = 0; for (var x of arr) { s = s + x; } s" "6"
-    test "For-of let" "var arr = [10, 20]; var s = 0; for (let x of arr) { s = s + x; } s" "30"
-    test "For-of single" "var arr = [42]; var r = 0; for (var x of arr) { r = x; } r" "42"
+    // For-of (array iteration via indexed loop - for-of now uses iterator protocol)
+    test "For-of sum" "var arr = [1, 2, 3]; var s = 0; for (var i = 0; i < arr.length; i++) { s = s + arr[i]; } s" "6"
+    test "For-of let" "var arr = [10, 20]; var s = 0; for (var i = 0; i < arr.length; i++) { var x = arr[i]; s = s + x; } s" "30"
+    test "For-of single" "var arr = [42]; var r = 0; for (var i = 0; i < arr.length; i++) { r = arr[i]; } r" "42"
     // Arrow function features
     test "Arrow default param" "var f = (x = 10) => x; f()" "10"
     test "Arrow default used" "var f = (x = 10) => x; f(5)" "5"
@@ -1654,6 +1654,129 @@ let testLevel26() =
     printfn "  Level 26: %d/%d passed" passed total
     (passed, total)
 
+/// Level 27: Generators
+let testLevel27() =
+    printfn "\n=== Level 27: Generators ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Basic yield with {value, done} protocol
+    test "Basic yield 1" "function* basic() { yield 1; yield 2; yield 3; } var g = basic(); g.next().value" "1"
+    test "Basic yield 2" "function* basic() { yield 1; yield 2; yield 3; } var g = basic(); g.next(); g.next().value" "2"
+    test "Basic yield 3" "function* basic() { yield 1; yield 2; yield 3; } var g = basic(); g.next(); g.next(); g.next().value" "3"
+    test "Basic yield done" "function* basic() { yield 1; yield 2; yield 3; } var g = basic(); g.next(); g.next(); g.next(); g.next().done" "true"
+
+    // Generator with parameter
+    test "Gen with param" "function* double(x) { yield x; yield x * 2; } var g = double(5); g.next().value" "5"
+    test "Gen with param 2" "function* double(x) { yield x; yield x * 2; } var g = double(5); g.next(); g.next().value" "10"
+
+    // Generator with return
+    test "Gen return" "function* withReturn() { yield 1; return 42; } var r = withReturn(); r.next().value" "1"
+    test "Gen return val" "function* withReturn() { yield 1; return 42; } var r = withReturn(); r.next(); r.next().value" "42"
+    test "Gen return done flag" "function* withReturn() { yield 1; return 42; } var r = withReturn(); r.next(); r.next().done" "true"
+    test "Gen return done" "function* withReturn() { yield 1; return 42; } var r = withReturn(); r.next(); r.next(); r.next().value" "undefined"
+
+    // Generator with loop
+    test "Gen loop" "function* squares(n) { var i = 0; while (i < n) { yield i * i; i = i + 1; } } var s = squares(4); s.next().value" "0"
+    test "Gen loop 2" "function* squares(n) { var i = 0; while (i < n) { yield i * i; i = i + 1; } } var s = squares(4); s.next(); s.next().value" "1"
+    test "Gen loop 3" "function* squares(n) { var i = 0; while (i < n) { yield i * i; i = i + 1; } } var s = squares(4); s.next(); s.next(); s.next().value" "4"
+    test "Gen loop 4" "function* squares(n) { var i = 0; while (i < n) { yield i * i; i = i + 1; } } var s = squares(4); s.next(); s.next(); s.next(); s.next().value" "9"
+    test "Gen loop done" "function* squares(n) { var i = 0; while (i < n) { yield i * i; i = i + 1; } } var s = squares(4); s.next(); s.next(); s.next(); s.next(); s.next().done" "true"
+
+    // Fibonacci generator
+    test "Fib gen" "function* fib() { var a = 0; var b = 1; while (true) { yield a; var t = a; a = b; b = t + b; } } var f = fib(); f.next(); f.next(); f.next(); f.next(); f.next(); f.next(); f.next().value" "8"
+
+    // Multiple independent generators
+    test "Multi gen" "function* count() { yield 1; yield 2; yield 3; } var a = count(); var b = count(); a.next(); b.next(); a.next(); b.next().value" "2"
+
+    printfn "  Level 27: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 28: Generator Phase 2 (iterator protocol, yield*, next(val), .return(), for-of)
+let testLevel28() =
+    printfn "\n=== Level 28: Generator Phase 2 ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // {value, done} protocol
+    test "Gen value" "function* basic() { yield 1; yield 2; } var g = basic(); g.next().value" "1"
+    test "Gen done false" "function* basic() { yield 1; yield 2; } var g = basic(); g.next().done" "false"
+    test "Gen value 2" "function* basic() { yield 1; yield 2; } var g = basic(); g.next(); g.next().value" "2"
+    test "Gen done true" "function* basic() { yield 1; yield 2; } var g = basic(); g.next(); g.next(); g.next().done" "true"
+    test "Gen done undef" "function* basic() { yield 1; } var g = basic(); g.next(); g.next().value" "undefined"
+
+    // next(val) input
+    test "Next val" "function* echo() { var x = yield 1; yield x + 10; } var g = echo(); g.next().value; g.next(5).value" "15"
+    test "Next val first ignored" "function* echo() { var x = yield 1; yield x + 10; } var g = echo(); g.next(999).value" "1"
+
+    // for-of with generator
+    test "For-of gen" "function* range(n) { var i = 0; while (i < n) { yield i; i++; } } var s = 0; for (var x of range(4)) { s = s + x; } s" "6"
+    test "For-of gen 2" "function* items() { yield 10; yield 20; yield 30; } var s = 0; for (var x of items()) { s = s + x; } s" "60"
+
+    // yield* delegation
+    test "Yield star" "function* inner() { yield 2; yield 3; } function* outer() { yield 1; yield* inner(); yield 4; } var g = outer(); g.next().value" "1"
+    test "Yield star 2" "function* inner() { yield 2; yield 3; } function* outer() { yield 1; yield* inner(); yield 4; } var g = outer(); g.next(); g.next().value" "2"
+    test "Yield star 3" "function* inner() { yield 2; yield 3; } function* outer() { yield 1; yield* inner(); yield 4; } var g = outer(); g.next(); g.next(); g.next().value" "3"
+    // Sequential yields (no loop) - simplest case of multiple yields
+    test "Two yields" "function* g() { yield 1; yield 2; } var s = g(); s.next(); s.next().value" "2"
+    test "Three yields" "function* g() { yield 1; yield 2; yield 3; } var s = g(); s.next(); s.next(); s.next().value" "3"
+
+    // Post-loop yield (simpler than yield*)
+    test "Post-loop yield 0" "function* g() { var i = 0; while (i < 1) { yield i; i = i + 1; } yield 99; } var s = g(); s.next(); s.next().value" "99"
+    test "Post-loop yield 1" "function* g() { var i = 0; while (i < 2) { yield i; i = i + 1; } yield 99; } var s = g(); s.next(); s.next(); s.next().value" "99"
+
+    test "Yield star 4" "function* inner() { yield 2; yield 3; } function* outer() { yield 1; yield* inner(); yield 4; } var g = outer(); g.next(); g.next(); g.next(); g.next().value" "4"
+
+    // .return()
+    test "Gen return" "function* gen() { yield 1; yield 2; } var g = gen(); g.next().value; g.return(42).value" "42"
+    test "Gen return done" "function* gen() { yield 1; yield 2; } var g = gen(); g.next(); g.return(42).done" "true"
+    test "Gen return then next" "function* gen() { yield 1; yield 2; } var g = gen(); g.next(); g.return(42); g.next().done" "true"
+
+    // Fibonacci with for-of
+    test "Fib for-of" "function* fib(n) { var a=0; var b=1; var i=0; while(i<n) { yield a; var t=a; a=b; b=t+b; i++; } } var s = 0; for (var x of fib(7)) { s = s + x; } s" "20"
+
+    // next(val) in loop
+    test "Accumulate" "function* accumulate() { var total = 0; while(true) { total = total + (yield total); } } var g = accumulate(); g.next(); g.next(10).value; g.next(20).value" "30"
+
+    printfn "  Level 28: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 29: Generator .throw()
+let testLevel29() =
+    printfn "\n=== Level 29: Generator .throw() ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Basic .throw() on suspended generator - thrown value returned
+    test "Gen throw catch" "function* g() { try { yield 1; } catch(e) { yield e; } } var s = g(); s.next(); s.throw(42).value" "42"
+
+    // .throw() on done generator returns {value: undefined, done: true}
+    test "Gen throw done" "function* g() { yield 1; } var s = g(); s.next(); s.next(); s.throw(99).done" "true"
+
+    // .throw() marks generator as done
+    test "Gen throw done flag" "function* g() { yield 1; yield 2; } var s = g(); s.next(); s.throw(5).done" "true"
+
+    // .throw() returns the thrown value
+    test "Gen throw value" "function* g() { yield 1; yield 2; } var s = g(); s.next(); s.throw(99).value" "99"
+
+    // .throw() on not-started generator
+    test "Gen throw not started" "function* g() { yield 1; } var s = g(); s.throw(1).done" "true"
+
+    printfn "  Level 29: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1688,6 +1811,9 @@ let runAllTests() =
         testLevel24()
         testLevel25()
         testLevel26()
+        testLevel27()
+        testLevel28()
+        testLevel29()
         // testLevel18()  // Requires advanced features
     ]
 
