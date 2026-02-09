@@ -1,0 +1,648 @@
+/// HighLang → Core IR conversion
+/// Structural tree-to-tree translation applying Expr/Stmt/Term discipline.
+/// Key: HL is expression-oriented (everything returns a value).
+/// Core separates Expr (pure), Stmt (effects), Term (control).
+///
+/// Strategy: convertTerm puts HL in tail/control position.
+/// exprOf extracts a pure value, accumulating side-effect stmts.
+module Js.IR.HLToCore
+
+open Js.IR.Types
+module HL = Js.IR.HighLang
+module C = Js.IR.Core
+
+// ============================================================================
+// Fresh name generator
+// ============================================================================
+
+type FreshGen() =
+    let mutable counter = 0
+    member _.Fresh(prefix: string) =
+        counter <- counter + 1
+        sprintf "%s_%d" prefix counter
+
+// ============================================================================
+// HL.Literal → Core.Expr
+// ============================================================================
+
+let litToExpr (lit: HL.Literal) : C.Expr =
+    match lit with
+    | HL.LInt n -> C.ELit n
+    | HL.LFloat f -> C.EFloat f
+    | HL.LBool b -> C.EBool b
+    | HL.LString s -> C.EString s
+    | HL.LNull -> C.ENull
+    | HL.LUndefined -> C.EUndefined
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+/// Wrap a term with preceding statements
+let rec wrapStmts (stmts: C.Stmt list) (term: C.Term) : C.Term =
+    match stmts with
+    | [] -> term
+    | _ ->
+        match term with
+        | C.TSeq(existingStmts, innerTerm) -> C.TSeq(stmts @ existingStmts, innerTerm)
+        | _ -> C.TSeq(stmts, term)
+
+/// Check if an HL expression is "simple" (no control flow, directly translatable to Expr)
+let rec isSimple (e: HL.Expr) : bool =
+    match e with
+    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _ -> true
+    | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
+    | HL.Call(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
+        args |> List.forall isSimple
+    | HL.Load(_, ptr) -> isSimple ptr
+    | HL.JsPropGet(obj, _) -> isSimple obj
+    | HL.JsPropGetDyn(obj, key) -> isSimple obj && isSimple key
+    | HL.JsArrayGet(arr, idx) -> isSimple arr && isSimple idx
+    | HL.JsNewObject props -> props |> List.forall (snd >> isSimple)
+    | HL.ICGet(obj, _, _) -> isSimple obj
+    | HL.CallIndirect(addr, args) -> isSimple addr && args |> List.forall isSimple
+    | HL.JsCall(_, thisArg, args) -> isSimple thisArg && args |> List.forall isSimple
+    | HL.JsCallIndirect(addr, thisArg, args) -> isSimple addr && isSimple thisArg && args |> List.forall isSimple
+    | HL.Let _ | HL.Set _ | HL.Seq _ -> false
+    | _ -> false
+
+/// Check if an HL expression contains control flow (can't be flattened to Stmt list)
+let rec hasControlFlow (e: HL.Expr) : bool =
+    match e with
+    | HL.If _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
+    | HL.Await _ | HL.Yield _ | HL.Lambda _ -> true
+    | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
+    | HL.Let(_, rhs, body) -> hasControlFlow rhs || hasControlFlow body
+    | HL.Set(_, value) -> hasControlFlow value
+    | _ -> false
+
+/// Replace all THalt(x) in a term with cont(x).
+/// Used to graft continuations onto control-flow exits.
+/// Does NOT recurse into TBlock/TLoop — those are self-contained and
+/// produce their own result (via TBreak). Uses TSeqTerm to sequence them.
+let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
+    match term with
+    | C.THalt(expr) -> cont expr
+    | C.TSeq(stmts, inner) -> C.TSeq(stmts, replaceHalt cont inner)
+    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(t1, replaceHalt cont t2)
+    | C.TIf(cond, thn, els) -> C.TIf(cond, replaceHalt cont thn, replaceHalt cont els)
+    | C.TLetRec(funs, body) -> C.TLetRec(funs, replaceHalt cont body)
+    | C.TTry(body, exn, handler) -> C.TTry(replaceHalt cont body, exn, replaceHalt cont handler)
+    | C.TAwait(e, ap, r, k) -> C.TAwait(e, ap, r, replaceHalt cont k)
+    | C.TYield(e, gs, r, k) -> C.TYield(e, gs, r, replaceHalt cont k)
+    // Self-contained scopes — sequence with TSeqTerm
+    | C.TBlock _ | C.TLoop _ -> C.TSeqTerm(term, cont C.EUndefined)
+    // These are terminal — don't touch them
+    | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
+
+// ============================================================================
+// Pre-pass: lift control flow from sub-expression positions into Let bindings
+// ============================================================================
+
+/// Lift control-flow sub-expressions into Let bindings.
+/// Transforms e.g. f(if c then a else b) → (let _t = if c then a else b in f(_t))
+/// This ensures exprOf only sees expressions without nested control flow.
+let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
+    match e with
+    // Already terminal / leaf
+    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _ -> e
+    // Compound expressions: lift CF from sub-expressions
+    | HL.Op(op, args) ->
+        let args', binds = liftArgs gen args
+        wrapBinds binds (HL.Op(op, args'))
+    | HL.JsOp(op, args) ->
+        let args', binds = liftArgs gen args
+        wrapBinds binds (HL.JsOp(op, args'))
+    | HL.Load(w, ptr) ->
+        let ptr', binds = liftArg gen ptr
+        wrapBinds binds (HL.Load(w, ptr'))
+    | HL.JsPropGet(obj, prop) ->
+        let obj', binds = liftArg gen obj
+        wrapBinds binds (HL.JsPropGet(obj', prop))
+    | HL.JsPropGetDyn(obj, key) ->
+        let obj', b1 = liftArg gen obj
+        let key', b2 = liftArg gen key
+        wrapBinds (b1 @ b2) (HL.JsPropGetDyn(obj', key'))
+    | HL.JsArrayGet(arr, idx) ->
+        let arr', b1 = liftArg gen arr
+        let idx', b2 = liftArg gen idx
+        wrapBinds (b1 @ b2) (HL.JsArrayGet(arr', idx'))
+    | HL.JsNewArray elems ->
+        let elems', binds = liftArgs gen elems
+        wrapBinds binds (HL.JsNewArray elems')
+    | HL.JsNewObject props ->
+        let props', binds =
+            props |> List.fold (fun (ps, bs) (k, v) ->
+                let v', b = liftArg gen v
+                (ps @ [(k, v')], bs @ b)) ([], [])
+        wrapBinds binds (HL.JsNewObject props')
+    | HL.ICGet(obj, h, ic) ->
+        let obj', binds = liftArg gen obj
+        wrapBinds binds (HL.ICGet(obj', h, ic))
+    | HL.Call(f, args) ->
+        let args', binds = liftArgs gen args
+        wrapBinds binds (HL.Call(f, args'))
+    | HL.CallIndirect(addr, args) ->
+        let addr', b1 = liftArg gen addr
+        let args', b2 = liftArgs gen args
+        wrapBinds (b1 @ b2) (HL.CallIndirect(addr', args'))
+    | HL.JsCall(f, thisArg, args) ->
+        let thisArg', b1 = liftArg gen thisArg
+        let args', b2 = liftArgs gen args
+        wrapBinds (b1 @ b2) (HL.JsCall(f, thisArg', args'))
+    | HL.JsCallIndirect(addr, thisArg, args) ->
+        let addr', b0 = liftArg gen addr
+        let thisArg', b1 = liftArg gen thisArg
+        let args', b2 = liftArgs gen args
+        wrapBinds (b0 @ b1 @ b2) (HL.JsCallIndirect(addr', thisArg', args'))
+    | HL.Builtin(name, args) ->
+        let args', binds = liftArgs gen args
+        wrapBinds binds (HL.Builtin(name, args'))
+    | HL.Intrinsic(intr, args) ->
+        let args', binds = liftArgs gen args
+        wrapBinds binds (HL.Intrinsic(intr, args'))
+    | HL.Store(w, ptr, value) ->
+        let ptr', b1 = liftArg gen ptr
+        let value', b2 = liftArg gen value
+        wrapBinds (b1 @ b2) (HL.Store(w, ptr', value'))
+    | HL.JsPropSet(obj, prop, value) ->
+        let obj', b1 = liftArg gen obj
+        let value', b2 = liftArg gen value
+        wrapBinds (b1 @ b2) (HL.JsPropSet(obj', prop, value'))
+    | HL.JsPropSetDyn(obj, key, value) ->
+        let obj', b1 = liftArg gen obj
+        let key', b2 = liftArg gen key
+        let value', b3 = liftArg gen value
+        wrapBinds (b1 @ b2 @ b3) (HL.JsPropSetDyn(obj', key', value'))
+    | HL.JsArraySet(arr, idx, value) ->
+        let arr', b1 = liftArg gen arr
+        let idx', b2 = liftArg gen idx
+        let value', b3 = liftArg gen value
+        wrapBinds (b1 @ b2 @ b3) (HL.JsArraySet(arr', idx', value'))
+    // Structural — recurse into sub-structures
+    | HL.Let(names, rhs, body) ->
+        HL.Let(names, liftCF gen rhs, liftCF gen body)
+    | HL.Set(name, value) ->
+        HL.Set(name, liftCF gen value)
+    | HL.Seq(e1, e2) ->
+        HL.Seq(liftCF gen e1, liftCF gen e2)
+    | HL.If(cond, thn, els) ->
+        let cond', binds = liftArg gen cond
+        wrapBinds binds (HL.If(cond', liftCF gen thn, liftCF gen els))
+    | HL.Block body -> HL.Block(liftCF gen body)
+    | HL.Loop body -> HL.Loop(liftCF gen body)
+    | HL.Break(n, vs) ->
+        let vs', binds = liftArgs gen vs
+        wrapBinds binds (HL.Break(n, vs'))
+    | HL.Continue n -> e
+    | HL.Return vs ->
+        let vs', binds = liftArgs gen vs
+        wrapBinds binds (HL.Return vs')
+    | HL.LetRec(bindings, body) ->
+        let bindings' = bindings |> List.map (fun (n, ps, b) -> (n, ps, liftCF gen b))
+        HL.LetRec(bindings', liftCF gen body)
+    | HL.Throw(tag, payload) ->
+        let payload', binds = liftArgs gen payload
+        wrapBinds binds (HL.Throw(tag, payload'))
+    | HL.Try(body, catches, catchAll) ->
+        let body' = liftCF gen body
+        let catches' = catches |> List.map (fun (t, bs, h) -> (t, bs, liftCF gen h))
+        let catchAll' = catchAll |> Option.map (liftCF gen)
+        HL.Try(body', catches', catchAll')
+    | HL.Rethrow _ -> e
+    | HL.Await(p, ap) -> HL.Await(liftCF gen p, ap)
+    | HL.Yield(v, gs) -> HL.Yield(liftCF gen v, gs)
+    | HL.Lambda _ -> e
+
+/// Lift a single arg: if it has control flow, bind to a temp var
+and liftArg (gen: FreshGen) (e: HL.Expr) : HL.Expr * (string * HL.Expr) list =
+    let e' = liftCF gen e
+    if hasControlFlow e' then
+        let tmp = gen.Fresh("_cf")
+        (HL.Var tmp, [(tmp, e')])
+    else
+        (e', [])
+
+/// Lift a list of args
+and liftArgs (gen: FreshGen) (args: HL.Expr list) : HL.Expr list * (string * HL.Expr) list =
+    let results = args |> List.map (liftArg gen)
+    results |> List.map fst, results |> List.collect snd
+
+/// Wrap bindings around an expression
+and wrapBinds (binds: (string * HL.Expr) list) (e: HL.Expr) : HL.Expr =
+    match binds with
+    | [] -> e
+    | (name, rhs) :: rest -> HL.Let([name], rhs, wrapBinds rest e)
+
+// ============================================================================
+// HL.Expr → (Core.Stmt list, Core.Expr)
+// Returns accumulated side-effect stmts + the pure result expression.
+// Used for expressions in value position (arguments, RHS of let, etc.)
+// ============================================================================
+
+let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
+    match e with
+    | HL.Lit lit -> [], litToExpr lit
+    | HL.Var x -> [], C.EVar x
+    | HL.This -> [], C.EThis
+    | HL.FuncAddr name -> [], C.EFuncAddr name
+
+    | HL.Op(op, args) ->
+        let ss, es = argsOf gen args
+        ss, C.EPrim(op, es)
+    | HL.JsOp(op, args) ->
+        let ss, es = argsOf gen args
+        ss, C.EJsPrim(op, es)
+    | HL.Load(w, ptr) ->
+        let ss, e = exprOf gen ptr
+        ss, C.ELoad(w, e)
+    | HL.JsPropGet(obj, prop) ->
+        let ss, o = exprOf gen obj
+        ss, C.EJsPropGet(o, prop)
+    | HL.JsPropGetDyn(obj, key) ->
+        let s1, o = exprOf gen obj
+        let s2, k = exprOf gen key
+        s1 @ s2, C.EJsPropGetDyn(o, k)
+    | HL.JsArrayGet(arr, idx) ->
+        let s1, a = exprOf gen arr
+        let s2, i = exprOf gen idx
+        s1 @ s2, C.EJsArrayGet(a, i)
+    | HL.JsNewArray elems ->
+        let ss, es = argsOf gen elems
+        ss, C.EJsNewArray es
+    | HL.JsNewObject props ->
+        let pairs = props |> List.map (fun (k, v) -> let s, e = exprOf gen v in (s, (k, e)))
+        let ss = pairs |> List.collect fst
+        let ps = pairs |> List.map snd
+        ss, C.EJsNewObject ps
+    | HL.ICGet(obj, h, ic) ->
+        let ss, o = exprOf gen obj
+        ss, C.EICGet(o, h, ic)
+
+    | HL.Call(func, args) ->
+        let ss, es = argsOf gen args
+        ss, C.ECall(func, es)
+    | HL.CallIndirect(addr, args) ->
+        let s1, a = exprOf gen addr
+        let s2, es = argsOf gen args
+        s1 @ s2, C.ECallIndirect(a, es)
+    | HL.JsCall(func, thisArg, args) ->
+        let s1, t = exprOf gen thisArg
+        let s2, es = argsOf gen args
+        s1 @ s2, C.EJsCall(func, t, es)
+    | HL.JsCallIndirect(addr, thisArg, args) ->
+        let s1, a = exprOf gen addr
+        let s2, t = exprOf gen thisArg
+        let s3, es = argsOf gen args
+        s1 @ s2 @ s3, C.EJsCallIndirect(a, t, es)
+    | HL.Builtin(name, args) ->
+        let ss, es = argsOf gen args
+        ss, C.EBuiltin(name, es)
+    | HL.Intrinsic(intr, args) ->
+        let ss, es = argsOf gen args
+        ss, C.EIntrinsic(intr, es)
+
+    // Bindings in value position
+    | HL.Let(names, rhs, body) when not (hasControlFlow rhs) && not (hasControlFlow body) ->
+        let name = List.head names
+        let s1, rhsE = exprOf gen rhs
+        let s2, bodyE = exprOf gen body
+        s1 @ [C.SLet(name, rhsE)] @ s2, bodyE
+
+    | HL.Set(name, value) when not (hasControlFlow value) ->
+        let ss, valE = exprOf gen value
+        ss @ [C.SSet(name, valE)], C.EVar name
+
+    | HL.Seq(e1, e2) when not (hasControlFlow e1) ->
+        let s1 = stmtsOf gen e1
+        let s2, resultE = exprOf gen e2
+        s1 @ s2, resultE
+
+    // Side-effect expressions that produce a value
+    | HL.Store(w, ptr, value) ->
+        let s1, p = exprOf gen ptr
+        let s2, v = exprOf gen value
+        s1 @ s2 @ [C.SStore(w, p, v)], C.ELit 0L
+
+    | HL.JsPropSet(obj, prop, value) ->
+        let s1, o = exprOf gen obj
+        let s2, v = exprOf gen value
+        let tmp = gen.Fresh("_v")
+        s1 @ s2 @ [C.SLet(tmp, v); C.SJsPropSet(o, prop, C.EVar tmp)], C.EVar tmp
+
+    | HL.JsPropSetDyn(obj, key, value) ->
+        let s1, o = exprOf gen obj
+        let s2, k = exprOf gen key
+        let s3, v = exprOf gen value
+        let tmp = gen.Fresh("_v")
+        s1 @ s2 @ s3 @ [C.SLet(tmp, v); C.SJsPropSetDyn(o, k, C.EVar tmp)], C.EVar tmp
+
+    | HL.JsArraySet(arr, idx, value) ->
+        let s1, a = exprOf gen arr
+        let s2, i = exprOf gen idx
+        let s3, v = exprOf gen value
+        let tmp = gen.Fresh("_v")
+        s1 @ s2 @ s3 @ [C.SLet(tmp, v); C.SJsArraySet(a, i, C.EVar tmp)], C.EVar tmp
+
+    // Control flow in value position: compile as term with result variable.
+    // This arises when control-flow HL expressions are nested in non-tail positions.
+    | HL.If _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
+    | HL.Await _ | HL.Yield _ ->
+        failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
+
+    | HL.Lambda _ -> failwith "Lambda should be closure-converted before HLToCore"
+
+and argsOf (gen: FreshGen) (args: HL.Expr list) : C.Stmt list * C.Expr list =
+    let pairs = args |> List.map (exprOf gen)
+    pairs |> List.collect fst, pairs |> List.map snd
+
+/// Convert an HL expression to just statements (discarding result value).
+/// PRECONDITION: e should not contain top-level control flow.
+/// Control-flow Seq/Let cases are handled by convertTerm before calling stmtsOf.
+and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
+    match e with
+    | HL.Seq(e1, e2) when not (hasControlFlow e1) && not (hasControlFlow e2) ->
+        stmtsOf gen e1 @ stmtsOf gen e2
+    | HL.Let(names, rhs, body) when not (hasControlFlow rhs) && not (hasControlFlow body) ->
+        let name = List.head names
+        let ss, rhsE = exprOf gen rhs
+        ss @ [C.SLet(name, rhsE)] @ stmtsOf gen body
+    | HL.Set(name, value) when not (hasControlFlow value) ->
+        let ss, valE = exprOf gen value
+        ss @ [C.SSet(name, valE)]
+    | HL.Store(w, ptr, value) ->
+        let s1, p = exprOf gen ptr
+        let s2, v = exprOf gen value
+        s1 @ s2 @ [C.SStore(w, p, v)]
+    | HL.JsPropSet(obj, prop, value) ->
+        let s1, o = exprOf gen obj
+        let s2, v = exprOf gen value
+        s1 @ s2 @ [C.SJsPropSet(o, prop, v)]
+    | HL.JsPropSetDyn(obj, key, value) ->
+        let s1, o = exprOf gen obj
+        let s2, k = exprOf gen key
+        let s3, v = exprOf gen value
+        s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]
+    | HL.JsArraySet(arr, idx, value) ->
+        let s1, a = exprOf gen arr
+        let s2, i = exprOf gen idx
+        let s3, v = exprOf gen value
+        s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]
+    | _ when not (hasControlFlow e) ->
+        let ss, expr = exprOf gen e
+        match expr with
+        | C.ELit _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _
+        | C.EString _ | C.EFloat _ -> ss
+        | _ -> ss @ [C.SDo expr]
+    | _ ->
+        failwithf "stmtsOf: unexpected control flow in %A (should be handled by convertTerm)" (e.GetType().Name)
+
+// ============================================================================
+// HL.Expr → Core.Term (tail / control position)
+// ============================================================================
+
+and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
+    match e with
+    // Values in tail position → THalt
+    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _
+    | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
+    | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
+    | HL.Call _ | HL.CallIndirect _ | HL.JsCall _ | HL.JsCallIndirect _
+    | HL.Builtin _ | HL.Intrinsic _ ->
+        let ss, expr = exprOf gen e
+        wrapStmts ss (C.THalt expr)
+
+    | HL.Let(names, rhs, body) ->
+        let name = List.head names
+        if hasControlFlow rhs then
+            // RHS has control flow — use result var + TSeqTerm to avoid duplication
+            let rhsTerm = convertTerm gen rhs
+            // replaceHalt with a SMALL continuation (just set the var) — no duplication risk
+            let setTerm = replaceHalt (fun rhsVal ->
+                wrapStmts [C.SSet(name, rhsVal)] (C.THalt C.EUndefined)) rhsTerm
+            wrapStmts [C.SLet(name, C.EUndefined)]
+                (C.TSeqTerm(setTerm, convertTerm gen body))
+        else
+            let ss, rhsE = exprOf gen rhs
+            wrapStmts (ss @ [C.SLet(name, rhsE)]) (convertTerm gen body)
+
+    | HL.Set(name, value) ->
+        if hasControlFlow value then
+            let valTerm = convertTerm gen value
+            let setTerm = replaceHalt (fun v ->
+                wrapStmts [C.SSet(name, v)] (C.THalt C.EUndefined)) valTerm
+            C.TSeqTerm(setTerm, C.THalt(C.EVar name))
+        else
+            let ss, valE = exprOf gen value
+            wrapStmts (ss @ [C.SSet(name, valE)]) (C.THalt(C.EVar name))
+
+    | HL.Seq(e1, e2) ->
+        if hasControlFlow e1 then
+            // Use TSeqTerm to avoid duplicating e2 into every branch of e1
+            C.TSeqTerm(convertTerm gen e1, convertTerm gen e2)
+        else
+            wrapStmts (stmtsOf gen e1) (convertTerm gen e2)
+
+    | HL.If(cond, thn, els) ->
+        let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIf(condE, convertTerm gen thn, convertTerm gen els))
+
+    | HL.Block(body) -> C.TBlock(convertTerm gen body)
+
+    | HL.Loop(body) ->
+        // HL.Loop: body repeats on fall-through; Break(0) exits.
+        // Core TLoop serves as the break/continue target.
+        // We convert the body with convertTermLoop which replaces
+        // fall-through (THalt) with TContinue(0) to loop back.
+        C.TLoop(convertTermLoop gen body)
+
+    | HL.Break(depth, values) ->
+        let ss, es = argsOf gen values
+        wrapStmts ss (C.TBreak(depth, es))
+
+    | HL.Continue(depth) -> C.TContinue(depth, [])
+
+    | HL.Return(values) ->
+        let ss, es = argsOf gen values
+        wrapStmts ss (C.TReturn es)
+
+    | HL.LetRec(bindings, body) ->
+        let funs = bindings |> List.map (fun (name, parms, fbody) ->
+            { C.FunDef.Name = name
+              C.FunDef.Params = parms
+              C.FunDef.Body = convertTerm gen fbody })
+        C.TLetRec(funs, convertTerm gen body)
+
+    | HL.Throw(tag, payload) ->
+        let ss, es = argsOf gen payload
+        wrapStmts ss (C.TThrow(tag, es))
+
+    | HL.Try(body, catches, catchAll) ->
+        convertTry gen body catches catchAll
+
+    | HL.Rethrow(depth) -> C.TThrow(-1, [C.ELit(int64 depth)])
+
+    | HL.Store(w, ptr, value) ->
+        let s1, p = exprOf gen ptr
+        let s2, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ [C.SStore(w, p, v)]) (C.THalt(C.ELit 0L))
+
+    | HL.JsPropSet(obj, prop, value) ->
+        let s1, o = exprOf gen obj
+        let s2, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ [C.SJsPropSet(o, prop, v)]) (C.THalt v)
+
+    | HL.JsPropSetDyn(obj, key, value) ->
+        let s1, o = exprOf gen obj
+        let s2, k = exprOf gen key
+        let s3, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]) (C.THalt v)
+
+    | HL.JsArraySet(arr, idx, value) ->
+        let s1, a = exprOf gen arr
+        let s2, i = exprOf gen idx
+        let s3, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.THalt v)
+
+    | HL.Await(promise, asyncPromise) ->
+        let ss, promE = exprOf gen promise
+        let tmp = gen.Fresh("awaited")
+        wrapStmts ss (C.TAwait(promE, asyncPromise, tmp, C.THalt(C.EVar tmp)))
+
+    | HL.Yield(value, genState) ->
+        let ss, valE = exprOf gen value
+        let tmp = gen.Fresh("yielded")
+        wrapStmts ss (C.TYield(valE, genState, tmp, C.THalt(C.EVar tmp)))
+
+    | HL.Lambda _ -> failwith "Lambda should be closure-converted before HLToCore"
+
+/// Convert a loop body: like convertTerm but replaces fall-through (THalt)
+/// with TContinue(0) to loop back.
+and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
+    match e with
+    // Expressions that would normally fall through → TContinue(0) instead
+    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _
+    | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
+    | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
+    | HL.Call _ | HL.CallIndirect _ | HL.JsCall _ | HL.JsCallIndirect _
+    | HL.Builtin _ | HL.Intrinsic _ ->
+        let ss, _ = exprOf gen e
+        wrapStmts ss (C.TContinue(0, []))
+
+    | HL.Let(names, rhs, body) ->
+        let name = List.head names
+        if hasControlFlow rhs then
+            let rhsTerm = convertTerm gen rhs
+            let setTerm = replaceHalt (fun rhsVal ->
+                wrapStmts [C.SSet(name, rhsVal)] (C.THalt C.EUndefined)) rhsTerm
+            wrapStmts [C.SLet(name, C.EUndefined)]
+                (C.TSeqTerm(setTerm, convertTermLoop gen body))
+        else
+            let ss, rhsE = exprOf gen rhs
+            wrapStmts (ss @ [C.SLet(name, rhsE)]) (convertTermLoop gen body)
+
+    | HL.Set(name, value) ->
+        if hasControlFlow value then
+            let valTerm = convertTerm gen value
+            let setTerm = replaceHalt (fun v ->
+                wrapStmts [C.SSet(name, v)] (C.THalt C.EUndefined)) valTerm
+            C.TSeqTerm(setTerm, C.TContinue(0, []))
+        else
+            let ss, valE = exprOf gen value
+            wrapStmts (ss @ [C.SSet(name, valE)]) (C.TContinue(0, []))
+
+    | HL.Seq(e1, e2) ->
+        if hasControlFlow e1 then
+            C.TSeqTerm(convertTerm gen e1, convertTermLoop gen e2)
+        else
+            wrapStmts (stmtsOf gen e1) (convertTermLoop gen e2)
+
+    | HL.If(cond, thn, els) ->
+        let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIf(condE, convertTermLoop gen thn, convertTermLoop gen els))
+
+    | HL.Store(w, ptr, value) ->
+        let s1, p = exprOf gen ptr
+        let s2, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ [C.SStore(w, p, v)]) (C.TContinue(0, []))
+
+    | HL.JsPropSet(obj, prop, value) ->
+        let s1, o = exprOf gen obj
+        let s2, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ [C.SJsPropSet(o, prop, v)]) (C.TContinue(0, []))
+
+    | HL.JsPropSetDyn(obj, key, value) ->
+        let s1, o = exprOf gen obj
+        let s2, k = exprOf gen key
+        let s3, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]) (C.TContinue(0, []))
+
+    | HL.JsArraySet(arr, idx, value) ->
+        let s1, a = exprOf gen arr
+        let s2, i = exprOf gen idx
+        let s3, v = exprOf gen value
+        wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.TContinue(0, []))
+
+    // Control flow: these don't fall through, so delegate to convertTerm
+    | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _ | HL.Return _
+    | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
+    | HL.Await _ | HL.Yield _ | HL.Lambda _ ->
+        convertTerm gen e
+
+/// Convert HL Try/Catch to Core TTry
+and convertTry (gen: FreshGen) (body: HL.Expr)
+               (catches: (int * string list * HL.Expr) list)
+               (catchAll: HL.Expr option) : C.Term =
+    let exnVar = gen.Fresh("_exn")
+    let bodyTerm = convertTerm gen body
+    // Collect all catch binding variable names — we pre-define them before the try
+    // so they dominate all paths (including post-letrec-call continuations in finally lowering)
+    let allBindVars = catches |> List.collect (fun (_, binds, _) -> binds)
+    let handlerTerm =
+        match catches, catchAll with
+        | [(_, binds, handler)], None ->
+            let assignStmts = binds |> List.map (fun name -> C.SSet(name, C.EVar exnVar))
+            wrapStmts assignStmts (convertTerm gen handler)
+        | [], Some handler ->
+            convertTerm gen handler
+        | _ ->
+            let tagVar = gen.Fresh("exn_tag")
+            let tagStmt = C.SLet(tagVar, C.EBuiltin("__get_exn_tag", []))
+            wrapStmts [tagStmt] (convertCatchChain gen catches catchAll tagVar)
+    let tryTerm = C.TTry(bodyTerm, exnVar, handlerTerm)
+    // Pre-define catch binding variables so they dominate the entire try scope
+    let preDefs = allBindVars |> List.map (fun name -> C.SLet(name, C.EUndefined))
+    wrapStmts preDefs tryTerm
+
+and convertCatchChain (gen: FreshGen) (catches: (int * string list * HL.Expr) list)
+                      (catchAll: HL.Expr option) (tagVar: string) : C.Term =
+    match catches with
+    | [] ->
+        match catchAll with
+        | Some handler -> convertTerm gen handler
+        | None -> C.TThrow(-1, [C.EVar tagVar])
+    | (tag, binds, handler) :: rest ->
+        let cmpExpr = C.EPrim(ICmp(W64, Eq), [C.EVar tagVar; C.ELit(int64 tag)])
+        let bindStmts = binds |> List.mapi (fun i name ->
+            C.SSet(name, C.EBuiltin("__get_exn_payload", [C.ELit(int64 i)])))
+        let matchTerm = wrapStmts bindStmts (convertTerm gen handler)
+        let nextTerm = convertCatchChain gen rest catchAll tagVar
+        C.TIf(cmpExpr, matchTerm, nextTerm)
+
+// ============================================================================
+// Entry points
+// ============================================================================
+
+let convertFunction (gen: FreshGen) (f: HL.FunDef) : C.FunDef =
+    let body = liftCF gen f.Body
+    { C.FunDef.Name = f.Name
+      C.FunDef.Params = f.Params
+      C.FunDef.Body = convertTerm gen body }
+
+let convert (m: HL.Module) : C.Module =
+    let gen = FreshGen()
+    let functions = m.Functions |> List.map (convertFunction gen)
+    let mainTerm = convertTerm gen (liftCF gen m.Main)
+    { C.Module.Functions = functions; C.Module.Main = mainTerm }

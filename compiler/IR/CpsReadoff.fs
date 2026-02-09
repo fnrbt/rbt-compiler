@@ -4,7 +4,7 @@
 module Js.IR.CpsReadoff
 
 open Js.IR.Types
-open Js.IR.Core
+open Js.IR.CfgIR
 open Js.IR.SSA
 open Js.IR.Dominators
 open Js.IR.CpsConvert
@@ -193,6 +193,9 @@ let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * st
             walk body
             for (_, _, h) in catches do walk h
             match catchAll with Some c -> walk c | None -> ()
+        | CpsLetRec(funs, body) ->
+            for f in funs do walk f.Body
+            walk body
         | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> ()
     walk e
     defs
@@ -223,6 +226,9 @@ let private collectAppContTargets (e: CpsExpr) : Set<string> =
             walk body
             for (_, _, h) in catches do walk h
             match catchAll with Some c -> walk c | None -> ()
+        | CpsLetRec(funs, body) ->
+            for f in funs do walk f.Body
+            walk body
         | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> ()
     walk e
     targets
@@ -262,6 +268,9 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
                             collectLocal b
                             for (_, _, h) in catches do collectLocal h
                             match catchAll with Some c -> collectLocal c | None -> ()
+                        | CpsLetRec(funs, body) ->
+                            for f in funs do collectLocal f.Body
+                            collectLocal body
                         | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> ()
                     collectLocal contBody
                     local
@@ -313,6 +322,10 @@ let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr
         CpsTry(rewriteEscaping mustEscape body,
                catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping mustEscape h)),
                catchAll |> Option.map (rewriteEscaping mustEscape))
+    | CpsLetRec(funs, body) ->
+        CpsLetRec(
+            funs |> List.map (fun f -> { f with Body = rewriteEscaping mustEscape f.Body }),
+            rewriteEscaping mustEscape body)
     | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> e
 
 /// Run escape analysis and rewrite on a CPS expression

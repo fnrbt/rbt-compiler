@@ -3,7 +3,7 @@
 module Js.IR.CFG
 
 open Js.IR.Types
-open Js.IR.Core
+open Js.IR.CfgIR
 
 // ============================================================================
 // CFG Block — extends Core.Block with graph edges
@@ -255,8 +255,8 @@ let splitAtThrowPoints (tryMap: Map<BlockId, BlockId>) (cfg: FunCFG) : FunCFG =
 // ============================================================================
 
 let prettyBlock (b: Block) : string =
-    let stmts = b.Stmts |> List.map (fun s -> "    " + Core.prettyStmt s) |> String.concat "\n"
-    let term = "    " + Core.prettyTerm b.Term
+    let stmts = b.Stmts |> List.map (fun s -> "    " + CfgIR.prettyStmt s) |> String.concat "\n"
+    let term = "    " + CfgIR.prettyTerm b.Term
     let preds = sprintf "    ; preds: %s" (b.Preds |> List.map (sprintf "B%d") |> String.concat ", ")
     let succs = sprintf "    ; succs: %s" (b.Succs |> List.map (sprintf "B%d") |> String.concat ", ")
     let exn = match b.ExnSucc with Some h -> sprintf "    ; exn -> B%d" h | None -> ""

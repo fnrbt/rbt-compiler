@@ -314,10 +314,15 @@ module NEW = Js.IR.NewPipeline
 let private newPipelineTest (label: string) (m: HL.Module) : bool =
     printHeader (sprintf "New Pipeline: %s" label)
     try
-        // Dump Core IR
-        let core = Js.IR.HighLangToCore.convert m
-        printSection "Core IR"
-        printfn "%s" (Js.IR.Core.prettyModule core)
+        // Dump Core IR (tree)
+        let treeCore = Js.IR.HLToCore.convert m
+        printSection "Core IR (tree)"
+        printfn "%s" (Js.IR.Core.prettyModule treeCore)
+
+        // Dump CfgIR
+        let cfgCore = Js.IR.CoreToCFG.convert treeCore
+        printSection "CfgIR"
+        printfn "%s" (Js.IR.CfgIR.prettyModule cfgCore)
 
         // Run full new pipeline to get CPS
         let cps = NEW.compileNew m

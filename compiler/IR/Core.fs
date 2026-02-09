@@ -1,192 +1,177 @@
-/// Core IR - Flat, CFG-friendly intermediate representation
-/// Three syntactic categories: Atom (values), Expr (pure), Stmt (effects), Term (control)
-/// Control flow cannot appear inside Expr or Stmt — all control is in Term.
+/// Core IR - Tree-structured, block-based, stackless IR
+/// Three syntactic categories: Expr (pure), Stmt (effects), Term (control)
+/// Sits between HighLang (expression-oriented) and CfgIR (flat CFG).
 module Js.IR.Core
 
 open Js.IR.Types
 
-// ============================================================================
-// Block identifiers
-// ============================================================================
-
-type BlockId = int
-
-// ============================================================================
-// Variables
-// ============================================================================
-
 type Var = string
 
-// ============================================================================
-// Atomic values (no computation)
-// ============================================================================
-
-type Atom =
-    | AInt of int64
-    | AFloat of float
-    | ABool of bool
-    | AString of string
-    | ANull
-    | AUndefined
-    | AVar of Var
-
-// ============================================================================
-// Pure expressions (no control flow, no side effects beyond reading)
-// ============================================================================
-
+/// Pure — no control, no effects
 type Expr =
-    | EAtom of Atom
-    | EOp of Op * Atom list
-    | EJsOp of JsOp * Atom list
-    | ELoad of Width * Atom
-    | EJsPropGet of Atom * string
-    | EJsPropGetDyn of Atom * Atom
-    | EJsArrayGet of Atom * Atom
-    | EJsNewArray of Atom list
-    | EJsNewObject of (string * Atom) list
+    | ELit of int64
+    | EFloat of float
+    | EString of string
+    | EBool of bool
+    | ENull
+    | EUndefined
+    | EVar of Var
+    | EPrim of Op * Expr list
+    | EJsPrim of JsOp * Expr list
+    | ELoad of Width * Expr
+    | EJsPropGet of Expr * string
+    | EJsPropGetDyn of Expr * Expr
+    | EJsArrayGet of Expr * Expr
+    | EJsNewArray of Expr list
+    | EJsNewObject of (string * Expr) list
     | EFuncAddr of string
     | EThis
-    | EICGet of Atom * int64 * int64
-    | EAllocBox of Atom               // after boxing decision
-    | ELoadBox of Atom                 // after boxing decision
-    | EMakeClosure of string * Atom list   // after closure conversion
-    | EEnvGet of int                       // after closure conversion
+    | EICGet of Expr * int64 * int64
+    | ECall of string * Expr list
+    | ECallIndirect of Expr * Expr list
+    | EJsCall of string * Expr * Expr list
+    | EJsCallIndirect of Expr * Expr * Expr list
+    | EClosureCall of Expr * Expr list
+    | EBuiltin of string * Expr list
+    | EIntrinsic of Intrinsic * Expr list
+    | EMakeClosure of string * Expr list
+    | EEnvGet of int
+    | EAllocBox of Expr
+    | ELoadBox of Expr
 
-// ============================================================================
-// Effectful statements (no control flow)
-// ============================================================================
-
+/// Effects — no control flow
 type Stmt =
-    | SLet of Var list * Expr
-    | SSet of Var * Atom                      // mutation (pre-SSA)
-    | SStore of Width * Atom * Atom
-    | SJsPropSet of Atom * string * Atom
-    | SJsPropSetDyn of Atom * Atom * Atom
-    | SJsArraySet of Atom * Atom * Atom
-    | SStoreBox of Atom * Atom
-    | SCall of Var * string * Atom list
-    | SCallIndirect of Var * Atom * Atom list
-    | SJsCall of Var * string * Atom * Atom list
-    | SJsCallIndirect of Var * Atom * Atom * Atom list
-    | SClosureCall of Var * Atom * Atom list
-    | SBuiltin of Var * string * Atom list
-    | SIntrinsic of Var * Intrinsic * Atom list
-    | SAwait of Var * Atom * string
-    | SYield of Var * Atom * string   // resultVar, yieldedValue, genStateVar
+    | SLet of Var * Expr
+    | SSet of Var * Expr
+    | SDo of Expr
+    | SStore of Width * Expr * Expr
+    | SJsPropSet of Expr * string * Expr
+    | SJsPropSetDyn of Expr * Expr * Expr
+    | SJsArraySet of Expr * Expr * Expr
+    | SStoreBox of Expr * Expr
 
-// ============================================================================
-// Block terminators (control flow)
-// ============================================================================
-
+/// Control — tail position
 type Term =
-    | TGoto of BlockId
-    | TIf of Atom * BlockId * BlockId
-    | TReturn of Atom
-    | TThrow of int * Atom list
-    | THalt of Atom
+    | TSeq of Stmt list * Term
+    | TSeqTerm of Term * Term               // run first term for effects, then second for result
+    | TIf of Expr * Term * Term
+    | TBlock of Term                        // labeled block; TBreak(0) exits
+    | TLoop of Term                         // loop; TContinue(0) re-enters, TBreak(0) exits
+    | TBreak of int * Expr list
+    | TContinue of int * Expr list
+    | TReturn of Expr list
+    | TLetRec of FunDef list * Term
+    | TTry of Term * Var * Term
+    | TThrow of int * Expr list
+    | THalt of Expr
+    | TAwait of Expr * string * Var * Term        // await expr, asyncPromise, result var, continuation
+    | TYield of Expr * string * Var * Term        // yield expr, genState, result var, continuation
 
-// ============================================================================
-// Blocks, functions, modules
-// ============================================================================
-
-type CoreBlock = {
-    Id: BlockId
-    Stmts: Stmt list
-    Term: Term
-}
-
-type CoreFunDef = {
+and FunDef = {
     Name: string
     Params: Var list
-    Blocks: CoreBlock list
-    Entry: BlockId
+    Body: Term
 }
 
-type CoreModule = {
-    Functions: CoreFunDef list
-    MainBlocks: CoreBlock list
-    MainEntry: BlockId
+type Module = {
+    Functions: FunDef list
+    Main: Term
 }
 
 // ============================================================================
 // Pretty printing
 // ============================================================================
 
-let prettyAtom (a: Atom) : string =
-    match a with
-    | AInt n -> sprintf "%d" n
-    | AFloat f -> sprintf "%f" f
-    | ABool b -> if b then "true" else "false"
-    | AString s -> sprintf "\"%s\"" s
-    | ANull -> "null"
-    | AUndefined -> "undefined"
-    | AVar v -> v
-
-let prettyExpr (e: Expr) : string =
-    let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
+let rec prettyExpr (e: Expr) : string =
+    let exprs xs = xs |> List.map prettyExpr |> String.concat ", "
     match e with
-    | EAtom a -> prettyAtom a
-    | EOp(op, args) -> sprintf "%A(%s)" op (atoms args)
-    | EJsOp(op, args) -> sprintf "%A(%s)" op (atoms args)
-    | ELoad(w, ptr) -> sprintf "load[%A](%s)" w (prettyAtom ptr)
-    | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyAtom obj) prop
-    | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyAtom obj) (prettyAtom key)
-    | EJsArrayGet(arr, idx) -> sprintf "%s[%s]" (prettyAtom arr) (prettyAtom idx)
-    | EJsNewArray elems -> sprintf "[%s]" (atoms elems)
+    | ELit n -> sprintf "%d" n
+    | EFloat f -> sprintf "%f" f
+    | EString s -> sprintf "\"%s\"" s
+    | EBool b -> if b then "true" else "false"
+    | ENull -> "null"
+    | EUndefined -> "undefined"
+    | EVar v -> v
+    | EPrim(op, args) -> sprintf "%A(%s)" op (exprs args)
+    | EJsPrim(op, args) -> sprintf "%A(%s)" op (exprs args)
+    | ELoad(w, ptr) -> sprintf "load[%A](%s)" w (prettyExpr ptr)
+    | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyExpr obj) prop
+    | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyExpr obj) (prettyExpr key)
+    | EJsArrayGet(arr, idx) -> sprintf "%s[%s]" (prettyExpr arr) (prettyExpr idx)
+    | EJsNewArray elems -> sprintf "[%s]" (exprs elems)
     | EJsNewObject props ->
-        let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyAtom v)) |> String.concat ", "
+        let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyExpr v)) |> String.concat ", "
         sprintf "{ %s }" ps
     | EFuncAddr name -> sprintf "&%s" name
     | EThis -> "this"
-    | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyAtom obj) h ic
-    | EAllocBox a -> sprintf "alloc_box(%s)" (prettyAtom a)
-    | ELoadBox a -> sprintf "load_box(%s)" (prettyAtom a)
-    | EMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" f (atoms caps)
+    | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyExpr obj) h ic
+    | ECall(f, args) -> sprintf "%s(%s)" f (exprs args)
+    | ECallIndirect(addr, args) -> sprintf "call_indirect(%s)(%s)" (prettyExpr addr) (exprs args)
+    | EJsCall(f, this', args) -> sprintf "js_call %s(%s)(%s)" f (prettyExpr this') (exprs args)
+    | EJsCallIndirect(addr, this', args) -> sprintf "js_call_indirect(%s)(%s)(%s)" (prettyExpr addr) (prettyExpr this') (exprs args)
+    | EClosureCall(clo, args) -> sprintf "closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
+    | EBuiltin(name, args) -> sprintf "@%s(%s)" name (exprs args)
+    | EIntrinsic(intr, args) -> sprintf "%%%A(%s)" intr (exprs args)
+    | EMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" f (exprs caps)
     | EEnvGet slot -> sprintf "env_get(%d)" slot
+    | EAllocBox e -> sprintf "alloc_box(%s)" (prettyExpr e)
+    | ELoadBox e -> sprintf "load_box(%s)" (prettyExpr e)
 
 let prettyStmt (s: Stmt) : string =
-    let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
     match s with
-    | SLet(vars, expr) ->
-        sprintf "let %s = %s" (String.concat ", " vars) (prettyExpr expr)
-    | SSet(v, a) -> sprintf "%s := %s" v (prettyAtom a)
-    | SStore(w, ptr, v) -> sprintf "store[%A](%s, %s)" w (prettyAtom ptr) (prettyAtom v)
-    | SJsPropSet(obj, prop, v) -> sprintf "%s.%s = %s" (prettyAtom obj) prop (prettyAtom v)
-    | SJsPropSetDyn(obj, key, v) -> sprintf "%s[%s] = %s" (prettyAtom obj) (prettyAtom key) (prettyAtom v)
-    | SJsArraySet(arr, idx, v) -> sprintf "%s[%s] = %s" (prettyAtom arr) (prettyAtom idx) (prettyAtom v)
-    | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyAtom b) (prettyAtom v)
-    | SCall(r, f, args) -> sprintf "let %s = call %s(%s)" r f (atoms args)
-    | SCallIndirect(r, addr, args) -> sprintf "let %s = call_indirect(%s)(%s)" r (prettyAtom addr) (atoms args)
-    | SJsCall(r, f, this', args) -> sprintf "let %s = js_call %s(%s)(%s)" r f (prettyAtom this') (atoms args)
-    | SJsCallIndirect(r, addr, this', args) -> sprintf "let %s = js_call_indirect(%s)(%s)(%s)" r (prettyAtom addr) (prettyAtom this') (atoms args)
-    | SClosureCall(r, clo, args) -> sprintf "let %s = closure_call(%s)(%s)" r (prettyAtom clo) (atoms args)
-    | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" r name (atoms args)
-    | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" r intr (atoms args)
-    | SAwait(r, p, ap) -> sprintf "let %s = await(%s, %s)" r (prettyAtom p) ap
-    | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" r (prettyAtom v) gs
+    | SLet(v, e) -> sprintf "let %s = %s" v (prettyExpr e)
+    | SSet(v, e) -> sprintf "%s := %s" v (prettyExpr e)
+    | SDo e -> sprintf "do %s" (prettyExpr e)
+    | SStore(w, ptr, v) -> sprintf "store[%A](%s, %s)" w (prettyExpr ptr) (prettyExpr v)
+    | SJsPropSet(obj, prop, v) -> sprintf "%s.%s = %s" (prettyExpr obj) prop (prettyExpr v)
+    | SJsPropSetDyn(obj, key, v) -> sprintf "%s[%s] = %s" (prettyExpr obj) (prettyExpr key) (prettyExpr v)
+    | SJsArraySet(arr, idx, v) -> sprintf "%s[%s] = %s" (prettyExpr arr) (prettyExpr idx) (prettyExpr v)
+    | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyExpr b) (prettyExpr v)
 
-let prettyTerm (t: Term) : string =
-    let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
+let rec prettyTerm (indent: string) (t: Term) : string =
+    let i = indent + "  "
+    let exprs xs = xs |> List.map prettyExpr |> String.concat ", "
     match t with
-    | TGoto bid -> sprintf "goto B%d" bid
-    | TIf(c, t, e) -> sprintf "if %s then B%d else B%d" (prettyAtom c) t e
-    | TReturn a -> sprintf "return %s" (prettyAtom a)
-    | TThrow(tag, payload) -> sprintf "throw #%d(%s)" tag (atoms payload)
-    | THalt a -> sprintf "halt %s" (prettyAtom a)
+    | TSeq(stmts, term) ->
+        let ss = stmts |> List.map (fun s -> indent + prettyStmt s) |> String.concat "\n"
+        if ss = "" then prettyTerm indent term
+        else ss + "\n" + prettyTerm indent term
+    | TSeqTerm(t1, t2) ->
+        sprintf "%s\n%s" (prettyTerm indent t1) (prettyTerm indent t2)
+    | TIf(c, t, e) ->
+        sprintf "%sif %s then\n%s\n%selse\n%s" indent (prettyExpr c) (prettyTerm i t) indent (prettyTerm i e)
+    | TBlock body ->
+        sprintf "%sblock {\n%s\n%s}" indent (prettyTerm i body) indent
+    | TLoop body ->
+        sprintf "%sloop {\n%s\n%s}" indent (prettyTerm i body) indent
+    | TBreak(n, vs) ->
+        sprintf "%sbreak %d (%s)" indent n (exprs vs)
+    | TContinue(n, vs) ->
+        sprintf "%scontinue %d (%s)" indent n (exprs vs)
+    | TReturn vs ->
+        sprintf "%sreturn (%s)" indent (exprs vs)
+    | TLetRec(funs, body) ->
+        let fs =
+            funs |> List.map (fun fd ->
+                sprintf "%s  %s(%s) =\n%s" indent fd.Name (String.concat ", " fd.Params) (prettyTerm (i + "  ") fd.Body))
+            |> String.concat "\n"
+        sprintf "%sletrec\n%s\n%sin\n%s" indent fs indent (prettyTerm indent body)
+    | TTry(body, exn, handler) ->
+        sprintf "%stry {\n%s\n%s} catch (%s) {\n%s\n%s}" indent (prettyTerm i body) indent exn (prettyTerm i handler) indent
+    | TThrow(tag, payload) ->
+        sprintf "%sthrow #%d(%s)" indent tag (exprs payload)
+    | THalt e ->
+        sprintf "%shalt %s" indent (prettyExpr e)
+    | TAwait(e, ap, r, cont) ->
+        sprintf "%s%s = await %s (asyncPromise=%s)\n%s" indent r (prettyExpr e) ap (prettyTerm indent cont)
+    | TYield(e, gs, r, cont) ->
+        sprintf "%s%s = yield %s (genState=%s)\n%s" indent r (prettyExpr e) gs (prettyTerm indent cont)
 
-let prettyBlock (b: CoreBlock) : string =
-    let stmts = b.Stmts |> List.map (fun s -> "    " + prettyStmt s) |> String.concat "\n"
-    let term = "    " + prettyTerm b.Term
-    if stmts = "" then
-        sprintf "  B%d:\n%s" b.Id term
-    else
-        sprintf "  B%d:\n%s\n%s" b.Id stmts term
+let prettyFun (f: FunDef) : string =
+    sprintf "fun %s(%s) =\n%s" f.Name (String.concat ", " f.Params) (prettyTerm "  " f.Body)
 
-let prettyFun (f: CoreFunDef) : string =
-    let blocks = f.Blocks |> List.map prettyBlock |> String.concat "\n"
-    sprintf "fun %s(%s) entry=B%d\n%s" f.Name (String.concat ", " f.Params) f.Entry blocks
-
-let prettyModule (m: CoreModule) : string =
+let prettyModule (m: Module) : string =
     let funs = m.Functions |> List.map prettyFun |> String.concat "\n\n"
-    let mainBlocks = m.MainBlocks |> List.map prettyBlock |> String.concat "\n"
-    sprintf "%s\n\nmain entry=B%d\n%s" funs m.MainEntry mainBlocks
+    let main = sprintf "main =\n%s" (prettyTerm "  " m.Main)
+    if funs = "" then main
+    else funs + "\n\n" + main

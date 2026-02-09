@@ -1,9 +1,9 @@
-/// New compilation pipeline: HighLang → Core → CFG → Dominators → Boxing → SSA → CPS readoff
+/// New compilation pipeline: HighLang → Core (tree) → CFG → Dominators → Boxing → SSA → CPS readoff
 /// Replaces ANF.fs + CpsConvert.fs path. Output is CpsConvert.CpsProgram, feeding into
 /// existing Linearity → LowerToLowIR → LowCodeGen.
 module Js.IR.NewPipeline
 
-open Js.IR.Core
+open Js.IR.CfgIR
 open Js.IR.CpsConvert
 
 module HL = Js.IR.HighLang
@@ -55,15 +55,21 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compileNew (m: HL.Module) : CpsProgram =
-    // Lower HighLang to Core
-    let core = HighLangToCore.convert m
+    // Lower HighLang → Core (tree) → CFG (flat)
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let core = HLToCore.convert m
+    let t1 = sw.ElapsedMilliseconds
+    let cfg = CoreToCFG.convert core
+    let t2 = sw.ElapsedMilliseconds
+    if t2 > 100L then
+        eprintfn "    [pipeline] HLToCore=%dms CoreToCFG=%dms" t1 (t2-t1)
 
     // Compile each function
-    let functions = core.Functions |> List.map (fun f ->
+    let functions = cfg.Functions |> List.map (fun f ->
         compileFunctionBlocks f.Name f.Params f.Entry f.Blocks)
 
     // Compile main
-    let main = compileMainBlocks core.MainEntry core.MainBlocks
+    let main = compileMainBlocks cfg.MainEntry cfg.MainBlocks
 
     { Functions = functions; Main = main }
 
@@ -77,31 +83,36 @@ let dumpNewPipeline (m: HL.Module) : unit =
     printfn "%s" (HL.prettyPrint m.Main)
     printfn ""
 
-    let core = HighLangToCore.convert m
-    printfn "=== Core IR ==="
-    printfn "%s" (Core.prettyModule core)
+    let core = HLToCore.convert m
+    printfn "=== Core IR (tree) ==="
+    printfn "%s" (Js.IR.Core.prettyModule core)
+    printfn ""
+
+    let cfg = CoreToCFG.convert core
+    printfn "=== CfgIR ==="
+    printfn "%s" (CfgIR.prettyModule cfg)
     printfn ""
 
     // Dump per-function CFG + SSA
-    for f in core.Functions do
-        let cfg = CFG.buildCFG f.Name f.Params f.Entry f.Blocks
+    for f in cfg.Functions do
+        let cfgF = CFG.buildCFG f.Name f.Params f.Entry f.Blocks
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
-        let cfg = BoxingDecision.analyzeAndRewrite cfg
+        let cfgF = BoxingDecision.analyzeAndRewrite cfgF
                   |> CFG.computePreds
         printfn "=== CFG: %s ===" f.Name
-        printfn "%s" (CFG.prettyCFG cfg)
+        printfn "%s" (CFG.prettyCFG cfgF)
         printfn ""
 
-        let dom = Dominators.computeDominators cfg
-                  |> Dominators.computeDomFrontiers cfg
-        let ssa = SSA.constructSSA cfg dom
+        let dom = Dominators.computeDominators cfgF
+                  |> Dominators.computeDomFrontiers cfgF
+        let ssa = SSA.constructSSA cfgF dom
         printfn "=== SSA: %s ===" f.Name
         printfn "%s" (SSA.prettySSACFG ssa)
         printfn ""
 
     // Dump main
-    let mainCfg = CFG.buildCFG "__main" [] core.MainEntry core.MainBlocks
+    let mainCfg = CFG.buildCFG "__main" [] cfg.MainEntry cfg.MainBlocks
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
     let mainCfg = BoxingDecision.analyzeAndRewrite mainCfg

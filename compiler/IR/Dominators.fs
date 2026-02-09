@@ -1,7 +1,7 @@
 /// Dominator analysis: iterative dominators + Cytron dominance frontiers
 module Js.IR.Dominators
 
-open Js.IR.Core
+open Js.IR.CfgIR
 open Js.IR.CFG
 
 // ============================================================================

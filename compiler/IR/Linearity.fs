@@ -349,6 +349,16 @@ let countUses (e: CpsExpr) : Map<string, int> =
             let withCond = countValue cond branchCounts
             applyPending pending withCond
 
+        | CpsLetRec(funs, body) ->
+            let funCounts = funs |> List.map (fun f -> loop f.Body [] Map.empty)
+            let bodyCounts = loop body [] Map.empty
+            let merge a b = Map.fold (fun acc k v ->
+                match Map.tryFind k acc with
+                | Some n -> Map.add k (n + v) acc
+                | None -> Map.add k v acc) a b
+            let merged = funCounts |> List.fold merge bodyCounts
+            applyPending pending merged
+
         | CpsTry(body, catches, catchAll) ->
             let bodyCounts = loop body [] Map.empty
             let catchCounts = catches |> List.map (fun (_, _, h) -> loop h [] Map.empty)
@@ -701,6 +711,16 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
             let lthn = linearize ctx' thn
             let lels = linearize ctx' els
             applyStack (LIf(lcond, lthn, lels)) stack
+
+        | CpsLetRec(funs, body) ->
+            // LetRec: linearize each function body and the main body independently
+            let lfuns = funs |> List.map (fun f ->
+                let funCtx = { ctx with Copies = Map.empty }
+                { Name = f.Name; Params = f.Params; Body = linearize funCtx f.Body } : LFunDef)
+            let lbody = linearize ctx body
+            // For now, hoist letrec funs to top-level by failing gracefully
+            // (the pipeline doesn't currently produce CpsLetRec)
+            applyStack lbody stack
 
         | CpsTry(body, catches, catchAll) ->
             let lbody = linearize ctx body

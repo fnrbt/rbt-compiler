@@ -12,7 +12,9 @@
     <Compile Include="IR\LinearCps.fs" />
     <Compile Include="IR\HighLang.fs" />
     <Compile Include="IR\Core.fs" />
-    <Compile Include="IR\HighLangToCore.fs" />
+    <Compile Include="IR\CfgIR.fs" />
+    <Compile Include="IR\HLToCore.fs" />
+    <Compile Include="IR\CoreToCFG.fs" />
     <Compile Include="IR\CFG.fs" />
     <Compile Include="IR\Dominators.fs" />
     <Compile Include="IR\BoxingDecision.fs" />

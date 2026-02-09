@@ -2,7 +2,7 @@
 /// After this pass, every variable is single-assignment (no SSet for unboxed vars).
 module Js.IR.SSA
 
-open Js.IR.Core
+open Js.IR.CfgIR
 open Js.IR.CFG
 open Js.IR.Dominators
 
@@ -358,13 +358,13 @@ let constructSSA (cfg: FunCFG) (dom: DomInfo) : SSACFG =
 
 let prettyPhi (phi: Phi) : string =
     let args = phi.Args |> Map.toList |> List.map (fun (bid, a) ->
-        sprintf "B%d: %s" bid (Core.prettyAtom a)) |> String.concat ", "
+        sprintf "B%d: %s" bid (CfgIR.prettyAtom a)) |> String.concat ", "
     sprintf "%s = phi(%s)" phi.Result args
 
 let prettySSABlock (b: SSABlock) : string =
     let phis = b.Phis |> List.map (fun p -> "    " + prettyPhi p) |> String.concat "\n"
-    let stmts = b.Stmts |> List.map (fun s -> "    " + Core.prettyStmt s) |> String.concat "\n"
-    let term = "    " + Core.prettyTerm b.Term
+    let stmts = b.Stmts |> List.map (fun s -> "    " + CfgIR.prettyStmt s) |> String.concat "\n"
+    let term = "    " + CfgIR.prettyTerm b.Term
     let preds = sprintf "    ; preds: %s" (b.Preds |> List.map (sprintf "B%d") |> String.concat ", ")
     let header = sprintf "  B%d:" b.Id
     let parts = [header; preds]

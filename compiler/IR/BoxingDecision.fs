@@ -4,7 +4,7 @@
 /// After deciding, rewrite the CFG: initial def → AllocBox, reads → LoadBox, writes → StoreBox.
 module Js.IR.BoxingDecision
 
-open Js.IR.Core
+open Js.IR.CfgIR
 open Js.IR.CFG
 
 // ============================================================================

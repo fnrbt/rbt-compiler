@@ -91,11 +91,14 @@ type CpsExpr =
     // Note: CpsAwait no longer exists - await is expanded to control flow at CPS level
     // using builtins: __promise_get_state, __promise_get_value, __promise_set_continuation
 
+    // Mutually recursive local functions
+    | CpsLetRec of CpsFunDef list * CpsExpr
+
     // Halt (function return)
     | CpsHalt of CpsValue
 
 /// CPS function definition
-type CpsFunDef = {
+and CpsFunDef = {
     Name: string
     Params: string list
     Body: CpsExpr
@@ -596,6 +599,12 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
     | CpsCall(x, f, args, body) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = call %s(%s)\n%s" indent x f argsStr (prettyExpr indent body)
+    | CpsLetRec(funs, body) ->
+        let funsStr =
+            funs |> List.map (fun f ->
+                sprintf "%s  fun %s(%s) =\n%s" indent f.Name (String.concat ", " f.Params) (prettyExpr (i + "  ") f.Body))
+            |> String.concat "\n"
+        sprintf "%sletrec\n%s\n%sin\n%s" indent funsStr indent (prettyExpr indent body)
     | CpsHalt v ->
         sprintf "%shalt %s" indent (prettyValue v)
     | CpsTry(body, catches, catchAll) ->
