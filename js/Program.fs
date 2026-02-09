@@ -1777,6 +1777,26 @@ let testLevel29() =
     printfn "  Level 29: %d/%d passed" passed total
     (passed, total)
 
+/// Level 30: Try/catch/finally exception handling
+let testLevel30() =
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    test "Try catch basic" "try { throw 42; } catch(e) { e }" "42"
+    test "Try catch expr" "var r = 0; try { throw 1; } catch(e) { r = e + 1; } r" "2"
+    test "Try catch no throw" "var r; try { r = 10; } catch(e) { r = e; } r" "10"
+    test "Try catch string" "try { throw 'err'; } catch(e) { e }" "err"
+    test "Try catch nested" "try { try { throw 1; } catch(e) { throw e + 1; } } catch(e) { e }" "2"
+    test "Try finally" "var r = 0; try { r = 1; } finally { r = r + 10; } r" "11"
+    test "Try catch finally" "var r = 0; try { throw 5; } catch(e) { r = e; } finally { r = r + 10; } r" "15"
+
+    printfn "  Level 30: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1814,6 +1834,7 @@ let runAllTests() =
         testLevel27()
         testLevel28()
         testLevel29()
+        testLevel30()
         // testLevel18()  // Requires advanced features
     ]
 

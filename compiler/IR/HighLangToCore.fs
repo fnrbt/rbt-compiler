@@ -71,17 +71,29 @@ type CtrlFrame =
 type TryInfo = {
     HandlerBlock: BlockId
     Tag: int option
+    PayloadVar: string
 }
 
 // ============================================================================
 // Conversion context
 // ============================================================================
 
+type LetRecBinding = {
+    EntryBlock: BlockId
+    DispatchBlock: BlockId
+    RetAddrVar: string
+    RetValVar: string
+    Params: string list
+    CallSites: ResizeArray<int64 * BlockId>  // (id, continuation block)
+}
+
 type ConvertCtx = {
     Gen: FreshGen
     Builder: BlockBuilder
     CtrlStack: CtrlFrame list
     TryStack: TryInfo list
+    ExtraFunctions: ResizeArray<CoreFunDef>
+    LetRecBindings: Map<string, LetRecBinding>
 }
 
 // ============================================================================
@@ -116,7 +128,67 @@ let rec convertExpr (ctx: ConvertCtx) (e: HL.Expr) : Atom =
         bb.Emit(SSet(name, v))
         AVar name
 
-    | HL.LetRec _ -> failwith "LetRec not supported in HighLangToCore"
+    | HL.LetRec(bindings, body) ->
+        // Compile letrec bindings as blocks within the same CFG.
+        // Calls become gotos; a return-address variable + dispatch block
+        // routes control back to the correct call site.
+        let bindingInfos =
+            bindings |> List.map (fun (name, parms, _) ->
+                let info = {
+                    EntryBlock = bb.NewBlock()
+                    DispatchBlock = bb.NewBlock()
+                    RetAddrVar = bb.FreshVar(name + "_ra")
+                    RetValVar = bb.FreshVar(name + "_rv")
+                    Params = parms
+                    CallSites = ResizeArray()
+                }
+                (name, info))
+        let bindingMap = bindingInfos |> Map.ofList
+        let innerCtx = { ctx with LetRecBindings = Map.foldBack Map.add bindingMap ctx.LetRecBindings }
+
+        // Jump past binding bodies to the main body
+        let mainBlock = bb.NewBlock()
+        bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
+
+        // Emit each binding body starting at its entry block
+        for (name, _, fbody) in bindings do
+            let info = Map.find name bindingMap
+            bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
+            let result = convertExpr innerCtx fbody
+            bb.Emit(SSet(info.RetValVar, result))
+            bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
+
+        // Emit the main body
+        bb.FinishAndStartBlock(TGoto mainBlock, mainBlock)
+        let mainResult = convertExpr innerCtx body
+
+        // Build dispatch blocks: branch back to the right continuation
+        let afterBlock = bb.NewBlock()
+        bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
+        for (_, info) in bindingInfos do
+            let sites = Seq.toList info.CallSites
+            bb.FinishAndStartBlock(TGoto info.DispatchBlock, info.DispatchBlock)
+            match sites with
+            | [] ->
+                bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
+            | [(_, cont)] ->
+                bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
+            | _ ->
+                let rec emitChain = function
+                    | [(_, cont)] ->
+                        bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
+                    | (id, cont) :: rest ->
+                        let cmpVar = bb.FreshVar("_racmp")
+                        bb.Emit(SLet([cmpVar], EOp(ICmp(W64, Eq), [AVar info.RetAddrVar; AInt id])))
+                        let nextBlock = bb.NewBlock()
+                        bb.FinishAndStartBlock(TIf(AVar cmpVar, cont, nextBlock), nextBlock)
+                        emitChain rest
+                    | [] -> ()
+                emitChain sites
+
+        // Resume after dispatch
+        bb.FinishAndStartBlock(TGoto afterBlock, afterBlock)
+        mainResult
     | HL.Lambda _ -> failwith "Lambda should be closure-converted before HighLangToCore"
 
     | HL.Seq(e1, e2) ->
@@ -283,10 +355,23 @@ let rec convertExpr (ctx: ConvertCtx) (e: HL.Expr) : Atom =
         AVar r
 
     | HL.Call(func, args) ->
-        let argAtoms = args |> List.map (convertExprToAtom ctx)
-        let r = bb.FreshVar("r")
-        bb.Emit(SCall(r, func, argAtoms))
-        AVar r
+        match Map.tryFind func ctx.LetRecBindings with
+        | Some info ->
+            // Local letrec call: set params, set return addr, goto entry block
+            let argAtoms = args |> List.map (convertExprToAtom ctx)
+            for param, arg in List.zip info.Params argAtoms do
+                bb.Emit(SSet(param, arg))
+            let callSiteId = int64 info.CallSites.Count
+            bb.Emit(SSet(info.RetAddrVar, AInt callSiteId))
+            let contBlock = bb.NewBlock()
+            info.CallSites.Add(callSiteId, contBlock)
+            bb.FinishAndStartBlock(TGoto info.EntryBlock, contBlock)
+            AVar info.RetValVar
+        | None ->
+            let argAtoms = args |> List.map (convertExprToAtom ctx)
+            let r = bb.FreshVar("r")
+            bb.Emit(SCall(r, func, argAtoms))
+            AVar r
 
     | HL.CallIndirect(addr, args) ->
         let a = convertExprToAtom ctx addr
@@ -308,9 +393,18 @@ let rec convertExpr (ctx: ConvertCtx) (e: HL.Expr) : Atom =
         AVar r
 
     | HL.Throw(tag, payload) ->
-        let payloadAtoms = payload |> List.map (convertExprToAtom ctx)
-        bb.FinishAndStartBlock(TThrow(tag, payloadAtoms), bb.NewBlock())
-        AUndefined
+        match ctx.TryStack with
+        | tryInfo :: _ ->
+            let payloadVal =
+                if payload.IsEmpty then AInt 0L
+                else convertExprToAtom ctx (List.head payload)
+            bb.Emit(SSet(tryInfo.PayloadVar, payloadVal))
+            bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())
+            AUndefined
+        | [] ->
+            let payloadAtoms = payload |> List.map (convertExprToAtom ctx)
+            bb.FinishAndStartBlock(TThrow(tag, payloadAtoms), bb.NewBlock())
+            AUndefined
 
     | HL.Try(body, catches, catchAll) ->
         convertTryCatch ctx body catches catchAll
@@ -409,11 +503,23 @@ and convertLetBinding (ctx: ConvertCtx) (names: string list) (rhs: HL.Expr) =
         let o = convertExprToAtom ctx obj
         bb.Emit(SLet(names, EICGet(o, h, ic)))
     | HL.Call(func, args) ->
-        let argAtoms = args |> List.map (convertExprToAtom ctx)
-        let r = if names.IsEmpty then ctx.Gen.FreshVar("r") else List.head names
-        bb.Emit(SCall(r, func, argAtoms))
-        if r <> List.head names then
-            bb.Emit(SLet(names, EAtom(AVar r)))
+        match Map.tryFind func ctx.LetRecBindings with
+        | Some info ->
+            let argAtoms = args |> List.map (convertExprToAtom ctx)
+            for param, arg in List.zip info.Params argAtoms do
+                bb.Emit(SSet(param, arg))
+            let callSiteId = int64 info.CallSites.Count
+            bb.Emit(SSet(info.RetAddrVar, AInt callSiteId))
+            let contBlock = bb.NewBlock()
+            info.CallSites.Add(callSiteId, contBlock)
+            bb.FinishAndStartBlock(TGoto info.EntryBlock, contBlock)
+            bb.Emit(SLet(names, EAtom(AVar info.RetValVar)))
+        | None ->
+            let argAtoms = args |> List.map (convertExprToAtom ctx)
+            let r = if names.IsEmpty then ctx.Gen.FreshVar("r") else List.head names
+            bb.Emit(SCall(r, func, argAtoms))
+            if r <> List.head names then
+                bb.Emit(SLet(names, EAtom(AVar r)))
     | HL.CallIndirect(addr, args) ->
         let a = convertExprToAtom ctx addr
         let argAtoms = args |> List.map (convertExprToAtom ctx)
@@ -462,7 +568,15 @@ and convertTryCatch (ctx: ConvertCtx) (body: HL.Expr)
     let resultVar = bb.FreshVar("try_r")
     let handlerBlock = bb.NewBlock()
 
-    let tryInfo = { HandlerBlock = handlerBlock; Tag = None }
+    let exnPayloadVar = bb.FreshVar("_exnPayload")
+
+    // Pre-initialize catch binding variables so they're defined on all paths
+    // (needed when handler body contains letrec calls whose dispatch merges paths)
+    for (_, binds, _) in catches do
+        for name in binds do
+            bb.Emit(SSet(name, AUndefined))
+
+    let tryInfo = { HandlerBlock = handlerBlock; Tag = None; PayloadVar = exnPayloadVar }
     let bodyCtx = { ctx with TryStack = tryInfo :: ctx.TryStack }
     let bodyVal = convertExpr bodyCtx body
     bb.Emit(SSet(resultVar, bodyVal))
@@ -470,10 +584,8 @@ and convertTryCatch (ctx: ConvertCtx) (body: HL.Expr)
 
     match catches, catchAll with
     | [(tag, binds, handler)], None ->
-        for i, name in List.indexed binds do
-            let exnVar = bb.FreshVar("exn")
-            bb.Emit(SBuiltin(exnVar, "__get_exn_payload", [AInt(int64 i)]))
-            bb.Emit(SLet([name], EAtom(AVar exnVar)))
+        for name in binds do
+            bb.Emit(SSet(name, AVar exnPayloadVar))
         let hVal = convertExpr ctx handler
         bb.Emit(SSet(resultVar, hVal))
         bb.FinishAndStartBlock(TGoto joinBlock, joinBlock)
@@ -524,7 +636,7 @@ and convertCatchChain (ctx: ConvertCtx) (resultVar: string) (joinBlock: BlockId)
 // Entry points
 // ============================================================================
 
-let convertFunction (gen: FreshGen) (f: HL.FunDef) : CoreFunDef =
+let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: HL.FunDef) : CoreFunDef =
     let bb = BlockBuilder(gen)
     let entryId = bb.CurrentBlockId
     let ctx = {
@@ -532,6 +644,8 @@ let convertFunction (gen: FreshGen) (f: HL.FunDef) : CoreFunDef =
         Builder = bb
         CtrlStack = []
         TryStack = []
+        ExtraFunctions = extras
+        LetRecBindings = Map.empty
     }
     let result = convertExpr ctx f.Body
     let _ = bb.Finish(THalt result)
@@ -542,19 +656,23 @@ let convertFunction (gen: FreshGen) (f: HL.FunDef) : CoreFunDef =
 
 let convert (m: HL.Module) : CoreModule =
     let gen = FreshGen()
-    let functions = m.Functions |> List.map (convertFunction gen)
+    let extras = ResizeArray<CoreFunDef>()
+    let functions = m.Functions |> List.map (convertFunction gen extras)
 
     let mainGen = FreshGen()
     let mainBb = BlockBuilder(mainGen)
+    let mainExtras = ResizeArray<CoreFunDef>()
     let mainCtx = {
         Gen = mainGen
         Builder = mainBb
         CtrlStack = []
         TryStack = []
+        ExtraFunctions = mainExtras
+        LetRecBindings = Map.empty
     }
     let mainResult = convertExpr mainCtx m.Main
     let _ = mainBb.Finish(THalt mainResult)
 
-    { Functions = functions
+    { Functions = (functions @ Seq.toList extras @ Seq.toList mainExtras)
       MainBlocks = mainBb.GetBlocks()
       MainEntry = 0 }

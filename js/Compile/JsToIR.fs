@@ -5348,18 +5348,40 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         HL.seqList(pre @ [HL.Throw(0, [e])])
 
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
-        let tryStmt = HL.seqList(tryBody |> List.map (compileStmt ctx))
-        let catchStmt = HL.seqList(catchBody |> List.map (compileStmt ctx))
-        // Use tag 0 for generic catch, bind exception to exnVar
-        let tryCatch = HL.Try(tryStmt, [(0, [exnVar], catchStmt)], None)
+        // Compile a statement list preserving the last expression's value
+        let compileStmtsAsExpr stmts =
+            match List.rev stmts with
+            | [] -> HL.seqList []
+            | last :: restRev ->
+                let rest = List.rev restRev
+                let restCompiled = rest |> List.map (compileStmt ctx)
+                let lastCompiled =
+                    match last with
+                    | SExpr expr ->
+                        let (e, pre) = compileExpr ctx expr
+                        HL.seqList(pre @ [e])
+                    | other -> compileStmt ctx other
+                HL.seqList(restCompiled @ [lastCompiled])
         match finallyBody with
         | Some finBody ->
-            // For finally: execute finally in both normal and exception paths
-            // Simple approach: try-catch wraps original, finally runs after
-            // TODO: proper finally semantics with re-throw
+            // Lower finally to a letrec called in both paths.
+            // With catch:  letrec _fin() = finBody in try { body; _fin() } catch(e) { catchBody; _fin() }
+            // Without:     letrec _fin() = finBody in try { body; _fin() } catch(e) { _fin(); throw e }
+            let finName = fresh ctx "_finally"
             let finallyStmt = HL.seqList(finBody |> List.map (compileStmt ctx))
-            HL.seqList [tryCatch; finallyStmt]
-        | None -> tryCatch
+            let hasCatch = not catchBody.IsEmpty
+            let tryStmt = HL.seqList((tryBody |> List.map (compileStmt ctx)) @ [HL.Call(finName, [])])
+            let catchStmt =
+                if hasCatch then
+                    HL.seqList((catchBody |> List.map (compileStmt ctx)) @ [HL.Call(finName, [])])
+                else
+                    HL.seqList([HL.Call(finName, []); HL.Throw(0, [HL.Var exnVar])])
+            let tryCatch = HL.Try(tryStmt, [(0, [exnVar], catchStmt)], None)
+            HL.LetRec([(finName, [], finallyStmt)], tryCatch)
+        | None ->
+            let tryStmt = compileStmtsAsExpr tryBody
+            let catchStmt = compileStmtsAsExpr catchBody
+            HL.Try(tryStmt, [(0, [exnVar], catchStmt)], None)
 
     | SSwitch(expr, cases) ->
         // Compile switch as chained if-else with fall-through

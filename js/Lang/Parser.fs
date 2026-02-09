@@ -1081,18 +1081,22 @@ and private parseThrow state =
 and private parseTryCatch state =
     expect state TTry
     let tryBody = parseBlock state
-    expect state TCatch
-    // Optional catch binding: catch { ... } without (e)
-    let exnVar =
-        if peek state = TLBrace then
-            "__unused_err"
+    let exnVar, catchBody =
+        if peek state = TCatch then
+            advance state |> ignore
+            // Optional catch binding: catch { ... } without (e)
+            let ev =
+                if peek state = TLBrace then
+                    "__unused_err"
+                else
+                    bracketed state TLParen TRParen (fun state ->
+                        match advance state with
+                        | TIdent name -> name
+                        | _ -> failwith "Expected exception variable name"
+                    )
+            ev, parseBlock state
         else
-            bracketed state TLParen TRParen (fun state ->
-                match advance state with
-                | TIdent name -> name
-                | _ -> failwith "Expected exception variable name"
-            )
-    let catchBody = parseBlock state
+            "__unused_err", []
     let finallyBody =
         if matchTok state TFinally then
             Some (parseBlock state)
