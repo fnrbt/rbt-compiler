@@ -666,6 +666,8 @@ type CompileCtx = {
     mutable BoxedVars: Map<string, string>
     /// Variables known to hold JsArray-format arrays (for array method dispatch)
     mutable ArrayVars: Set<string>
+    /// Variables known to hold arrays of strings (e.g., from Object.keys)
+    mutable StringArrayVars: Set<string>
     /// Variables known to hold string values (for string method dispatch)
     mutable StringVars: Set<string>
     /// Variables known to hold Map objects (for Map method dispatch)
@@ -733,6 +735,7 @@ let makeCtx (escaping: Set<string>) =
       Globals = getPreludeGlobals()
       BoxedVars = Map.empty
       ArrayVars = Set.empty
+      StringArrayVars = Set.empty
       StringVars = Set.empty
       MapVars = Set.empty
       SetVars = Set.empty
@@ -958,19 +961,12 @@ let emitGenericIndexGet (ctx: CompileCtx) (arrExpr: HL.Expr) (slotIdxExpr: HL.Ex
     let stmts = [
         HL.Set(ptrTmp, HL.Op(IAdd W64, [arrExpr; HL.HeapBase]))
         HL.Set(tagTmp, HL.Load(W8, HL.Var ptrTmp))
-        HL.If(
-            HL.Op(ICmp(W64, Eq), [HL.Var tagTmp; HL.Const 4L]),
-            // JsArray: elements at offset 4
-            HL.seqList [
-                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-                HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
-            ],
-            // Object: slots at offset 8
-            HL.seqList [
-                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-                HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
-            ]
-        )
+        // Branchless: base offset is 4 for arrays (tag=4), 8 for objects (tag!=4)
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp;
+            HL.Op(IAdd W64, [
+                HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [HL.Op(ICmp(W64, Ne), [HL.Var tagTmp; HL.Const 4L]); HL.Const 4L])]);
+                HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+        HL.Set(resultTmp, HL.Load(W32, HL.Var addrTmp))
     ]
     (HL.Var resultTmp, stmts)
 
@@ -984,17 +980,13 @@ let emitGenericIndexSet (ctx: CompileCtx) (arrExpr: HL.Expr) (slotIdxExpr: HL.Ex
         HL.Set(valTmp, valueExpr)
         HL.Set(ptrTmp, HL.Op(IAdd W64, [arrExpr; HL.HeapBase]))
         HL.Set(tagTmp, HL.Load(W8, HL.Var ptrTmp))
-        HL.If(
-            HL.Op(ICmp(W64, Eq), [HL.Var tagTmp; HL.Const 4L]),
-            HL.seqList [
-                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-                HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
-            ],
-            HL.seqList [
-                HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Op(IAdd W64, [HL.Const 8L; HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
-                HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
-            ]
-        )
+        // Branchless: base offset is 4 for arrays (tag=4), 8 for objects (tag!=4)
+        // isObj = (tag != 4) → 0 or 1; baseOff = 4 + isObj * 4
+        HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp;
+            HL.Op(IAdd W64, [
+                HL.Op(IAdd W64, [HL.Const 4L; HL.Op(IMul W64, [HL.Op(ICmp(W64, Ne), [HL.Var tagTmp; HL.Const 4L]); HL.Const 4L])]);
+                HL.Op(IMul W64, [slotIdxExpr; HL.Const 4L])])]))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Var valTmp))
     ]
     (HL.Var valTmp, stmts)
 
@@ -1203,6 +1195,14 @@ and private assignedVarsStmts (stmts: Stmt list) : Set<string> =
 // ============================================================================
 // JS AST to Expr/Expr
 // ============================================================================
+
+/// Check if an expression is known to produce a string value at compile time
+let isStringExpr (ctx: CompileCtx) (expr: Expr) =
+    match expr with
+    | EString _ -> true
+    | EVar k -> Set.contains k ctx.StringVars
+    | EIndex(EVar arr, _) -> Set.contains arr ctx.StringArrayVars
+    | _ -> false
 
 /// Compile JS expression to Expr
 /// Returns (expr, prefix_stmts) where prefix_stmts are statements that must execute before
@@ -2012,6 +2012,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let keys = keys |> List.filter (fun e -> match e with EString s -> not (s.StartsWith("__")) | _ -> true)
                 let arrTmp = fresh ctx "objKeys"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+                ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
                 let (arrE, arrPre) = compileExpr ctx (EArray keys)
                 (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
             | None ->
@@ -2019,11 +2020,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (objE, objPre) = compileExpr ctx (EVar objName)
                 let arrTmp = fresh ctx "objKeys"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+                ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
                 (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_keys", [objE]))])
         | _ ->
             let (objE, objPre) = compileExpr ctx objArg
             let arrTmp = fresh ctx "objKeys"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+            ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
             (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_keys", [objE]))])
 
     | ECall(EProperty(EVar "Object", "values"), [objArg]) ->
@@ -3512,12 +3515,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (valExpr, valPre) = compileExpr ctx value
         (HL.Builtin("__arr_set", [HL.Var arrName; idxExpr; valExpr]), idxPre @ valPre)
 
-    | EAssign(EIndex(arr, EVar k), value) when Set.contains k ctx.StringVars ->
-        // String-keyed property assignment: obj[strVar] = value using __obj_set_prop
+    | EAssign(EIndex(arr, idx), value) when isStringExpr ctx idx ->
+        // String-keyed property assignment: obj[strExpr] = value using __obj_set_prop
         let (arrExpr, arrPre) = compileExpr ctx arr
+        let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
         let resultTmp = fresh ctx "setProp"
-        (HL.Var resultTmp, arrPre @ valPre @ [HL.Set(resultTmp, HL.Builtin("__obj_set_prop", [arrExpr; HL.Var k; valExpr]))])
+        (HL.Var resultTmp, arrPre @ idxPre @ valPre @ [HL.Set(resultTmp, HL.Builtin("__obj_set_prop", [arrExpr; idxExpr; valExpr]))])
 
     | EAssign(EIndex(arr, idx), value) ->
         // Object-based arr[idx] = value
@@ -3900,11 +3904,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | _ ->
             (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
 
-    | EIndex(arr, EVar k) when Set.contains k ctx.StringVars ->
-        // String-keyed property access: obj[strVar] using __obj_get_by_name
+    | EIndex(arr, idx) when isStringExpr ctx idx ->
+        // String-keyed property access: obj[strExpr] using __obj_get_by_name
         let (arrExpr, arrPre) = compileExpr ctx arr
+        let (idxExpr, idxPre) = compileExpr ctx idx
         let resultTmp = fresh ctx "getByName"
-        (HL.Var resultTmp, arrPre @ [HL.Set(resultTmp, HL.Builtin("__obj_get_by_name", [arrExpr; HL.Var k]))])
+        (HL.Var resultTmp, arrPre @ idxPre @ [HL.Set(resultTmp, HL.Builtin("__obj_get_by_name", [arrExpr; idxExpr]))])
 
     | EIndex(arr, idx) ->
         // Generic indexed access: arr[idx]
@@ -5035,6 +5040,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                   | _ -> false) ->
             // Array method returning a new array: track result as array variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (ECall(EProperty(EVar "Object", "keys"), _) as expr) ->
+            // Object.keys returns an array of strings
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            ctx.StringArrayVars <- Set.add name ctx.StringArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (EIndex(EVar arr, _) as expr) when Set.contains arr ctx.StringArrayVars ->
+            // Indexing into a string array produces a string
+            ctx.StringVars <- Set.add name ctx.StringVars
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 

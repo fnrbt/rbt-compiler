@@ -2015,6 +2015,129 @@ let testLevel36() =
     // Dynamic string-keyed get/set through function params
     test "dynamic str set" "function set(o, k, v) { o[k] = v; return o; } var obj = {}; set(obj, 'x', 99); obj.x" "99"
 
+    // Dynamic 2-prop set then read
+    test "dyn 2-prop set" "var o = {}; o['a'] = 1; o['b'] = 2; o.a + o.b" "3"
+
+    // Function returns object with 1 dynamic prop - read it back
+    test "fn ret dyn 1 prop" "function f() { var o = {}; o['a'] = 1; return o; } var c = f(); c.a" "1"
+
+    // Function returns object with 2 dynamic props - read first
+    test "fn ret dyn 2 prop a" "function f() { var o = {}; o['a'] = 1; o['b'] = 2; return o; } var c = f(); c.a" "1"
+
+    // Function returns object with 2 dynamic props - read second
+    test "fn ret dyn 2 prop b" "function f() { var o = {}; o['a'] = 1; o['b'] = 2; return o; } var c = f(); c.b" "2"
+
+    // Clone with direct string indexing (not loop)
+    test "clone direct str" "function clone(src) { var dst = {}; dst['a'] = src['a']; dst['b'] = src['b']; return dst; } var c = clone({a: 1, b: 2}); c.a + c.b" "3"
+
+    // Read key from Object.keys result
+    test "fn key from arr" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; return k0; } f({a: 1})" "a"
+
+    // Read value via dynamic key
+    test "fn src[k0]" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; return src[k0]; } f({a: 1})" "1"
+
+    // Set dynamic prop, read back
+    test "fn dst[k0] set" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var dst = {}; dst[k0] = 10; return dst; } var c = f({a: 1}); c.a" "10"
+
+    // Two dynamic props via separate vars - read .a
+    test "fn dst 2key vars a" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = 10; dst[k1] = 20; return dst; } var c = f({a: 1, b: 2}); c.a" "10"
+
+    // Two dynamic props via separate vars - read .b
+    test "fn dst 2key vars b" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = 10; dst[k1] = 20; return dst; } var c = f({a: 1, b: 2}); c.b" "20"
+
+    // Two dynamic props via separate vars - sum
+    test "fn dst 2key vars sum" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = 10; dst[k1] = 20; return dst; } var c = f({a: 1, b: 2}); c.a + c.b" "30"
+
+    // Inline keys[i] - single prop
+    test "fn dst keys0 inline" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // After setting dst[keys[0]], can we still read keys[1]?
+    test "keys survive set" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = 10; return keys[1]; } f({a: 1, b: 2})" "b"
+
+    // After setting dst[keys[0]], can we still read src[keys[1]]?
+    test "src via keys1 after set" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = 10; return src[keys[1]]; } f({a: 1, b: 2})" "2"
+
+    // Two inline keys assignment - read via dot (IC)
+    test "two inline keys dot b" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = src[keys[1]]; return dst; } var c = f({a: 1, b: 2}); c.b" "2"
+
+    // Two inline keys assignment - read via bracket (runtime dispatch, not IC)
+    test "two inline keys brk b" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = src[keys[1]]; return dst; } var c = f({a: 1, b: 2}); c['b']" "2"
+
+    // Two inline keys - read a via dot
+    test "two inline keys dot a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = src[keys[1]]; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // Two inline keys with CONSTANT values (no src indexing)
+    test "keys const vals b" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = 10; dst[keys[1]] = 20; return dst; } var c = f({a: 1, b: 2}); c.b" "20"
+
+    // Two inline keys with CONSTANT values - read a
+    test "keys const vals a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = 10; dst[keys[1]] = 20; return dst; } var c = f({a: 1, b: 2}); c.a" "10"
+
+    // Single inline + constant second write - check first prop
+    test "inline+const a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = 99; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // Single inline + constant second write - check second prop
+    test "inline+const b" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = 99; return dst; } var c = f({a: 1, b: 2}); c.b" "99"
+
+    // First inline write, then separate read + write for second prop
+    test "inline+var b" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; var v1 = src[keys[1]]; dst[keys[1]] = v1; return dst; } var c = f({a: 1, b: 2}); c.b" "2"
+
+    // Same but check first prop still intact
+    test "inline+var a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; var v1 = src[keys[1]]; dst[keys[1]] = v1; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // Check dst.a right after first decomposed set, before second set
+    test "check a mid fn" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; var check = dst.a; dst[keys[1]] = 99; return check; } f({a: 1, b: 2})" "1"
+
+    // Check dst.a AFTER second set, inside function
+    test "check a post 2nd" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = src[keys[1]]; return dst.a; } f({a: 1, b: 2})" "1"
+
+    // Same but with constant second value
+    test "check a post const" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = 99; return dst.a; } f({a: 1, b: 2})" "1"
+
+    // Two sets with pre-extracted keys
+    test "prekey 2set a" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = src[k0]; dst[k1] = src[k1]; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // Two sets with pre-extracted keys, check b
+    test "prekey 2set b" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = src[k0]; dst[k1] = src[k1]; return dst; } var c = f({a: 1, b: 2}); c.b" "2"
+
+    // Return from fn with string set, use IC outside
+    test "str set ret IC" "function f() { var dst = {}; dst['a'] = 1; dst['b'] = 2; return dst; } var c = f(); c.a" "1"
+
+    // Return dst.a inside fn vs c.a outside - complex value
+    test "inline ret a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = src[keys[1]]; return dst.a; } f({a: 1, b: 2})" "1"
+
+    // Return value from fn, check result is number
+    test "ret after sets" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src[keys[0]]; dst[keys[1]] = src[keys[1]]; return 42; } f({a: 1, b: 2})" "42"
+
+    // Minimal: parameter value into dst
+    test "param val dst a" "function f(o) { var dst = {}; dst['a'] = o.a; dst['b'] = o.b; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // Dynamic key from Object.keys, const value, then IC outside
+    test "dynkey const ret a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = 10; dst[keys[1]] = 20; return dst; } var c = f({a: 1, b: 2}); c.a" "10"
+
+    // Dynamic key, value from param prop
+    test "dynkey param a" "function f(src) { var keys = Object.keys(src); var dst = {}; dst[keys[0]] = src.a; dst[keys[1]] = src.b; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // Value from generic dispatch, but key from string var
+    test "strkey gendispval a" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = src[k0]; dst[k1] = src[k1]; return dst; } var c = f({a: 1, b: 2}); c.a + c.b" "3"
+
+    // Minimal: single generic dispatch value, return, IC
+    test "single gendisp ret" "function f(src) { var k0 = Object.keys(src)[0]; var dst = {}; dst[k0] = src[k0]; return dst; } var c = f({a: 1}); c.a" "1"
+
+    // Two generic dispatch sets, check with addition inside fn
+    test "gendisp sum inside" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = src[k0]; dst[k1] = src[k1]; return dst.a + dst.b; } f({a: 1, b: 2})" "3"
+
+    // Two sets: first generic dispatch, second constant - does dst survive?
+    test "gendisp then const a" "function f(src) { var k0 = Object.keys(src)[0]; var dst = {}; dst[k0] = src[k0]; dst['b'] = 2; return dst; } var c = f({a: 1, b: 2}); c.a" "1"
+
+    // First const, second generic dispatch
+    test "const then gendisp b" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = 10; dst[k1] = src[k1]; return dst; } var c = f({a: 1, b: 2}); c.b" "2"
+
+    // Same, check a
+    test "const then gendisp a" "function f(src) { var keys = Object.keys(src); var k0 = keys[0]; var k1 = keys[1]; var dst = {}; dst[k0] = 10; dst[k1] = src[k1]; return dst; } var c = f({a: 1, b: 2}); c.a" "10"
+
+    // Clone object via Object.keys + index loop
+    test "obj clone fn" "function clone(src) { var dst = {}; var keys = Object.keys(src); for (var i = 0; i < keys.length; i++) { dst[keys[i]] = src[keys[i]]; } return dst; } var c = clone({a: 1, b: 2}); c.a + c.b" "3"
+
     printfn "  Level 36: %d/%d passed" passed total
     (passed, total)
 

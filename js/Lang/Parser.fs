@@ -249,6 +249,7 @@ and private parseObjectLiteral state =
                     | TAs -> advance state |> ignore; "as"
                     | TImport -> advance state |> ignore; "import"
                     | TExport -> advance state |> ignore; "export"
+                    | TOf -> advance state |> ignore; "of"
                     | _ -> failwith "Expected property name"
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
                 if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then

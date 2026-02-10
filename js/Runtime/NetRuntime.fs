@@ -12,13 +12,20 @@ open Js.Runtime.Heap
 // ============================================================================
 
 /// Initialize the global object (must be called after heap is initialized)
+/// Allocates a large object (256 slots) since globalThis accumulates many properties:
+/// prelude globals + user top-level var declarations written via __obj_set_prop
 let initGlobalThis () : int64 =
     if Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) = 0 then
-        let objPtr = allocObject()
+        let heap = Js.Runtime.Heap.get()
+        let numSlots = 256
+        let size = objectSize numSlots  // 8 + 256*4 = 1032 bytes
+        let objPtr = heap.AllocRaw(size)
+        initObject objPtr
+        initSlots objPtr numSlots
         // Convert absolute pointer to heap offset (Val)
         let offset = int32 (int64 objPtr - int64 Js.Value.Tagged.heapBase)
         Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) offset
-        printfn "  globalThis allocated at offset 0x%X" offset
+        printfn "  globalThis allocated at offset 0x%X (%d slots)" offset numSlots
     int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
 
 /// Get the global object as heap offset (Val, ready for use in IR constants)
