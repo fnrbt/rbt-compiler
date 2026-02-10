@@ -114,10 +114,10 @@ type JsStringHeader =
     val mutable Tag: int32
     val mutable Length: int32
 
-/// JS String character (single byte - Latin-1)
-[<Struct; StructLayout(LayoutKind.Sequential, Pack=1)>]
+/// JS String character (UTF-16 code unit)
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=2)>]
 type JsStringChar =
-    val mutable Char: byte
+    val mutable Char: uint16
 
 /// JS Number header: [tag:4][padding:4] then float64 at offset 8
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
@@ -194,7 +194,7 @@ module Sizes =
     let ObjectHeader = 4L  // sizeOf<JsObjectHeader>()
     let ObjectSlot = 4L    // sizeOf<JsObjectSlot>()
     let StringHeader = 8L  // sizeOf<JsStringHeader>()
-    let StringChar = 1L    // sizeOf<JsStringChar>()
+    let StringChar = 2L    // sizeOf<JsStringChar>()
     let NumberHeader = 8L  // sizeOf<JsNumberHeader>()
     let NumberValue = 8L   // sizeOf<JsNumberValue>()
     // Runtime-internal (64-bit)

@@ -1,14 +1,8 @@
 /// CPS Compilation Pipeline
-/// Orchestrates the full compilation from HighLang to CPS
+/// Orchestrates the full compilation from HighLang to LowIR
 ///
 /// Pipeline:
-///   Source IR (HighLang)
-///    → ANF
-///    → Closure Conversion + Boxing
-///    → EH Scaffolding (invoke-style)
-///    → NeedOut / Join Parameter Analysis
-///    → CPS Conversion
-///    → Code Generation
+///   Source IR (HighLang) → Core → CFG → SSA → CPS → Linearity → LowIR
 ///
 /// Runtime EH Model:
 /// - Handler stack: linked list of active exception handlers
@@ -19,7 +13,6 @@ module Js.IR.CpsPipeline
 open Js.IR.Types
 
 module HL = Js.IR.HighLang
-module ANF = Js.IR.ANF
 module CPS = Js.IR.CpsConvert
 module LIN = Js.IR.Linearity
 module LOW = Js.IR.LowIR
@@ -145,13 +138,9 @@ module EhRuntime =
 // Pipeline stages
 // ============================================================================
 
-/// Pass 1: ANF conversion
-let pass1_anf (m: HL.Module) : ANF.AModule =
-    ANF.anfModule m
-
-/// Pass 2: CPS conversion (from ANF directly)
-let pass2_cpsConvert (m: ANF.AModule) : CPS.CpsProgram =
-    CPS.convertModule m
+/// Pass 1+2: HL → CPS via Pipeline (Core → CFG → SSA → CPS readoff → contification)
+let pass1_compile (m: HL.Module) : CPS.CpsProgram =
+    Js.IR.Pipeline.compile m
 
 /// Pass 3: Linearization (insert LetDup/Drop for single-use vars)
 let pass3_linearize (p: CPS.CpsProgram) : LIN.LProgram =
@@ -167,7 +156,6 @@ let pass4_lowerToLowIR (p: LIN.LProgram) : LOW.Program =
 
 /// Compilation result with intermediate representations
 type CompileResult = {
-    ANF: ANF.AModule
     CPS: CPS.CpsProgram
     Linear: LIN.LProgram
     LowIR: LOW.Program
@@ -175,11 +163,8 @@ type CompileResult = {
 
 /// Run the full compilation pipeline
 let compile (m: HL.Module) : CompileResult =
-    // Pass 1: ANF
-    let anf = pass1_anf m
-
-    // Pass 2: CPS conversion
-    let cps = pass2_cpsConvert anf
+    // Pass 1+2: HL → CPS
+    let cps = pass1_compile m
 
     // Pass 3: Linearization
     let linear = pass3_linearize cps
@@ -187,8 +172,7 @@ let compile (m: HL.Module) : CompileResult =
     // Pass 4: Lower to LowIR
     let lowIR = pass4_lowerToLowIR linear
 
-    { ANF = anf
-      CPS = cps
+    { CPS = cps
       Linear = linear
       LowIR = lowIR }
 
@@ -210,11 +194,7 @@ let dumpPipeline (m: HL.Module) : unit =
     printfn "%s" (HL.prettyPrint m.Main)
     printfn ""
 
-    printfn "=== Pass 1: ANF ==="
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
-    printfn ""
-
-    printfn "=== Pass 5: CPS ==="
+    printfn "=== CPS ==="
     printfn "%s" (CPS.prettyProgram result.CPS)
     printfn ""
 

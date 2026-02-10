@@ -154,14 +154,14 @@ let HeapBase = Builtin("HeapBase", [])
 /// Context pointer read (first parameter passed to JIT functions, contains heap state)
 let CtxPtr = Builtin("CtxPtr", [])
 
-/// Load with integer width (8, 32, 64)
+/// Load with integer width (8, 16, 32, 64)
 let loadN width ptr =
-    let w = match width with 8 -> W8 | 32 -> W32 | 64 -> W64 | _ -> W64
+    let w = match width with 8 -> W8 | 16 -> W16 | 32 -> W32 | 64 -> W64 | _ -> W64
     Load(w, ptr)
 
-/// Store with integer width (8, 32, 64)
+/// Store with integer width (8, 16, 32, 64)
 let storeN width ptr value =
-    let w = match width with 8 -> W8 | 32 -> W32 | 64 -> W64 | _ -> W64
+    let w = match width with 8 -> W8 | 16 -> W16 | 32 -> W32 | 64 -> W64 | _ -> W64
     Store(w, ptr, value)
 
 // ============================================================================

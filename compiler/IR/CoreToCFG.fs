@@ -283,6 +283,16 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         convertTerm ctx t1 |> ignore
         convertTerm ctx t2
 
+    | C.THalt(C.ECall(func, args)) when ctx.LetRecReturn.IsSome && Map.containsKey func ctx.LetRecBindings ->
+        // Tail call to LetRec binding from inside a LetRec body:
+        // Set params and jump directly to entry (no return-address dispatch)
+        let info = Map.find func ctx.LetRecBindings
+        let argAtoms = args |> List.map (exprToAtom ctx)
+        for param, arg in List.zip info.Params argAtoms do
+            bb.Emit(SSet(param, arg))
+        bb.FinishAndStartBlock(TGoto info.EntryBlock, bb.NewBlock())
+        AUndefined
+
     | C.THalt e ->
         exprToAtom ctx e
 

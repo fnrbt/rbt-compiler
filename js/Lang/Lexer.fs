@@ -149,6 +149,74 @@ let private readNumber state =
     | true, n -> TNumber n
     | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
 
+/// Parse a hex digit character to its value (0-15), or -1 if not hex
+let private hexVal (c: char) =
+    if c >= '0' && c <= '9' then int c - int '0'
+    elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
+    elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
+    else -1
+
+/// Read exactly n hex digits from the input and return the value
+let private readHexDigits state n =
+    let mutable value = 0
+    for _ = 1 to n do
+        if atEnd state then failwith "Unexpected end of hex escape"
+        let c = advance state
+        let d = hexVal c
+        if d < 0 then failwithf "Invalid hex digit: %c" c
+        value <- value * 16 + d
+    value
+
+/// Append a Unicode code point to a StringBuilder, using surrogate pairs if needed
+let private appendCodePoint (sb: StringBuilder) (cp: int) =
+    if cp <= 0xFFFF then
+        sb.Append(char cp) |> ignore
+    else
+        // Surrogate pair for code points > U+FFFF
+        let cp' = cp - 0x10000
+        let hi = 0xD800 + (cp' >>> 10)
+        let lo = 0xDC00 + (cp' &&& 0x3FF)
+        sb.Append(char hi) |> ignore
+        sb.Append(char lo) |> ignore
+
+/// Process a unicode/hex escape after the backslash character
+let private processEscape state (sb: StringBuilder) (escaped: char) =
+    match escaped with
+    | 'n' -> sb.Append('\n') |> ignore
+    | 'r' -> sb.Append('\r') |> ignore
+    | 't' -> sb.Append('\t') |> ignore
+    | '0' -> sb.Append('\000') |> ignore
+    | '\\' -> sb.Append('\\') |> ignore
+    | '"' -> sb.Append('"') |> ignore
+    | '\'' -> sb.Append('\'') |> ignore
+    | '`' -> sb.Append('`') |> ignore
+    | '$' -> sb.Append('$') |> ignore
+    | 'x' ->
+        // \xHH - 2 hex digits
+        let value = readHexDigits state 2
+        sb.Append(char value) |> ignore
+    | 'u' ->
+        if not (atEnd state) && peek state = '{' then
+            // \u{XXXXX} - variable length hex
+            advance state |> ignore  // consume '{'
+            let mutable value = 0
+            let mutable digits = 0
+            while not (atEnd state) && peek state <> '}' do
+                let c = advance state
+                let d = hexVal c
+                if d < 0 then failwithf "Invalid hex digit in unicode escape: %c" c
+                value <- value * 16 + d
+                digits <- digits + 1
+            if atEnd state then failwith "Unterminated unicode escape"
+            if digits = 0 then failwith "Empty unicode escape"
+            advance state |> ignore  // consume '}'
+            appendCodePoint sb value
+        else
+            // \uXXXX - exactly 4 hex digits
+            let value = readHexDigits state 4
+            sb.Append(char value) |> ignore
+    | _ -> sb.Append(escaped) |> ignore
+
 /// Read a string
 let private readString state (quote: char) =
     advance state |> ignore  // Opening quote
@@ -157,14 +225,7 @@ let private readString state (quote: char) =
         let c = advance state
         if c = '\\' && not (atEnd state) then
             let escaped = advance state
-            match escaped with
-            | 'n' -> sb.Append('\n') |> ignore
-            | 'r' -> sb.Append('\r') |> ignore
-            | 't' -> sb.Append('\t') |> ignore
-            | '\\' -> sb.Append('\\') |> ignore
-            | '"' -> sb.Append('"') |> ignore
-            | '\'' -> sb.Append('\'') |> ignore
-            | _ -> sb.Append(escaped) |> ignore
+            processEscape state sb escaped
         else
             sb.Append(c) |> ignore
     if atEnd state then
@@ -187,14 +248,7 @@ let private readTemplateSegment state (isHead: bool) =
             advance state |> ignore  // backslash
             if not (atEnd state) then
                 let escaped = advance state
-                match escaped with
-                | 'n' -> sb.Append('\n') |> ignore
-                | 'r' -> sb.Append('\r') |> ignore
-                | 't' -> sb.Append('\t') |> ignore
-                | '\\' -> sb.Append('\\') |> ignore
-                | '`' -> sb.Append('`') |> ignore
-                | '$' -> sb.Append('$') |> ignore
-                | _ -> sb.Append(escaped) |> ignore
+                processEscape state sb escaped
         else
             sb.Append(advance state) |> ignore
     let text = sb.ToString()

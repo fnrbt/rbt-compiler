@@ -1,10 +1,9 @@
 /// Tests for the CPS Pipeline
-/// Exercises: HighLang → ANF → CPS → Linear → LowIR
+/// Exercises: HighLang → CPS → Linear → LowIR
 module Js.IR.CpsPipelineTest
 
 open Js.IR.Types
 module HL = Js.IR.HighLang
-module ANF = Js.IR.ANF
 module CPS = Js.IR.CpsConvert
 module LIN = Js.IR.Linearity
 module LOW = Js.IR.LowIR
@@ -41,9 +40,6 @@ let test1_simpleAdd () =
 
     let result = PIPE.compile m
 
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
-
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
 
@@ -63,9 +59,6 @@ let test2_letBinding () =
 
     let result = PIPE.compile m
 
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
-
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
 
@@ -83,9 +76,6 @@ let test3_ifExpr () =
     printfn "%s" (HL.prettyPrint expr)
 
     let result = PIPE.compile m
-
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
 
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
@@ -107,9 +97,6 @@ let test4_nestedArith () =
 
     let result = PIPE.compile m
 
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
-
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
 
@@ -128,9 +115,6 @@ let test5_blockBreak () =
     printfn "%s" (HL.prettyPrint expr)
 
     let result = PIPE.compile m
-
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
 
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
@@ -151,9 +135,6 @@ let test6_loopBreak () =
     printfn "%s" (HL.prettyPrint expr)
 
     let result = PIPE.compile m
-
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
 
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
@@ -203,9 +184,6 @@ let test8_exception () =
 
     let result = PIPE.compile m
 
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
-
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
 
@@ -225,18 +203,15 @@ let test9_comparison () =
 
     let result = PIPE.compile m
 
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr result.ANF.Main)
-
     printSection "CPS"
     printfn "%s" (CPS.prettyProgram result.CPS)
 
     printfn ""
     printfn "Test 9: PASS"
 
-/// Test 10: Pipeline stages - ANF and CPS
+/// Test 10: Pipeline stages - CPS and Linear
 let test10_pipelineStages () =
-    printHeader "Test 10: Pipeline Stages (ANF, CPS, Linear)"
+    printHeader "Test 10: Pipeline Stages (CPS, Linear)"
 
     // let x = 2 + 3 in let y = x * 4 in y + 1
     let expr =
@@ -248,20 +223,13 @@ let test10_pipelineStages () =
     printSection "HighLang"
     printfn "%s" (HL.prettyPrint expr)
 
-    // Pass 1: ANF
-    let anf = ANF.anfModule m
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr anf.Main)
+    let result = PIPE.compile m
 
-    // Pass 2: CPS
-    let cps = CPS.convertModule anf
     printSection "CPS"
-    printfn "%s" (CPS.prettyProgram cps)
+    printfn "%s" (CPS.prettyProgram result.CPS)
 
-    // Pass 3: Linearity
-    let linear = LIN.linearizeProgram cps
     printSection "Linear"
-    printfn "Main: %A" linear.Main
+    printfn "Main: %A" result.Linear.Main
 
     printfn ""
     printfn "Test 10: PASS"
@@ -282,20 +250,12 @@ let test11_loopStructure () =
     printSection "HighLang"
     printfn "%s" (HL.prettyPrint expr)
 
-    // Pass 1: ANF
-    let anf = ANF.anfModule m
-    printSection "ANF"
-    printfn "%s" (ANF.prettyExpr anf.Main)
-
-    // Pass 2: CPS
-    let cps = CPS.convertModule anf
-    printSection "CPS"
-    printfn "%s" (CPS.prettyProgram cps)
-
-    // Try full pipeline including LowIR
+    // Full pipeline
     printSection "Full Pipeline (including LowIR)"
     try
         let result = PIPE.compile m
+        printSection "CPS"
+        printfn "%s" (CPS.prettyProgram result.CPS)
         printfn "LowIR Main: %A" result.LowIR.Main
         printfn ""
         printfn "Test 11: PASS (with LowIR)"
@@ -305,14 +265,14 @@ let test11_loopStructure () =
         printfn "Test 11: PASS (CPS only)"
 
 // ============================================================================
-// New Pipeline Tests
+// Pipeline Tests
 // ============================================================================
 
-module NEW = Js.IR.NewPipeline
+module PIPE2 = Js.IR.Pipeline
 
-/// Run a HL.Module through the new pipeline and print each stage
+/// Run a HL.Module through the pipeline and print each stage
 let private newPipelineTest (label: string) (m: HL.Module) : bool =
-    printHeader (sprintf "New Pipeline: %s" label)
+    printHeader (sprintf "Pipeline: %s" label)
     try
         // Dump Core IR (tree)
         let treeCore = Js.IR.HLToCore.convert m
@@ -324,19 +284,19 @@ let private newPipelineTest (label: string) (m: HL.Module) : bool =
         printSection "CfgIR"
         printfn "%s" (Js.IR.CfgIR.prettyModule cfgCore)
 
-        // Run full new pipeline to get CPS
-        let cps = NEW.compileNew m
-        printSection "CPS (new pipeline)"
+        // Run full pipeline to get CPS
+        let cps = PIPE2.compile m
+        printSection "CPS (pipeline)"
         printfn "%s" (CPS.prettyProgram cps)
 
         // Run through Linearity
         let linear = LIN.linearizeProgram cps
-        printSection "Linear (new pipeline)"
+        printSection "Linear (pipeline)"
         printfn "Main: %A" linear.Main
 
         // Run through LowIR
         let lowIR = LOWER.lowerProgram linear
-        printSection "LowIR (new pipeline)"
+        printSection "LowIR (pipeline)"
         printfn "Main: %A" lowIR.Main
 
         printfn ""
@@ -489,7 +449,7 @@ let testNP14_multiFun () =
 let runNewPipelineTests () =
     printfn ""
     printfn "=============================================="
-    printfn "      NEW PIPELINE TEST SUITE"
+    printfn "      PIPELINE TEST SUITE"
     printfn "=============================================="
 
     let mutable passed = 0
@@ -517,9 +477,9 @@ let runNewPipelineTests () =
     printfn ""
     printfn "=============================================="
     if failed = 0 then
-        printfn "  NEW PIPELINE: ALL %d TESTS PASSED!" passed
+        printfn "  PIPELINE: ALL %d TESTS PASSED!" passed
     else
-        printfn "  NEW PIPELINE: %d PASSED, %d FAILED" passed failed
+        printfn "  PIPELINE: %d PASSED, %d FAILED" passed failed
     printfn "=============================================="
     failed
 
@@ -551,7 +511,7 @@ let runAllTests () =
         printfn "  ALL TESTS PASSED!"
         printfn "=============================================="
 
-        // Now run new pipeline tests
+        // Now run pipeline tests
         let newFails = runNewPipelineTests ()
         if newFails > 0 then 1 else 0
     with ex ->

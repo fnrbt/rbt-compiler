@@ -13,7 +13,7 @@ module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
 module LowIR = Js.IR.LowIR
 module LowCodeGen = Js.IR.LowCodeGen
-module ANF = Js.IR.ANF
+module Pipeline = Js.IR.Pipeline
 module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
@@ -68,9 +68,8 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
     // Wrap in module
     let hlModule: HL.Module = { Functions = []; Main = ir }
 
-    // HighLang -> ANF -> CPS -> Linearity -> LowIR
-    let anfModule = ANF.anfModule hlModule
-    let cpsModule = CpsConvert.convertModule anfModule
+    // HighLang -> CPS -> Linearity -> LowIR
+    let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
 
@@ -82,9 +81,8 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
 
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
-    // HighLang -> ANF -> CPS -> Linearity -> LowIR
-    let anfModule = ANF.anfModule prog
-    let cpsModule = CpsConvert.convertModule anfModule
+    // HighLang -> CPS -> Linearity -> LowIR
+    let cpsModule = Pipeline.compile prog
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
 

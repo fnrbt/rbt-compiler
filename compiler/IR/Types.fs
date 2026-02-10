@@ -2,7 +2,7 @@
 module Js.IR.Types
 
 /// Width of integer operations
-type Width = W8 | W32 | W64
+type Width = W8 | W16 | W32 | W64
 
 /// Comparison operations
 type CmpOp = Eq | Ne | Lt | Le | Gt | Ge

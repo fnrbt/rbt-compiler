@@ -17,8 +17,7 @@ open Js.Asm.Jit
 
 /// Alias for HighLang to avoid conflicts with Quotations.Expr
 module HL = Js.IR.HighLang
-module ANF = Js.IR.ANF
-module CpsConvert = Js.IR.CpsConvert
+module Pipeline = Js.IR.Pipeline
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
@@ -52,18 +51,15 @@ let rec methodInfoOf (expr: Expr) : MethodInfo =
 
 /// Transform a single expression through the full pipeline
 let transformExprToLowIR (expr: HL.Expr) : Js.IR.LowIR.Expr =
-    // Wrap in a module with no functions
     let hlModule: HL.Module = { Functions = []; Main = expr }
-    let anfModule = ANF.anfModule hlModule
-    let cpsModule = CpsConvert.convertModule anfModule
+    let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
     lowModule.Main
 
 /// Transform a program through the full pipeline
 let transformProgramToLowIR (prog: HL.Module) : Js.IR.LowIR.Program =
-    let anfModule = ANF.anfModule prog
-    let cpsModule = CpsConvert.convertModule anfModule
+    let cpsModule = Pipeline.compile prog
     let linearModule = Linearity.linearizeProgram cpsModule
     LowerToLowIR.lowerProgram linearModule
 

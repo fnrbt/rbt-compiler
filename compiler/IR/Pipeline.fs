@@ -1,15 +1,11 @@
-/// New compilation pipeline: HighLang → Core (tree) → CFG → Dominators → Boxing → SSA → CPS readoff
-/// Replaces ANF.fs + CpsConvert.fs path. Output is CpsConvert.CpsProgram, feeding into
-/// existing Linearity → LowerToLowIR → LowCodeGen.
-module Js.IR.NewPipeline
+/// Compilation pipeline: HighLang → Core (tree) → CFG → Dominators → Boxing → SSA → CPS readoff
+/// Output is CpsConvert.CpsProgram, feeding into Linearity → LowerToLowIR → LowCodeGen.
+module Js.IR.Pipeline
 
 open Js.IR.CfgIR
 open Js.IR.CpsConvert
 
 module HL = Js.IR.HighLang
-
-/// When true, use the new CFG-based pipeline instead of ANF → CPS
-let mutable useNewPipeline = true
 
 // ============================================================================
 // Per-function compilation
@@ -65,7 +61,7 @@ let private flattenToProgram (expr: CpsExpr) : CpsProgram =
     { Functions = funs; Main = main }
 
 /// Compile a HighLang module through the new pipeline to CpsProgram
-let compileNew (m: HL.Module) : CpsProgram =
+let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let core = HLToCore.convert m
@@ -95,7 +91,7 @@ let compileNew (m: HL.Module) : CpsProgram =
 // ============================================================================
 
 /// Dump all intermediate representations for a module
-let dumpNewPipeline (m: HL.Module) : unit =
+let dumpPipeline (m: HL.Module) : unit =
     printfn "=== Source (HighLang) ==="
     printfn "%s" (HL.prettyPrint m.Main)
     printfn ""
@@ -145,7 +141,7 @@ let dumpNewPipeline (m: HL.Module) : unit =
     printfn "%s" (SSA.prettySSACFG mainSsa)
     printfn ""
 
-    let cps = compileNew m
+    let cps = compile m
     printfn "=== CPS (new pipeline) ==="
     printfn "%s" (CpsConvert.prettyProgram cps)
     printfn ""
