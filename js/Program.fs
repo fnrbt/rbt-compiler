@@ -1179,7 +1179,7 @@ let testLevel18() =
     test "Object.assign overwrite" "var a = { x: 1 }; var b = { x: 2 }; Object.assign(a, b); a.x" "2"
     test "Object.assign multiple" "var a = {}; Object.assign(a, { x: 1 }, { y: 2 }); a.y" "2"
 
-    printfn "  Level 17: %d/%d passed" passed total
+    printfn "  Level 18: %d/%d passed" passed total
     (passed, total)
 
 /// Level 19: Template Literals
@@ -1833,7 +1833,7 @@ let runAllTests() =
         testLevel28()
         testLevel29()
         testLevel30()
-        // testLevel18()  // Requires advanced features
+        testLevel18()
     ]
 
     let totalPassed = results |> List.sumBy fst

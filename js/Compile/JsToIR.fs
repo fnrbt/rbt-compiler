@@ -2263,6 +2263,68 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (arrE, arrPre) = compileExpr ctx (EArray [])
             (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
 
+    // ========================================================================
+    // Object.assign (compile-time property copy)
+    // ========================================================================
+    | ECall(EProperty(EVar "Object", "assign"), target :: sources) when not sources.IsEmpty ->
+        match target with
+        | EVar targetName ->
+            // Process each source left-to-right, merging properties into target
+            let mutable allPre = []
+            let mutable targetLayout =
+                match Map.tryFind targetName ctx.ObjectLayouts with
+                | Some l -> l
+                | None -> Map.empty
+            for src in sources do
+                match src with
+                | EVar srcName ->
+                    match Map.tryFind srcName ctx.ObjectLayouts with
+                    | Some srcLayout ->
+                        let sortedSlots = srcLayout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> not (k.StartsWith("__")))
+                        for (prop, srcSlotIdx) in sortedSlots do
+                            // Read from source
+                            let srcSlotConst = HL.Const (int64 srcSlotIdx)
+                            let (getExpr, getStmts) = emitObjGet ctx (HL.Var srcName) srcSlotConst
+                            let tmpVal = fresh ctx "assignVal"
+                            // Write to target
+                            let tgtSlotIdx =
+                                match Map.tryFind prop targetLayout with
+                                | Some idx -> idx
+                                | None ->
+                                    let idx = nextSlot targetLayout
+                                    targetLayout <- Map.add prop idx targetLayout
+                                    idx
+                            let tgtSlotConst = HL.Const (int64 tgtSlotIdx)
+                            let (_, setStmts) = emitObjSet ctx (HL.Var targetName) tgtSlotConst (HL.Var tmpVal)
+                            allPre <- allPre @ getStmts @ [HL.Set(tmpVal, getExpr)] @ setStmts
+                    | None -> ()
+                | EObject props ->
+                    // Inline object literal source: compile each value and assign to target
+                    for (key, valExpr) in props do
+                        match key with
+                        | PropName prop ->
+                            let (vE, vPre) = compileExpr ctx valExpr
+                            let tgtSlotIdx =
+                                match Map.tryFind prop targetLayout with
+                                | Some idx -> idx
+                                | None ->
+                                    let idx = nextSlot targetLayout
+                                    targetLayout <- Map.add prop idx targetLayout
+                                    idx
+                            let tgtSlotConst = HL.Const (int64 tgtSlotIdx)
+                            let (_, setStmts) = emitObjSet ctx (HL.Var targetName) tgtSlotConst vE
+                            allPre <- allPre @ vPre @ setStmts
+                        | PropExpr _ -> () // Skip computed property keys
+                | _ -> ()
+            // Update target layout and shape
+            ctx.ObjectLayouts <- Map.add targetName targetLayout ctx.ObjectLayouts
+            let newShape = ctx.Shapes.GetOrCreate(targetLayout)
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var targetName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
+            (HL.Var targetName, allPre @ [shapeWriteStmt])
+        | _ ->
+            // Non-variable target: fall through to undefined
+            (HL.Const Js.Value.Tagged.jsUndefined, [])
+
     | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
         // Method call on known global (Math.min, etc.)
         // Use direct slot access since we know the shape at compile time

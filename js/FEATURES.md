@@ -1,62 +1,139 @@
 # JavaScript Feature Tracker
 
+508 tests across 30 levels, all passing.
+
 ## Implemented
-- [x] Literals (number, string, bool, null, undefined)
-- [x] Variables (var, let, const)
-- [x] Arithmetic (+, -, *, /, %)
+
+### Literals & Types
+- [x] Number literals (integer, decimal, negative, NaN, Infinity)
+- [x] String literals (single/double quotes)
+- [x] Template literals (`hello ${name}` with toString for all types)
+- [x] Boolean literals (true, false)
+- [x] null, undefined
+- [x] Regex literals (/pattern/flags)
+
+### Variables
+- [x] var, let, const
+- [x] Multi-variable declarations (var a = 1, b = 2)
+
+### Operators
+- [x] Arithmetic (+, -, *, /, %, **)
 - [x] Comparison (<, >, <=, >=, ==, !=, ===, !==)
 - [x] Logical (&&, ||, !)
-- [x] Bitwise (&, |, ^, ~, <<, >>)
-- [x] Unary (-, !, typeof, ++, --)
-- [x] Compound assignment (+=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=)
-- [x] Ternary operator
-- [x] If/else
-- [x] While, do-while, for, for-in, for-of
-- [x] Break, continue
-- [x] Switch/case/default
-- [x] Functions (declaration, expression, recursion)
-- [x] Arrow functions (with default params)
-- [x] Closures
-- [x] Objects (literals, property access, assignment, shorthand, method shorthand)
-- [x] Arrays (literals, indexing, 20 methods: push/pop/shift/unshift/indexOf/includes/reverse/slice/join/concat/fill/splice/sort + higher-order)
-- [x] Array higher-order (forEach, map, filter, reduce, find, findIndex, some, every)
-- [x] Strings (27+ methods, concat, equality, length, includes, fromCharCode)
-- [x] String + coercion (number, bool, null, undefined auto-convert)
-- [x] Constructor pattern (new, this)
-- [x] Try/catch/finally, throw
-- [x] Async/await (basic)
-- [x] Object.keys/values/entries/assign
-- [x] typeof operator
-- [x] console.log
-- [x] Math.PI, Math.abs, Math.max, Math.min, Math.floor, Math.ceil, Math.round
-- [x] Template literals (`hello ${name}` with toString for all types)
-- [x] Destructuring (array and object)
-- [x] Default parameters (functions and arrows)
-- [x] Spread operator (...arr in array literals)
-- [x] Spread in function calls f(...args) (with rest param functions)
-- [x] Rest parameters (...args)
-- [x] Classes (class, constructor, methods, default params)
-- [x] Class extends/super
 - [x] Nullish coalescing (??)
+- [x] Bitwise (&, |, ^, ~, <<, >>, >>>)
+- [x] Unary (-, !, typeof, void, delete, ++, --)
+- [x] Ternary (? :)
+- [x] Comma operator
+- [x] in operator
+- [x] instanceof operator
+- [x] Assignment (=)
+- [x] Compound assignment (+=, -=, *=, /=, %=, **=, &=, |=, ^=, <<=, >>=, >>>=)
+- [x] Logical assignment (&&=, ||=, ??=)
 - [x] Optional chaining (?.)
-- [x] for...of with arrays
-- [x] Array.isArray()
+
+### Control Flow
+- [x] if/else
+- [x] while, do-while
+- [x] for (C-style), for-in, for-of
+- [x] switch/case/default
+- [x] break, continue (with optional labels)
+- [x] Labeled statements
+
+### Functions
+- [x] Function declarations and expressions
+- [x] Arrow functions
+- [x] Default parameters
+- [x] Rest parameters (...args)
+- [x] Closures (mutable captures use box indirection)
+- [x] Recursion
+- [x] Higher-order functions
+- [x] IIFE
+- [x] arguments object
+
+### Async/Await
+- [x] async function declarations and expressions
+- [x] await expressions
+
+### Generators
+- [x] function* declarations and expressions
+- [x] yield, yield* (delegation)
+- [x] Generator protocol (.next(), .return(), .throw())
+- [x] Iterator result objects ({value, done})
+- [x] for-of with generators
+- [x] next(val) input passing
+
+### Classes
+- [x] class declarations (constructor, methods)
+- [x] extends / super
+- [x] static methods
+- [x] Getters and setters (in classes and object literals)
+
+### Objects
+- [x] Object literals (property access, assignment, shorthand, method shorthand)
+- [x] Computed property names ({ [expr]: val })
+- [x] Constructor pattern (new, this)
+- [x] delete operator
+- [x] Object.keys / Object.values / Object.entries
+- [x] Object.assign
+
+### Arrays
+- [x] Literals, indexing, .length
+- [x] Spread in array literals ([...arr, x])
+- [x] Spread in function calls f(...args)
+- [x] Mutating: push, pop, shift, unshift, reverse, fill, splice, sort
+- [x] Accessing: indexOf, includes, at, slice, join, concat, flat
+- [x] Higher-order: forEach, map, filter, reduce, reduceRight, find, findIndex, findLast, findLastIndex, some, every
+- [x] Array.isArray(), Array.from()
+
+### Strings
+- [x] Concatenation with + (auto-coercion for number, bool, null, undefined)
+- [x] .length, equality (===, ==)
+- [x] charAt, charCodeAt, substring, substr, slice, indexOf, lastIndexOf
+- [x] includes, split, replace, replaceAll, toUpperCase, toLowerCase
+- [x] trim, trimStart, trimEnd, startsWith, endsWith, repeat, padStart, padEnd
+- [x] at, concat, match (with regex), search (with regex), replace (with regex)
 - [x] String.fromCharCode()
-- [x] parseInt()
+
+### Destructuring
+- [x] Array destructuring (with defaults, rest, nesting)
+- [x] Object destructuring (with defaults, rename, nesting)
+- [x] Destructuring assignment ([a, b] = [b, a])
+- [x] Parameter destructuring
+
+### Regular Expressions
+- [x] Regex literals and RegExp constructor
+- [x] .test(), .exec() with capture groups
+- [x] String.match (non-global and /g), String.replace (with regex), String.search
+- [x] Character classes, quantifiers, alternation, anchors, flags (i, g)
+- [x] Non-capturing groups, word boundaries
+
+### Collections
+- [x] Map (new, set, get, has, size)
+- [x] Set (new, add, has, size)
+
+### Error Handling
+- [x] try/catch/finally, throw
+- [x] Error types (Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError)
+- [x] .message and .name properties
+
+### Modules
+- [x] import (named, default, namespace, side-effect)
+- [x] export (declaration, named, default, re-export, export *)
+- [x] Module graph compilation (topological sort)
+
+### Built-in Objects
+- [x] Math: abs, max, min, floor, ceil, round, trunc, sign, pow, sqrt, cbrt, log, log2, log10, exp, sin, cos, tan, atan2, hypot, random, PI, E, LN2, LN10, LOG2E, LOG10E, SQRT2, SQRT1_2
+- [x] Number: isNaN, isFinite, isInteger, parseInt, parseFloat, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, EPSILON, NaN, POSITIVE_INFINITY, NEGATIVE_INFINITY
+- [x] JSON.stringify, JSON.parse (simplified)
+- [x] Date.now()
+- [x] console.log, console.warn, console.error
+- [x] parseInt(), isNaN(), isFinite()
 
 ## Future
-- [ ] Computed property names ({ [expr]: val })
-- [ ] Getters/setters
-- [ ] Regular expressions
-- [ ] Generators/yield
 - [ ] Symbol type
 - [ ] Promise constructor, Promise.all/race
-- [ ] import/export modules
-- [ ] arguments object
-- [ ] Array.flat
-- [ ] String.match, matchAll (needs regex)
-- [ ] Error types (TypeError, ReferenceError, etc.)
-- [ ] Proxy/Reflect
 - [ ] WeakMap/WeakSet
+- [ ] Proxy/Reflect
 - [ ] setTimeout/setInterval
 - [ ] String + number runtime coercion (when both types unknown at compile time)
