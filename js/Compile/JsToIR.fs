@@ -2150,6 +2150,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Non-variable target: fall through to undefined
             (HL.Const Js.Value.Tagged.jsUndefined, [])
 
+    | ECall(EProperty(EVar "Object", "create"), [ENull])
+    | ECall(EProperty(EVar "Object", "create"), [ENull; _]) ->
+        // Object.create(null) -> empty object (no prototype, used for clean dictionaries)
+        compileExpr ctx (EObject [])
+
+    | ECall(EProperty(EVar "Object", "create"), [proto])
+    | ECall(EProperty(EVar "Object", "create"), [proto; _]) ->
+        // Object.create(proto) -> empty object (prototype not tracked, approximation)
+        compileExpr ctx (EObject [])
+
     | ECall(EProperty(EVar "Array", "of"), args) ->
         // Array.of(a, b, c) -> [a, b, c]
         compileExpr ctx (EArray args)
@@ -2167,6 +2177,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Date.now() -> current timestamp in milliseconds (compile-time constant)
         let ms = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         emitHeapNumberAlloc ctx (float ms)
+
+    | ECall(EProperty(objExpr, "hasOwnProperty"), [propArg]) ->
+        // obj.hasOwnProperty(prop) -> check if property exists via __obj_get_by_name
+        let (objE, objPre) = compileExpr ctx objExpr
+        let (propE, propPre) = compileExpr ctx propArg
+        let valTmp = fresh ctx "hasPropVal"
+        let resultTmp = fresh ctx "hasProp"
+        // Check if get result is not undefined (tag 011 = 3)
+        let check = HL.Op(ICmp(W64, Ne), [HL.Var valTmp; HL.Const Js.Value.Tagged.jsUndefined])
+        let boolResult = HL.If(check, HL.Const(Js.Value.Tagged.Tag.True), HL.Const(Js.Value.Tagged.Tag.False))
+        (HL.Var resultTmp, objPre @ propPre @ [
+            HL.Set(valTmp, HL.Builtin("__obj_get_by_name", [objE; propE]))
+            HL.Set(resultTmp, boolResult)
+        ])
 
     | ECall(EProperty(EVar objName, methodName), args) when Map.containsKey objName ctx.Globals ->
         // Method call on known global (Math.min, etc.)

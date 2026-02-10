@@ -1968,6 +1968,14 @@ let testLevel35() =
     test "for-in copy obj" "var src = {a: 1, b: 2}; var dst = {}; for (var k in src) { dst[k] = src[k]; } dst.a" "1"
     test "for-in copy obj 2" "var src = {x: 10, y: 20}; var dst = {}; for (var k in src) { dst[k] = src[k]; } dst.y" "20"
 
+    // hasOwnProperty
+    test "hasOwnProp true" "var o = {a: 1}; o.hasOwnProperty('a')" "true"
+    test "hasOwnProp false" "var o = {a: 1}; o.hasOwnProperty('b')" "false"
+    test "hasOwnProp forin" "var o = {a: 1, b: 2}; var r = ''; for (var k in o) { if (o.hasOwnProperty(k)) { r = r + k; } } r" "ab"
+
+    // Object.create
+    test "Object.create null" "var o = Object.create(null); o.x = 5; o.x" "5"
+
     printfn "  Level 35: %d/%d passed" passed total
     (passed, total)
 
