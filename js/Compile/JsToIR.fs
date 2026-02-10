@@ -3521,8 +3521,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EAssign(EIndex(arr, idx), value) ->
         // Object-based arr[idx] = value
-        // Reserve slot in ObjectLayouts for constant numeric indices
-        // to prevent collision with named properties (e.g. arr[0] vs arr.length)
+        // Runtime check: if idx is a string, use __obj_set_prop; else use Smi slot index
         match arr, idx with
         | EVar arrName, ENumber n when canBeSmi n ->
             let intIdx = int n
@@ -3536,11 +3535,23 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (valExpr, valPre) = compileExpr ctx value
         let arrTmp = fresh ctx "arr"
         let idxTmp = fresh ctx "idx"
-        // Convert Smi index to slot: idx >> 3 (matching EIndex read path)
+        let valTmp = fresh ctx "setVal"
+        // Check if idx is a string (tag=0, heap tag=1)
+        let idxTag = HL.Op(IAnd W64, [HL.Var idxTmp; HL.Const 7L])
+        let isHeap = HL.Op(IAnd W64, [
+            HL.Op(ICmp(W64, Eq), [idxTag; HL.Const 0L]);
+            HL.Op(ICmp(W64, Ne), [HL.Var idxTmp; HL.Const 0L])])
+        let heapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var idxTmp; HL.HeapBase]))
+        let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
+        // String path: __obj_set_prop
+        let strSet = HL.Set(valTmp, HL.Builtin("__obj_set_prop", [HL.Var arrTmp; HL.Var idxTmp; valExpr]))
+        // Smi path: slot-based set
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
-        let (_, setStmts) = emitGenericIndexSet ctx (HL.Var arrTmp) slotIdx valExpr
-        (valExpr, arrPre @ idxPre @ valPre @
-            [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr)] @ setStmts)
+        let (_, smiSetStmts) = emitGenericIndexSet ctx (HL.Var arrTmp) slotIdx valExpr
+        let smiSet = HL.seqList (smiSetStmts @ [HL.Set(valTmp, valExpr)])
+        let branch = HL.If(isString, strSet, smiSet)
+        (HL.Var valTmp, arrPre @ idxPre @ valPre @
+            [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr); branch])
 
     | EAssign(_, _) ->
         (HL.Const 0L, [])  // TODO: other assignments
@@ -3897,13 +3908,29 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EIndex(arr, idx) ->
         // Generic indexed access: arr[idx]
-        // Runtime type check: JsArray (tag=4) has elements at offset 4, Object (tag=2) at offset 8
+        // Runtime check: if idx is a string (tag=0, heap tag=1), use __obj_get_by_name
+        // Otherwise: treat as Smi numeric index
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
-        let slotIdxTmp = fresh ctx "slotIdx"
-        let slotIdxStmt = HL.Set(slotIdxTmp, HL.Op(IShr W64, [idxExpr; HL.Const 3L]))
-        let (getExpr, getStmts) = emitGenericIndexGet ctx arrExpr (HL.Var slotIdxTmp)
-        (getExpr, arrPre @ idxPre @ [slotIdxStmt] @ getStmts)
+        let arrTmp = fresh ctx "iarr"
+        let idxTmp = fresh ctx "iidx"
+        let resultTmp = fresh ctx "idxResult"
+        let idxTag = HL.Op(IAnd W64, [HL.Var idxTmp; HL.Const 7L])
+        // Check if idx is heap pointer (tag=0) and non-null
+        let isHeap = HL.Op(IAnd W64, [
+            HL.Op(ICmp(W64, Eq), [idxTag; HL.Const 0L]);
+            HL.Op(ICmp(W64, Ne), [HL.Var idxTmp; HL.Const 0L])])
+        // Check if heap object is a string (heap tag byte = 1)
+        let heapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var idxTmp; HL.HeapBase]))
+        let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
+        // String path: __obj_get_by_name
+        let stringGet = HL.Set(resultTmp, HL.Builtin("__obj_get_by_name", [HL.Var arrTmp; HL.Var idxTmp]))
+        // Smi path: slot-based get
+        let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
+        let (smiGetExpr, smiGetStmts) = emitGenericIndexGet ctx (HL.Var arrTmp) slotIdx
+        let smiGet = HL.seqList (smiGetStmts @ [HL.Set(resultTmp, smiGetExpr)])
+        let branch = HL.If(isString, stringGet, smiGet)
+        (HL.Var resultTmp, arrPre @ idxPre @ [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr); branch])
 
     | EThis ->
         // 'this' is passed as parameter "__this" for constructor functions

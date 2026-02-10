@@ -1979,6 +1979,45 @@ let testLevel35() =
     printfn "  Level 35: %d/%d passed" passed total
     (passed, total)
 
+let testLevel36() =
+    printfn "\n=== Level 36: Advanced patterns ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Chained string concat with multiple types
+    test "chained concat" "var r = 'a'; r = r + 1; r = r + true; r" "a1true"
+
+    // for-in with hasOwnProperty guard (common pattern)
+    test "forin guard pattern" "function copy(src) { var dst = {}; for (var k in src) { if (src.hasOwnProperty(k)) { dst[k] = src[k]; } } return dst; } var r = copy({a: 1, b: 2}); r.a + r.b" "3"
+
+    // Dynamic property access chained
+    test "dynamic prop chain" "function get(o, k) { return o[k]; } get({x: 42}, 'x')" "42"
+
+    // Object.keys in function with .length
+    test "keys in fn" "function countKeys(o) { return Object.keys(o).length; } countKeys({a:1, b:2, c:3, d:4})" "4"
+
+    // Nested for-in
+    test "nested forin" "var o1 = {a: 1}; var o2 = {b: 2}; var r = ''; for (var k1 in o1) { for (var k2 in o2) { r = r + k1 + k2; } } r" "ab"
+
+    // Switch with string cases
+    test "switch string" "function f(x) { switch(x) { case 1: return 'one'; case 2: return 'two'; default: return 'other'; } } f(2)" "two"
+
+    // Ternary with string concat
+    test "ternary string" "var x = true; var r = 'result: ' + (x ? 'yes' : 'no'); r" "result: yes"
+
+    // Object property delete and check
+    test "delete prop" "var o = {a: 1, b: 2}; delete o.a; o.b" "2"
+
+    // Dynamic string-keyed get/set through function params
+    test "dynamic str set" "function set(o, k, v) { o[k] = v; return o; } var obj = {}; set(obj, 'x', 99); obj.x" "99"
+
+    printfn "  Level 36: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -2022,6 +2061,7 @@ let runAllTests() =
         testLevel33()
         testLevel34()
         testLevel35()
+        testLevel36()
         testLevel18()
     ]
 
