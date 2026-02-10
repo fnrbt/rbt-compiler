@@ -15,47 +15,47 @@ open Js.Runtime.BuiltinRegistry
 // ============================================================================
 
 /// String content equality (byte-by-byte comparison)
-let stringEqual (lenA: int32) (ptrA: int64) (lenB: int32) (ptrB: int64) : int64 =
+let stringEqual (lenA: int32) (ptrA: int64) (lenB: int32) (ptrB: int64) : int32 =
     failwith "builtin"
 
-/// Allocate a string from a literal (returns JsVal as int64)
-let allocString (hash: int64) : int64 =
+/// Allocate a string from a literal (returns JsVal as int32)
+let allocString (hash: int64) : int32 =
     failwith "builtin"
 
 /// Strict equality (===) operator
-let strictEqual (a: int64) (b: int64) : int64 =
+let strictEqual (a: int32) (b: int32) : int32 =
     failwith "builtin"
 
 /// typeof operator
-let typeofOp (x: int64) : int64 =
+let typeofOp (x: int32) : int32 =
     failwith "builtin"
 
 /// ToBoolean abstract operation (truthiness)
-let toBoolean (x: int64) : int64 =
+let toBoolean (x: int32) : int32 =
     failwith "builtin"
 
 /// Abstract equality (==) with type coercion
-let abstractEqual (a: int64) (b: int64) : int64 =
+let abstractEqual (a: int32) (b: int32) : int32 =
     failwith "builtin"
 
 /// JavaScript + operator (addition or string concatenation)
-let jsAdd (a: int64) (b: int64) : int64 =
+let jsAdd (a: int32) (b: int32) : int32 =
     failwith "builtin"
 
 /// JavaScript - operator (subtraction with coercion)
-let jsSub (a: int64) (b: int64) : int64 =
+let jsSub (a: int32) (b: int32) : int32 =
     failwith "builtin"
 
 /// JavaScript < operator (less than with coercion)
-let jsLessThan (a: int64) (b: int64) : int64 =
+let jsLessThan (a: int32) (b: int32) : int32 =
     failwith "builtin"
 
 /// ToNumber abstract operation (ECMAScript 7.1.4)
-let toNumber (x: int64) : int64 =
+let toNumber (x: int32) : int32 =
     failwith "builtin"
 
-/// Allocate a HeapNumber on the heap
-let allocNumber (bits: int64) : int64 =
+/// Allocate a HeapNumber on the heap (bits are IEEE754 int64, returns Val)
+let allocNumber (bits: int64) : int32 =
     failwith "builtin"
 
 // ============================================================================
@@ -65,12 +65,12 @@ let allocNumber (bits: int64) : int64 =
 
 // Hash values for typeof result strings (will be resolved to actual string pointers)
 module TypeofStrings =
-    let mutable numberPtr: int64 = 0L
-    let mutable stringPtr: int64 = 0L
-    let mutable booleanPtr: int64 = 0L
-    let mutable undefinedPtr: int64 = 0L
-    let mutable objectPtr: int64 = 0L
-    let mutable functionPtr: int64 = 0L
+    let mutable numberPtr: int32 = 0
+    let mutable stringPtr: int32 = 0
+    let mutable booleanPtr: int32 = 0
+    let mutable undefinedPtr: int32 = 0
+    let mutable objectPtr: int32 = 0
+    let mutable functionPtr: int32 = 0
 
 // ============================================================================
 // Heap tag constants (as int64 for QuoteLang)
@@ -146,7 +146,7 @@ let register () =
         <@ stringEqual @>
         <@ fun (lenA: int32) (ptrA: int64) (lenB: int32) (ptrB: int64) ->
             if lenA <> lenB then
-                Tag.False  // Different lengths, not equal
+                int32 Tag.False  // Different lengths, not equal
             else
                 // Compare bytes using typed arrays
                 let charsA = JsString.charsN (JsString.header ptrA) (int64 lenA)
@@ -159,7 +159,7 @@ let register () =
                     if byteA <> byteB then
                         equal <- 0L
                     i <- i + 1L
-                if equal = 1L then Tag.True else Tag.False
+                if equal = 1L then int32 Tag.True else int32 Tag.False
         @>
 
     // =========================================================================
@@ -178,14 +178,14 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ strictEqual @>
-        <@ fun (a: int64) (b: int64) ->
+        <@ fun (a: int32) (b: int32) ->
             // Fast path: reference/bit equality (handles most primitives)
             if a = b then
                 // But need to check for NaN === NaN case (should be false)
-                let tagA = a &&& Tag.Mask
-                if tagA = Tag.Heap then
+                let tagA = a &&& int32 Tag.Mask
+                if tagA = int32 Tag.Heap then
                     // Convert offset to absolute for heap access
-                    let absA = a + heapBase()
+                    let absA = toAbsolute a
                     // Use JsString.tag to read heap type (all heap objects have same tag layout)
                     let objTag = int64 (JsString.tag (JsString.header absA))
                     if objTag = HeapTagI64.Number then
@@ -193,32 +193,32 @@ let register () =
                         // NaN: exponent=0x7FF and mantissa!=0
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& Float64.MantissaMask
-                        if exp = 0x7FFL && man <> 0L then Tag.False else Tag.True
-                    else Tag.True
-                else Tag.True
+                        if exp = 0x7FFL && man <> 0L then int32 Tag.False else int32 Tag.True
+                    else int32 Tag.True
+                else int32 Tag.True
             else
-                let tagA = a &&& Tag.Mask
-                let tagB = b &&& Tag.Mask
+                let tagA = a &&& int32 Tag.Mask
+                let tagB = b &&& int32 Tag.Mask
                 // Different tags means different types
                 if tagA <> tagB then
                     // Special case: both could be bools (100 or 101)
-                    if (tagA &&& 0b110L) = 0b100L && (tagB &&& 0b110L) = 0b100L then
-                        Tag.False  // Both bools but different values
+                    if (tagA &&& 0b110) = 0b100 && (tagB &&& 0b110) = 0b100 then
+                        int32 Tag.False  // Both bools but different values
                     else
-                        Tag.False
-                elif tagA = Tag.Smi then
+                        int32 Tag.False
+                elif tagA = int32 Tag.Smi then
                     // Both Smis but different values (already checked a = b)
-                    Tag.False
-                elif tagA = Tag.Heap then
+                    int32 Tag.False
+                elif tagA = int32 Tag.Heap then
                     // Convert offsets to absolute for heap access
-                    let absA = a + heapBase()
-                    let absB = b + heapBase()
+                    let absA = toAbsolute a
+                    let absB = toAbsolute b
                     let hdrA = JsString.header absA
                     let hdrB = JsString.header absB
                     let objTagA = int64 (JsString.tag hdrA)
                     let objTagB = int64 (JsString.tag hdrB)
                     if objTagA <> objTagB then
-                        Tag.False  // Different heap types
+                        int32 Tag.False  // Different heap types
                     elif objTagA = HeapTagI64.String then
                         // String: content comparison (pass absolute ptrs)
                         let lenA = int64 (JsString.length hdrA)
@@ -235,20 +235,20 @@ let register () =
                         let manB = bitsB &&& Float64.MantissaMask
                         let isNaNA = expA = 0x7FFL && manA <> 0L
                         let isNaNB = expB = 0x7FFL && manB <> 0L
-                        if isNaNA || isNaNB then Tag.False
+                        if isNaNA || isNaNB then int32 Tag.False
                         // +0 === -0 is true (compare absolute values)
                         elif (bitsA &&& Float64.AbsMask) = (bitsB &&& Float64.AbsMask) then
                             // Both zeros or same absolute value with same sign
-                            if (bitsA &&& Float64.AbsMask) = 0L then Tag.True  // Both zeros
-                            elif bitsA = bitsB then Tag.True  // Same value
-                            else Tag.False
-                        else Tag.False
+                            if (bitsA &&& Float64.AbsMask) = 0L then int32 Tag.True  // Both zeros
+                            elif bitsA = bitsB then int32 Tag.True  // Same value
+                            else int32 Tag.False
+                        else int32 Tag.False
                     else
                         // Object, Function, Array: reference equality only
-                        Tag.False
+                        int32 Tag.False
                 else
                     // Null, Undefined: already checked a = b
-                    Tag.False
+                    int32 Tag.False
         @>
 
     // =========================================================================
@@ -257,21 +257,21 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ typeofOp @>
-        <@ fun (x: int64) ->
-            let tag = x &&& Tag.Mask
-            if tag = Tag.Null then
+        <@ fun (x: int32) ->
+            let tag = x &&& int32 Tag.Mask
+            if tag = int32 Tag.Null then
                 // typeof null === "object" (historical quirk)
                 TypeofStrings.objectPtr
-            elif tag = Tag.Undefined then
+            elif tag = int32 Tag.Undefined then
                 TypeofStrings.undefinedPtr
-            elif (tag &&& 0b110L) = 0b100L then
+            elif (tag &&& 0b110) = 0b100 then
                 // Bool (100 or 101)
                 TypeofStrings.booleanPtr
-            elif tag = Tag.Smi then
+            elif tag = int32 Tag.Smi then
                 TypeofStrings.numberPtr
-            elif tag = Tag.Heap then
+            elif tag = int32 Tag.Heap then
                 // Convert offset to absolute for heap access
-                let absX = x + heapBase()
+                let absX = toAbsolute x
                 // Heap object - check header tag via accessor
                 let objTag = int64 (JsString.tag (JsString.header absX))
                 if objTag = HeapTagI64.Number then
@@ -295,19 +295,19 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ toBoolean @>
-        <@ fun (x: int64) ->
-            let tag = x &&& Tag.Mask
-            if tag = Tag.Null || tag = Tag.Undefined then
-                Tag.False
-            elif tag = Tag.False then
-                Tag.False
-            elif tag = Tag.True then
-                Tag.True
-            elif tag = Tag.Smi then
-                if (x >>> 3) = 0L then Tag.False else Tag.True
-            elif tag = Tag.Heap then
+        <@ fun (x: int32) ->
+            let tag = x &&& int32 Tag.Mask
+            if tag = int32 Tag.Null || tag = int32 Tag.Undefined then
+                int32 Tag.False
+            elif tag = int32 Tag.False then
+                int32 Tag.False
+            elif tag = int32 Tag.True then
+                int32 Tag.True
+            elif tag = int32 Tag.Smi then
+                if (x >>> 3) = 0 then int32 Tag.False else int32 Tag.True
+            elif tag = int32 Tag.Heap then
                 // Convert offset to absolute for heap access
-                let absX = x + heapBase()
+                let absX = toAbsolute x
                 let hdr = JsString.header absX
                 let objTag = int64 (JsString.tag hdr)
                 if objTag = HeapTagI64.Number then
@@ -317,14 +317,14 @@ let register () =
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& Float64.MantissaMask
                     let IsNaN = exp = 0x7FFL && man <> 0L
-                    if IsZero || IsNaN then Tag.False else Tag.True
+                    if IsZero || IsNaN then int32 Tag.False else int32 Tag.True
                 elif objTag = HeapTagI64.String then
                     let len = int64 (JsString.length hdr)
-                    if len = 0L then Tag.False else Tag.True
+                    if len = 0L then int32 Tag.False else int32 Tag.True
                 else
-                    Tag.True  // Objects always truthy
+                    int32 Tag.True  // Objects always truthy
             else
-                Tag.False
+                int32 Tag.False
         @>
 
     // =========================================================================
@@ -334,10 +334,10 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ abstractEqual @>
-        <@ fun (a: int64) (b: int64) ->
+        <@ fun (a: int32) (b: int32) ->
             // Just reference equality for now
             // Full implementation would need type coercion
-            if a = b then Tag.True else Tag.False
+            if a = b then int32 Tag.True else int32 Tag.False
         @>
 
     // =========================================================================
@@ -346,11 +346,9 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ jsAdd @>
-        <@ fun (a: int64) (b: int64) ->
+        <@ fun (a: int32) (b: int32) ->
             // Smi + Smi: (a-1) + b preserves tag
-            // Because: a = (val_a << 3) | 1, b = (val_b << 3) | 1
-            // (a - 1) + b = (val_a << 3) + (val_b << 3) + 1 = ((val_a + val_b) << 3) + 1
-            a + b - 1L
+            a + b - 1
         @>
 
     // =========================================================================
@@ -359,11 +357,9 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ jsSub @>
-        <@ fun (a: int64) (b: int64) ->
+        <@ fun (a: int32) (b: int32) ->
             // Smi - Smi: a - b + 1 preserves tag
-            // Because: a - b = ((val_a - val_b) << 3)
-            // Adding 1 restores the Smi tag
-            a - b + 1L
+            a - b + 1
         @>
 
     // =========================================================================
@@ -375,9 +371,9 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ jsLessThan @>
-        <@ fun (a: int64) (b: int64) ->
+        <@ fun (a: int32) (b: int32) ->
             // Smi encoding preserves order, so direct comparison works
-            if a < b then Tag.True else Tag.False
+            if a < b then int32 Tag.True else int32 Tag.False
         @>
 
     // =========================================================================
@@ -395,12 +391,12 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ toBoolean @>
-        <@ fun (x: int64) ->
-            match jsVal x with
-            | Null -> Tag.False
-            | Undefined -> Tag.False
-            | Bool b -> if b then Tag.True else Tag.False
-            | Smi n -> if n = 0 then Tag.False else Tag.True
+        <@ fun (x: int32) ->
+            match jsVal (int64 x) with
+            | Null -> int32 Tag.False
+            | Undefined -> int32 Tag.False
+            | Bool b -> if b then int32 Tag.True else int32 Tag.False
+            | Smi n -> if n = 0 then int32 Tag.False else int32 Tag.True
             | Heap p ->
                 let hdr = JsString.header p
                 let objTag = int64 (JsString.tag hdr)
@@ -411,14 +407,14 @@ let register () =
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& Float64.MantissaMask
                     let IsNaN = exp = 0x7FFL && man <> 0L
-                    if IsZero || IsNaN then Tag.False else Tag.True
+                    if IsZero || IsNaN then int32 Tag.False else int32 Tag.True
                 elif objTag = HeapTagI64.String then
                     // String: false if empty
                     let len = int64 (JsString.length hdr)
-                    if len = 0L then Tag.False else Tag.True
+                    if len = 0L then int32 Tag.False else int32 Tag.True
                 else
                     // Object, Function, Array: always truthy
-                    Tag.True
+                    int32 Tag.True
         @>
 
     // =========================================================================
@@ -436,7 +432,7 @@ let register () =
             (hdr .*-> fun h -> h.Padding) *<- 0
             // Write float64 bits
             JsNumber.setBits hdr bits
-            addr - heapBase()  // Return as offset from heap base
+            toOffset addr  // Return as offset from heap base (int32)
         @>
 
     // =========================================================================
@@ -454,16 +450,16 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ toNumber @>
-        <@ fun (x: int64) ->
-            match jsVal x with
+        <@ fun (x: int32) ->
+            match jsVal (int64 x) with
             | Undefined ->
                 allocNumber Float64.QuietNaN
             | Null ->
                 // +0 as Smi: (0 << 3) | 1 = 1
-                1L
+                mkSmi 0
             | Bool b ->
                 // 1 or 0 as Smi
-                if b then 9L else 1L  // (1 << 3) | 1 = 9, (0 << 3) | 1 = 1
+                if b then mkSmi 1 else mkSmi 0
             | Smi n ->
                 // Already a number (small integer)
                 x
@@ -475,7 +471,7 @@ let register () =
                 elif objTag = HeapTagI64.String then
                     // String → Number (simplified: 0 for empty, NaN for non-numeric)
                     let len = int64 (JsString.length hdr)
-                    if len = 0L then 1L  // 0 as Smi
+                    if len = 0L then mkSmi 0  // 0 as Smi
                     else allocNumber Float64.QuietNaN
                 else
                     // Object → ToPrimitive then ToNumber (simplified: NaN)
@@ -486,9 +482,10 @@ let register () =
 
 /// Initialize typeof string pointers (call after heap is ready)
 let initTypeofStrings (heap: Js.Runtime.Heap.Heap) =
-    TypeofStrings.numberPtr <- int64 (heap.AllocString("number")) ||| Tag.Heap
-    TypeofStrings.stringPtr <- int64 (heap.AllocString("string")) ||| Tag.Heap
-    TypeofStrings.booleanPtr <- int64 (heap.AllocString("boolean")) ||| Tag.Heap
-    TypeofStrings.undefinedPtr <- int64 (heap.AllocString("undefined")) ||| Tag.Heap
-    TypeofStrings.objectPtr <- int64 (heap.AllocString("object")) ||| Tag.Heap
-    TypeofStrings.functionPtr <- int64 (heap.AllocString("function")) ||| Tag.Heap
+    // Heap offsets are int32 with tag=000 (heap pointer)
+    TypeofStrings.numberPtr <- int32 (heap.AllocString("number"))
+    TypeofStrings.stringPtr <- int32 (heap.AllocString("string"))
+    TypeofStrings.booleanPtr <- int32 (heap.AllocString("boolean"))
+    TypeofStrings.undefinedPtr <- int32 (heap.AllocString("undefined"))
+    TypeofStrings.objectPtr <- int32 (heap.AllocString("object"))
+    TypeofStrings.functionPtr <- int32 (heap.AllocString("function"))

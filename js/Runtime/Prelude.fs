@@ -7,7 +7,7 @@ open System.IO
 open Js.Lang.Parser
 open Js.Compile.JsToIR
 open Js.Compile.Compile
-open Js.Interp.NetBuiltins
+open Js.Runtime.NetRuntime
 
 /// The prelude JavaScript source
 /// Defines global objects that user code can access
@@ -44,31 +44,32 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
     // Run to initialize globals - returns the __globals object
     let result = runWithHeap func
 
-    // Check what we got back
+    // Check what we got back (raw 32-bit tagged value in int64)
     let tag = result &&& 7L
 
     if tag = 0L && result <> 0L then
-        // Got the globals object
-        let globalsPtr = nativeint result
+        // Got the globals object - convert heap offset to absolute pointer
+        let globalsPtr = nativeint (Js.Compile.Compile.jitValueToAbsolute result)
 
         // Helper to get property value
         let getGlobalProp name =
             let value = Js.Object.JsObject.getProperty globalsPtr name
-            value.Bits
+            int64 value.Bits
 
         // Extract and register each global
         let globalNames = ["Math"; "console"; "Array"; "Object"]
         let mutable registered = 0
         for name in globalNames do
             let value = getGlobalProp name
-            if value <> Js.Value.Tagged.jsUndefined then
-                Js.Interp.NetBuiltins.setGlobal name value
+            if int32 value <> Js.Value.Tagged.jsUndefined then
+                Js.Runtime.NetRuntime.setGlobal name value
                 registered <- registered + 1
 
         // Set Math.PI to actual value (JIT can't handle float literals)
-        match Js.Interp.NetBuiltins.tryGetGlobal "Math" with
+        match Js.Runtime.NetRuntime.tryGetGlobal "Math" with
         | Some mathAddr ->
-            let mathPtr = nativeint mathAddr
+            // mathAddr is a tagged heap offset (int64), convert to absolute pointer
+            let mathPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 mathAddr))
             let piValue = Js.Runtime.Heap.allocNumber System.Math.PI
             Js.Object.JsObject.setProperty mathPtr "PI" piValue |> ignore
         | None -> ()

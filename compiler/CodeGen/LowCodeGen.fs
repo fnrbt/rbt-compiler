@@ -317,17 +317,35 @@ let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
 let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primop) (args: Atom list) : S =
     match primop, args with
     // Sized arithmetic operations
+    | LowOp(IAdd W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.addRegReg32 Reg.RAX Reg.RCX)
+        ]
     | LowOp(IAdd _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             Instr(X64.addRegReg Reg.RAX Reg.RCX)
         ]
+    | LowOp(ISub W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(subRegReg32 Reg.RAX Reg.RCX)
+        ]
     | LowOp(ISub _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             Instr(subRegReg Reg.RAX Reg.RCX)
+        ]
+    | LowOp(IMul W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(imulRegReg32 Reg.RAX Reg.RCX)
         ]
     | LowOp(IMul _), [a; b] ->
         seqList [
@@ -352,11 +370,23 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.movRegReg Reg.RAX Reg.RDX)
         ]
     // Bitwise operations
+    | LowOp(IAnd W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(andRegReg32 Reg.RAX Reg.RCX)
+        ]
     | LowOp(IAnd _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             Instr(andRegReg Reg.RAX Reg.RCX)
+        ]
+    | LowOp(IOr W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(orRegReg32 Reg.RAX Reg.RCX)
         ]
     | LowOp(IOr _), [a; b] ->
         seqList [
@@ -364,11 +394,23 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             loadAtomTo ctx b Reg.RCX
             Instr(orRegReg Reg.RAX Reg.RCX)
         ]
+    | LowOp(IXor W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(xorRegReg32 Reg.RAX Reg.RCX)
+        ]
     | LowOp(IXor _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             Instr(xorRegReg Reg.RAX Reg.RCX)
+        ]
+    | LowOp(IShl W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(shlRegCl32 Reg.RAX)
         ]
     | LowOp(IShl _), [a; b] ->
         seqList [
@@ -376,11 +418,23 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             loadAtomTo ctx b Reg.RCX
             Instr(shlRegCl Reg.RAX)
         ]
+    | LowOp(IShr W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(sarRegCl32 Reg.RAX)
+        ]
     | LowOp(IShr _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            Instr(shrRegCl Reg.RAX)
+            Instr(sarRegCl Reg.RAX)
+        ]
+    | LowOp(IShrU W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(shrRegCl32 Reg.RAX)
         ]
     | LowOp(IShrU _), [a; b] ->
         seqList [
@@ -389,6 +443,22 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(shrRegCl Reg.RAX)
         ]
     // Comparison operations
+    | LowOp(ICmp(W32, cmpOp)), [a; b] ->
+        let setccBytes =
+            match cmpOp with
+            | Eq -> sete Reg.RAX
+            | Ne -> setne Reg.RAX
+            | Lt -> setl Reg.RAX
+            | Le -> setle Reg.RAX
+            | Gt -> setg Reg.RAX
+            | Ge -> setge Reg.RAX
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(cmpRegReg32 Reg.RAX Reg.RCX)
+            Instr setccBytes
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+        ]
     | LowOp(ICmp(_, cmpOp)), [a; b] ->
         let setccBytes =
             match cmpOp with
@@ -748,6 +818,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
             acc.Add(match width with
                     | W8 -> Instr(movzxRegMemByte Reg.RAX Reg.RAX)
+                    | W16 -> Instr(movzxRegMemWord Reg.RAX Reg.RAX)
                     | W32 -> Instr(movReg32Mem Reg.RAX Reg.RAX)
                     | W64 -> Instr(movRegMem Reg.RAX Reg.RAX))
             acc.Add(storeTo ctx loc)
@@ -757,6 +828,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(loadAtomTo ctx value Reg.RCX)
             acc.Add(match width with
                     | W8 -> Instr(movMemReg8 Reg.RAX Reg.RCX)
+                    | W16 -> Instr(movMemReg16 Reg.RAX Reg.RCX)
                     | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
                     | W64 -> Instr(movMemReg Reg.RAX Reg.RCX))
             current <- body

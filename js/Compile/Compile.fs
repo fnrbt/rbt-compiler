@@ -390,9 +390,12 @@ let initHeapState () =
     writeHeapStateField 40 0n  // MicrotaskTail
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
-/// Heap pointers (tag=000, non-zero) are offsets from heapBase that need conversion.
+/// Convert JIT result to absolute address for heap pointers.
+/// With 32-bit values, heap pointers are offsets from heapBase in the low 32 bits.
 /// Other values (Smi, null, undefined, true, false) pass through unchanged.
-let jitValueToManaged (v: int64) : int64 =
+/// NOTE: This is only needed when managed code needs an absolute pointer.
+/// For JsValue construction, use int32 truncation instead (offsets fit in 32 bits).
+let jitValueToAbsolute (v: int64) : int64 =
     let tag = v &&& 7L
     if tag = 0L && v <> 0L then
         // Heap pointer offset: convert to absolute address
@@ -436,8 +439,9 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
             callbackDelegate.Invoke(heapStatePtr) |> ignore
 
-    // Convert JIT result from offset-based to absolute for managed code
-    jitValueToManaged result
+    // Return raw JIT result (32-bit tagged value, zero-extended to int64)
+    // Callers use int32 truncation for JsValue.FromBits, or jitValueToAbsolute for pointers
+    result
 
 let demo () =
     printfn ""

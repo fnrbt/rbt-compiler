@@ -63,6 +63,24 @@ module X64 =
             b.WriteByte(0x01uy)
             b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
 
+    /// ADD r32, r32 (32-bit, no REX.W)
+    let addRegReg32 (dst: Reg) (src: Reg) =
+        bytes (fun b ->
+            let needsRex = Reg.rexBit src = 1 || Reg.rexBit dst = 1
+            if needsRex then
+                b.WriteByte(rex 0 (Reg.rexBit src) 0 (Reg.rexBit dst))
+            b.WriteByte(0x01uy)
+            b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
+
+    /// ADD r32, imm32 (32-bit, no REX.W)
+    let addImm32_32 (dst: Reg) (imm: int32) =
+        bytes (fun b ->
+            if Reg.rexBit dst = 1 then
+                b.WriteByte(rex 0 0 0 1)
+            b.WriteByte(0x81uy)
+            b.WriteByte(modrm 0b11 0 (Reg.low3 dst))
+            b.WriteInt32LE(imm))
+
     /// SUB r64, imm32
     let subImm32 (dst: Reg) (imm: int32) =
         bytes (fun b ->

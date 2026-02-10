@@ -111,13 +111,33 @@ and extractTargetFromCond (expr: Expr) : Expr option =
     | _ -> None
 
 // ============================================================================
+// Width inference helpers
+// ============================================================================
+
+/// Pick operand width from two tracked types: both TInt32 → W32, else W64
+let private inferWidth (a: TrackedType) (b: TrackedType) : Width =
+    match a, b with
+    | TInt32, TInt32 -> W32
+    | _ -> W64
+
+/// Result type from an arithmetic operation at a given width
+let private resultType (w: Width) : TrackedType =
+    match w with W32 -> TInt32 | _ -> TInt64
+
+/// Map F# System.Type to TrackedType
+let private typeToTracked (ty: System.Type) : TrackedType =
+    if ty = typeof<int32> || ty = typeof<int> then TInt32
+    elif ty = typeof<int64> then TInt64
+    else TInt64
+
+// ============================================================================
 // Quotation to Expr with type tracking
 // ============================================================================
 
 /// Compile quotation to HL expression with type tracking
 let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     match expr with
-    | DerivedPatterns.Int32 n -> (HL.Lit (HL.LInt (int64 n)), TInt64, env)
+    | DerivedPatterns.Int32 n -> (HL.Lit (HL.LInt (int64 n)), TInt32, env)
     | DerivedPatterns.Int64 n -> (HL.Lit (HL.LInt n), TInt64, env)
 
     // Value patterns for literals and constants
@@ -353,97 +373,115 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Arithmetic: +, -, *, /
     | SpecificCall <@ (+) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IAdd W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IAdd w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (-) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ISub W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ISub w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (*) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IMul W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IMul w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (/) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IDiv W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IDiv w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (%) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IRem W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IRem w, [leftImp; rightImp]), resultType w, env'')
 
     // Unary negation: -x becomes 0 - x
     | Call(None, mi, [arg]) when mi.Name = "op_UnaryNegation" ->
-        let (argImp, _, env') = compileExpr env arg
-        (HL.Op(ISub W64, [HL.Lit (HL.LInt 0L); argImp]), TInt64, env')
+        let (argImp, argTy, env') = compileExpr env arg
+        let w = inferWidth argTy argTy
+        (HL.Op(ISub w, [HL.Lit (HL.LInt 0L); argImp]), resultType w, env')
 
     // Comparisons
     | SpecificCall <@ (=) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ICmp(W64, Eq), [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ICmp(w, Eq), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<>) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ICmp(W64, Ne), [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ICmp(w, Ne), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ICmp(W64, Lt), [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ICmp(w, Lt), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<=) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ICmp(W64, Le), [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ICmp(w, Le), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (>) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ICmp(W64, Gt), [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ICmp(w, Gt), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (>=) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(ICmp(W64, Ge), [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(ICmp(w, Ge), [leftImp; rightImp]), TInt64, env'')
 
     // Bitwise operations
     | SpecificCall <@ (&&&) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IAnd W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IAnd w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (|||) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IOr W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IOr w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (^^^) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IXor W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IXor w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (<<<) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IShl W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IShl w, [leftImp; rightImp]), resultType w, env'')
 
     | SpecificCall <@ (>>>) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = compileExpr env left
-        let (rightImp, _, env'') = compileExpr env' right
-        (HL.Op(IShr W64, [leftImp; rightImp]), TInt64, env'')
+        let (leftImp, leftTy, env') = compileExpr env left
+        let (rightImp, rightTy, env'') = compileExpr env' right
+        let w = inferWidth leftTy rightTy
+        (HL.Op(IShr w, [leftImp; rightImp]), resultType w, env'')
 
     // Bitwise NOT (~~~)
     | SpecificCall <@ (~~~) @> (_, _, [arg]) ->
-        let (argImp, _, env') = compileExpr env arg
+        let (argImp, argTy, env') = compileExpr env arg
+        let w = inferWidth argTy argTy
         // Implement as XOR with -1 (all bits set)
-        (HL.Op(IXor W64, [argImp; HL.Lit (HL.LInt -1L)]), TInt64, env')
+        (HL.Op(IXor w, [argImp; HL.Lit (HL.LInt -1L)]), resultType w, env')
 
     // ========================================================================
     // Conditional expressions (if-then-else, &&, ||)
@@ -732,7 +770,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let compiledArgs = args |> List.map (fun a ->
             let (imp, _, _) = compileExpr env a
             imp)
-        (HL.Builtin(mi.Name, compiledArgs), TInt64, env)
+        let retType = typeToTracked mi.ReturnType
+        (HL.Builtin(mi.Name, compiledArgs), retType, env)
 
     // UnionCaseTest - for pattern matching on DUs
     // Returns comparison result (used in If condition)
@@ -973,26 +1012,32 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // High-level JsVal helpers (inline compilation)
     // ========================================================================
 
-    // mkSmi: int64 -> int64 = (n << 3) | 1
+    // mkSmi: (n: int32) -> int32 = (n << 3) | 1
     | Call(None, mi, [arg]) when mi.Name = "mkSmi" ->
-        let (argImp, _, env') = compileExpr env arg
-        let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 3L)])
-        (HL.Op(IOr W64, [shifted; HL.Lit (HL.LInt 1L)]), TInt64, env')
+        let (argImp, argTy, env') = compileExpr env arg
+        let w = inferWidth argTy argTy
+        let retTy = typeToTracked mi.ReturnType
+        let shifted = HL.Op(IShl w, [argImp; HL.Lit (HL.LInt 3L)])
+        (HL.Op(IOr w, [shifted; HL.Lit (HL.LInt 1L)]), retTy, env')
 
-    // decodeSmi: int64 -> int64 = v >>> 3 (arithmetic right shift)
+    // decodeSmi: (v: int32) -> int32 = v >>> 3 (arithmetic right shift)
     | Call(None, mi, [arg]) when mi.Name = "decodeSmi" ->
-        let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IShr W64, [argImp; HL.Lit (HL.LInt 3L)]), TInt64, env')
+        let (argImp, argTy, env') = compileExpr env arg
+        let w = inferWidth argTy argTy
+        let retTy = typeToTracked mi.ReturnType
+        (HL.Op(IShr w, [argImp; HL.Lit (HL.LInt 3L)]), retTy, env')
 
-    // toAbsolute: int64 -> int64 = offset + heapBase
+    // toAbsolute: (offset: int32) -> int64 = offset + heapBase
+    // 32-bit value zero-extends in register, then 64-bit add with HeapBase
     | Call(None, mi, [arg]) when mi.Name = "toAbsolute" ->
         let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
-    // toOffset: int64 -> int64 = absPtr - heapBase
+    // toOffset: (absPtr: int64) -> int32 = absPtr - heapBase
     | Call(None, mi, [arg]) when mi.Name = "toOffset" ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(ISub W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
+        let retTy = typeToTracked mi.ReturnType
+        (HL.Op(ISub W64, [argImp; HL.Builtin("HeapBase", [])]), retTy, env')
 
     // signExtend32: int64 -> int64 = (x << 32) >> 32
     | Call(None, mi, [arg]) when mi.Name = "signExtend32" ->
@@ -1430,7 +1475,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Lambda: fun x -> body
     | Lambda(var, body) ->
-        let env' = Map.add var.Name TInt64 env
+        let paramType = typeToTracked var.Type
+        let env' = Map.add var.Name paramType env
         let (bodyImp, _, _) = compileExpr env' body
         (HL.Lambda([var.Name], bodyImp), TInt64, env)
 
@@ -1455,17 +1501,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // For loops: for i = start to end_ do body
     // ========================================================================
     | ForIntegerRangeLoop(var, startExpr, endExpr, body) ->
-        let (startImp, _, env') = compileExpr env startExpr
+        let (startImp, startTy, env') = compileExpr env startExpr
         let (endImp, _, env'') = compileExpr env' endExpr
-        let env''' = Map.add var.Name TInt64 env''
+        let varTy = typeToTracked var.Type
+        let env''' = Map.add var.Name varTy env''
         let (bodyImp, _, _) = compileExpr env''' body
         let endVar = sprintf "__end_%s" var.Name
+        let w = inferWidth varTy varTy
         // let i = start in let __end = end_ in loop { if i <= __end then { body; i := i + 1; continue } else break }
         let loopBody =
             HL.If(
-                HL.Op(ICmp(W64, Le), [HL.Var var.Name; HL.Var endVar]),
+                HL.Op(ICmp(w, Le), [HL.Var var.Name; HL.Var endVar]),
                 HL.Seq(bodyImp,
-                    HL.Seq(HL.Set(var.Name, HL.Op(IAdd W64, [HL.Var var.Name; HL.Lit (HL.LInt 1L)])),
+                    HL.Seq(HL.Set(var.Name, HL.Op(IAdd w, [HL.Var var.Name; HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
                 HL.Break(0, []))
         (HL.Let([var.Name], startImp,

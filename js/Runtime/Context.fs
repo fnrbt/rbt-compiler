@@ -8,17 +8,17 @@ open System.Runtime.InteropServices
 // Type Aliases for Clarity
 // ============================================================================
 
-/// Tagged JS value (Smi or heap pointer, LSB distinguishes)
-type Value = int64
+/// Tagged JS value (Smi or heap pointer, 32-bit with 3-bit tag)
+type Val = int32
 
-/// Raw untagged pointer
+/// Raw untagged pointer (absolute address, stays 64-bit)
 type Ptr = int64
 
 /// Slot index within an object
-type SlotIndex = int64
+type SlotIndex = int32
 
 /// Byte count for sizes
-type Size = int64
+type Size = int32
 
 /// Property name hash
 type PropHash = int64
@@ -82,6 +82,9 @@ type RuntimeContext =
     // Microtask queue (for promises)
     val mutable MicrotaskQueueHead: int64     // [120:8] Head of microtask queue (first node)
     val mutable MicrotaskQueueTail: int64     // [128:8] Tail of microtask queue (last node)
+    // Global object
+    val mutable GlobalThis: int32             // [136:4] globalThis heap offset (tagged Val)
+    val mutable GlobalThisPad: int32          // [140:4] Padding for alignment
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -105,6 +108,8 @@ module ContextOffsets =
     // Microtask queue
     let MicrotaskQueueHead = 120L
     let MicrotaskQueueTail = 128L
+    // Global object
+    let GlobalThis = 136L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -201,8 +206,8 @@ type RuntimeContextManager() =
     let cardTableHandle = GCHandle.Alloc(cardTableBuffer, GCHandleType.Pinned)
     let cardTableBase = int64 (cardTableHandle.AddrOfPinnedObject())
 
-    // Allocate and initialize RuntimeContext struct (136 bytes for all fields)
-    let contextBuffer = Array.zeroCreate<byte> 136
+    // Allocate and initialize RuntimeContext struct (144 bytes for all fields)
+    let contextBuffer = Array.zeroCreate<byte> 144
     let contextHandle = GCHandle.Alloc(contextBuffer, GCHandleType.Pinned)
     let contextAddr = contextHandle.AddrOfPinnedObject()
 

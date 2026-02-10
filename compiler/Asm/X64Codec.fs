@@ -150,6 +150,17 @@ let movzxRegMemByte (dst: Reg) (src: Reg) =
     [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
        0x0Fuy; 0xB6uy; ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]
 
+/// MOVZX r64, word [r64]
+let movzxRegMemWord (dst: Reg) (src: Reg) =
+    [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+       0x0Fuy; 0xB7uy; ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]
+
+/// MOV [r64], r16  (store word)
+let movMemReg16 (dst: Reg) (src: Reg) =
+    let r = optRex src (enum 0) dst
+    if r <> 0uy then [| 0x66uy; r; 0x89uy; ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]
+    else [| 0x66uy; 0x89uy; ((byte src &&& 7uy) <<< 3) + byte dst |]
+
 // ============================================================================
 // Memory operand with ADD
 // ============================================================================
@@ -222,6 +233,58 @@ let shrRegCl (dst: Reg) = extOp 0xD3uy 5 dst
 let shlRegImm8 (dst: Reg) (imm: byte) =
     Array.append (extOp 0xC1uy 4 dst) [| imm |]
 
+/// SAR r64, CL  (0xD3 /7) — arithmetic shift right (sign-extending)
+let sarRegCl (dst: Reg) = extOp 0xD3uy 7 dst
+
 /// SHR r64, imm8  (0xC1 /5)
 let shrRegImm8 (dst: Reg) (imm: byte) =
     Array.append (extOp 0xC1uy 5 dst) [| imm |]
+
+// ============================================================================
+// 32-bit ALU operations (no REX.W — operand size defaults to 32-bit)
+// ============================================================================
+
+/// 32-bit register-register op helper (like rrOp but with optRex instead of REX.W)
+let inline private rrOp32 op (dst: Reg) (src: Reg) =
+    let r = optRex src (enum 0) dst
+    if r <> 0uy then [| r; op; modrm 0b11 (lo src) (lo dst) |]
+    else [| op; modrm 0b11 (lo src) (lo dst) |]
+
+/// 32-bit opcode extension helper (like extOp but without REX.W)
+let inline private extOp32 op ext (r: Reg) =
+    let rx = optRex (enum 0) (enum 0) r
+    if rx <> 0uy then [| rx; op; modrm 0b11 ext (lo r) |]
+    else [| op; modrm 0b11 ext (lo r) |]
+
+/// 32-bit 0F-prefixed register-register op helper (like rr2Op but without REX.W)
+let inline private rr2Op32 op (dst: Reg) (src: Reg) =
+    let r = optRex dst (enum 0) src
+    if r <> 0uy then [| r; 0x0Fuy; op; modrm 0b11 (lo dst) (lo src) |]
+    else [| 0x0Fuy; op; modrm 0b11 (lo dst) (lo src) |]
+
+/// SUB r32, r32
+let subRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x29uy dst src
+
+/// IMUL r32, r32  (2-byte opcode 0F AF)
+let imulRegReg32 (dst: Reg) (src: Reg) = rr2Op32 0xAFuy dst src
+
+/// AND r32, r32
+let andRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x21uy dst src
+
+/// OR r32, r32
+let orRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x09uy dst src
+
+/// XOR r32, r32
+let xorRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x31uy dst src
+
+/// SHL r32, CL  (0xD3 /4, 32-bit)
+let shlRegCl32 (dst: Reg) = extOp32 0xD3uy 4 dst
+
+/// SHR r32, CL  (0xD3 /5, 32-bit, logical)
+let shrRegCl32 (dst: Reg) = extOp32 0xD3uy 5 dst
+
+/// SAR r32, CL  (0xD3 /7, 32-bit, arithmetic)
+let sarRegCl32 (dst: Reg) = extOp32 0xD3uy 7 dst
+
+/// CMP r32, r32
+let cmpRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x39uy dst src

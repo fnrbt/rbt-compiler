@@ -83,7 +83,7 @@ type JsVal =
     | Undefined
     | Bool of value:bool
     | Smi of value:int32
-    | Heap of ptr:int64
+    | Heap of ptr:int64  // absolute pointer for heap access (from toAbsolute)
 
 // ============================================================================
 // Heap Value Discrimination (discriminated by header tag byte)
@@ -103,8 +103,9 @@ type HeapVal =
 // Discriminator Functions (intrinsics compiled by QuoteLang)
 // ============================================================================
 
-/// Discriminate a raw 64-bit value into JsVal
+/// Discriminate a raw value into JsVal
 /// QuoteLang compiles this to tag bit extraction and branching
+/// Note: takes int64 because quotation passes int64(x) where x is int32 Val
 let jsVal (v: int64) : JsVal = failwith "intrinsic"
 
 /// Discriminate a heap pointer into HeapVal

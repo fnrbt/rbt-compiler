@@ -14,11 +14,11 @@ module Js.Value.Tagged
 open System
 open System.Runtime.InteropServices
 
-/// Type alias for value bits in registers (always 64-bit)
-type ValueBits = int64
+/// Type alias for value bits (32-bit tagged value)
+type ValueBits = int32
 
 // ============================================================================
-// Tag Constants
+// Tag Constants (int64 for use in quotation arithmetic / HL.Lit)
 // ============================================================================
 
 module Tag =
@@ -45,67 +45,81 @@ module Tag =
 // Tag Checking
 // ============================================================================
 
-/// Get the 3-bit tag from a value
-let inline getTag (v: int64) = v &&& Tag.Mask
+/// Get the 3-bit tag from a 32-bit value
+let inline getTag (v: int32) = int64 (v &&& 0b111)
 
 /// Check if value is a heap pointer (tag = 000)
-let inline isHeap (v: int64) = getTag v = Tag.Heap && v <> 0L
+let inline isHeap (v: int32) = getTag v = Tag.Heap && v <> 0
 
 /// Check if value is a small integer (tag = 001)
-let inline isSmi (v: int64) = getTag v = Tag.Smi
+let inline isSmi (v: int32) = getTag v = Tag.Smi
 
 /// Check if value is null (exact value = 010)
-let inline isNull (v: int64) = v = Tag.Null
+let inline isNull (v: int32) = int64 v = Tag.Null
 
 /// Check if value is undefined (exact value = 011)
-let inline isUndefined (v: int64) = v = Tag.Undefined
+let inline isUndefined (v: int32) = int64 v = Tag.Undefined
 
 /// Check if value is a boolean (tag = 10x, i.e. false or true)
-let inline isBool (v: int64) = (v &&& 0b110L) = 0b100L
+let inline isBool (v: int32) = (v &&& 0b110) = 0b100
 
 /// Check if value is true (exact value = 101)
-let inline isTrue (v: int64) = v = Tag.True
+let inline isTrue (v: int32) = int64 v = Tag.True
 
 /// Check if value is false (exact value = 100)
-let inline isFalse (v: int64) = v = Tag.False
+let inline isFalse (v: int32) = int64 v = Tag.False
 
 // ============================================================================
 // Value Construction
 // ============================================================================
 
 /// Create a Smi from an int32 (shifts left by 3, sets tag = 001)
-let inline mkSmi (n: int32) : int64 = (int64 n <<< 3) ||| Tag.Smi
+let inline mkSmi (n: int32) : int32 = (n <<< 3) ||| int32 Tag.Smi
 
-/// Create a heap pointer value (pointer must be 8-byte aligned)
-let inline mkHeap (ptr: int64) : int64 = ptr  // Already has low 3 bits = 0
+/// Create a heap pointer value from a 32-bit offset (must be 8-byte aligned)
+let inline mkHeap (offset: int32) : int32 = offset  // Already has low 3 bits = 0
 
 /// Create a boolean value
-let inline mkBool (b: bool) : int64 = if b then Tag.True else Tag.False
+let inline mkBool (b: bool) : int32 = if b then int32 Tag.True else int32 Tag.False
 
 /// Null constant
-let jsNull : int64 = Tag.Null
+let jsNull : int32 = int32 Tag.Null
 
 /// Undefined constant
-let jsUndefined : int64 = Tag.Undefined
+let jsUndefined : int32 = int32 Tag.Undefined
 
 /// True constant
-let jsTrue : int64 = Tag.True
+let jsTrue : int32 = int32 Tag.True
 
 /// False constant
-let jsFalse : int64 = Tag.False
+let jsFalse : int32 = int32 Tag.False
 
 // ============================================================================
 // Value Extraction
 // ============================================================================
 
 /// Extract the integer value from a Smi (arithmetic right shift by 3)
-let inline smiValue (v: int64) : int32 = int32 (v >>> 3)
+let inline smiValue (v: int32) : int32 = v >>> 3
 
-/// Extract the heap pointer from a heap value (just return it - low 3 bits are 0)
-let inline heapPtr (v: int64) : int64 = v
+/// Extract the heap offset from a heap value (just return it - low 3 bits are 0)
+let inline heapPtr (v: int32) : int32 = v
 
 /// Extract boolean value
-let inline boolValue (v: int64) : bool = v = Tag.True
+let inline boolValue (v: int32) : bool = int64 v = Tag.True
+
+// ============================================================================
+// Heap base for pointer decompression (V8-style)
+// ============================================================================
+
+/// Heap base address for pointer compression (set at initialization)
+let mutable heapBase: nativeint = 0n
+
+/// Initialize heap base for pointer compression
+let initHeapBase (base_: nativeint) =
+    heapBase <- base_
+
+/// Convert a 32-bit heap offset to an absolute address using the heap base
+let inline heapAbsolute (v: int32) : int64 = int64 heapBase + int64 v
 
 // ============================================================================
 // Heap Object Tags (first byte of heap object header)
@@ -129,9 +143,13 @@ module HeapTag =
 // Layout: [tag:8][flags:8][reserved:16][payload:32]
 // ============================================================================
 
-/// Read heap object header tag byte
+/// Read heap object header tag byte (ptr is absolute address)
 let inline readHeapTag (ptr: int64) : byte =
     Marshal.ReadByte(nativeint ptr)
+
+/// Read heap object header tag byte from a 32-bit Val (converts to absolute)
+let inline readHeapTagVal (v: int32) : byte =
+    Marshal.ReadByte(nativeint (heapAbsolute v))
 
 /// Read heap object header payload (upper 32 bits for length/shapeId/funcId)
 let inline readHeapPayload (ptr: int64) : int32 =
@@ -142,60 +160,52 @@ let inline readHeader64 (ptr: int64) : int64 =
     Marshal.ReadInt64(nativeint ptr)
 
 // ============================================================================
-// Heap base for pointer decompression (V8-style)
-// ============================================================================
-
-/// Heap base address for pointer compression (set at initialization)
-let mutable heapBase: nativeint = 0n
-
-/// Initialize heap base for pointer compression
-let initHeapBase (base_: nativeint) =
-    heapBase <- base_
-
-// ============================================================================
 // HeapNumber operations
 // ============================================================================
 
 /// Read float64 value from HeapNumber (stored at offset 4, after uniform header)
+/// ptr is absolute address
 let inline readHeapNumber (ptr: int64) : float =
     Marshal.ReadInt64(nativeint ptr + 4n) |> BitConverter.Int64BitsToDouble
 
 // ============================================================================
-// Type checking helpers
+// Type checking helpers (operate on 32-bit Val)
 // ============================================================================
 
 /// Check if value is a number (Smi or HeapNumber)
-let inline isNumber (v: int64) : bool =
+let inline isNumber (v: int32) : bool =
     if isSmi v then true
-    elif isHeap v then readHeapTag v = HeapTag.Number
+    elif isHeap v then readHeapTagVal v = HeapTag.Number
     else false
 
 /// Check if value is a string
-let inline isString (v: int64) : bool =
-    isHeap v && readHeapTag v = HeapTag.String
+let inline isString (v: int32) : bool =
+    isHeap v && readHeapTagVal v = HeapTag.String
 
 /// Check if value is an object
-let inline isObject (v: int64) : bool =
-    isHeap v && readHeapTag v = HeapTag.Object
+let inline isObject (v: int32) : bool =
+    isHeap v && readHeapTagVal v = HeapTag.Object
 
 /// Check if value is a function
-let inline isFunction (v: int64) : bool =
-    isHeap v && readHeapTag v = HeapTag.Function
+let inline isFunction (v: int32) : bool =
+    isHeap v && readHeapTagVal v = HeapTag.Function
 
 /// Check if value is an array
-let inline isArray (v: int64) : bool =
-    isHeap v && readHeapTag v = HeapTag.Array
+let inline isArray (v: int32) : bool =
+    isHeap v && readHeapTagVal v = HeapTag.Array
 
 // ============================================================================
 // Conversions
 // ============================================================================
 
 /// Convert to number (Smi or HeapNumber)
-let inline toNumber (v: int64) : float =
+let inline toNumber (v: int32) : float =
     if isSmi v then
         float (smiValue v)
-    elif isHeap v && readHeapTag v = HeapTag.Number then
-        readHeapNumber v
+    elif isHeap v then
+        let absPtr = heapAbsolute v
+        if readHeapTag absPtr = HeapTag.Number then readHeapNumber absPtr
+        else Double.NaN
     elif isTrue v then 1.0
     elif isFalse v then 0.0
     elif isNull v then 0.0
@@ -203,7 +213,7 @@ let inline toNumber (v: int64) : float =
     else Double.NaN
 
 /// Convert to boolean (JavaScript truthiness)
-let inline toBool (v: int64) : bool =
+let inline toBool (v: int32) : bool =
     if isSmi v then smiValue v <> 0
     elif isTrue v then true
     elif isFalse v || isNull v || isUndefined v then false
@@ -211,21 +221,21 @@ let inline toBool (v: int64) : bool =
     else false
 
 /// Convert to int32 (truncates if float)
-let toInt32 (v: int64) : int32 =
+let toInt32 (v: int32) : int32 =
     int32 (toNumber v)
 
 // ============================================================================
 // Legacy JsValue struct (for gradual migration)
 // ============================================================================
 
-/// A JavaScript value encoded in ValueBits (Smi or heap pointer)
+/// A JavaScript value encoded in ValueBits (Smi or heap pointer, 32-bit)
 [<Struct; StructLayout(LayoutKind.Explicit)>]
 type JsValue =
     [<FieldOffset(0)>]
-    val mutable Bits: int64
+    val mutable Bits: int32
 
-    /// Create from raw bits
-    static member FromBits(bits: int64) =
+    /// Create from raw 32-bit bits
+    static member FromBits(bits: int32) =
         let mutable v = Unchecked.defaultof<JsValue>
         v.Bits <- bits
         v
@@ -239,8 +249,8 @@ type JsValue =
     /// Get Smi value (only valid if IsSmi)
     member inline this.ToSmi() = smiValue this.Bits
 
-    /// Get heap pointer (only valid if IsHeapObject)
-    member inline this.ToPointer() = nativeint (heapPtr this.Bits)
+    /// Get absolute heap pointer (only valid if IsHeapObject)
+    member inline this.ToPointer() = nativeint (heapAbsolute this.Bits)
 
     override this.ToString() =
         if this.IsSmi then sprintf "%d" (this.ToSmi())
@@ -269,9 +279,13 @@ let ofDouble (d: float) : JsValue =
         // Need to allocate HeapNumber - return undefined for now
         JsValue.FromBits(jsUndefined)
 
-/// Create value from heap pointer
+/// Create value from heap offset (32-bit)
+let inline ofHeapOffset (offset: int32) : JsValue =
+    JsValue.FromBits(mkHeap offset)
+
+/// Create value from absolute pointer (converts to heap offset)
 let inline ofPointer (ptr: nativeint) : JsValue =
-    JsValue.FromBits(mkHeap (int64 ptr))
+    JsValue.FromBits(int32 (int64 ptr - int64 heapBase))
 
 /// Null value
 let inline Null() = JsValue.FromBits(jsNull)
@@ -310,7 +324,7 @@ let ofFunctionId (funcId: int32) : JsValue =
 
 type JsValue with
     member this.IsInt32 = this.IsSmi
-    member this.IsDouble = isHeap this.Bits && readHeapTag this.Bits = HeapTag.Number
+    member this.IsDouble = isHeap this.Bits && readHeapTagVal this.Bits = HeapTag.Number
     member this.IsNumber = isNumber this.Bits
     member this.IsObject = isObject this.Bits
     member this.IsString = isString this.Bits
@@ -352,35 +366,3 @@ let inline isUndefinedV (v: JsValue) : bool = isUndefined v.Bits
 
 /// Check if JsValue is a boolean
 let inline isBoolV (v: JsValue) : bool = isBool v.Bits
-
-// ============================================================================
-// ValueBits marshaling (for compressed 32-bit slot storage)
-// ============================================================================
-
-module ValueBitsMarshaling =
-    /// Read 32-bit compressed value and decompress to 64-bit ValueBits
-    /// Compression scheme:
-    /// - Smi: stored as-is (tag in low 3 bits, value in upper 29 bits)
-    /// - null/undefined/true/false: stored as-is (just the tag value)
-    /// - Heap pointer: stored as 32-bit offset from heapBase, tag=000
-    let inline read (ptr: nativeint) : int64 =
-        let compressed = Marshal.ReadInt32(ptr)
-        let tag = compressed &&& 0b111
-        if tag = 0 && compressed <> 0 then
-            // Heap pointer: decompress by adding heap base
-            int64 heapBase + int64 compressed
-        else
-            // Smi, null, undefined, true, false - sign extend to 64-bit
-            int64 compressed
-
-    /// Compress and write 64-bit ValueBits to 32-bit slot
-    let inline write (ptr: nativeint) (value: int64) =
-        let tag = value &&& 0b111L
-        let compressed =
-            if tag = 0L && value <> 0L then
-                // Heap pointer: compress to 32-bit offset from heapBase
-                int32 (value - int64 heapBase)
-            else
-                // Smi, null, undefined, true, false - just truncate
-                int32 value
-        Marshal.WriteInt32(ptr, compressed)

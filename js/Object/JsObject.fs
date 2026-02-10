@@ -39,16 +39,16 @@ let getShape (objPtr: nativeint) : Shape option =
     let id = readShapeId objPtr
     registry.GetShape(id)
 
-/// Read a slot value from an object
+/// Read a slot value from an object (direct int32 read — no compression needed)
 let readSlot (objPtr: nativeint) (slotIndex: int) : JsValue =
     let offset = HEADER_SIZE + slotIndex * SLOT_SIZE
-    let bits = ValueBitsMarshaling.read (objPtr + nativeint offset)
+    let bits = Marshal.ReadInt32(objPtr + nativeint offset)
     JsValue.FromBits(bits)
 
-/// Write a slot value to an object
+/// Write a slot value to an object (direct int32 write — no compression needed)
 let writeSlot (objPtr: nativeint) (slotIndex: int) (value: JsValue) =
     let offset = HEADER_SIZE + slotIndex * SLOT_SIZE
-    ValueBitsMarshaling.write (objPtr + nativeint offset) value.Bits
+    Marshal.WriteInt32(objPtr + nativeint offset, value.Bits)
 
 /// Get property value by name (slow path)
 /// Follows prototype chain via __proto__ property

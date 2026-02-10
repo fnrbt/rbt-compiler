@@ -6,7 +6,7 @@ open Js.Value.Tagged
 open Js.Object.Shape
 open Js.Object.JsObject
 open Js.Runtime.Heap
-open Js.Interp.NetBuiltins
+open Js.Runtime.NetRuntime
 open Js.Runtime.BuiltinRegistry
 open Js.Runtime.SpecBuiltins
 open Js.Lang.Parser
@@ -37,7 +37,7 @@ let private ensureJitInitialized() =
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
-        Js.Interp.NetBuiltins.initGlobalThis() |> ignore
+        Js.Runtime.NetRuntime.initGlobalThis() |> ignore
         Js.Runtime.Prelude.load jit
         let t3 = sw.ElapsedMilliseconds
 
@@ -52,7 +52,7 @@ let run (code: string) : JsValue =
     let jit = ensureJitInitialized()
     let func = compileWithFunctions jit code
     let result = runWithHeap func
-    JsValue.FromBits(result)
+    JsValue.FromBits(int32 result)
 
 /// Demo: NaN-boxing value representation
 let demoTaggedValues() =
@@ -67,13 +67,6 @@ let demoTaggedValues() =
     testValue "false" (False())
     testValue "null" (Null())
     testValue "undefined" (Undefined())
-
-    printfn "  Arithmetic:"
-    let a = ofInt32 10
-    let b = ofInt32 20
-    printfn "    %O + %O = %O" a b (Ops.add a b)
-    printfn "    %O * %O = %O" a b (Ops.mul a b)
-    printfn "    %O < %O = %O" a b (Ops.lessThan a b)
 
     printfn ""
 
@@ -1978,7 +1971,7 @@ let replLoop () =
         else
             try
                 let result = run input
-                let display = Js.Interp.NetBuiltins.valueToString result
+                let display = Js.Runtime.NetRuntime.valueToString result
                 printfn "=> %s" display
             with ex ->
                 printfn "Error: %s" ex.Message

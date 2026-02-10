@@ -17,7 +17,7 @@ open Js.Runtime.Microtask
 
 module HL = Js.IR.HighLang
 module Low = Js.IR.LowIR
-module NewPipeline = Js.IR.NewPipeline
+module Pipeline = Js.IR.Pipeline
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 module QLang = Js.QuoteLang.Compile
@@ -130,7 +130,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         Functions = funDefs
         Main = HL.Return [HL.Const 0L]
     }
-    let cpsModule = NewPipeline.compileNew hlModule
+    let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
     let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
@@ -216,35 +216,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Promise layout (uniform header):
         // [header:4][shapeId:4][state:4][value:4][continuation:4] = 24 bytes
-        define "__promise_create" <@ fun (unitVar0: int64) ->
+        define "__promise_create" <@ fun (unitVar0: int32) ->
             let baseAddr = allocPtr()
             allocPtrSet (baseAddr + PromiseSize) |> ignore
-            store32i baseAddr PromiseHeaderVal |> ignore           // header: tag=2(Object), slotCount=4
-            store32i (baseAddr + 4L) 0L |> ignore                 // shapeId = 0
-            store32i (baseAddr + PromiseStateOffset) (int64 StatePending) |> ignore
-            store32i (baseAddr + PromiseValueOffset) 0L |> ignore
-            store32i (baseAddr + PromiseContinuationOffset) 0L |> ignore
-            baseAddr - heapBase()  // return offset from heap base
+            store32i baseAddr (int32 PromiseHeaderVal) |> ignore   // header: tag=2(Object), slotCount=4
+            store32i (baseAddr + 4L) 0 |> ignore                  // shapeId = 0
+            store32i (baseAddr + PromiseStateOffset) StatePending |> ignore
+            store32i (baseAddr + PromiseValueOffset) 0 |> ignore
+            store32i (baseAddr + PromiseContinuationOffset) 0 |> ignore
+            toOffset baseAddr  // return offset from heap base
         @>
 
-        define "__promise_get_state" <@ fun (promise: int64) ->
-            let absP = promise + heapBase()
+        define "__promise_get_state" <@ fun (promise: int32) ->
+            let absP = toAbsolute promise
             load32i (absP + PromiseStateOffset)
         @>
 
-        define "__promise_get_value" <@ fun (promise: int64) ->
-            let absP = promise + heapBase()
+        define "__promise_get_value" <@ fun (promise: int32) ->
+            let absP = toAbsolute promise
             load32i (absP + PromiseValueOffset)
         @>
 
-        define "__promise_set_continuation" <@ fun (promise: int64) (cont: int64) ->
-            let absP = promise + heapBase()
+        define "__promise_set_continuation" <@ fun (promise: int32) (cont: int32) ->
+            let absP = toAbsolute promise
             store32i (absP + PromiseContinuationOffset) cont |> ignore
-            0L
+            0
         @>
 
-        define "__promise_get_continuation" <@ fun (promise: int64) ->
-            let absP = promise + heapBase()
+        define "__promise_get_continuation" <@ fun (promise: int32) ->
+            let absP = toAbsolute promise
             load32i (absP + PromiseContinuationOffset)
         @>
 
@@ -257,8 +257,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // is handled by the __str_eq intrinsic which uses typed pointers
         // TODO: Call __str_eq for heap string comparison once builtin-to-intrinsic
         // calls are supported
-        define "__strict_eq" <@ fun (a: int64) (b: int64) ->
-            if a = b then 1L else 0L
+        define "__strict_eq" <@ fun (a: int32) (b: int32) ->
+            if a = b then 1 else 0
         @>
 
         // =========================================================================
@@ -266,50 +266,50 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Allocate small array with Smi-encoded length
-        define "__small_arr_alloc" <@ fun (len: int64) ->
-            let rawLen = decodeSmi len
+        define "__small_arr_alloc" <@ fun (len: int32) ->
+            let rawLen = int64 (decodeSmi len)
             let a = Arr.create rawLen
             Arr.finish a
         @>
 
         // Get array shape: 0 = small (inline), 1 = large (trie)
-        define "__arr_shape" <@ fun (arr: int64) ->
+        define "__arr_shape" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let tag = load8i a
             tag - 4L  // 4 -> 0 (small), 5 -> 1 (large)
         @>
 
         // Get array length
-        define "__arr_len" <@ fun (arr: int64) ->
+        define "__arr_len" <@ fun (arr: int32) ->
             Arr.length (Arr.open_ arr)
         @>
 
         // Allocate array (same as small for now)
-        define "__arr_alloc" <@ fun (len: int64) ->
-            let rawLen = decodeSmi len
+        define "__arr_alloc" <@ fun (len: int32) ->
+            let rawLen = int64 (decodeSmi len)
             let a = Arr.create rawLen
             Arr.finish a
         @>
 
         // Get element from array (idx is Smi-encoded)
-        define "__arr_get" <@ fun (arr: int64) (idx: int64) ->
-            Arr.get (Arr.open_ arr) (decodeSmi idx)
+        define "__arr_get" <@ fun (arr: int32) (idx: int32) ->
+            Arr.get (Arr.open_ arr) (int64 (decodeSmi idx))
         @>
 
         // Set element in array (idx is Smi-encoded)
-        define "__arr_set" <@ fun (arr: int64) (idx: int64) (value: int64) ->
-            Arr.set (Arr.open_ arr) (decodeSmi idx) value
+        define "__arr_set" <@ fun (arr: int32) (idx: int32) (value: int32) ->
+            Arr.set (Arr.open_ arr) (int64 (decodeSmi idx)) value
             value
         @>
 
         // Set array length
-        define "__small_arr_set_len" <@ fun (arr: int64) (len: int64) ->
-            Arr.setLength (Arr.open_ arr) len
+        define "__small_arr_set_len" <@ fun (arr: int32) (len: int32) ->
+            Arr.setLength (Arr.open_ arr) (int64 len)
             len
         @>
 
         // Push element to array
-        define "__arr_push" <@ fun (arr: int64) (value: int64) ->
+        define "__arr_push" <@ fun (arr: int32) (value: int32) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             Arr.set a oldLen value
@@ -321,14 +321,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Spread arrays are allocated with size 0 then pushed past the header.
         // This re-reads the array's length from the header and bumps the alloc
         // pointer to account for the actual number of elements.
-        define "__arr_fixup_alloc" <@ fun (arr: int64) ->
+        define "__arr_fixup_alloc" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             Arr.finish a |> ignore
             arr
         @>
 
         // Pop element from array
-        define "__arr_pop" <@ fun (arr: int64) ->
+        define "__arr_pop" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             if oldLen > 0L then
@@ -337,12 +337,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.setLength a newLen
                 value
             else
-                3L  // undefined
+                3  // undefined
         @>
 
         // Get array length as Smi
-        define "__arr_len_smi" <@ fun (arr: int64) ->
-            mkSmi (Arr.length (Arr.open_ arr))
+        define "__arr_len_smi" <@ fun (arr: int32) ->
+            mkSmi (int32 (Arr.length (Arr.open_ arr)))
         @>
 
         // =========================================================================
@@ -350,17 +350,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // push: append element, return new length as Smi
-        define "__method_arr_push" <@ fun (arr: int64) (value: int64) ->
+        define "__method_arr_push" <@ fun (arr: int32) (value: int32) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             Arr.set a oldLen value
             let newLen = oldLen + 1L
             Arr.setLength a newLen
-            mkSmi newLen
+            mkSmi (int32 newLen)
         @>
 
         // pop: remove last element, return it
-        define "__method_arr_pop" <@ fun (arr: int64) ->
+        define "__method_arr_pop" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             if oldLen > 0L then
@@ -369,11 +369,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.setLength a newLen
                 value
             else
-                3L  // undefined
+                3  // undefined
         @>
 
         // shift: remove first element, shift remaining left, return removed
-        define "__method_arr_shift" <@ fun (arr: int64) ->
+        define "__method_arr_shift" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             if oldLen > 0L then
@@ -383,38 +383,39 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.setLength a (oldLen - 1L)
                 first
             else
-                3L  // undefined
+                3  // undefined
         @>
 
         // unshift: insert at position 0, return new length as Smi
-        define "__method_arr_unshift" <@ fun (arr: int64) (value: int64) ->
+        define "__method_arr_unshift" <@ fun (arr: int32) (value: int32) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
-            let mutable i = oldLen
-            while i > 0L do
-                Arr.set a i (Arr.get a (i - 1L))
-                i <- i - 1L
-            Arr.set a 0L value
+            let rec shiftUp (i: int64) : int64 =
+                if i > 0L then
+                    Arr.set a i (Arr.get a (i - 1L)) |> ignore
+                    shiftUp (i - 1L)
+                else 0L
+            shiftUp oldLen |> ignore
+            Arr.set a 0L value |> ignore
             let newLen = oldLen + 1L
             Arr.setLength a newLen
-            mkSmi newLen
+            mkSmi (int32 newLen)
         @>
 
         // indexOf: find element, return Smi index or Smi(-1)
-        define "__method_arr_indexOf" <@ fun (arr: int64) (elem: int64) ->
+        define "__method_arr_indexOf" <@ fun (arr: int32) (elem: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            let mutable found = -1L
-            let mutable i = 0L
-            while i < len do
-                if Arr.get a i = elem then
-                    if found = -1L then found <- i
-                i <- i + 1L
-            mkSmi found
+            let rec search (i: int64) : int64 =
+                if i < len then
+                    if Arr.get a i = elem then i
+                    else search (i + 1L)
+                else -1L
+            mkSmi (int32 (search 0L))
         @>
 
         // includes: check if element exists, return true(5)/false(4)
-        define "__method_arr_includes" <@ fun (arr: int64) (elem: int64) ->
+        define "__method_arr_includes" <@ fun (arr: int32) (elem: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let mutable found = 0L
@@ -422,37 +423,37 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             while i < len do
                 if Arr.get a i = elem then found <- 1L
                 i <- i + 1L
-            if found = 1L then 5L else 4L
+            if found = 1L then 5 else 4
         @>
 
         // reverse: in-place reverse, return arr
-        define "__method_arr_reverse" <@ fun (arr: int64) ->
+        define "__method_arr_reverse" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            let mutable lo = 0L
-            let mutable hi = len - 1L
-            while lo < hi do
-                let loVal = Arr.get a lo
-                let hiVal = Arr.get a hi
-                Arr.set a lo hiVal
-                Arr.set a hi loVal
-                lo <- lo + 1L
-                hi <- hi - 1L
+            let rec reverseLoop (lo: int64) (hi: int64) : int64 =
+                if lo < hi then
+                    let loVal = Arr.get a lo
+                    let hiVal = Arr.get a hi
+                    Arr.set a lo hiVal |> ignore
+                    Arr.set a hi loVal |> ignore
+                    reverseLoop (lo + 1L) (hi - 1L)
+                else 0L
+            reverseLoop 0L (len - 1L) |> ignore
             arr
         @>
 
         // slice: create new array from range [start, end), Smi-encoded
-        define "__method_arr_slice" <@ fun (arr: int64) (startSmi: int64) (endSmi: int64) ->
+        define "__method_arr_slice" <@ fun (arr: int32) (startSmi: int32) (endSmi: int32) ->
             let a = Arr.open_ arr
-            let startIdx = decodeSmi startSmi
-            let newLen = decodeSmi endSmi - startIdx
+            let startIdx = int64 (decodeSmi startSmi)
+            let newLen = int64 (decodeSmi endSmi) - startIdx
             let newArr = Arr.create newLen
             Arr.copy newArr 0L a startIdx newLen
             Arr.finish newArr
         @>
 
         // Array.concat: concatenate two arrays
-        define "__method_arr_concat" <@ fun (arr: int64) (other: int64) ->
+        define "__method_arr_concat" <@ fun (arr: int32) (other: int32) ->
             let a1 = Arr.open_ arr
             let a2 = Arr.open_ other
             let len1 = Arr.length a1
@@ -464,7 +465,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.fill: fill array elements with a value (mutates, returns array)
-        define "__method_arr_fill" <@ fun (arr: int64) (value: int64) ->
+        define "__method_arr_fill" <@ fun (arr: int32) (value: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             for i = 0 to int len - 1 do
@@ -473,11 +474,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.splice: remove deleteCount elements at start, return removed as new array
-        define "__method_arr_splice" <@ fun (arr: int64) (startSmi: int64) (deleteCountSmi: int64) ->
+        define "__method_arr_splice" <@ fun (arr: int32) (startSmi: int32) (deleteCountSmi: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            let start = decodeSmi startSmi
-            let deleteCount = decodeSmi deleteCountSmi
+            let start = int64 (decodeSmi startSmi)
+            let deleteCount = int64 (decodeSmi deleteCountSmi)
             let mutable s = start
             if s < 0L then s <- len + s
             if s < 0L then s <- 0L
@@ -498,7 +499,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.sort: in-place bubble sort, returns original array
-        define "__method_arr_sort_numeric" <@ fun (arr: int64) ->
+        define "__method_arr_sort_numeric" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let mutable swapped = 1L
@@ -521,14 +522,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Check if a value is a JsArray (heap pointer with tag byte = 4)
-        define "__arr_is_array" <@ fun (value: int64) ->
-            let tag = value &&& 7L
-            if tag = 0L then
-                if value <> 0L then
+        define "__arr_is_array" <@ fun (value: int32) ->
+            let tag = value &&& 7
+            if tag = 0 then
+                if value <> 0 then
                     let heapTag = load8i (toAbsolute value)
-                    if heapTag = 4L then 5L else 4L  // true/false
-                else 4L
-            else 4L
+                    if heapTag = 4L then 5 else 4  // true/false
+                else 4
+            else 4
         @>
 
         // =========================================================================
@@ -536,42 +537,41 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Join array elements as a string with separator
-        define "__method_arr_join" <@ fun (arr: int64) (sep: int64) ->
+        define "__method_arr_join" <@ fun (arr: int32) (sep: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            // Allocate output string buffer (generous estimate)
+            // Allocate output string buffer (generous estimate, header written at end)
             let strAddr = allocPtr()
-            let dataStart = strAddr + 4L
             // Determine separator
-            let sepTag = sep &&& 7L
+            let sepTag = sep &&& 7
             let mutable sepLen = 1L
             let mutable sepIsDefault = 1L
             let absSep = toAbsolute sep
-            if sepTag = 0L then
+            if sepTag = 0 then
                 sepLen <- Str.length absSep
                 sepIsDefault <- 0L
-            let mutable writePos = 0L
+            let mutable writePos = 0L  // code unit index
             let mutable i = 0L
             while i < len do
                 if i > 0L then
                     if sepIsDefault = 1L then
-                        store8i (dataStart + writePos) 44L |> ignore  // ','
+                        Str.set strAddr writePos 44L  // ','
                         writePos <- writePos + 1L
                     else
                         for j = 0 to int sepLen - 1 do
-                            store8i (dataStart + writePos) (Str.get absSep (int64 j)) |> ignore
+                            Str.set strAddr writePos (Str.get absSep (int64 j))
                             writePos <- writePos + 1L
                 let value = Arr.get a i
-                let elemTag = value &&& 7L
-                if elemTag = 1L then
-                    let raw = decodeSmi value
+                let elemTag = value &&& 7
+                if elemTag = 1 then
+                    let raw = int64 (decodeSmi value)
                     if raw = 0L then
-                        store8i (dataStart + writePos) 48L |> ignore  // '0'
+                        Str.set strAddr writePos 48L  // '0'
                         writePos <- writePos + 1L
                     else
                         let mutable n = raw
                         if n < 0L then
-                            store8i (dataStart + writePos) 45L |> ignore  // '-'
+                            Str.set strAddr writePos 45L  // '-'
                             writePos <- writePos + 1L
                             n <- 0L - n
                         let mutable digitCount = 0L
@@ -582,16 +582,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let mutable pos = writePos + digitCount - 1L
                         temp <- n
                         while temp > 0L do
-                            store8i (dataStart + pos) (temp % 10L + 48L) |> ignore
+                            Str.set strAddr pos (temp % 10L + 48L)
                             pos <- pos - 1L
                             temp <- temp / 10L
                         writePos <- writePos + digitCount
                 i <- i + 1L
-            // Write uniform header: tag=1 | (writePos << 16)
-            store32i strAddr (1L ||| (writePos <<< 16)) |> ignore
-            let alignedSize = (4L + writePos + 7L) &&& ~~~7L
-            allocPtrSet (strAddr + alignedSize) |> ignore
-            strAddr - heapBase()
+            // Write uniform header with final length, then finalize
+            store32i strAddr (int32 (1L ||| (writePos <<< 16))) |> ignore
+            Str.finish strAddr
         @>
 
         // =========================================================================
@@ -600,10 +598,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // charAt: return single-char string at index
-        define "__method_str_charAt" <@ fun (str: int64) (idx: int64) ->
+        define "__method_str_charAt" <@ fun (str: int32) (idx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let i = decodeSmi idx
+            let i = int64 (decodeSmi idx)
             if i >= 0L && i < len then
                 Str.char (Str.get s i)
             else
@@ -611,22 +609,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // charCodeAt: return char code as Smi, or NaN
-        define "__method_str_charCodeAt" <@ fun (str: int64) (idx: int64) ->
+        define "__method_str_charCodeAt" <@ fun (str: int32) (idx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let i = decodeSmi idx
+            let i = int64 (decodeSmi idx)
             if i >= 0L && i < len then
-                mkSmi (Str.get s i)
+                mkSmi (int32 (Str.get s i))
             else
                 Num.create 0x7FF8000000000000L  // NaN
         @>
 
         // substring(start, end): extract substring with clamping and swap
-        define "__method_str_substring" <@ fun (str: int64) (startIdx: int64) (endIdx: int64) ->
+        define "__method_str_substring" <@ fun (str: int32) (startIdx: int32) (endIdx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable s' = decodeSmi startIdx
-            let mutable e' = decodeSmi endIdx
+            let mutable s' = int64 (decodeSmi startIdx)
+            let mutable e' = int64 (decodeSmi endIdx)
             if s' < 0L then s' <- 0L
             if s' > len then s' <- len
             if e' < 0L then e' <- 0L
@@ -639,11 +637,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // substr(start, length): extract substring by start + length
-        define "__method_str_substr" <@ fun (str: int64) (startIdx: int64) (lengthArg: int64) ->
+        define "__method_str_substr" <@ fun (str: int32) (startIdx: int32) (lengthArg: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable start = (startIdx - 1L) / 8L  // signed Smi decode
-            let reqLen = decodeSmi lengthArg
+            let mutable start = int64 ((startIdx - 1) / 8)  // signed Smi decode
+            let reqLen = int64 (decodeSmi lengthArg)
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
             if start >= len || reqLen <= 0L then
@@ -655,11 +653,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // slice(start, end): extract with negative index support
-        define "__method_str_slice" <@ fun (str: int64) (startIdx: int64) (endIdx: int64) ->
+        define "__method_str_slice" <@ fun (str: int32) (startIdx: int32) (endIdx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable start = (startIdx - 1L) / 8L
-            let mutable end_ = (endIdx - 1L) / 8L
+            let mutable start = int64 ((startIdx - 1) / 8)
+            let mutable end_ = int64 ((endIdx - 1) / 8)
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
             if start > len then start <- len
@@ -672,17 +670,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.sub s start (end_ - start)
         @>
 
-        define "__method_str_indexOf" <@ fun (str: int64) (search: int64) (fromIdx: int64) ->
+        define "__method_str_indexOf" <@ fun (str: int32) (search: int32) (fromIdx: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
-            let mutable from' = decodeSmi fromIdx
+            let mutable from' = int64 (decodeSmi fromIdx)
             if from' < 0L then from' <- 0L
             let searchLen = Str.length sr
-            if searchLen = 0L then mkSmi from'
-            else mkSmi (Str.find s sr from')
+            if searchLen = 0L then mkSmi (int32 from')
+            else mkSmi (int32 (Str.find s sr from'))
         @>
 
-        define "__method_str_lastIndexOf" <@ fun (str: int64) (search: int64) ->
+        define "__method_str_lastIndexOf" <@ fun (str: int32) (search: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             // Find all occurrences forward, keep the last one
@@ -695,10 +693,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else
                     found <- idx
                     pos <- idx + 1L
-            mkSmi found
+            mkSmi (int32 found)
         @>
 
-        define "__method_str_toUpperCase" <@ fun (str: int64) ->
+        define "__method_str_toUpperCase" <@ fun (str: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let newStr = Str.create len
@@ -708,7 +706,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        define "__method_str_toLowerCase" <@ fun (str: int64) ->
+        define "__method_str_toLowerCase" <@ fun (str: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let newStr = Str.create len
@@ -718,7 +716,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        define "__method_str_trim" <@ fun (str: int64) ->
+        define "__method_str_trim" <@ fun (str: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable start = 0L
@@ -730,7 +728,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s start (end' - start)
         @>
 
-        define "__method_str_trimStart" <@ fun (str: int64) ->
+        define "__method_str_trimStart" <@ fun (str: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable start = 0L
@@ -739,7 +737,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s start (len - start)
         @>
 
-        define "__method_str_trimEnd" <@ fun (str: int64) ->
+        define "__method_str_trimEnd" <@ fun (str: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable end' = len
@@ -748,31 +746,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s 0L end'
         @>
 
-        define "__method_str_startsWith" <@ fun (str: int64) (prefix: int64) ->
+        define "__method_str_startsWith" <@ fun (str: int32) (prefix: int32) ->
             let s = Str.open_ str
             let p = Str.open_ prefix
-            if Str.find s p 0L = 0L then 5L else 4L
+            if Str.find s p 0L = 0L then 5 else 4
         @>
 
-        define "__method_str_endsWith" <@ fun (str: int64) (suffix: int64) ->
+        define "__method_str_endsWith" <@ fun (str: int32) (suffix: int32) ->
             let s = Str.open_ str
             let sf = Str.open_ suffix
             let len = Str.length s
             let suffixLen = Str.length sf
             let offset = len - suffixLen
-            if Str.find s sf offset = offset then 5L else 4L
+            if Str.find s sf offset = offset then 5 else 4
         @>
 
-        define "__method_str_includes" <@ fun (str: int64) (search: int64) ->
+        define "__method_str_includes" <@ fun (str: int32) (search: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
-            if Str.find s sr 0L >= 0L then 5L else 4L
+            if Str.find s sr 0L >= 0L then 5 else 4
         @>
 
-        define "__method_str_repeat" <@ fun (str: int64) (count: int64) ->
+        define "__method_str_repeat" <@ fun (str: int32) (count: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let n = decodeSmi count
+            let n = int64 (decodeSmi count)
             let newLen = len * n
             let newStr = Str.create newLen
             for rep = 0 to int n - 1 do
@@ -780,11 +778,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        define "__method_str_padStart" <@ fun (str: int64) (targetLen: int64) (fillStr: int64) ->
+        define "__method_str_padStart" <@ fun (str: int32) (targetLen: int32) (fillStr: int32) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr
             let len = Str.length s
-            let target = decodeSmi targetLen
+            let target = int64 (decodeSmi targetLen)
             if target <= len then str
             else
                 let fillLen = Str.length f
@@ -801,11 +799,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "__method_str_padEnd" <@ fun (str: int64) (targetLen: int64) (fillStr: int64) ->
+        define "__method_str_padEnd" <@ fun (str: int32) (targetLen: int32) (fillStr: int32) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr
             let len = Str.length s
-            let target = decodeSmi targetLen
+            let target = int64 (decodeSmi targetLen)
             if target <= len then str
             else
                 let fillLen = Str.length f
@@ -822,7 +820,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "__method_str_replace" <@ fun (str: int64) (search: int64) (replacement: int64) ->
+        define "__method_str_replace" <@ fun (str: int32) (search: int32) (replacement: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             let r = Str.open_ replacement
@@ -842,7 +840,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "__method_str_split" <@ fun (str: int64) (sep: int64) ->
+        define "__method_str_split" <@ fun (str: int32) (sep: int32) ->
             let s = Str.open_ str
             let sp = Str.open_ sep
             let len = Str.length s
@@ -857,7 +855,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 for i = 0 to int len - 1 do
                     Arr.set newArr (int64 i) (Str.char (Str.get s (int64 i)))
                 // Return array offset (already space-reserved)
-                newArr - heapBase()
+                toOffset newArr
             else
                 // Count occurrences first
                 let mutable count = 1L
@@ -888,27 +886,27 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Last segment
                 Arr.set newArr arrIdx (Str.sub s segStart (len - segStart))
                 // Return array offset (space already reserved)
-                newArr - heapBase()
+                toOffset newArr
         @>
 
         // String equality: compare byte-by-byte, return tagged bool
-        define "__str_eq" <@ fun (a: int64) (b: int64) ->
+        define "__str_eq" <@ fun (a: int32) (b: int32) ->
             let sa = Str.open_ a
             let sb = Str.open_ b
             let lenA = Str.length sa
             let lenB = Str.length sb
-            if lenA <> lenB then 4L
+            if lenA <> lenB then 4
             else
                 let mutable equal = 1L
                 let mutable i = 0L
                 while i < lenA do
                     if Str.get sa i <> Str.get sb i then equal <- 0L
                     i <- i + 1L
-                if equal = 1L then 5L else 4L
+                if equal = 1L then 5 else 4
         @>
 
         // String concatenation
-        define "__str_concat" <@ fun (a: int64) (b: int64) ->
+        define "__str_concat" <@ fun (a: int32) (b: int32) ->
             let sa = Str.open_ a
             let sb = Str.open_ b
             let lenA = Str.length sa
@@ -923,8 +921,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // toString: Smi integer to string conversion
         // =========================================================================
 
-        define "__smi_to_string" <@ fun (value: int64) ->
-            let num = decodeSmi value
+        define "__smi_to_string" <@ fun (value: int32) ->
+            let num = int64 (decodeSmi value)
             let isNeg = num < 0L
             let mutable n = if isNeg then -num else num
             let mutable digitCount = 0L
@@ -949,21 +947,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // String.fromCharCode: create 1-char string from Smi char code
-        define "__str_fromCharCode" <@ fun (code: int64) ->
-            Str.char (decodeSmi code)
+        define "__str_fromCharCode" <@ fun (code: int32) ->
+            Str.char (int64 (decodeSmi code))
         @>
 
         // Convert non-Smi values to string representation
-        define "__to_string" <@ fun (value: int64) ->
-            if value = 5L then Str.literal "true"
-            elif value = 4L then Str.literal "false"
-            elif value = 2L then Str.literal "null"
-            elif value = 3L then Str.literal "undefined"
+        define "__to_string" <@ fun (value: int32) ->
+            if value = 5 then Str.literal "true"
+            elif value = 4 then Str.literal "false"
+            elif value = 2 then Str.literal "null"
+            elif value = 3 then Str.literal "undefined"
             else value  // heap string pass-through
         @>
 
         // Array.flat: flatten one level of nested arrays
-        define "__method_arr_flat" <@ fun (arr: int64) ->
+        define "__method_arr_flat" <@ fun (arr: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             // First pass: count total elements
@@ -971,8 +969,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable i = 0L
             while i < len do
                 let elem = Arr.get a i
-                let elemTag = elem &&& 7L
-                if elemTag = 0L && elem <> 0L then
+                let elemTag = elem &&& 7
+                if elemTag = 0 && elem <> 0 then
                     let heapTag = load8i (toAbsolute elem)
                     if heapTag = 4L then
                         totalLen <- totalLen + Arr.length (Arr.open_ elem)
@@ -987,8 +985,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable j = 0L
             while j < len do
                 let elem = Arr.get a j
-                let elemTag = elem &&& 7L
-                if elemTag = 0L && elem <> 0L then
+                let elemTag = elem &&& 7
+                if elemTag = 0 && elem <> 0 then
                     let heapTag = load8i (toAbsolute elem)
                     if heapTag = 4L then
                         let inner = Arr.open_ elem
@@ -1012,69 +1010,69 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Number check builtins (Round 4)
         // =========================================================================
 
-        define "__number_isNaN" <@ fun (x: int64) ->
-            let tag = x &&& 7L
-            if tag = 1L then 4L  // Smi is never NaN -> false
-            elif tag = 0L && x <> 0L then
+        define "__number_isNaN" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then 4  // Smi is never NaN -> false
+            elif tag = 0 && x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
                     let bits = Num.bits absX
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& 0x000FFFFFFFFFFFFFL
-                    if exp = 0x7FFL && man <> 0L then 5L else 4L  // true/false
-                else 4L
-            else 4L
+                    if exp = 0x7FFL && man <> 0L then 5 else 4  // true/false
+                else 4
+            else 4
         @>
 
-        define "__number_isFinite" <@ fun (x: int64) ->
-            let tag = x &&& 7L
-            if tag = 1L then 5L  // Smi is always finite -> true
-            elif tag = 0L && x <> 0L then
+        define "__number_isFinite" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then 5  // Smi is always finite -> true
+            elif tag = 0 && x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
                     let bits = Num.bits absX
                     let exp = (bits >>> 52) &&& 0x7FFL
-                    if exp = 0x7FFL then 4L else 5L  // infinity/NaN -> false, else true
-                else 4L
-            else 4L
+                    if exp = 0x7FFL then 4 else 5  // infinity/NaN -> false, else true
+                else 4
+            else 4
         @>
 
-        define "__number_isInteger" <@ fun (x: int64) ->
-            let tag = x &&& 7L
-            if tag = 1L then 5L  // Smi is always integer -> true
-            elif tag = 0L && x <> 0L then
+        define "__number_isInteger" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then 5  // Smi is always integer -> true
+            elif tag = 0 && x <> 0 then
                 let absX = toAbsolute x
                 let heapTag = load8i absX
                 if heapTag = 0L then  // HeapNumber
                     let bits = Num.bits absX
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& 0x000FFFFFFFFFFFFFL
-                    if exp = 0x7FFL then 4L  // NaN/Infinity -> false
+                    if exp = 0x7FFL then 4  // NaN/Infinity -> false
                     else
                         // Check if float has no fractional bits using pure integer ops
                         // Biased exponent: exp - 1023. If >= 52, all mantissa bits are integer part
                         // If < 0, the number is < 1 (except 0) -> not integer (but ±0 handled by exponent check)
                         let unbiased = exp - 1023L
-                        if unbiased >= 52L then 5L  // large enough that no fractional bits exist
+                        if unbiased >= 52L then 5  // large enough that no fractional bits exist
                         elif unbiased < 0L then
                             // |value| < 1, only integer if ±0 (which has exp=0, man=0)
-                            if exp = 0L && man = 0L then 5L else 4L
+                            if exp = 0L && man = 0L then 5 else 4
                         else
                             // Check if fractional mantissa bits are zero
                             let fracBits = 52L - unbiased
                             let fracMask = (1L <<< int fracBits) - 1L
-                            if (man &&& fracMask) = 0L then 5L else 4L
-                else 4L
-            else 4L
+                            if (man &&& fracMask) = 0L then 5 else 4
+                else 4
+            else 4
         @>
 
         // parseInt: parse string to integer, return as Smi
-        define "__parseInt" <@ fun (str: int64) ->
-            let tag = str &&& 7L
-            if tag = 1L then str  // already Smi
-            elif tag = 0L && str <> 0L then
+        define "__parseInt" <@ fun (str: int32) ->
+            let tag = str &&& 7
+            if tag = 1 then str  // already Smi
+            elif tag = 0 && str <> 0 then
                 let s = Str.open_ str
                 let len = Str.length s
                 let mutable result = 0L
@@ -1094,16 +1092,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         i <- len
                     i <- i + 1L
                 if valid = 1L then
-                    mkSmi (if neg = 1L then -result else result)
-                else 3L  // undefined (NaN approx)
-            else 3L
+                    mkSmi (int32 (if neg = 1L then -result else result))
+                else 3  // undefined (NaN approx)
+            else 3
         @>
 
         // Number: convert value to number (identity for Smi)
-        define "__to_number" <@ fun (value: int64) ->
-            let tag = value &&& 7L
-            if tag = 1L then value  // Already Smi
-            else 1L  // return 0 as Smi for non-numeric
+        define "__to_number" <@ fun (value: int32) ->
+            let tag = value &&& 7
+            if tag = 1 then value  // Already Smi
+            else 1  // return 0 as Smi for non-numeric
         @>
 
         // =========================================================================
@@ -1128,7 +1126,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         //   Inst 8 (BRACKET): [count: u16][ranges...] flags bit0=invert
         //   Inst 9 (BACKREF): [group: u16]
         //   Inst 10 (WBOUND): flags bit0=inverted (\B)
-        define "__regex_compile" <@ fun (patternOff: int64) (flagsOff: int64) ->
+        define "__regex_compile" <@ fun (patternOff: int32) (flagsOff: int32) ->
             let patStr = Str.open_ patternOff
             let patLen = Str.length patStr
             let flagStr = Str.open_ flagsOff
@@ -1176,13 +1174,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let altStartBase = groupTypeBase + 256L
             let mutable altStartTop = 0L
             // Push initial alternation start (beginning of pattern bytecode)
-            store32i (altStartBase + altStartTop * 4L) 16L |> ignore
+            store32i (altStartBase + altStartTop * 4L) 16 |> ignore
             altStartTop <- altStartTop + 1L
             // Fixup base index stack: tracks fixupTop at group entry (for scoped patching)
             let fixupBaseIdxBase = altStartBase + 256L
             let mutable fixupBaseIdxTop = 0L
             // Push initial fixup base index (0)
-            store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) 0L |> ignore
+            store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) 0 |> ignore
             fixupBaseIdxTop <- fixupBaseIdxTop + 1L
 
             // Phase 1: Emit bytecode for the pattern
@@ -1209,7 +1207,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     elif c = 124L then  // '|' alternation
                         ppos <- ppos + 1L
                         // Get alternation start (where this alternative's bytecode began)
-                        let altStart = load32i (altStartBase + (altStartTop - 1L) * 4L)
+                        let altStart = int64 (load32i (altStartBase + (altStartTop - 1L) * 4L))
                         let altLen = bpos - altStart
                         // Emit GOTO placeholder after the current alternative (will be patched to end)
                         // First, shift alt bytecode forward 5 bytes to insert SPLIT before it
@@ -1231,14 +1229,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store8i (regexpAddr + bpos) (1L * 4L) |> ignore  // GOTO
                         bpos <- bpos + 3L
                         // Push gotoPos onto fixup stack
-                        store32i (fixupBase + fixupTop * 4L) gotoPos |> ignore
+                        store32i (fixupBase + fixupTop * 4L) (int32 gotoPos) |> ignore
                         fixupTop <- fixupTop + 1L
                         // Update alternation start to current position (start of second alternative)
-                        store32i (altStartBase + (altStartTop - 1L) * 4L) bpos |> ignore
+                        store32i (altStartBase + (altStartTop - 1L) * 4L) (int32 bpos) |> ignore
                     elif c = 40L then  // '(' group
                         ppos <- ppos + 1L
                         // Push group start position (bpos before emitting anything for this group)
-                        store32i (groupStartBase + groupStartTop * 4L) bpos |> ignore
+                        store32i (groupStartBase + groupStartTop * 4L) (int32 bpos) |> ignore
                         groupStartTop <- groupStartTop + 1L
                         // Check for (?:  non-capturing
                         if ppos < patLen && Str.get patStr ppos = 63L then  // '?'
@@ -1246,12 +1244,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if ppos < patLen && Str.get patStr ppos = 58L then  // ':'
                                 ppos <- ppos + 1L
                             // Non-capturing group: push 0
-                            store32i (groupTypeBase + groupTypeTop * 4L) 0L |> ignore
+                            store32i (groupTypeBase + groupTypeTop * 4L) 0 |> ignore
                             groupTypeTop <- groupTypeTop + 1L
                         else
                             // Capturing group
                             groupCount <- groupCount + 1L
-                            store32i (groupTypeBase + groupTypeTop * 4L) groupCount |> ignore
+                            store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupCount) |> ignore
                             groupTypeTop <- groupTypeTop + 1L
                             let slot = groupCount * 2L
                             // SAVE slot (start)
@@ -1260,10 +1258,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
                             bpos <- bpos + 3L
                         // Push new alternation start for inside the group
-                        store32i (altStartBase + altStartTop * 4L) bpos |> ignore
+                        store32i (altStartBase + altStartTop * 4L) (int32 bpos) |> ignore
                         altStartTop <- altStartTop + 1L
                         // Push fixup base index so we can patch group-local alternation GOTOs
-                        store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) fixupTop |> ignore
+                        store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) (int32 fixupTop) |> ignore
                         fixupBaseIdxTop <- fixupBaseIdxTop + 1L
                     elif c = 41L then  // ')' end group
                         ppos <- ppos + 1L
@@ -1274,7 +1272,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let mutable grpNum = 0L
                         if groupTypeTop > 0L then
                             groupTypeTop <- groupTypeTop - 1L
-                            grpNum <- load32i (groupTypeBase + groupTypeTop * 4L)
+                            grpNum <- int64 (load32i (groupTypeBase + groupTypeTop * 4L))
                         if grpNum > 0L then
                             // Capturing group: emit SAVE for end slot
                             let slot = grpNum * 2L + 1L
@@ -1285,10 +1283,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Patch group-local alternation GOTOs to point to current position
                         if fixupBaseIdxTop > 0L then
                             fixupBaseIdxTop <- fixupBaseIdxTop - 1L
-                            let grpFixupBase = load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L)
+                            let grpFixupBase = int64 (load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
                             let mutable pi = grpFixupBase
                             while pi < fixupTop do
-                                let gotoAddr = load32i (fixupBase + pi * 4L)
+                                let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
                                 store8i (regexpAddr + gotoAddr + 1L) ((bpos - 16L) / 256L) |> ignore
                                 store8i (regexpAddr + gotoAddr + 2L) ((bpos - 16L) &&& 0xFFL) |> ignore
                                 pi <- pi + 1L
@@ -1296,7 +1294,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Pop group start and set atomStart so quantifiers wrap the whole group
                         if groupStartTop > 0L then
                             groupStartTop <- groupStartTop - 1L
-                            atomStart <- load32i (groupStartBase + groupStartTop * 4L)
+                            atomStart <- int64 (load32i (groupStartBase + groupStartTop * 4L))
                     elif c = 91L then  // '[' character class
                         ppos <- ppos + 1L
                         let mutable inverted = 0L
@@ -1471,15 +1469,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 ppos <- ppos + 1L
                     else  // literal character
                         store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                        // Copy UTF-8 bytes of this character
-                        let decoded = Utf8.decode (patStr + 4L) ppos
-                        let width = decoded &&& 7L
-                        let mutable bi = 0L
-                        while bi < width do
-                            store8i (regexpAddr + bpos + 1L + bi) (Str.get patStr (ppos + bi)) |> ignore
-                            bi <- bi + 1L
-                        bpos <- bpos + 1L + width
-                        ppos <- ppos + width
+                        // Store UTF-16 code unit as single byte in bytecode (ASCII range)
+                        let cu = Str.get patStr ppos
+                        store8i (regexpAddr + bpos + 1L) cu |> ignore
+                        bpos <- bpos + 2L
+                        ppos <- ppos + 1L
 
                     // Handle quantifiers after atom
                     if parsing = 1L && ppos < patLen then
@@ -1565,7 +1559,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Patch alternation GOTOs to point to current position
             let mutable pi = 0L
             while pi < fixupTop do
-                let gotoAddr = load32i (fixupBase + pi * 4L)
+                let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
                 // Patch the GOTO target (u16 big-endian at gotoAddr+1)
                 store8i (regexpAddr + gotoAddr + 1L) (bpos >>> 8) |> ignore
                 store8i (regexpAddr + gotoAddr + 2L) (bpos &&& 0xFFL) |> ignore
@@ -1577,34 +1571,34 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store8i (regexpAddr + 1L) flagBits |> ignore // flags
             store8i (regexpAddr + 2L) (groupCount &&& 0xFFL) |> ignore  // numGroups lo
             store8i (regexpAddr + 3L) (groupCount >>> 8) |> ignore      // numGroups hi
-            store32i (regexpAddr + 4L) 0L |> ignore     // lastIndex = 0
-            store32i (regexpAddr + 8L) bcLen |> ignore   // bytecodeLen
-            store32i (regexpAddr + 12L) (patStr - heapBase()) |> ignore  // sourceOffset (as compressed ptr)
+            store32i (regexpAddr + 4L) 0 |> ignore     // lastIndex = 0
+            store32i (regexpAddr + 8L) (int32 bcLen) |> ignore   // bytecodeLen
+            store32i (regexpAddr + 12L) (toOffset patStr) |> ignore  // sourceOffset (as compressed ptr)
 
             // Finalize: align and bump alloc pointer
             let totalSize = (bpos + 7L) &&& ~~~7L
             allocPtrSet (regexpAddr + totalSize) |> ignore
 
-            regexpAddr - heapBase()  // return as heap offset
+            toOffset regexpAddr  // return as heap offset
         @>
 
         // __regex_exec_from: RegExp offset -> string offset -> startBytePos -> result array or null
         // Tries matching starting at startBytePos, then at each subsequent position.
         // Returns match array or null (2L).
-        define "__regex_exec_from" <@ fun (reOff: int64) (strOff: int64) (fromPos: int64) ->
+        define "__regex_exec_from" <@ fun (reOff: int32) (strOff: int32) (fromPos: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
-            let re = reOff + heapBase()
+            let re = toAbsolute reOff
             let flags = load8i (re + 1L)
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-            let bcLen = load32i (re + 8L)
+            let bcLen = int64 (load32i (re + 8L))
             let bcBase = re + 16L
-            let sBase = s + 4L
+
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
 
-            let mutable resultVal = 2L  // null
-            let mutable tryPos = fromPos
+            let mutable resultVal = 2  // null
+            let mutable tryPos = int64 fromPos
             let mutable searching = 1L
 
             while searching = 1L && tryPos <= sLen do
@@ -1621,9 +1615,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Initialize captures to -1
                 let mutable ci = 0L
                 while ci < numSlots do
-                    store32i (capsBase + ci * 4L) (-1L) |> ignore
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
                     ci <- ci + 1L
-                store32i capsBase tryPos |> ignore  // group 0 start
+                store32i capsBase (int32 tryPos) |> ignore  // group 0 start
 
                 let mutable pc = 0L
                 let mutable sp = tryPos
@@ -1635,8 +1629,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if stackTop > 0L then
                             stackTop <- stackTop - 1L
                             let entry = stackBase + stackTop * entrySize
-                            pc <- load32i entry
-                            sp <- load32i (entry + 4L)
+                            pc <- int64 (load32i entry)
+                            sp <- int64 (load32i (entry + 4L))
                             let mutable ri = 0L
                             while ri < numSlots do
                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1652,9 +1646,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let bcDecoded = Utf8.decode bcBase (pc + 1L)
                                 let bcCp = bcDecoded / 8L
                                 let bcWidth = bcDecoded &&& 7L
-                                let strDecoded = Utf8.decode sBase sp
-                                let strCp = strDecoded / 8L
-                                let strWidth = strDecoded &&& 7L
+                                let strCp = Str.get s sp
                                 let mutable sCp = strCp
                                 let mutable bCp = bcCp
                                 if flags &&& 2L <> 0L then
@@ -1662,12 +1654,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
                                 if sCp = bCp then
                                     pc <- pc + 1L + bcWidth
-                                    sp <- sp + strWidth
+                                    sp <- sp + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1677,7 +1669,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1692,8 +1684,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
                             if stackTop < maxDepth then
                                 let entry = stackBase + stackTop * entrySize
-                                store32i entry t2 |> ignore
-                                store32i (entry + 4L) sp |> ignore
+                                store32i entry (int32 t2) |> ignore
+                                store32i (entry + 4L) (int32 sp) |> ignore
                                 let mutable j = 0L
                                 while j < numSlots do
                                     store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
@@ -1703,21 +1695,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                         elif inst = 3L then  // SAVE
                             let slot = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                            store32i (capsBase + slot * 4L) sp |> ignore
+                            store32i (capsBase + slot * 4L) (int32 sp) |> ignore
                             pc <- pc + 3L
 
                         elif inst = 4L then  // ANY
                             if sp < sLen then
-                                let decoded = Utf8.decode sBase sp
-                                let width = decoded &&& 7L
-                                let cp = decoded / 8L
+                                let cp = Str.get s sp
                                 if flags &&& 8L <> 0L || cp <> 10L then
-                                    sp <- sp + width; pc <- pc + 1L
+                                    sp <- sp + 1L; pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1727,7 +1717,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1735,13 +1725,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 else running <- 0L
 
                         elif inst = 5L then  // END ($)
-                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && load8i (sBase + sp) = 10L) then
+                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
                                 pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1749,13 +1739,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 else running <- 0L
 
                         elif inst = 6L then  // START (^)
-                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && load8i (sBase + sp - 1L) = 10L) then
+                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
                                 pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1763,16 +1753,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 else running <- 0L
 
                         elif inst = 7L then  // MATCH
-                            store32i (capsBase + 4L) sp |> ignore
+                            store32i (capsBase + 4L) (int32 sp) |> ignore
                             matched <- 1L
                             running <- 0L
 
                         elif inst = 8L then  // BRACKET
                             if sp < sLen then
                                 let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                let decoded = Utf8.decode sBase sp
-                                let cp = decoded / 8L
-                                let width = decoded &&& 7L
+                                let cp = Str.get s sp
                                 let rangeStart = pc + 3L
                                 let mutable found = 0L
                                 let mutable ri = 0L
@@ -1791,13 +1779,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let inverted = opFlags &&& 1L
                                 let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
                                 if matched' = 1L then
-                                    sp <- sp + width
+                                    sp <- sp + 1L
                                     pc <- rangeStart + count * 2L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable xi = 0L
                                         while xi < numSlots do
                                             store32i (capsBase + xi * 4L) (load32i (entry + 8L + xi * 4L)) |> ignore
@@ -1807,7 +1795,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1816,15 +1804,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                         elif inst = 9L then  // BACKREF
                             let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                            let refStart = load32i (capsBase + grp * 2L * 4L)
-                            let refEnd = load32i (capsBase + (grp * 2L + 1L) * 4L)
+                            let refStart = int64 (load32i (capsBase + grp * 2L * 4L))
+                            let refEnd = int64 (load32i (capsBase + (grp * 2L + 1L) * 4L))
                             if refStart >= 0L && refEnd >= 0L then
                                 let refLen = refEnd - refStart
                                 let mutable k = 0L
                                 let mutable ok = 1L
                                 while k < refLen && ok = 1L do
                                     if sp + k >= sLen then ok <- 0L
-                                    elif load8i (sBase + sp + k) <> load8i (sBase + refStart + k) then ok <- 0L
+                                    elif Str.get s (sp + k) <> Str.get s (refStart + k) then ok <- 0L
                                     k <- k + 1L
                                 if ok = 1L then
                                     sp <- sp + refLen; pc <- pc + 3L
@@ -1832,7 +1820,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1842,7 +1830,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1853,11 +1841,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let mutable leftWord = 0L
                             let mutable rightWord = 0L
                             if sp > 0L then
-                                let lc = load8i (sBase + sp - 1L)
+                                let lc = Str.get s (sp - 1L)
                                 if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then
                                     leftWord <- 1L
                             if sp < sLen then
-                                let rc = load8i (sBase + sp)
+                                let rc = Str.get s sp
                                 if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then
                                     rightWord <- 1L
                             let isBound = if leftWord <> rightWord then 1L else 0L
@@ -1868,7 +1856,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1886,18 +1874,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
                     let mutable gi = 0L
                     while gi <= numGroups do
-                        let gs = load32i (capsBase + gi * 2L * 4L)
-                        let ge = load32i (capsBase + (gi * 2L + 1L) * 4L)
+                        let gs = int64 (load32i (capsBase + gi * 2L * 4L))
+                        let ge = int64 (load32i (capsBase + (gi * 2L + 1L) * 4L))
                         if gs >= 0L && ge >= 0L && ge >= gs then
                             Arr.set resultArr gi (Str.sub s gs (ge - gs))
                         else
-                            Arr.set resultArr gi 3L  // undefined
+                            Arr.set resultArr gi 3  // undefined
                         gi <- gi + 1L
                     // Update lastIndex for g flag
                     if flags &&& 1L <> 0L then
                         let endPos = load32i (capsBase + 4L)
                         store32i (re + 4L) endPos |> ignore
-                    resultVal <- resultArr - heapBase()
+                    resultVal <- toOffset resultArr
                     searching <- 0L
                 else
                     allocPtrSet scratch |> ignore
@@ -1907,21 +1895,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // __regex_test: RegExp offset -> string offset -> tagged bool (5=true, 4=false)
-        define "__regex_test" <@ fun (reOff: int64) (strOff: int64) ->
+        define "__regex_test" <@ fun (reOff: int32) (strOff: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
-            let re = reOff + heapBase()
+            let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = load32i (re + 8L)
+            let bcLen = int64 (load32i (re + 8L))
             let bcBase = re + 16L
-            let sBase = s + 4L
+
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
 
             let mutable startPos = 0L
             if flags &&& 1L <> 0L then
-                startPos <- load32i (re + 4L)
+                startPos <- int64 (load32i (re + 4L))
 
             let mutable found = 0L
             let mutable tryPos = startPos
@@ -1935,9 +1923,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable stackTop = 0L
                 let mutable ci = 0L
                 while ci < numSlots do
-                    store32i (capsBase + ci * 4L) (-1L) |> ignore
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
                     ci <- ci + 1L
-                store32i capsBase tryPos |> ignore
+                store32i capsBase (int32 tryPos) |> ignore
 
                 let mutable pc = 0L
                 let mutable sp = tryPos
@@ -1949,7 +1937,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if stackTop > 0L then
                             stackTop <- stackTop - 1L
                             let entry = stackBase + stackTop * entrySize
-                            pc <- load32i entry; sp <- load32i (entry + 4L)
+                            pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                             let mutable ri = 0L
                             while ri < numSlots do
                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1968,21 +1956,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let bcDecoded = Utf8.decode bcBase (pc + 1L)
                                 let bcCp = bcDecoded / 8L
                                 let bcWidth = bcDecoded &&& 7L
-                                let strDecoded = Utf8.decode sBase sp
-                                let strCp = strDecoded / 8L
-                                let strWidth = strDecoded &&& 7L
+                                let strCp = Str.get s sp
                                 let mutable sCp = strCp
                                 let mutable bCp = bcCp
                                 if flags &&& 2L <> 0L then
                                     if sCp >= 65L && sCp <= 90L then sCp <- sCp + 32L
                                     if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
                                 if sCp = bCp then
-                                    pc <- pc + 1L + bcWidth; sp <- sp + strWidth
+                                    pc <- pc + 1L + bcWidth; sp <- sp + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -1992,7 +1978,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2004,7 +1990,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
                             if stackTop < maxDepth then
                                 let entry = stackBase + stackTop * entrySize
-                                store32i entry t2 |> ignore; store32i (entry + 4L) sp |> ignore
+                                store32i entry (int32 t2) |> ignore; store32i (entry + 4L) (int32 sp) |> ignore
                                 let mutable j = 0L
                                 while j < numSlots do
                                     store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
@@ -2013,20 +1999,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pc <- t1
                         elif inst = 3L then
                             let slot = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                            store32i (capsBase + slot * 4L) sp |> ignore
+                            store32i (capsBase + slot * 4L) (int32 sp) |> ignore
                             pc <- pc + 3L
                         elif inst = 4L then  // ANY
                             if sp < sLen then
-                                let decoded = Utf8.decode sBase sp
-                                let cp = decoded / 8L
-                                let width = decoded &&& 7L
+                                let cp = Str.get s sp
                                 if flags &&& 8L <> 0L || cp <> 10L then
-                                    sp <- sp + width; pc <- pc + 1L
+                                    sp <- sp + 1L; pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2036,33 +2020,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                         ri <- ri + 1L
                                 else running <- 0L
                         elif inst = 5L then  // END ($)
-                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && load8i (sBase + sp) = 10L) then
+                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
                                 pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                         ri <- ri + 1L
                                 else running <- 0L
                         elif inst = 6L then  // START (^)
-                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && load8i (sBase + sp - 1L) = 10L) then
+                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
                                 pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2071,9 +2055,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         elif inst = 8L then  // BRACKET
                             if sp < sLen then
                                 let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                let decoded = Utf8.decode sBase sp
-                                let cp = decoded / 8L
-                                let width = decoded &&& 7L
+                                let cp = Str.get s sp
                                 let rangeStart = pc + 3L
                                 let mutable bfound = 0L
                                 let mutable ri = 0L
@@ -2088,12 +2070,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let inverted = opFlags &&& 1L
                                 let matched' = if inverted = 1L then (if bfound = 0L then 1L else 0L) else bfound
                                 if matched' = 1L then
-                                    sp <- sp + width; pc <- rangeStart + count * 2L
+                                    sp <- sp + 1L; pc <- rangeStart + count * 2L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable xi = 0L
                                         while xi < numSlots do
                                             store32i (capsBase + xi * 4L) (load32i (entry + 8L + xi * 4L)) |> ignore
@@ -2103,7 +2085,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2113,10 +2095,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let mutable leftWord = 0L
                             let mutable rightWord = 0L
                             if sp > 0L then
-                                let lc = load8i (sBase + sp - 1L)
+                                let lc = Str.get s (sp - 1L)
                                 if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then leftWord <- 1L
                             if sp < sLen then
-                                let rc = load8i (sBase + sp)
+                                let rc = Str.get s sp
                                 if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then rightWord <- 1L
                             let isBound = if leftWord <> rightWord then 1L else 0L
                             let wanted = if opFlags &&& 1L = 0L then 1L else 0L
@@ -2125,7 +2107,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2136,22 +2118,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if matched = 1L then
                     found <- 1L
                     if flags &&& 1L <> 0L then
-                        store32i (re + 4L) sp |> ignore  // update lastIndex
+                        store32i (re + 4L) (int32 sp) |> ignore  // update lastIndex
                 allocPtrSet scratch |> ignore
                 if found = 0L then tryPos <- tryPos + 1L
 
-            if found = 1L then 5L else 4L
+            if found = 1L then 5 else 4
         @>
 
         // __str_search_re: string offset -> RegExp offset -> Smi index of match or Smi(-1)
-        define "__str_search_re" <@ fun (strOff: int64) (reOff: int64) ->
+        define "__str_search_re" <@ fun (strOff: int32) (reOff: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
-            let re = reOff + heapBase()
+            let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = load32i (re + 8L)
+            let bcLen = int64 (load32i (re + 8L))
             let bcBase = re + 16L
-            let sBase = s + 4L
+
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -2168,9 +2150,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable stackTop = 0L
                 let mutable ci = 0L
                 while ci < numSlots do
-                    store32i (capsBase + ci * 4L) (-1L) |> ignore
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
                     ci <- ci + 1L
-                store32i capsBase tryPos |> ignore
+                store32i capsBase (int32 tryPos) |> ignore
 
                 let mutable pc = 0L
                 let mutable sp = tryPos
@@ -2182,7 +2164,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if stackTop > 0L then
                             stackTop <- stackTop - 1L
                             let entry = stackBase + stackTop * entrySize
-                            pc <- load32i entry; sp <- load32i (entry + 4L)
+                            pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                             let mutable ri = 0L
                             while ri < numSlots do
                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2197,20 +2179,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let bcDecoded = Utf8.decode bcBase (pc + 1L)
                                 let bcCp = bcDecoded / 8L
                                 let bcWidth = bcDecoded &&& 7L
-                                let strDecoded = Utf8.decode sBase sp
-                                let strCp = strDecoded / 8L
-                                let strWidth = strDecoded &&& 7L
+                                let strCp = Str.get s sp
                                 let mutable sCp = strCp
                                 let mutable bCp = bcCp
                                 if flags &&& 2L <> 0L then
                                     if sCp >= 65L && sCp <= 90L then sCp <- sCp + 32L
                                     if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
-                                if sCp = bCp then pc <- pc + 1L + bcWidth; sp <- sp + strWidth
+                                if sCp = bCp then pc <- pc + 1L + bcWidth; sp <- sp + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2220,7 +2200,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2232,7 +2212,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
                             if stackTop < maxDepth then
                                 let entry = stackBase + stackTop * entrySize
-                                store32i entry t2 |> ignore; store32i (entry + 4L) sp |> ignore
+                                store32i entry (int32 t2) |> ignore; store32i (entry + 4L) (int32 sp) |> ignore
                                 let mutable j = 0L
                                 while j < numSlots do
                                     store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
@@ -2240,19 +2220,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 stackTop <- stackTop + 1L
                             pc <- t1
                         elif inst = 3L then
-                            store32i (capsBase + (load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)) * 4L) sp |> ignore
+                            store32i (capsBase + (load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)) * 4L) (int32 sp) |> ignore
                             pc <- pc + 3L
                         elif inst = 4L then
                             if sp < sLen then
-                                let decoded = Utf8.decode sBase sp
-                                let cp = decoded / 8L
-                                let width = decoded &&& 7L
-                                if flags &&& 8L <> 0L || cp <> 10L then sp <- sp + width; pc <- pc + 1L
+                                let cp = Str.get s sp
+                                if flags &&& 8L <> 0L || cp <> 10L then sp <- sp + 1L; pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2262,7 +2240,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2274,7 +2252,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2286,7 +2264,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2295,9 +2273,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         elif inst = 8L then
                             if sp < sLen then
                                 let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                let decoded = Utf8.decode sBase sp
-                                let cp = decoded / 8L
-                                let width = decoded &&& 7L
+                                let cp = Str.get s sp
                                 let rangeStart = pc + 3L
                                 let mutable bfound = 0L
                                 let mutable ri = 0L
@@ -2308,12 +2284,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     ri <- ri + 1L
                                 let inverted = (op &&& 3L) &&& 1L
                                 let matched' = if inverted = 1L then (if bfound = 0L then 1L else 0L) else bfound
-                                if matched' = 1L then sp <- sp + width; pc <- rangeStart + count * 2L
+                                if matched' = 1L then sp <- sp + 1L; pc <- rangeStart + count * 2L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry; sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                         let mutable xi = 0L
                                         while xi < numSlots do
                                             store32i (capsBase + xi * 4L) (load32i (entry + 8L + xi * 4L)) |> ignore
@@ -2323,7 +2299,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry; sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2335,19 +2311,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 allocPtrSet scratch |> ignore
                 if foundAt = -1L then tryPos <- tryPos + 1L
 
-            mkSmi foundAt
+            mkSmi (int32 foundAt)
         @>
 
         // __str_match_re: string offset -> RegExp offset -> result array or null
         // Non-global: returns first match array (like exec). Global: returns array of all match strings.
-        define "__str_match_re" <@ fun (strOff: int64) (reOff: int64) ->
+        define "__str_match_re" <@ fun (strOff: int32) (reOff: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
-            let re = reOff + heapBase()
+            let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = load32i (re + 8L)
+            let bcLen = int64 (load32i (re + 8L))
             let bcBase = re + 16L
-            let sBase = s + 4L
+
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -2355,7 +2331,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             if isGlobal = 0L then
                 // Non-global: return first match array (same as exec_from)
-                let mutable resultVal = 2L  // null
+                let mutable resultVal = 2  // null
                 let mutable tryPos = 0L
                 let mutable searching = 1L
                 while searching = 1L && tryPos <= sLen do
@@ -2367,9 +2343,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable stackTop = 0L
                     let mutable ci = 0L
                     while ci < numSlots do
-                        store32i (capsBase + ci * 4L) (-1L) |> ignore
+                        store32i (capsBase + ci * 4L) (-1) |> ignore
                         ci <- ci + 1L
-                    store32i capsBase tryPos |> ignore
+                    store32i capsBase (int32 tryPos) |> ignore
                     let mutable pc = 0L
                     let mutable sp = tryPos
                     let mutable matched = 0L
@@ -2379,8 +2355,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if stackTop > 0L then
                                 stackTop <- stackTop - 1L
                                 let entry = stackBase + stackTop * entrySize
-                                pc <- load32i entry
-                                sp <- load32i (entry + 4L)
+                                pc <- int64 (load32i entry)
+                                sp <- int64 (load32i (entry + 4L))
                                 let mutable ri = 0L
                                 while ri < numSlots do
                                     store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2391,7 +2367,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let inst = op / 4L
                             let opFlags = op &&& 3L
                             if inst = 7L then
-                                store32i (capsBase + 4L) sp |> ignore
+                                store32i (capsBase + 4L) (int32 sp) |> ignore
                                 matched <- 1L
                                 running <- 0L
                             elif inst = 0L then
@@ -2399,9 +2375,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     let bcD = Utf8.decode bcBase (pc + 1L)
                                     let bcCp = bcD / 8L
                                     let bcW = bcD &&& 7L
-                                    let strD = Utf8.decode sBase sp
-                                    let strCp = strD / 8L
-                                    let strW = strD &&& 7L
+                                    let strCp = Str.get s sp
                                     let mutable sCp = strCp
                                     let mutable bCp = bcCp
                                     if flags &&& 2L <> 0L then
@@ -2409,13 +2383,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
                                     if sCp = bCp then
                                         pc <- pc + 1L + bcW
-                                        sp <- sp + strW
+                                        sp <- sp + 1L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
                                             let entry = stackBase + stackTop * entrySize
-                                            pc <- load32i entry
-                                            sp <- load32i (entry + 4L)
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
                                             let mutable ri = 0L
                                             while ri < numSlots do
                                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2425,8 +2399,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2439,8 +2413,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
                                 if stackTop < maxDepth then
                                     let entry = stackBase + stackTop * entrySize
-                                    store32i entry t2 |> ignore
-                                    store32i (entry + 4L) sp |> ignore
+                                    store32i entry (int32 t2) |> ignore
+                                    store32i (entry + 4L) (int32 sp) |> ignore
                                     let mutable j = 0L
                                     while j < numSlots do
                                         store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
@@ -2449,22 +2423,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 pc <- t1
                             elif inst = 3L then
                                 let slot = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                store32i (capsBase + slot * 4L) sp |> ignore
+                                store32i (capsBase + slot * 4L) (int32 sp) |> ignore
                                 pc <- pc + 3L
                             elif inst = 4L then
                                 if sp < sLen then
-                                    let decoded = Utf8.decode sBase sp
-                                    let width = decoded &&& 7L
-                                    let cp = decoded / 8L
+                                    let cp = Str.get s sp
                                     if flags &&& 8L <> 0L || cp <> 10L then
-                                        sp <- sp + width
+                                        sp <- sp + 1L
                                         pc <- pc + 1L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
                                             let entry = stackBase + stackTop * entrySize
-                                            pc <- load32i entry
-                                            sp <- load32i (entry + 4L)
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
                                             let mutable ri = 0L
                                             while ri < numSlots do
                                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2474,36 +2446,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                             ri <- ri + 1L
                                     else running <- 0L
                             elif inst = 5L then
-                                if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && load8i (sBase + sp) = 10L) then
+                                if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
                                     pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                             ri <- ri + 1L
                                     else running <- 0L
                             elif inst = 6L then
-                                if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && load8i (sBase + sp - 1L) = 10L) then
+                                if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
                                     pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2512,9 +2484,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             elif inst = 8L then
                                 if sp < sLen then
                                     let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                    let decoded = Utf8.decode sBase sp
-                                    let cp = decoded / 8L
-                                    let width = decoded &&& 7L
+                                    let cp = Str.get s sp
                                     let rangeStart = pc + 3L
                                     let mutable found = 0L
                                     let mutable ri = 0L
@@ -2529,14 +2499,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     let inverted = opFlags &&& 1L
                                     let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
                                     if matched' = 1L then
-                                        sp <- sp + width
+                                        sp <- sp + 1L
                                         pc <- rangeStart + count * 2L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
                                             let entry = stackBase + stackTop * entrySize
-                                            pc <- load32i entry
-                                            sp <- load32i (entry + 4L)
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
                                             let mutable ri = 0L
                                             while ri < numSlots do
                                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2546,8 +2516,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2557,10 +2527,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let mutable lw = 0L
                                 let mutable rw = 0L
                                 if sp > 0L then
-                                    let lc = load8i (sBase + sp - 1L)
+                                    let lc = Str.get s (sp - 1L)
                                     if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then lw <- 1L
                                 if sp < sLen then
-                                    let rc = load8i (sBase + sp)
+                                    let rc = Str.get s sp
                                     if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then rw <- 1L
                                 let ib = if lw <> rw then 1L else 0L
                                 let wa = if opFlags &&& 1L = 0L then 1L else 0L
@@ -2570,8 +2540,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2584,13 +2554,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
                         let mutable gi = 0L
                         while gi <= numGroups do
-                            let gs = load32i (capsBase + gi * 2L * 4L)
-                            let ge = load32i (capsBase + (gi * 2L + 1L) * 4L)
+                            let gs = int64 (load32i (capsBase + gi * 2L * 4L))
+                            let ge = int64 (load32i (capsBase + (gi * 2L + 1L) * 4L))
                             if gs >= 0L && ge >= 0L && ge >= gs then
                                 Arr.set resultArr gi (Str.sub s gs (ge - gs))
-                            else Arr.set resultArr gi 3L
+                            else Arr.set resultArr gi 3
                             gi <- gi + 1L
-                        resultVal <- resultArr - heapBase()
+                        resultVal <- toOffset resultArr
                         searching <- 0L
                     else
                         allocPtrSet scratch |> ignore
@@ -2612,9 +2582,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable stackTop = 0L
                     let mutable ci = 0L
                     while ci < numSlots do
-                        store32i (capsBase + ci * 4L) (-1L) |> ignore
+                        store32i (capsBase + ci * 4L) (-1) |> ignore
                         ci <- ci + 1L
-                    store32i capsBase tryPos |> ignore
+                    store32i capsBase (int32 tryPos) |> ignore
                     let mutable pc = 0L
                     let mutable sp = tryPos
                     let mutable matched = 0L
@@ -2624,8 +2594,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if stackTop > 0L then
                                 stackTop <- stackTop - 1L
                                 let entry = stackBase + stackTop * entrySize
-                                pc <- load32i entry
-                                sp <- load32i (entry + 4L)
+                                pc <- int64 (load32i entry)
+                                sp <- int64 (load32i (entry + 4L))
                                 let mutable ri = 0L
                                 while ri < numSlots do
                                     store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2636,7 +2606,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let inst = op / 4L
                             let opFlags = op &&& 3L
                             if inst = 7L then
-                                store32i (capsBase + 4L) sp |> ignore
+                                store32i (capsBase + 4L) (int32 sp) |> ignore
                                 matched <- 1L
                                 running <- 0L
                             elif inst = 0L then
@@ -2644,9 +2614,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     let bcD = Utf8.decode bcBase (pc + 1L)
                                     let bcCp = bcD / 8L
                                     let bcW = bcD &&& 7L
-                                    let strD = Utf8.decode sBase sp
-                                    let strCp = strD / 8L
-                                    let strW = strD &&& 7L
+                                    let strCp = Str.get s sp
                                     let mutable sCp = strCp
                                     let mutable bCp = bcCp
                                     if flags &&& 2L <> 0L then
@@ -2654,13 +2622,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
                                     if sCp = bCp then
                                         pc <- pc + 1L + bcW
-                                        sp <- sp + strW
+                                        sp <- sp + 1L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
                                             let entry = stackBase + stackTop * entrySize
-                                            pc <- load32i entry
-                                            sp <- load32i (entry + 4L)
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
                                             let mutable ri = 0L
                                             while ri < numSlots do
                                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2670,8 +2638,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2684,8 +2652,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
                                 if stackTop < maxDepth then
                                     let entry = stackBase + stackTop * entrySize
-                                    store32i entry t2 |> ignore
-                                    store32i (entry + 4L) sp |> ignore
+                                    store32i entry (int32 t2) |> ignore
+                                    store32i (entry + 4L) (int32 sp) |> ignore
                                     let mutable j = 0L
                                     while j < numSlots do
                                         store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
@@ -2694,22 +2662,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 pc <- t1
                             elif inst = 3L then
                                 let slot = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                store32i (capsBase + slot * 4L) sp |> ignore
+                                store32i (capsBase + slot * 4L) (int32 sp) |> ignore
                                 pc <- pc + 3L
                             elif inst = 4L then
                                 if sp < sLen then
-                                    let decoded = Utf8.decode sBase sp
-                                    let width = decoded &&& 7L
-                                    let cp = decoded / 8L
+                                    let cp = Str.get s sp
                                     if flags &&& 8L <> 0L || cp <> 10L then
-                                        sp <- sp + width
+                                        sp <- sp + 1L
                                         pc <- pc + 1L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
                                             let entry = stackBase + stackTop * entrySize
-                                            pc <- load32i entry
-                                            sp <- load32i (entry + 4L)
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
                                             let mutable ri = 0L
                                             while ri < numSlots do
                                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2719,36 +2685,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                             ri <- ri + 1L
                                     else running <- 0L
                             elif inst = 5L then
-                                if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && load8i (sBase + sp) = 10L) then
+                                if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
                                     pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                             ri <- ri + 1L
                                     else running <- 0L
                             elif inst = 6L then
-                                if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && load8i (sBase + sp - 1L) = 10L) then
+                                if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
                                     pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2757,9 +2723,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             elif inst = 8L then
                                 if sp < sLen then
                                     let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                    let decoded = Utf8.decode sBase sp
-                                    let cp = decoded / 8L
-                                    let width = decoded &&& 7L
+                                    let cp = Str.get s sp
                                     let rangeStart = pc + 3L
                                     let mutable found = 0L
                                     let mutable ri = 0L
@@ -2774,14 +2738,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     let inverted = opFlags &&& 1L
                                     let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
                                     if matched' = 1L then
-                                        sp <- sp + width
+                                        sp <- sp + 1L
                                         pc <- rangeStart + count * 2L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
                                             let entry = stackBase + stackTop * entrySize
-                                            pc <- load32i entry
-                                            sp <- load32i (entry + 4L)
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
                                             let mutable ri = 0L
                                             while ri < numSlots do
                                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2791,8 +2755,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2802,10 +2766,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let mutable lw = 0L
                                 let mutable rw = 0L
                                 if sp > 0L then
-                                    let lc = load8i (sBase + sp - 1L)
+                                    let lc = Str.get s (sp - 1L)
                                     if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then lw <- 1L
                                 if sp < sLen then
-                                    let rc = load8i (sBase + sp)
+                                    let rc = Str.get s sp
                                     if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then rw <- 1L
                                 let ib = if lw <> rw then 1L else 0L
                                 let wa = if opFlags &&& 1L = 0L then 1L else 0L
@@ -2815,8 +2779,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2824,10 +2788,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     else running <- 0L
                             else pc <- pc + 1L
                     if matched = 1L then
-                        let ms = load32i capsBase
-                        let me = load32i (capsBase + 4L)
-                        store32i (posBase + matchCount * 8L) ms |> ignore
-                        store32i (posBase + matchCount * 8L + 4L) me |> ignore
+                        let ms = int64 (load32i capsBase)
+                        let me = int64 (load32i (capsBase + 4L))
+                        store32i (posBase + matchCount * 8L) (int32 ms) |> ignore
+                        store32i (posBase + matchCount * 8L + 4L) (int32 me) |> ignore
                         matchCount <- matchCount + 1L
                         // Advance past match; if zero-length, advance by 1 byte
                         if me > ms then tryPos <- me
@@ -2835,28 +2799,28 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else tryPos <- tryPos + 1L
                     allocPtrSet (posBase + maxMatches * 8L) |> ignore
 
-                if matchCount = 0L then 2L  // null
+                if matchCount = 0L then 2  // null
                 else
                     let resultArr = Arr.create matchCount
                     allocPtrSet (resultArr + ((8L + matchCount * 4L + 7L) &&& (~~~7L))) |> ignore
                     let mutable mi = 0L
                     while mi < matchCount do
-                        let ms = load32i (posBase + mi * 8L)
-                        let me = load32i (posBase + mi * 8L + 4L)
+                        let ms = int64 (load32i (posBase + mi * 8L))
+                        let me = int64 (load32i (posBase + mi * 8L + 4L))
                         Arr.set resultArr mi (Str.sub s ms (me - ms))
                         mi <- mi + 1L
-                    resultArr - heapBase()
+                    toOffset resultArr
         @>
 
         // __str_replace_re: string offset -> RegExp offset -> replacement string offset -> result string offset
-        define "__str_replace_re" <@ fun (strOff: int64) (reOff: int64) (replOff: int64) ->
+        define "__str_replace_re" <@ fun (strOff: int32) (reOff: int32) (replOff: int32) ->
             let s = Str.open_ strOff
             let sLen = Str.length s
-            let re = reOff + heapBase()
+            let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = load32i (re + 8L)
+            let bcLen = int64 (load32i (re + 8L))
             let bcBase = re + 16L
-            let sBase = s + 4L
+
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
@@ -2880,9 +2844,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable stackTop = 0L
                 let mutable ci = 0L
                 while ci < numSlots do
-                    store32i (capsBase + ci * 4L) (-1L) |> ignore
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
                     ci <- ci + 1L
-                store32i capsBase tryPos |> ignore
+                store32i capsBase (int32 tryPos) |> ignore
                 let mutable pc = 0L
                 let mutable sp = tryPos
                 let mutable matched = 0L
@@ -2892,8 +2856,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if stackTop > 0L then
                             stackTop <- stackTop - 1L
                             let entry = stackBase + stackTop * entrySize
-                            pc <- load32i entry
-                            sp <- load32i (entry + 4L)
+                            pc <- int64 (load32i entry)
+                            sp <- int64 (load32i (entry + 4L))
                             let mutable ri = 0L
                             while ri < numSlots do
                                 store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2904,7 +2868,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let inst = op / 4L
                         let opFlags = op &&& 3L
                         if inst = 7L then
-                            store32i (capsBase + 4L) sp |> ignore
+                            store32i (capsBase + 4L) (int32 sp) |> ignore
                             matched <- 1L
                             running <- 0L
                         elif inst = 0L then
@@ -2912,9 +2876,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let bcD = Utf8.decode bcBase (pc + 1L)
                                 let bcCp = bcD / 8L
                                 let bcW = bcD &&& 7L
-                                let strD = Utf8.decode sBase sp
-                                let strCp = strD / 8L
-                                let strW = strD &&& 7L
+                                let strCp = Str.get s sp
                                 let mutable sCp = strCp
                                 let mutable bCp = bcCp
                                 if flags &&& 2L <> 0L then
@@ -2922,13 +2884,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
                                 if sCp = bCp then
                                     pc <- pc + 1L + bcW
-                                    sp <- sp + strW
+                                    sp <- sp + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2938,8 +2900,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry
-                                    sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2952,8 +2914,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
                             if stackTop < maxDepth then
                                 let entry = stackBase + stackTop * entrySize
-                                store32i entry t2 |> ignore
-                                store32i (entry + 4L) sp |> ignore
+                                store32i entry (int32 t2) |> ignore
+                                store32i (entry + 4L) (int32 sp) |> ignore
                                 let mutable j = 0L
                                 while j < numSlots do
                                     store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
@@ -2962,22 +2924,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pc <- t1
                         elif inst = 3L then
                             let slot = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                            store32i (capsBase + slot * 4L) sp |> ignore
+                            store32i (capsBase + slot * 4L) (int32 sp) |> ignore
                             pc <- pc + 3L
                         elif inst = 4L then
                             if sp < sLen then
-                                let decoded = Utf8.decode sBase sp
-                                let width = decoded &&& 7L
-                                let cp = decoded / 8L
+                                let cp = Str.get s sp
                                 if flags &&& 8L <> 0L || cp <> 10L then
-                                    sp <- sp + width
+                                    sp <- sp + 1L
                                     pc <- pc + 1L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -2987,36 +2947,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry
-                                    sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                         ri <- ri + 1L
                                 else running <- 0L
                         elif inst = 5L then
-                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && load8i (sBase + sp) = 10L) then
+                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
                                 pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry
-                                    sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                         ri <- ri + 1L
                                 else running <- 0L
                         elif inst = 6L then
-                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && load8i (sBase + sp - 1L) = 10L) then
+                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
                                 pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry
-                                    sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -3025,9 +2985,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         elif inst = 8L then
                             if sp < sLen then
                                 let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
-                                let decoded = Utf8.decode sBase sp
-                                let cp = decoded / 8L
-                                let width = decoded &&& 7L
+                                let cp = Str.get s sp
                                 let rangeStart = pc + 3L
                                 let mutable found = 0L
                                 let mutable ri = 0L
@@ -3042,14 +3000,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let inverted = opFlags &&& 1L
                                 let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
                                 if matched' = 1L then
-                                    sp <- sp + width
+                                    sp <- sp + 1L
                                     pc <- rangeStart + count * 2L
                                 else
                                     if stackTop > 0L then
                                         stackTop <- stackTop - 1L
                                         let entry = stackBase + stackTop * entrySize
-                                        pc <- load32i entry
-                                        sp <- load32i (entry + 4L)
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
                                         let mutable ri = 0L
                                         while ri < numSlots do
                                             store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -3059,8 +3017,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry
-                                    sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -3070,10 +3028,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let mutable lw = 0L
                             let mutable rw = 0L
                             if sp > 0L then
-                                let lc = load8i (sBase + sp - 1L)
+                                let lc = Str.get s (sp - 1L)
                                 if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then lw <- 1L
                             if sp < sLen then
-                                let rc = load8i (sBase + sp)
+                                let rc = Str.get s sp
                                 if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then rw <- 1L
                             let ib = if lw <> rw then 1L else 0L
                             let wa = if opFlags &&& 1L = 0L then 1L else 0L
@@ -3083,8 +3041,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
                                     let entry = stackBase + stackTop * entrySize
-                                    pc <- load32i entry
-                                    sp <- load32i (entry + 4L)
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
                                     let mutable ri = 0L
                                     while ri < numSlots do
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
@@ -3092,10 +3050,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 else running <- 0L
                         else pc <- pc + 1L
                 if matched = 1L then
-                    let ms = load32i capsBase
-                    let me = load32i (capsBase + 4L)
-                    store32i (posBase + matchCount * 8L) ms |> ignore
-                    store32i (posBase + matchCount * 8L + 4L) me |> ignore
+                    let ms = int64 (load32i capsBase)
+                    let me = int64 (load32i (capsBase + 4L))
+                    store32i (posBase + matchCount * 8L) (int32 ms) |> ignore
+                    store32i (posBase + matchCount * 8L + 4L) (int32 me) |> ignore
                     matchCount <- matchCount + 1L
                     if isGlobal = 0L then tryPos <- sLen + 1L  // stop after first match
                     elif me > ms then tryPos <- me
@@ -3113,9 +3071,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable prevEnd = 0L
                 let mutable mi = 0L
                 while mi < matchCount do
-                    let ms = load32i (posBase + mi * 8L)
+                    let ms = int64 (load32i (posBase + mi * 8L))
                     totalLen <- totalLen + (ms - prevEnd) + replLen
-                    prevEnd <- load32i (posBase + mi * 8L + 4L)
+                    prevEnd <- int64 (load32i (posBase + mi * 8L + 4L))
                     mi <- mi + 1L
                 totalLen <- totalLen + (sLen - prevEnd)  // trailing non-matched segment
 
@@ -3124,8 +3082,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 prevEnd <- 0L
                 mi <- 0L
                 while mi < matchCount do
-                    let ms = load32i (posBase + mi * 8L)
-                    let me = load32i (posBase + mi * 8L + 4L)
+                    let ms = int64 (load32i (posBase + mi * 8L))
+                    let me = int64 (load32i (posBase + mi * 8L + 4L))
                     // Copy non-matched segment
                     let segLen = ms - prevEnd
                     if segLen > 0L then Str.copy result wp s prevEnd segLen
@@ -3149,43 +3107,188 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // status: Smi(0)=active, Smi(1)=done
         // continuation: 32-bit heap-relative closure offset (0 = none)
         // exception: JS value (undefined normally, error value when .throw() called)
-        define "__gen_create" <@ fun (_: int64) ->
+        define "__gen_create" <@ fun (_: int32) ->
             let p = allocPtr()
             allocPtrSet (p + 24L) |> ignore
-            store32i p (2L ||| (4L <<< 16)) |> ignore  // header: tag=2(Object), slotCount=4
-            store32i (p + 4L) 2L |> ignore              // shapeId = empty shape (2)
-            store32i (p + 8L) 1L |> ignore              // status = Smi(0) = active
-            store32i (p + 12L) 0L |> ignore             // continuation = 0 (no cont)
-            store32i (p + 16L) 3L |> ignore             // exception = undefined
-            p - heapBase()
+            store32i p (int32 (2L ||| (4L <<< 16))) |> ignore  // header: tag=2(Object), slotCount=4
+            store32i (p + 4L) 2 |> ignore              // shapeId = empty shape (2)
+            store32i (p + 8L) 1 |> ignore              // status = Smi(0) = active
+            store32i (p + 12L) 0 |> ignore             // continuation = 0 (no cont)
+            store32i (p + 16L) 3 |> ignore             // exception = undefined
+            toOffset p
         @>
 
         // Save continuation closure to generator state
         // cont is already heap-relative (Linearity closures use heap-relative offsets)
-        define "__gen_save_cont" <@ fun (genState: int64) (cont: int64) ->
-            let p = genState + heapBase()
-            store32i (p + 8L) 1L |> ignore              // status = Smi(0) = active
+        define "__gen_save_cont" <@ fun (genState: int32) (cont: int32) ->
+            let p = toAbsolute genState
+            store32i (p + 8L) 1 |> ignore              // status = Smi(0) = active
             store32i (p + 12L) cont |> ignore            // continuation = heap-relative closure offset
-            0L
+            0
         @>
 
         // Mark generator as done
-        define "__gen_set_done" <@ fun (genState: int64) ->
-            let p = genState + heapBase()
-            store32i (p + 8L) 9L |> ignore              // status = Smi(1) = done
-            store32i (p + 12L) 0L |> ignore             // clear continuation
-            0L
+        define "__gen_set_done" <@ fun (genState: int32) ->
+            let p = toAbsolute genState
+            store32i (p + 8L) 9 |> ignore              // status = Smi(1) = done
+            store32i (p + 12L) 0 |> ignore             // clear continuation
+            0
         @>
 
         // Check throwPending: if not undefined (3), clear and return the error; else return undefined
-        define "__gen_check_throw" <@ fun (genState: int64) ->
-            let p = genState + heapBase()
+        define "__gen_check_throw" <@ fun (genState: int32) ->
+            let p = toAbsolute genState
             let throwVal = load32i (p + 16L)             // throwPending at offset 16
-            if throwVal <> 3L then                        // 3 = undefined tag
-                store32i (p + 16L) 3L |> ignore           // clear throwPending
+            if throwVal <> 3 then                        // 3 = undefined tag
+                store32i (p + 16L) 3 |> ignore           // clear throwPending
                 throwVal
             else
-                3L                                        // return undefined
+                3                                        // return undefined
+        @>
+
+        // =========================================================================
+        // Math builtins (IEEE 754 bit manipulation in QuoteLang)
+        // =========================================================================
+
+        // Math.abs: clear sign bit for HeapNumber, negate-if-negative for Smi
+        define "__math_abs" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                // Smi: decode, abs, re-encode
+                let n = decodeSmi x
+                if n < 0 then mkSmi (0 - n) else x
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    // Clear sign bit
+                    Num.create (bits &&& 0x7FFFFFFFFFFFFFFFL)
+                else x
+            else x
+        @>
+
+        // Math.floor: round towards negative infinity
+        // Smi → identity (already integer)
+        // HeapNumber → IEEE 754 bit manipulation
+        define "__math_floor" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then x  // Smi is already integer
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let sign = bits &&& 0x8000000000000000L
+                    let unbiased = exp - 1023L
+                    if exp = 0x7FFL then x  // NaN/Inf: return as-is
+                    elif unbiased >= 52L then x  // Already integer (large enough)
+                    elif unbiased < 0L then
+                        // |value| < 1
+                        if sign = 0L then mkSmi 0  // positive: floor → 0
+                        else mkSmi (0 - 1)  // negative: floor → -1
+                    else
+                        // Mask off fractional bits
+                        let fracBits = 52L - unbiased
+                        let fracMask = (1L <<< int fracBits) - 1L
+                        let hasFrac = (bits &&& fracMask) <> 0L
+                        let truncated = bits &&& (~~~fracMask)
+                        if sign <> 0L && hasFrac then
+                            // Negative with fraction: subtract 1 ULP from integer part
+                            // Add 1 to the integer portion of mantissa
+                            Num.create (truncated + (1L <<< int fracBits))
+                        else
+                            Num.create truncated
+                else x
+            else x
+        @>
+
+        // Math.ceil: round towards positive infinity
+        // ceil(x) = -floor(-x)
+        define "__math_ceil" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then x  // Smi is already integer
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let sign = bits &&& 0x8000000000000000L
+                    let unbiased = exp - 1023L
+                    if exp = 0x7FFL then x  // NaN/Inf
+                    elif unbiased >= 52L then x  // Already integer
+                    elif unbiased < 0L then
+                        // |value| < 1
+                        if sign <> 0L then mkSmi 0  // negative: ceil → 0  (or -0, but Smi 0 is fine)
+                        else mkSmi 1  // positive: ceil → 1
+                    else
+                        let fracBits = 52L - unbiased
+                        let fracMask = (1L <<< int fracBits) - 1L
+                        let hasFrac = (bits &&& fracMask) <> 0L
+                        let truncated = bits &&& (~~~fracMask)
+                        if sign = 0L && hasFrac then
+                            // Positive with fraction: add 1 ULP
+                            Num.create (truncated + (1L <<< int fracBits))
+                        else
+                            Num.create truncated
+                else x
+            else x
+        @>
+
+        // Math.round: round to nearest integer (ties to +Infinity)
+        // round(x) = floor(x + 0.5) for positive, ceil(x - 0.5) for negative
+        // Simplified: if fractional part >= 0.5, round away from zero
+        define "__math_round" <@ fun (x: int32) ->
+            let tag = x &&& 7
+            if tag = 1 then x  // Smi is already integer
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then  // HeapNumber
+                    let bits = Num.bits absX
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let sign = bits &&& 0x8000000000000000L
+                    let unbiased = exp - 1023L
+                    if exp = 0x7FFL then x  // NaN/Inf
+                    elif unbiased >= 52L then x  // Already integer
+                    elif unbiased < -1L then
+                        // |value| < 0.5 → round to 0
+                        mkSmi 0
+                    elif unbiased = -1L then
+                        // 0.5 <= |value| < 1
+                        if sign = 0L then mkSmi 1  // positive: round to 1
+                        else mkSmi 0  // negative: round to 0 (ties to +Inf)
+                    else
+                        let fracBits = 52L - unbiased
+                        let fracMask = (1L <<< int fracBits) - 1L
+                        let halfBit = 1L <<< (int fracBits - 1)
+                        let frac = bits &&& fracMask
+                        let truncated = bits &&& (~~~fracMask)
+                        if sign = 0L then
+                            // Positive: round up if frac >= 0.5
+                            if frac >= halfBit then
+                                Num.create (truncated + (1L <<< int fracBits))
+                            else
+                                Num.create truncated
+                        else
+                            // Negative: round up (towards zero) if frac > 0.5
+                            if frac > halfBit then
+                                Num.create (truncated + (1L <<< int fracBits))
+                            else
+                                Num.create truncated
+                else x
+            else x
+        @>
+
+        // =========================================================================
+        // Object method builtins
+        // =========================================================================
+
+        // Object.prototype.toString: return "[object Object]" string literal
+        define "__method_obj_toString" <@ fun (obj: int32) ->
+            Str.literal "[object Object]"
         @>
 
         // Register extra builtins (SpecBuiltins etc.) into same batch

@@ -5,23 +5,24 @@ open Js.Lang.Ast
 open Js.Runtime.Context
 // Alias for Builtins module (hashPropertyName, etc.)
 module Builtins = Js.Runtime.Builtins
-module NetBuiltins = Js.Interp.NetBuiltins
+module NetRuntime = Js.Runtime.NetRuntime
 open Js.IR.Types
 // Alias for HighLang to avoid conflicts with Js.Lang.Ast.Expr
 module HL = Js.IR.HighLang
 
 // Special values using 3-bit tagging scheme
 // No longer stored in heap - these are immediate values encoded in the tag bits
+// Tag constants are int64 since HL.Lit(LInt n) uses int64
 module SpecialValues =
     open Js.Value.Tagged
 
-    /// Get the 64-bit tagged value for null (tag = 010)
+    /// Get the tagged value for null (tag = 010)
     let nullValue () = Tag.Null
-    /// Get the 64-bit tagged value for undefined (tag = 011)
+    /// Get the tagged value for undefined (tag = 011)
     let undefinedValue () = Tag.Undefined
-    /// Get the 64-bit tagged value for true (tag = 101)
+    /// Get the tagged value for true (tag = 101)
     let trueValue () = Tag.True
-    /// Get the 64-bit tagged value for false (tag = 100)
+    /// Get the tagged value for false (tag = 100)
     let falseValue () = Tag.False
 
 // ============================================================================
@@ -695,7 +696,7 @@ let private getPreludeGlobals () : Map<string, int64> =
     let globalNames = ["Math"]
     globalNames
     |> List.choose (fun name ->
-        match Js.Interp.NetBuiltins.tryGetGlobal name with
+        match Js.Runtime.NetRuntime.tryGetGlobal name with
         | Some value -> Some (name, value)
         | None -> None)
     |> Map.ofList
@@ -794,9 +795,7 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
 /// Returns a list of HL.Expr statements to append after the variable's Set.
 let emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
     let (nameStr, namePre) = emitStringAlloc ctx name
-    let globalThisAbs = NetBuiltins.getGlobalThis()
-    let heapBase = int64 (Js.Value.Tagged.heapBase)
-    let globalThisOff = globalThisAbs - heapBase
+    let globalThisOff = NetRuntime.getGlobalThis()
     let tmp = fresh ctx "gs"
     namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
         [HL.Const globalThisOff; nameStr; HL.Var name]))]
@@ -880,10 +879,11 @@ let emitObjAlloc (ctx: CompileCtx) (numSlots: SlotIndex) (shapeId: int64) : HL.E
     let newPtrTmp = fresh ctx "newptr"
     let addrTmp = fresh ctx "saddr"
     // Size = 4 (header) + 4 (shapeId) + numSlots * 4, rounded up to 8-byte alignment
-    let rawSize = 8L + numSlots * 4L
+    let numSlots64 = int64 numSlots
+    let rawSize = 8L + numSlots64 * 4L
     let size = (rawSize + 7L) &&& ~~~7L  // Round up to 8
     // slotCount = 1 + numSlots (shapeId is slot 0, properties are slots 1..numSlots)
-    let header = HeapTags.mkHeader HeapTags.Object (1L + numSlots)
+    let header = HeapTags.mkHeader HeapTags.Object (1L + numSlots64)
     let stmts = [
         // Capture current alloc pointer (reads R12) - absolute address
         HL.Set(ptrTmp, HL.AllocPtr)
@@ -1219,14 +1219,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Check if it's a global from prelude (Array, Math, Promise, etc.)
         match Map.tryFind name ctx.Globals with
         | Some value ->
-            // Global found - convert absolute address to offset for JIT code
-            let jitValue =
-                let tag = value &&& 7L
-                if tag = 0L && value <> 0L then
-                    // Heap pointer: convert to offset from heap base
-                    value - int64 (Js.Runtime.Heap.get().FromSpaceBase())
-                else value
-            (HL.Const jitValue, [])
+            // Global found - value is already a tagged 32-bit heap offset (stored as int64)
+            (HL.Const value, [])
         | None ->
             // Check if variable is boxed (mutable capture)
             match Map.tryFind name ctx.BoxedVars with
@@ -1244,7 +1238,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let propHash = Builtins.hashPropertyName name
                     let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
                     let icAddr = ctx.ICData.Allocate(emptyShape.Id, 0)
-                    let globalThisOff = NetBuiltins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
+                    let globalThisOff = NetRuntime.getGlobalThis()
                     let objTmp = fresh ctx "gobj"
                     (HL.ICGet(HL.Var objTmp, propHash, int64 icAddr), [HL.Set(objTmp, HL.Const globalThisOff)])
 
@@ -2273,7 +2267,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Method call on known global (Math.min, etc.)
         // Use direct slot access since we know the shape at compile time
         let globalAddr = ctx.Globals.[objName]
-        let objPtr = nativeint globalAddr
+        let objPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 globalAddr))
         let shapeId = Js.Object.JsObject.readShapeId objPtr
         match Js.Object.Shape.registry.GetShape(int64 shapeId) with
         | Some shape ->
@@ -2282,11 +2276,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 // Compile arguments
                 let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
-                // Direct slot read for method (convert absolute addr to offset for JIT)
+                // Direct slot read for method (value is already a heap offset)
                 let methodTmp = fresh ctx "method"
                 let slotConst = HL.Const (int64 slotIdx)
-                let globalOffset = globalAddr - int64 (Js.Runtime.Heap.get().FromSpaceBase())
-                let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalOffset) slotConst
+                let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalAddr) slotConst
 
                 // Extract function pointer from closure
                 let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var methodTmp)
@@ -3252,20 +3245,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | Some globalAddr ->
                 // Global object - query shape from global registry at compile time
                 // and emit direct slot read for efficiency
-                let objPtr = nativeint globalAddr
+                let objPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 globalAddr))
                 let shapeId = Js.Object.JsObject.readShapeId objPtr
                 match Js.Object.Shape.registry.GetShape(shapeId) with
                 | Some shape ->
                     match shape.PropertyMap.TryGetValue(prop) with
                     | true, slotIdx ->
-                        // Direct slot read: header(8) + slot*4 (convert absolute addr to offset)
+                        // Direct slot read (globalAddr is already a heap offset)
                         let slotConst = HL.Const (int64 slotIdx)
-                        let globalOffset = globalAddr - int64 (Js.Runtime.Heap.get().FromSpaceBase())
-                        let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalOffset) slotConst
+                        let (getExpr, getStmts) = emitObjGet ctx (HL.Const globalAddr) slotConst
                         (getExpr, getStmts)
                     | false, _ ->
                         // Property not found on global - return undefined
-                        (HL.Const Js.Value.Tagged.jsUndefined, [])
+                        (HL.Const (int64 Js.Value.Tagged.jsUndefined), [])
                 | None ->
                     // Shape not found - shouldn't happen
                     failwithf "Global '%s' has unknown shape %d" objName shapeId
@@ -3342,7 +3334,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             else
                 // Free variable: set as globalThis property only (no local SSA)
                 let (nameStr, namePre) = emitStringAlloc ctx name
-                let globalThisOff = NetBuiltins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
+                let globalThisOff = NetRuntime.getGlobalThis()
                 let tmp = fresh ctx "gs"
                 (v, pre @ namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
                     [HL.Const globalThisOff; nameStr; v]))])
@@ -3647,7 +3639,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         if hasComputed then
             // Computed property names: allocate empty object, set all properties via runtime builtin
             let objTmp = fresh ctx "cobj"
-            let numSlots = int64 props.Length
+            let numSlots = props.Length
             let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
             let (allocExpr, allocPre) = emitObjAlloc ctx numSlots emptyShape.Id
             let propStmts =
@@ -3675,7 +3667,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let shape = ctx.Shapes.GetOrCreate(layout)
 
             let objTmp = fresh ctx "obj"
-            let numSlots = if props.IsEmpty then 8L else int64 props.Length
+            let numSlots = if props.IsEmpty then 8 else props.Length
 
             // Allocate object using bump pointer allocation with shape ID
             let (allocExpr, allocPre) = emitObjAlloc ctx numSlots shape.Id
@@ -3807,7 +3799,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let objTmp = fresh ctx "map"
         let layout = Map.ofList [("__size", 0)]
         let shape = ctx.Shapes.GetOrCreate(layout)
-        let (allocExpr, allocPre) = emitObjAlloc ctx 16L shape.Id
+        let (allocExpr, allocPre) = emitObjAlloc ctx 16 shape.Id
         let smiZero = HL.Const 1L  // Smi(0)
         let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) (HL.Const 0L) smiZero
         (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)] @ setStmts)
@@ -3820,7 +3812,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let objTmp = fresh ctx "set"
         let layout = Map.ofList [("__size", 0)]
         let shape = ctx.Shapes.GetOrCreate(layout)
-        let (allocExpr, allocPre) = emitObjAlloc ctx 16L shape.Id
+        let (allocExpr, allocPre) = emitObjAlloc ctx 16 shape.Id
         let smiZero = HL.Const 1L
         let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) (HL.Const 0L) smiZero
         (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)] @ setStmts)
@@ -3865,7 +3857,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | _ -> argExprs
 
         // Allocate new object with empty shape (8 slots capacity)
-        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L (Js.Object.Shape.registry.EmptyShape.Id)
+        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8 (Js.Object.Shape.registry.EmptyShape.Id)
         let newObjTmp = fresh ctx "newobj"
 
         // Add lambda-lifted capture args if any
@@ -3914,7 +3906,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
         // Allocate new object with empty shape (8 slots capacity)
-        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8L (Js.Object.Shape.registry.EmptyShape.Id)
+        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8 (Js.Object.Shape.registry.EmptyShape.Id)
         let newObjTmp = fresh ctx "newobj"
 
         // Extract function pointer from constructor closure
@@ -4350,7 +4342,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Helper: build {value: valExpr, done: doneExpr} and return it
         let emitIterResult (nCtx: CompileCtx) valExpr doneExpr =
             let irObj = fresh nCtx "iterRes"
-            let (irAlloc, irAllocPre) = emitObjAlloc nCtx 2L iterResultShape.Id
+            let (irAlloc, irAllocPre) = emitObjAlloc nCtx 2 iterResultShape.Id
             let (_, irSetVal) = emitObjSet nCtx (HL.Var irObj) (HL.Const 0L) valExpr
             let (_, irSetDone) = emitObjSet nCtx (HL.Var irObj) (HL.Const 1L) doneExpr
             (irObj, irAllocPre @ [HL.Set(irObj, irAlloc)] @ irSetVal @ irSetDone)
@@ -4447,7 +4439,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (retGenStateLoad, retGenStateLoadStmts) = emitClosureGetCapture returnCtx (HL.Var returnClosureParam) 0
         let retGsVar = fresh returnCtx "gs"
         let retDoneObj = fresh returnCtx "retIterRes"
-        let (retDoneAlloc, retDoneAllocPre) = emitObjAlloc returnCtx 2L iterResultShape.Id
+        let (retDoneAlloc, retDoneAllocPre) = emitObjAlloc returnCtx 2 iterResultShape.Id
         let (_, retSetVal) = emitObjSet returnCtx (HL.Var retDoneObj) (HL.Const 0L) (HL.Var returnValParam)
         let (_, retSetDone) = emitObjSet returnCtx (HL.Var retDoneObj) (HL.Const 1L) (HL.Const(SpecialValues.trueValue()))
 
@@ -4592,7 +4584,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         let genObjLayout = Map.ofList [("next", 0); ("return", 1); ("throw", 2)]
         let genObjShape = ctx.Shapes.GetOrCreate(genObjLayout)
-        let (genObjAlloc, genObjAllocPre) = emitObjAlloc ctx 3L genObjShape.Id
+        let (genObjAlloc, genObjAllocPre) = emitObjAlloc ctx 3 genObjShape.Id
         let (_, genObjSetNext) = emitObjSet ctx (HL.Var objTmp) (HL.Const 0L) (HL.Var nextClosureTmp)
         let (_, genObjSetReturn) = emitObjSet ctx (HL.Var objTmp) (HL.Const 1L) (HL.Var returnClosureTmp)
         let (_, genObjSetThrow) = emitObjSet ctx (HL.Var objTmp) (HL.Const 2L) (HL.Var throwClosureTmp)
@@ -5693,9 +5685,7 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     let globalSets =
         if escapingTopLevel.IsEmpty then []
         else
-            let globalThisAbs = NetBuiltins.getGlobalThis()
-            let heapBase = int64 (Js.Value.Tagged.heapBase)
-            let globalThisOff = globalThisAbs - heapBase
+            let globalThisOff = NetRuntime.getGlobalThis()
             escapingTopLevel |> List.collect (fun name ->
                 let (nameStr, namePre) = emitStringAlloc ctx name
                 let tmp = fresh ctx "gs"

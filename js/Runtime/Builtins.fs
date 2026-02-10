@@ -152,7 +152,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             // Convert offset to absolute address for heap access
             let ptr = obj + QMarkers.heapBase()
-            let shapeIdRaw = load32i(ptr + 4L)  // shapeId at offset 4 (after uniform header)
+            let shapeIdRaw = int64 (load32i(ptr + 4L))  // shapeId at offset 4 (after uniform header)
 
             // Shape table lookup
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
@@ -163,42 +163,42 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let desc0Addr = shapeDescAddr + shapeHeaderSize
             let desc0Hash = load64i(desc0Addr + descNameHashOffset)
             if desc0Hash = propHash then
-                let slot0 = load32i(desc0Addr + descSlotIndexOffset)
+                let slot0 = int64 (load32i(desc0Addr + descSlotIndexOffset))
                 let byteOff = 8L + slot0 * 4L
                 store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                store32i(icDataAddr + icByteOffsetOffset) byteOff |> ignore
+                store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
                 // Read 32-bit slot value (already an offset, zero-extended)
-                load32i(ptr + byteOff)
+                int64 (load32i(ptr + byteOff))
             else
                 // Check descriptor 1
                 let desc1Addr = desc0Addr + propDescSize
                 let desc1Hash = load64i(desc1Addr + descNameHashOffset)
                 if desc1Hash = propHash then
-                    let slot1 = load32i(desc1Addr + descSlotIndexOffset)
+                    let slot1 = int64 (load32i(desc1Addr + descSlotIndexOffset))
                     let byteOff = 8L + slot1 * 4L
                     store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(icDataAddr + icByteOffsetOffset) byteOff |> ignore
-                    load32i(ptr + byteOff)
+                    store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
+                    int64 (load32i(ptr + byteOff))
                 else
                     // Check descriptor 2
                     let desc2Addr = desc1Addr + propDescSize
                     let desc2Hash = load64i(desc2Addr + descNameHashOffset)
                     if desc2Hash = propHash then
-                        let slot2 = load32i(desc2Addr + descSlotIndexOffset)
+                        let slot2 = int64 (load32i(desc2Addr + descSlotIndexOffset))
                         let byteOff = 8L + slot2 * 4L
                         store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                        store32i(icDataAddr + icByteOffsetOffset) byteOff |> ignore
-                        load32i(ptr + byteOff)
+                        store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
+                        int64 (load32i(ptr + byteOff))
                     else
                         // Check descriptor 3
                         let desc3Addr = desc2Addr + propDescSize
                         let desc3Hash = load64i(desc3Addr + descNameHashOffset)
                         if desc3Hash = propHash then
-                            let slot3 = load32i(desc3Addr + descSlotIndexOffset)
+                            let slot3 = int64 (load32i(desc3Addr + descSlotIndexOffset))
                             let byteOff = 8L + slot3 * 4L
                             store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                            store32i(icDataAddr + icByteOffsetOffset) byteOff |> ignore
-                            load32i(ptr + byteOff)
+                            store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
+                            int64 (load32i(ptr + byteOff))
                         else
                             // Not found
                             3L
@@ -233,7 +233,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             // Convert offset to absolute address for heap access
             let ptr = obj + QMarkers.heapBase()
-            let shapeIdRaw = load32i(ptr + 4L)  // shapeId at offset 4 (after uniform header)
+            let shapeIdRaw = int64 (load32i(ptr + 4L))  // shapeId at offset 4 (after uniform header)
 
             // Get shape table base from context
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
@@ -245,7 +245,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let shapeDescAddr = shapeTableBase + tableIndex * shapeDescSize
 
             // Read property count
-            let propCount = load32i(shapeDescAddr + propCountOffset)
+            let propCount = int64 (load32i(shapeDescAddr + propCountOffset))
 
             // Scan descriptors to find property
             let rec scanDescs (i: int64) : int64 =
@@ -253,7 +253,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let descAddr = shapeDescAddr + shapeHeaderSize + i * propDescSize
                     let descHash = load64i(descAddr + descNameHashOffset)
                     if descHash = propHash then
-                        load32i(descAddr + descSlotIndexOffset)
+                        int64 (load32i(descAddr + descSlotIndexOffset))
                     else scanDescs (i + 1L)
                 else -1L
             let foundSlot = scanDescs 0L
@@ -262,21 +262,21 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 let byteOffset = 8L + foundSlot * 4L
 
                 // Read current entry count
-                let entryCount = load32i(icDataAddr + entryCountOffset)
+                let entryCount = int64 (load32i(icDataAddr + entryCountOffset))
 
                 if entryCount < 4L then
                     // Add new entry at entryCount position
                     let newEntryAddr = icDataAddr + entry0Offset + entryCount * entrySize
                     store64i(newEntryAddr + entryShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(newEntryAddr + entryByteOffsetOffset) byteOffset |> ignore
+                    store32i(newEntryAddr + entryByteOffsetOffset) (int32 byteOffset) |> ignore
 
                     // Increment entry count
-                    store32i(icDataAddr + entryCountOffset) (entryCount + 1L) |> ignore
+                    store32i(icDataAddr + entryCountOffset) (int32 (entryCount + 1L)) |> ignore
 
                     // Update state: 0->1 (mono), 1->2 (poly), 2->2, 3->3
-                    let state = load32i(icDataAddr + stateOffset)
+                    let state = int64 (load32i(icDataAddr + stateOffset))
                     if state < 2L then
-                        store32i(icDataAddr + stateOffset) (state + 1L) |> ignore
+                        store32i(icDataAddr + stateOffset) (int32 (state + 1L)) |> ignore
                         ()
                 else
                     // IC is full (megamorphic) - FIFO eviction
@@ -306,14 +306,14 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
 
                     // Write new entry at position 3
                     store64i(entry3Addr + entryShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(entry3Addr + entryByteOffsetOffset) byteOffset |> ignore
+                    store32i(entry3Addr + entryByteOffsetOffset) (int32 byteOffset) |> ignore
 
                     // Mark as megamorphic
-                    store32i(icDataAddr + stateOffset) 3L |> ignore
+                    store32i(icDataAddr + stateOffset) 3 |> ignore
                     ()
 
                 // Load and return property value (already an offset, no sign-extension)
-                load32i(ptr + byteOffset)
+                int64 (load32i(ptr + byteOffset))
             else
                 3L  // Property not found - return undefined (tag 011 = 3)
     @>
@@ -349,13 +349,13 @@ let createAllocateShapeBuiltin (ctxAddr: int64) : Builtin =
             let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
 
             // Initialize header: PropCount
-            store32i(shapeDescAddr + propCountFieldOffset) propCount |> ignore
+            store32i(shapeDescAddr + propCountFieldOffset) (int32 propCount) |> ignore
 
             // Initialize header: ObjectSize = 4 + propCount * 4 (32-bit slots)
             // Round up to 8-byte alignment: (rawSize + 7) & ~7
             let rawSize = 4L + propCount * 4L
             let objSize = (rawSize + 7L) &&& ~~~7L
-            store32i(shapeDescAddr + objectSizeFieldOffset) objSize |> ignore
+            store32i(shapeDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
 
             shapeId
     @>
@@ -378,7 +378,7 @@ let createAddPropDescBuiltin () : Builtin =
             store64i(descAddr + nameHashOffset) nameHash |> ignore
 
             // Write SlotIndex
-            store32i(descAddr + slotIndexOffset) slotIndex |> ignore
+            store32i(descAddr + slotIndexOffset) (int32 slotIndex) |> ignore
 
             0L  // Return unit
     @>
@@ -404,7 +404,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
             // 1. Hash the string property name (FNV-1a)
-            let s = Str.open_ nameStr
+            let s = Str.open_ (int32 nameStr)
             let strLen = Str.length s
             let rec hashLoop (i: int64) (h: int64) : int64 =
                 if i < strLen then
@@ -424,19 +424,19 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 
             // 3. Read current shape to copy its descriptors
             let absPtr = obj + QMarkers.heapBase()
-            let curShapeId = load32i(absPtr + 4L)  // shapeId at offset 4 (after uniform header)
+            let curShapeId = int64 (load32i(absPtr + 4L))  // shapeId at offset 4 (after uniform header)
             let curTableIdx = curShapeId >>> 8
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
-            let curPropCount = load32i(curDescAddr + propCountFieldOffset)
+            let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset))
 
             // 4. Initialize new shape descriptor
             // Slot index for new property = curPropCount (next available slot)
             let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
             let newPropCount = curPropCount + 1L
-            store32i(newDescAddr + propCountFieldOffset) newPropCount |> ignore
+            store32i(newDescAddr + propCountFieldOffset) (int32 newPropCount) |> ignore
             let rawSize = 4L + newPropCount * 4L
             let objSize = (rawSize + 7L) &&& ~~~7L
-            store32i(newDescAddr + objectSizeFieldOffset) objSize |> ignore
+            store32i(newDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
 
             // 5. Copy existing property descriptors from old shape
             let rec copyDescs (j: int64) : int64 =
@@ -452,14 +452,14 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             // 6. Add new property descriptor (slot = curPropCount)
             let newPropDesc = newDescAddr + shapeHeaderSize + curPropCount * propDescSize
             store64i(newPropDesc + descNameHashOffset) hash |> ignore
-            store32i(newPropDesc + descSlotIndexOffset) curPropCount |> ignore
+            store32i(newPropDesc + descSlotIndexOffset) (int32 curPropCount) |> ignore
 
             // 7. Update object's shape to new shape (32-bit at offset 4)
-            store32i(absPtr + 4L) newShapeId |> ignore
+            store32i(absPtr + 4L) (int32 newShapeId) |> ignore
 
             // 8. Write value to slot (slot offset = 8 + curPropCount * 4)
             let slotAddr = absPtr + 8L + curPropCount * 4L
-            store32i slotAddr value |> ignore
+            store32i slotAddr (int32 value) |> ignore
 
             value
     @>
@@ -493,7 +493,7 @@ let createAllocateICBuiltin (ctxAddr: int64) : Builtin =
 
             // Initialize: ByteOffset (at offset 8 after 64-bit shapeId) = object header + slotIndex * slot size
             let byteOffset = Offsets.ObjectSlots + slotIndex * Sizes.ObjectSlot
-            store32i(icAddr + 8L) byteOffset  // 8L = sizeof(CachedShapeId) |> ignore
+            store32i(icAddr + 8L) (int32 byteOffset) |> ignore
 
             icAddr
     @>
@@ -530,14 +530,14 @@ let createAllocatePolyICBuiltin (ctxAddr: int64) : Builtin =
             let icAddr = icDataBase + icSlot * icDataSize
 
             // Initialize header: entryCount = 1, state = 1 (monomorphic)
-            store32i(icAddr + entryCountOffset) 1L |> ignore
-            store32i(icAddr + stateOffset) 1L |> ignore
+            store32i(icAddr + entryCountOffset) 1 |> ignore
+            store32i(icAddr + stateOffset) 1 |> ignore
 
             // Initialize first entry
             let entry0Addr = icAddr + entry0Offset
             store64i(entry0Addr + entryShapeIdOffset) shapeId |> ignore
             let byteOffset = Offsets.ObjectSlots + slotIndex * Sizes.ObjectSlot
-            store32i(entry0Addr + entryByteOffsetOffset) byteOffset |> ignore
+            store32i(entry0Addr + entryByteOffsetOffset) (int32 byteOffset) |> ignore
 
             icAddr
     @>
@@ -569,7 +569,7 @@ let createWriteBarrierBuiltin (ctxAddr: int64) : Builtin =
             // Only mark card if old→new write
             if objPtr >= oldGenBase && objPtr < oldGenEnd then
                 if valuePtr >= youngFromBase && valuePtr < youngEnd then
-                    store32i cardAddr 1L |> ignore
+                    store32i cardAddr 1 |> ignore
                     ()
 
             0L
@@ -587,7 +587,7 @@ let createObjSetWithBarrierBuiltin (ctxAddr: int64) : Builtin =
             let objPtr = obj
             let slotAddr = objPtr + Offsets.ObjectSlots + slot_idx * Sizes.ObjectSlot
             let compressed = value &&& 0xFFFFFFFFL
-            store32i slotAddr compressed |> ignore
+            store32i slotAddr (int32 compressed) |> ignore
 
             // Pre-load all values needed for write barrier (CPS scoping requirement)
             let youngFromBase = fieldGet<RuntimeContext, _> ctxAddr (fun c -> c.YoungFromBase)
@@ -606,7 +606,7 @@ let createObjSetWithBarrierBuiltin (ctxAddr: int64) : Builtin =
                 let valuePtr = value                // Check old→new condition
                 if objPtr >= oldGenBase && objPtr < oldGenEnd then
                     if valuePtr >= youngFromBase && valuePtr < youngEnd then
-                        store32i cardAddr 1L |> ignore
+                        store32i cardAddr 1 |> ignore
                         ()
 
             value
@@ -656,14 +656,14 @@ let createCopyObjectBuiltin (shapeDescSize: int64) (objectSizeFieldOffset: int64
                     (freePtr <<< 32) ||| (taggedPtr &&& 0xFFFFFFFFL)
                 else
                     // Read shape header (32-bit)
-                    let shapeRaw = load32i ptr
+                    let shapeRaw = int64 (load32i ptr)
                     let shapeSignBit = shapeRaw &&& 0x80000000L
                     let shapeId = if shapeSignBit > 0L then shapeRaw ||| 0xFFFFFFFF00000000L else shapeRaw
 
                     // Check for forwarding pointer (shape = 0x7FFFFFFF)
                     if shapeId = 0x7FFFFFFFL then
                         // Already copied - forwarding pointer is in slot 0
-                        let fwdRaw = load32i(ptr + Offsets.ObjectSlots)
+                        let fwdRaw = int64 (load32i(ptr + Offsets.ObjectSlots))
                         let fwdSignBit = fwdRaw &&& 0x80000000L
                         let fwdPtr = if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                         // Return tagged forwarding pointer, freePtr unchanged
@@ -672,7 +672,7 @@ let createCopyObjectBuiltin (shapeDescSize: int64) (objectSizeFieldOffset: int64
                     else
                         // Get object size from shape descriptor
                         let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
-                        let objSize = load32i(shapeDescAddr + objectSizeFieldOffset)
+                        let objSize = int64 (load32i(shapeDescAddr + objectSizeFieldOffset))
 
                         // Copy object to freePtr (word by word, 4 bytes at a time)
                         let newPtr = freePtr
@@ -688,8 +688,8 @@ let createCopyObjectBuiltin (shapeDescSize: int64) (objectSizeFieldOffset: int64
                         let newFreePtr = freePtr + objSize
 
                         // Install forwarding pointer in old location
-                        store32i ptr 0x7FFFFFFFL  // ForwardingMarker |> ignore
-                        store32i(ptr + Offsets.ObjectSlots) (newPtr &&& 0xFFFFFFFFL) |> ignore
+                        store32i ptr (int32 0x7FFFFFFFL) |> ignore
+                        store32i(ptr + Offsets.ObjectSlots) (int32 (newPtr &&& 0xFFFFFFFFL)) |> ignore
 
                         // Return new tagged pointer and new freePtr
                         let newTagged = newPtr ||| 1L
@@ -772,29 +772,29 @@ let createCheneyGCBuiltin (ctxAddr: int64) : Builtin =
                 if (taggedPtr &&& 1L) = 1L then
                     ptr <- taggedPtr
                     if ptr >= youngFromBase && ptr < youngFromEnd then
-                        shapeRaw <- load32i ptr
+                        shapeRaw <- int64 (load32i ptr)
                         shapeSignBit <- shapeRaw &&& 0x80000000L
                         shapeId <- if shapeSignBit > 0L then shapeRaw ||| 0xFFFFFFFF00000000L else shapeRaw
 
                         if shapeId = fwdMarker then
                             // Forwarding pointer is stored in slot 0 (after header)
-                            fwdRaw <- load32i(ptr + Sizes.ObjectHeader)
+                            fwdRaw <- int64 (load32i(ptr + Sizes.ObjectHeader))
                             fwdSignBit <- fwdRaw &&& 0x80000000L
                             fwdPtrVal <- if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                             newTagged <- fwdPtrVal ||| 1L
                         else
                             shapeDescAddr <- shapeTableBase + shapeId * shapeDescSize
-                            objSize <- load32i(shapeDescAddr + objectSizeFieldOffset)
+                            objSize <- int64 (load32i(shapeDescAddr + objectSizeFieldOffset))
                             newPtr <- freePtr
                             copyOff <- 0L
                             while copyOff < objSize do
-                                copyWord <- load32i(ptr + copyOff)
-                                store32i(newPtr + copyOff) copyWord |> ignore
+                                copyWord <- int64 (load32i(ptr + copyOff))
+                                store32i(newPtr + copyOff) (int32 copyWord) |> ignore
                                 copyOff <- copyOff + Sizes.ObjectSlot  // Copy 4 bytes at a time
                             freePtr <- freePtr + objSize
                             // Install forwarding pointer: marker in header, new address in slot 0
-                            store32i ptr fwdMarker |> ignore
-                            store32i(ptr + Sizes.ObjectHeader) (newPtr &&& 0xFFFFFFFFL) |> ignore
+                            store32i ptr (int32 fwdMarker) |> ignore
+                            store32i(ptr + Sizes.ObjectHeader) (int32 (newPtr &&& 0xFFFFFFFFL)) |> ignore
                             newTagged <- newPtr ||| 1L
 
                 store64i rootAddr newTagged |> ignore
@@ -823,18 +823,18 @@ let createCheneyGCBuiltin (ctxAddr: int64) : Builtin =
             let mutable slotObjSize = 0L
 
             while scanPtr < freePtr do
-                scanShapeRaw <- load32i scanPtr
+                scanShapeRaw <- int64 (load32i scanPtr)
                 scanShapeSignBit <- scanShapeRaw &&& 0x80000000L
                 scanShapeId <- if scanShapeSignBit > 0L then scanShapeRaw ||| 0xFFFFFFFF00000000L else scanShapeRaw
                 scanShapeDescAddr <- shapeTableBase + scanShapeId * shapeDescSize
-                scanObjSize <- load32i(scanShapeDescAddr + objectSizeFieldOffset)
-                scanPropCount <- load32i(scanShapeDescAddr + propCountFieldOffset)
+                scanObjSize <- int64 (load32i(scanShapeDescAddr + objectSizeFieldOffset))
+                scanPropCount <- int64 (load32i(scanShapeDescAddr + propCountFieldOffset))
 
                 slotIdx <- 0L
                 while slotIdx < scanPropCount do
                     // Slot address = object base + header + slot index * slot size
                     slotAddr <- scanPtr + Sizes.ObjectHeader + slotIdx * Sizes.ObjectSlot
-                    slotRaw <- load32i slotAddr
+                    slotRaw <- int64 (load32i slotAddr)
                     slotSignBit <- slotRaw &&& 0x80000000L
                     slotVal <- if slotSignBit > 0L then slotRaw ||| 0xFFFFFFFF00000000L else slotRaw
                     newSlotVal <- slotVal
@@ -842,31 +842,31 @@ let createCheneyGCBuiltin (ctxAddr: int64) : Builtin =
                     if (slotVal &&& 1L) = 1L then
                         slotPtr <- slotVal
                         if slotPtr >= youngFromBase && slotPtr < youngFromEnd then
-                            slotShapeRaw <- load32i slotPtr
+                            slotShapeRaw <- int64 (load32i slotPtr)
                             slotShapeSignBit <- slotShapeRaw &&& 0x80000000L
                             slotShapeId <- if slotShapeSignBit > 0L then slotShapeRaw ||| 0xFFFFFFFF00000000L else slotShapeRaw
 
                             if slotShapeId = fwdMarker then
                                 // Follow forwarding pointer in slot 0
-                                fwdRaw <- load32i(slotPtr + Sizes.ObjectHeader)
+                                fwdRaw <- int64 (load32i(slotPtr + Sizes.ObjectHeader))
                                 fwdSignBit <- fwdRaw &&& 0x80000000L
                                 fwdPtrVal <- if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                                 newSlotVal <- fwdPtrVal ||| 1L
                             else
                                 slotShapeDescAddr <- shapeTableBase + slotShapeId * shapeDescSize
-                                slotObjSize <- load32i(slotShapeDescAddr + objectSizeFieldOffset)
+                                slotObjSize <- int64 (load32i(slotShapeDescAddr + objectSizeFieldOffset))
                                 newPtr <- freePtr
                                 copyOff <- 0L
                                 while copyOff < slotObjSize do
-                                    copyWord <- load32i(slotPtr + copyOff)
-                                    store32i(newPtr + copyOff) copyWord |> ignore
+                                    copyWord <- int64 (load32i(slotPtr + copyOff))
+                                    store32i(newPtr + copyOff) (int32 copyWord) |> ignore
                                     copyOff <- copyOff + Sizes.ObjectSlot
                                 freePtr <- freePtr + slotObjSize
-                                store32i slotPtr fwdMarker |> ignore
-                                store32i(slotPtr + Sizes.ObjectHeader) (newPtr &&& 0xFFFFFFFFL) |> ignore
+                                store32i slotPtr (int32 fwdMarker) |> ignore
+                                store32i(slotPtr + Sizes.ObjectHeader) (int32 (newPtr &&& 0xFFFFFFFFL)) |> ignore
                                 newSlotVal <- newPtr ||| 1L
 
-                    store32i slotAddr (newSlotVal &&& 0xFFFFFFFFL) |> ignore
+                    store32i slotAddr (int32 (newSlotVal &&& 0xFFFFFFFFL)) |> ignore
                     slotIdx <- slotIdx + 1L
 
                 scanPtr <- scanPtr + scanObjSize
@@ -904,29 +904,29 @@ let createCheneyGCBuiltin (ctxAddr: int64) : Builtin =
 
             while cardIdx < oldCardEnd do
                 cardAddr <- cardTableBase + cardIdx
-                dirty <- load32i cardAddr
+                dirty <- int64 (load32i cardAddr)
 
                 if dirty > 0L then
-                    store32i cardAddr 0L  // Clear card |> ignore
+                    store32i cardAddr 0 |> ignore  // Clear card
                     regionStart <- heapBase + cardIdx * 512L
                     regionEnd <- regionStart + 512L
                     objPtr <- regionStart
 
                     while objPtr < regionEnd && objPtr < oldGenEnd do
-                        objShapeRaw <- load32i objPtr
+                        objShapeRaw <- int64 (load32i objPtr)
                         objShapeSignBit <- objShapeRaw &&& 0x80000000L
                         objShapeId <- if objShapeSignBit > 0L then objShapeRaw ||| 0xFFFFFFFF00000000L else objShapeRaw
 
                         if objShapeId >= 0L && objShapeId < 1024L then
                             objShapeDescAddr <- shapeTableBase + objShapeId * shapeDescSize
-                            cardObjSize <- load32i(objShapeDescAddr + objectSizeFieldOffset)
-                            cardPropCount <- load32i(objShapeDescAddr + propCountFieldOffset)
+                            cardObjSize <- int64 (load32i(objShapeDescAddr + objectSizeFieldOffset))
+                            cardPropCount <- int64 (load32i(objShapeDescAddr + propCountFieldOffset))
                             cardSlotIdx <- 0L
 
                             while cardSlotIdx < cardPropCount do
                                 // Slot address = object base + header + slot index * slot size
                                 cardSlotAddr <- objPtr + Sizes.ObjectHeader + cardSlotIdx * Sizes.ObjectSlot
-                                cardSlotRaw <- load32i cardSlotAddr
+                                cardSlotRaw <- int64 (load32i cardSlotAddr)
                                 cardSlotSignBit <- cardSlotRaw &&& 0x80000000L
                                 cardSlotVal <- if cardSlotSignBit > 0L then cardSlotRaw ||| 0xFFFFFFFF00000000L else cardSlotRaw
                                 newCardSlotVal <- cardSlotVal
@@ -934,31 +934,31 @@ let createCheneyGCBuiltin (ctxAddr: int64) : Builtin =
                                 if (cardSlotVal &&& 1L) = 1L then
                                     cardSlotPtr <- cardSlotVal
                                     if cardSlotPtr >= youngFromBase && cardSlotPtr < youngFromEnd then
-                                        csShapeRaw <- load32i cardSlotPtr
+                                        csShapeRaw <- int64 (load32i cardSlotPtr)
                                         csShapeSignBit <- csShapeRaw &&& 0x80000000L
                                         csShapeId <- if csShapeSignBit > 0L then csShapeRaw ||| 0xFFFFFFFF00000000L else csShapeRaw
 
                                         if csShapeId = fwdMarker then
                                             // Follow forwarding pointer in slot 0
-                                            fwdRaw <- load32i(cardSlotPtr + Sizes.ObjectHeader)
+                                            fwdRaw <- int64 (load32i(cardSlotPtr + Sizes.ObjectHeader))
                                             fwdSignBit <- fwdRaw &&& 0x80000000L
                                             fwdPtrVal <- if fwdSignBit > 0L then fwdRaw ||| 0xFFFFFFFF00000000L else fwdRaw
                                             newCardSlotVal <- fwdPtrVal ||| 1L
                                         else
                                             csShapeDescAddr <- shapeTableBase + csShapeId * shapeDescSize
-                                            csObjSize <- load32i(csShapeDescAddr + objectSizeFieldOffset)
+                                            csObjSize <- int64 (load32i(csShapeDescAddr + objectSizeFieldOffset))
                                             newPtr <- freePtr
                                             copyOff <- 0L
                                             while copyOff < csObjSize do
-                                                copyWord <- load32i(cardSlotPtr + copyOff)
-                                                store32i(newPtr + copyOff) copyWord |> ignore
+                                                copyWord <- int64 (load32i(cardSlotPtr + copyOff))
+                                                store32i(newPtr + copyOff) (int32 copyWord) |> ignore
                                                 copyOff <- copyOff + Sizes.ObjectSlot
                                             freePtr <- freePtr + csObjSize
-                                            store32i cardSlotPtr fwdMarker |> ignore
-                                            store32i(cardSlotPtr + Sizes.ObjectHeader) (newPtr &&& 0xFFFFFFFFL) |> ignore
+                                            store32i cardSlotPtr (int32 fwdMarker) |> ignore
+                                            store32i(cardSlotPtr + Sizes.ObjectHeader) (int32 (newPtr &&& 0xFFFFFFFFL)) |> ignore
                                             newCardSlotVal <- newPtr ||| 1L
 
-                                store32i cardSlotAddr (newCardSlotVal &&& 0xFFFFFFFFL) |> ignore
+                                store32i cardSlotAddr (int32 (newCardSlotVal &&& 0xFFFFFFFFL)) |> ignore
                                 cardSlotIdx <- cardSlotIdx + 1L
 
                             advance <- if cardObjSize < Sizes.ArrayHeader then Sizes.ArrayHeader else cardObjSize
@@ -1006,7 +1006,7 @@ let createLookupPropertyDirectBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) (propHash: int64) ->
             // Get shape ID from object header (32-bit, sign-extend)
             let ptr = obj
-            let shapeIdRaw = load32i ptr
+            let shapeIdRaw = int64 (load32i ptr)
             let shapeSignBit = shapeIdRaw &&& 0x80000000L
             let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
 
@@ -1017,7 +1017,7 @@ let createLookupPropertyDirectBuiltin (ctxAddr: int64) : Builtin =
             let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
 
             // Read property count
-            let propCount = load32i(shapeDescAddr + propCountOffset)
+            let propCount = int64 (load32i(shapeDescAddr + propCountOffset))
 
             // Scan descriptors to find property
             let rec scanDescs (i: int64) : int64 =
@@ -1025,7 +1025,7 @@ let createLookupPropertyDirectBuiltin (ctxAddr: int64) : Builtin =
                     let descAddr = shapeDescAddr + shapeHeaderSize + i * propDescSize
                     let descHash = load64i(descAddr + descNameHashOffset)
                     if descHash = propHash then
-                        load32i(descAddr + descSlotIndexOffset)
+                        int64 (load32i(descAddr + descSlotIndexOffset))
                     else scanDescs (i + 1L)
                 else -1L
             let foundSlot = scanDescs 0L
@@ -1034,7 +1034,7 @@ let createLookupPropertyDirectBuiltin (ctxAddr: int64) : Builtin =
                 // Load 32-bit compressed property value and sign-extend
                 let byteOffset = 8L + foundSlot * 4L
                 let valueAddr = ptr + byteOffset
-                let compressed = load32i valueAddr
+                let compressed = int64 (load32i valueAddr)
                 let signbit = compressed &&& 0x80000000L
                 if signbit > 0L then compressed ||| 0xFFFFFFFF00000000L
                 else compressed
@@ -1063,14 +1063,14 @@ let createHasOwnPropertyLookupBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) (propHash: int64) ->
             // Get shape ID from object header
             let ptr = obj
-            let shapeIdRaw = load32i ptr
+            let shapeIdRaw = int64 (load32i ptr)
             let shapeSignBit = shapeIdRaw &&& 0x80000000L
             let shapeId = if shapeSignBit > 0L then shapeIdRaw ||| 0xFFFFFFFF00000000L else shapeIdRaw
 
             // Get shape table base
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
             let shapeDescAddr = shapeTableBase + shapeId * shapeDescSize
-            let propCount = load32i(shapeDescAddr + propCountOffset)
+            let propCount = int64 (load32i(shapeDescAddr + propCountOffset))
 
             // Scan for property
             let rec scanDescs (i: int64) : int64 =
@@ -1078,7 +1078,7 @@ let createHasOwnPropertyLookupBuiltin (ctxAddr: int64) : Builtin =
                     let descAddr = shapeDescAddr + shapeHeaderSize + i * propDescSize
                     let descHash = load64i(descAddr + descNameHashOffset)
                     if descHash = propHash then
-                        load32i(descAddr + descSlotIndexOffset)
+                        int64 (load32i(descAddr + descSlotIndexOffset))
                     else scanDescs (i + 1L)
                 else -1L
             scanDescs 0L
@@ -1115,7 +1115,7 @@ let createAllocWithGCBuiltin (ctxAddr: int64) (gcFunctionAddr: int64) : Builtin 
                 store64i(ctxAddr + allocPtrOffset) newAllocPtr |> ignore
 
                 // Initialize shape to 0
-                store32i allocPtr 0L |> ignore
+                store32i allocPtr 0 |> ignore
 
                 // Return tagged pointer
                 allocPtr ||| 1L

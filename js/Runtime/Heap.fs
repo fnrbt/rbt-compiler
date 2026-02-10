@@ -83,16 +83,17 @@ type Heap(size: int) =
         let ptr = this.AllocObject(initialSlots)
         ofObject ptr
 
-    /// Allocate a string (stores [tag:4][length:4][bytes...])
-    /// Layout matches JsStringHeader: tag=1 (HeapTag.String), length, then UTF-8 bytes
+    /// Allocate a string (stores [tag:4][cu0:2][cu1:2]...)
+    /// Layout matches JsStringHeader: tag=1 (HeapTag.String), then UTF-16 code units
     member this.AllocString(s: string) : nativeint =
-        let bytes = System.Text.Encoding.UTF8.GetBytes(s)
-        let ptr = this.AllocRaw(4 + bytes.Length)  // 4 (uniform header) + bytes
-        // Write uniform header: [tag:8=1][gc:8=0][slotCount:16=byteLen]
-        let header = 1 ||| (bytes.Length <<< 16)
+        let numCodeUnits = s.Length
+        let ptr = this.AllocRaw(4 + numCodeUnits * 2)  // 4 (uniform header) + code units * 2
+        // Write uniform header: [tag:8=1][gc:8=0][slotCount:16=numCodeUnits]
+        let header = 1 ||| (numCodeUnits <<< 16)
         Marshal.WriteInt32(ptr, header)
-        // Write bytes at offset 4
-        Marshal.Copy(bytes, 0, ptr + nativeint 4, bytes.Length)
+        // Write UTF-16 code units at offset 4
+        for i = 0 to numCodeUnits - 1 do
+            Marshal.WriteInt16(ptr + nativeint (4 + i * 2), int16 s.[i])
         ptr
 
     /// Allocate a string and return as JsValue
@@ -101,15 +102,16 @@ type Heap(size: int) =
         ofString ptr
 
     /// Read a string from a string pointer
-    /// Layout: [tag:4][length:4][bytes...]
+    /// Layout: [tag:4][cu0:2][cu1:2]...
     member _.ReadString(ptr: nativeint) : string =
         // Read length from uniform header (upper 16 bits at offset 0)
         let header = Marshal.ReadInt32(ptr)
-        let length = (header >>> 16) &&& 0xFFFF
-        let bytes = Array.zeroCreate<byte> length
-        // Read bytes starting at offset 4
-        Marshal.Copy(ptr + nativeint 4, bytes, 0, length)
-        System.Text.Encoding.UTF8.GetString(bytes)
+        let numCodeUnits = (header >>> 16) &&& 0xFFFF
+        let chars = Array.zeroCreate<char> numCodeUnits
+        // Read UTF-16 code units starting at offset 4
+        for i = 0 to numCodeUnits - 1 do
+            chars.[i] <- char (uint16 (Marshal.ReadInt16(ptr + nativeint (4 + i * 2))))
+        new string(chars)
 
     /// Get used memory
     member _.Used = nextFree
@@ -177,7 +179,7 @@ let allocNumber (d: float) : Js.Value.Tagged.JsValue =
     Marshal.WriteInt32(ptr, 0)  // uniform header: tag=0 (Number), slotCount=0
     let bits = System.BitConverter.DoubleToInt64Bits(d)
     Marshal.WriteInt64(ptr + 4n, bits)  // float at offset 4
-    Js.Value.Tagged.JsValue.FromBits(int64 ptr)  // heap pointer (tag=000, already aligned)
+    Js.Value.Tagged.ofPointer ptr  // heap offset (tag=000, converted from absolute)
 
 /// Read a string from pointer
 let readString (ptr: nativeint) =
