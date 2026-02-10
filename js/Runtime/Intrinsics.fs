@@ -17,16 +17,13 @@ open Js.QuoteLang.TypedPtr
 open Js.IR.Types
 
 module HL = Js.IR.HighLang
-module ANF = Js.IR.ANF
-module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
 /// Transform HighLang expression through full pipeline to LowIR
 let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
     let hlModule: HL.Module = { Functions = []; Main = expr }
-    let anfModule = ANF.anfModule hlModule
-    let cpsModule = CpsConvert.convertModule anfModule
+    let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
     lowModule.Main
@@ -178,8 +175,7 @@ let compileQuotation (backend: IBackend) (bodyExpr: Microsoft.FSharp.Quotations.
         Main = HL.Return [HL.Const 0L]  // Dummy main - we only extract the function
     }
     // Compile through pipeline
-    let anfModule = ANF.anfModule hlModule
-    let cpsModule = CpsConvert.convertModule anfModule
+    let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
     // Get the compiled function
@@ -230,8 +226,7 @@ let compileImpProgram (backend: IBackend) (paramNames: string list) (stmt: Expr)
         Main = HL.Return [HL.Const 0L]  // Dummy main - we only extract the function
     }
     // Compile through pipeline
-    let anfModule = ANF.anfModule hlModule
-    let cpsModule = CpsConvert.convertModule anfModule
+    let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule
     // Get the compiled function
@@ -350,8 +345,8 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
         let code = compileImpProgram backend paramNames stmt
         jit.WriteCode(code)
 
-    /// Compile an Intrinsic (from Js.Runtime.Builtins) to native code
-    let compileIntrinsic (intr: Js.Runtime.Builtins.Intrinsic) =
+    /// Compile a Builtin (from Js.Runtime.Builtins) to native code
+    let compileBuiltin (intr: Js.Runtime.Builtins.Builtin) =
         compileImp intr.Parameters intr.Body
 
     printfn ""
@@ -495,12 +490,12 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
     printfn "Compiling property lookup intrinsics..."
 
     // Compile the direct property lookup (for prototype chain walking)
-    let lookupDirectIntr = Js.Runtime.Builtins.createLookupPropertyDirectIntrinsic ctxAddr
-    let lookupDirectAddr = compileIntrinsic lookupDirectIntr
+    let lookupDirectIntr = Js.Runtime.Builtins.createLookupPropertyDirectBuiltin ctxAddr
+    let lookupDirectAddr = compileBuiltin lookupDirectIntr
 
     // Compile the hasOwnProperty lookup
-    let hasOwnLookupIntr = Js.Runtime.Builtins.createHasOwnPropertyLookupIntrinsic ctxAddr
-    let hasOwnLookupAddr = compileIntrinsic hasOwnLookupIntr
+    let hasOwnLookupIntr = Js.Runtime.Builtins.createHasOwnPropertyLookupBuiltin ctxAddr
+    let hasOwnLookupAddr = compileBuiltin hasOwnLookupIntr
 
     printfn "  lookupPropertyDirect: 0x%X" lookupDirectAddr
     printfn "  hasOwnPropertyLookup: 0x%X" hasOwnLookupAddr

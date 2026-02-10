@@ -1,5 +1,5 @@
 /// Main JS compiler using unified IR pipeline
-/// JS → Expr → ANF → CPS → Linear → LowIR → x64
+/// JS → Expr → CPS → Linear → LowIR → x64
 module Js.Compile.Compile
 
 open System.Runtime.InteropServices
@@ -11,16 +11,13 @@ open Js.Lang.Parser
 open Js.Runtime.Builtins
 open Js.Runtime.Context
 open Js.Runtime.BuiltinRegistry
-// Alias for backward compatibility with existing code
-module Intrinsics = Js.Runtime.Builtins
 open Js.Compile.JsToIR
 module HL = Js.IR.HighLang
-module ANF = Js.IR.ANF
 module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 module Low = Js.IR.LowIR
-module NewPipeline = Js.IR.NewPipeline
+module Pipeline = Js.IR.Pipeline
 open Js.IR.LowCodeGen
 open Js.IR.Types
 
@@ -142,13 +139,9 @@ let private runWithLargeStack (f: unit -> 'T) : 'T =
     if exn <> null then raise exn
     result
 
-/// Compile HL.Module through the selected pipeline to CpsProgram
+/// Compile HL.Module through pipeline to CpsProgram
 let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
-    if NewPipeline.useNewPipeline then
-        NewPipeline.compileNew prog
-    else
-        let anfProg = ANF.anfModule prog
-        CpsConvert.convertModule anfProg
+    Pipeline.compile prog
 
 /// Accumulated timing stats for compilation phases (milliseconds)
 let mutable private timeCps = 0L
@@ -302,7 +295,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
 
     // Create the IC slow path intrinsic with baked context address
-    let intrinsic = createICSlowPathIntrinsic ctxAddr
+    let intrinsic = createICSlowPathBuiltin ctxAddr
 
     // The intrinsic body is Expr - wrap in a function and compile
     // Slow path signature: (obj, propHash, icDataAddr) -> value
@@ -314,14 +307,13 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
         Body = intrinsic.Body
     }
 
-    // Compile through pipeline: HL → ANF → CPS → Linearity → LowIR
+    // Compile through pipeline: HL → CPS → Linearity → LowIR
     // We create a minimal module with just this function to get LowIR FunDef
     let prog : HL.Module = {
         Functions = [funDef]
         Main = HL.Return [HL.Const 0L]
     }
-    let anfProg = ANF.anfModule prog
-    let cpsProg = CpsConvert.convertModule anfProg
+    let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg
 
@@ -343,7 +335,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
 /// Compile the obj_set_prop intrinsic (runtime property setting by string name)
 let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
-    let intrinsic = createObjSetPropIntrinsic ctxAddr
+    let intrinsic = createObjSetPropBuiltin ctxAddr
     let funDef : HL.FunDef = {
         Name = "__obj_set_prop"
         Params = intrinsic.Parameters
@@ -354,8 +346,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
         Functions = [funDef]
         Main = HL.Return [HL.Const 0L]
     }
-    let anfProg = ANF.anfModule prog
-    let cpsProg = CpsConvert.convertModule anfProg
+    let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg
     match lowProg.Functions with
@@ -458,9 +449,6 @@ let demo () =
     // Initialize heap state
     initHeapState()
     printfn "Heap initialized. AllocPtr = 0x%X" (readHeapStateField 0)
-
-    // Create intrinsic registry
-    let registry = Intrinsics.createRegistry()
 
     // Create JIT
     use jit = new JitCompiler(1024 * 1024)
@@ -710,9 +698,8 @@ let demo () =
         let ast11 = parse source11
         let prog11 = Js.Compile.JsToIR.compileProgramToIR ast11
         printfn "  Functions: %A" (prog11.Functions |> List.map (fun f -> f.Name))
-        let anfProg11 = ANF.anfModule prog11
-        printfn "  ANF Main (first 1000 chars): %s"
-            (ANF.prettyExpr anfProg11.Main |> fun s -> if s.Length > 1000 then s.Substring(0, 1000) + "..." else s)
+        printfn "  HL Main (first 1000 chars): %s"
+            (HL.prettyPrint prog11.Main |> fun s -> if s.Length > 1000 then s.Substring(0, 1000) + "..." else s)
         let func11 = compileUserWithFunctions jit source11
         let result11 = runWithHeap func11
         // add(20, 22) = 42
@@ -761,10 +748,9 @@ let demo () =
         let prog12b = Js.Compile.JsToIR.compileProgramToIR ast12b
         printfn "  Functions: %A" (prog12b.Functions |> List.map (fun f -> f.Name))
 
-        // Debug: trace through ANF/CPS
-        let anfProg = ANF.anfModule prog12b
-        printfn "  ANF Main (first 1500 chars): %s"
-            (ANF.prettyExpr anfProg.Main |> fun s -> if s.Length > 1500 then s.Substring(0, 1500) + "..." else s)
+        // Debug: trace through pipeline
+        printfn "  HL Main (first 1500 chars): %s"
+            (HL.prettyPrint prog12b.Main |> fun s -> if s.Length > 1500 then s.Substring(0, 1500) + "..." else s)
 
         // Skip detailed CPS debug for now
 

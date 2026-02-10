@@ -22,7 +22,7 @@ type GlobalsTable = {
 }
 
 /// Create a builtin function value from a BuiltinId
-let private ofBuiltin (builtinId: Js.Runtime.Builtins.BuiltinId) : JsValue =
+let private ofBuiltin (builtinId: Js.Interp.NetBuiltins.BuiltinId) : JsValue =
     ofFunctionId (int32 builtinId)
 
 /// Set prototype of an object (write to slot 0)
@@ -45,8 +45,8 @@ let init () : GlobalsTable =
     writeSlot objectProto PROTO_SLOT (Null())
 
     // Add Object.prototype methods
-    setProperty objectProto "hasOwnProperty" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ObjectHasOwnProperty) |> ignore
-    setProperty objectProto "toString" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ObjectToString) |> ignore
+    setProperty objectProto "hasOwnProperty" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ObjectHasOwnProperty) |> ignore
+    setProperty objectProto "toString" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ObjectToString) |> ignore
 
     // ====================================================================
     // Function.prototype - prototype for all functions
@@ -67,15 +67,15 @@ let init () : GlobalsTable =
 
     // Populate Array.prototype with builtin methods
     // Each method is a function value containing the builtin ID
-    setProperty arrayProto "push" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayPush) |> ignore
-    setProperty arrayProto "pop" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayPop) |> ignore
-    setProperty arrayProto "shift" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayShift) |> ignore
-    setProperty arrayProto "unshift" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayUnshift) |> ignore
-    setProperty arrayProto "indexOf" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayIndexOf) |> ignore
-    setProperty arrayProto "includes" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayIncludes) |> ignore
-    setProperty arrayProto "join" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayJoin) |> ignore
-    setProperty arrayProto "slice" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArraySlice) |> ignore
-    setProperty arrayProto "reverse" (ofBuiltin Js.Runtime.Builtins.BuiltinId.ArrayReverse) |> ignore
+    setProperty arrayProto "push" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayPush) |> ignore
+    setProperty arrayProto "pop" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayPop) |> ignore
+    setProperty arrayProto "shift" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayShift) |> ignore
+    setProperty arrayProto "unshift" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayUnshift) |> ignore
+    setProperty arrayProto "indexOf" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayIndexOf) |> ignore
+    setProperty arrayProto "includes" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayIncludes) |> ignore
+    setProperty arrayProto "join" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayJoin) |> ignore
+    setProperty arrayProto "slice" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArraySlice) |> ignore
+    setProperty arrayProto "reverse" (ofBuiltin Js.Interp.NetBuiltins.BuiltinId.ArrayReverse) |> ignore
 
     // ====================================================================
     // Array constructor

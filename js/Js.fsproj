@@ -26,12 +26,15 @@
     <Compile Include="Runtime\BuiltinRegistry.fs" />
     <Compile Include="Runtime\SpecBuiltins.fs" />
     <Compile Include="Runtime\Builtins.fs" />
+
+    <!-- Interpreter-level builtins (.NET F#) -->
+    <Compile Include="Interp\NetBuiltins.fs" />
+
     <Compile Include="Runtime\Globals.fs" />
-    <Compile Include="Runtime\Intrinsics.fs" />
+
     <Compile Include="Runtime\TypedRuntime.fs" />
     <Compile Include="Runtime\TypedPtrExamples.fs" />
     <Compile Include="Runtime\Array.fs" />
-    <Compile Include="Runtime\Gc.fs" />
 
     <!-- Language: JS → AST -->
     <Compile Include="Lang\Ast.fs" />

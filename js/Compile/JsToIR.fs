@@ -5,6 +5,7 @@ open Js.Lang.Ast
 open Js.Runtime.Context
 // Alias for Builtins module (hashPropertyName, etc.)
 module Builtins = Js.Runtime.Builtins
+module NetBuiltins = Js.Interp.NetBuiltins
 open Js.IR.Types
 // Alias for HighLang to avoid conflicts with Js.Lang.Ast.Expr
 module HL = Js.IR.HighLang
@@ -694,7 +695,7 @@ let private getPreludeGlobals () : Map<string, int64> =
     let globalNames = ["Math"]
     globalNames
     |> List.choose (fun name ->
-        match Js.Runtime.Builtins.tryGetGlobal name with
+        match Js.Interp.NetBuiltins.tryGetGlobal name with
         | Some value -> Some (name, value)
         | None -> None)
     |> Map.ofList
@@ -762,8 +763,8 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "strptr"
     let newPtrTmp = fresh ctx "newptr"
     let numChars = int64 str.Length
-    // Size = 4 (uniform header) + numChars, rounded up to 8-byte alignment
-    let rawSize = 4L + numChars
+    // Size = 4 (uniform header) + numChars * 2, rounded up to 8-byte alignment
+    let rawSize = 4L + numChars * 2L
     let size = (rawSize + 7L) &&& ~~~7L
     // Uniform header: [tag:8=1][gc:8=0][slotCount:16=numChars]
     let header = HeapTags.mkHeader HeapTags.String numChars
@@ -778,12 +779,12 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
 
-    // Generate stores for each character (1 byte each starting at offset 4)
+    // Generate stores for each character (2 bytes each starting at offset 4)
     let charStmts =
         str.ToCharArray()
         |> Array.mapi (fun i ch ->
-            let offset = 4L + int64 i
-            HL.Set(fresh ctx "_", HL.Store(W8, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (byte ch)))))
+            let offset = 4L + int64 i * 2L
+            HL.Set(fresh ctx "_", HL.Store(W16, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (uint16 ch)))))
         |> Array.toList
 
     // Return offset from heap base (convert absolute address to offset)
@@ -793,7 +794,7 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
 /// Returns a list of HL.Expr statements to append after the variable's Set.
 let emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
     let (nameStr, namePre) = emitStringAlloc ctx name
-    let globalThisAbs = Builtins.getGlobalThis()
+    let globalThisAbs = NetBuiltins.getGlobalThis()
     let heapBase = int64 (Js.Value.Tagged.heapBase)
     let globalThisOff = globalThisAbs - heapBase
     let tmp = fresh ctx "gs"
@@ -1243,7 +1244,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let propHash = Builtins.hashPropertyName name
                     let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
                     let icAddr = ctx.ICData.Allocate(emptyShape.Id, 0)
-                    let globalThisOff = Builtins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
+                    let globalThisOff = NetBuiltins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
                     let objTmp = fresh ctx "gobj"
                     (HL.ICGet(HL.Var objTmp, propHash, int64 icAddr), [HL.Set(objTmp, HL.Const globalThisOff)])
 
@@ -3341,7 +3342,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             else
                 // Free variable: set as globalThis property only (no local SSA)
                 let (nameStr, namePre) = emitStringAlloc ctx name
-                let globalThisOff = Builtins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
+                let globalThisOff = NetBuiltins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
                 let tmp = fresh ctx "gs"
                 (v, pre @ namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
                     [HL.Const globalThisOff; nameStr; v]))])
@@ -5692,7 +5693,7 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     let globalSets =
         if escapingTopLevel.IsEmpty then []
         else
-            let globalThisAbs = Builtins.getGlobalThis()
+            let globalThisAbs = NetBuiltins.getGlobalThis()
             let heapBase = int64 (Js.Value.Tagged.heapBase)
             let globalThisOff = globalThisAbs - heapBase
             escapingTopLevel |> List.collect (fun name ->

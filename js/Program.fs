@@ -6,7 +6,7 @@ open Js.Value.Tagged
 open Js.Object.Shape
 open Js.Object.JsObject
 open Js.Runtime.Heap
-open Js.Runtime.Builtins
+open Js.Interp.NetBuiltins
 open Js.Runtime.BuiltinRegistry
 open Js.Runtime.SpecBuiltins
 open Js.Lang.Parser
@@ -37,7 +37,7 @@ let private ensureJitInitialized() =
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
-        Js.Runtime.Builtins.initGlobalThis() |> ignore
+        Js.Interp.NetBuiltins.initGlobalThis() |> ignore
         Js.Runtime.Prelude.load jit
         let t3 = sw.ElapsedMilliseconds
 
@@ -1978,7 +1978,7 @@ let replLoop () =
         else
             try
                 let result = run input
-                let display = Js.Runtime.Builtins.valueToString result
+                let display = Js.Interp.NetBuiltins.valueToString result
                 printfn "=> %s" display
             with ex ->
                 printfn "Error: %s" ex.Message
@@ -1987,11 +1987,6 @@ let replLoop () =
 let main args =
     printfn "JavaScript Engine with Shape Caching"
     printfn "====================================\n"
-
-    // Pipeline selection: new CFG-based pipeline is now the default
-    if args |> Array.exists (fun a -> a = "--old-pipeline") then
-        Js.IR.NewPipeline.useNewPipeline <- false
-        printfn "*** Using OLD ANF-based pipeline ***\n"
 
     // Check for REPL mode early - skip demos to avoid state issues
     if args.Length > 0 && args.[0] = "--repl" then

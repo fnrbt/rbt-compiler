@@ -7,7 +7,7 @@ open System.IO
 open Js.Lang.Parser
 open Js.Compile.JsToIR
 open Js.Compile.Compile
-open Js.Runtime.Builtins
+open Js.Interp.NetBuiltins
 
 /// The prelude JavaScript source
 /// Defines global objects that user code can access
@@ -62,11 +62,11 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         for name in globalNames do
             let value = getGlobalProp name
             if value <> Js.Value.Tagged.jsUndefined then
-                Js.Runtime.Builtins.setGlobal name value
+                Js.Interp.NetBuiltins.setGlobal name value
                 registered <- registered + 1
 
         // Set Math.PI to actual value (JIT can't handle float literals)
-        match Js.Runtime.Builtins.tryGetGlobal "Math" with
+        match Js.Interp.NetBuiltins.tryGetGlobal "Math" with
         | Some mathAddr ->
             let mathPtr = nativeint mathAddr
             let piValue = Js.Runtime.Heap.allocNumber System.Math.PI
