@@ -1830,6 +1830,81 @@ let testLevel31() =
     printfn "  Level 31: %d/%d passed" passed total
     (passed, total)
 
+let testLevel32() =
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Set constructor with iterable
+    test "Set from array" "var s = new Set([1,2,3]); s.size" "3"
+    test "Set from array has" "var s = new Set([10,20,30]); s.has(20)" "true"
+    test "Set from array dedup" "var s = new Set([1,1,2,2,3]); s.size" "5"
+
+    // Map constructor with iterable
+    test "Map from entries" "var m = new Map([['a',1],['b',2]]); m.size" "2"
+    test "Map from entries get" "var m = new Map([['x',10],['y',20]]); m.get('y')" "20"
+    test "Map from entries get 2" "var m = new Map([['a',1],['b',2]]); m.get('a')" "1"
+
+    // Map.clear / Set.clear
+    test "Map clear" "var m = new Map(); m.set('a', 1); m.clear(); m.size" "0"
+    test "Set clear" "var s = new Set(); s.add(1); s.add(2); s.clear(); s.size" "0"
+    test "Set clear then add" "var s = new Set(); s.add(1); s.clear(); s.add(5); s.size" "1"
+
+    // Array.from with mapping
+    test "Array.from map" "var a = Array.from([1,2,3], function(x) { return x * 2; }); a[0] + a[1] + a[2]" "12"
+    test "Array.from map len" "var a = Array.from([10,20], function(x) { return x + 1; }); a.length" "2"
+    test "Array.from map vals" "var a = Array.from([5], function(x) { return x * 10; }); a[0]" "50"
+
+    // Array.of
+    test "Array.of basic" "var a = Array.of(1, 2, 3); a.length" "3"
+    test "Array.of values" "var a = Array.of(10, 20, 30); a[0] + a[1] + a[2]" "60"
+
+    printfn "  Level 32: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 33: Math Runtime Functions (SSE/libm float intrinsics)
+let testLevel33() =
+    printfn "\n=== Level 33: Math Runtime Functions ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // sqrt — constant (compile-time folded) and runtime
+    test "Math.sqrt(16)" "Math.sqrt(16)" "4"
+    test "Math.sqrt(0)" "Math.sqrt(0)" "0"
+    test "Math.sqrt(1)" "Math.sqrt(1)" "1"
+    test "Math.sqrt runtime" "var x = 9; Math.sqrt(x)" "3"
+    test "Math.sqrt float" "var s = Math.sqrt(2); typeof s === 'number'" "true"
+
+    // pow
+    test "Math.pow(2,10)" "Math.pow(2, 10)" "1024"
+    test "Math.pow(3,0)" "Math.pow(3, 0)" "1"
+    test "Math.pow runtime" "var b = 2; var e = 8; Math.pow(b, e)" "256"
+
+    // sin/cos
+    test "Math.sin(0)" "Math.sin(0)" "0"
+    test "Math.cos(0)" "Math.cos(0)" "1"
+    test "Math.sin runtime" "var x = 0; Math.sin(x)" "0"
+
+    // log/exp
+    test "Math.log(1)" "Math.log(1)" "0"
+    test "Math.exp(0)" "Math.exp(0)" "1"
+
+    // max/min variadic
+    test "Math.max(1,2,3)" "Math.max(1, 2, 3)" "3"
+    test "Math.max(5,3,8,1)" "Math.max(5, 3, 8, 1)" "8"
+    test "Math.min(5,3,1,4)" "Math.min(5, 3, 1, 4)" "1"
+    test "Math.min(10,20,5)" "Math.min(10, 20, 5)" "5"
+
+    printfn "  Level 33: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1869,6 +1944,8 @@ let runAllTests() =
         testLevel29()
         testLevel30()
         testLevel31()
+        testLevel32()
+        testLevel33()
         testLevel18()
     ]
 

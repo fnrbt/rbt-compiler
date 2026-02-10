@@ -288,3 +288,33 @@ let sarRegCl32 (dst: Reg) = extOp32 0xD3uy 7 dst
 
 /// CMP r32, r32
 let cmpRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x39uy dst src
+
+// ============================================================================
+// SSE2 instructions (for float intrinsics)
+// ============================================================================
+
+/// XMM registers (only xmm0/xmm1 used as scratch)
+type Xmm = Xmm0 = 0 | Xmm1 = 1
+
+/// MOVQ xmm, r64 — Move GP register bits to XMM (66 REX.W 0F 6E /r)
+let movqXmmReg (xmm: Xmm) (src: Reg) : byte[] =
+    [| 0x66uy; rex 1 (int xmm >>> 3) 0 (hi src); 0x0Fuy; 0x6Euy;
+       modrm 0b11 (int xmm &&& 7) (lo src) |]
+
+/// MOVQ r64, xmm — Move XMM bits to GP register (66 REX.W 0F 7E /r)
+let movqRegXmm (dst: Reg) (xmm: Xmm) : byte[] =
+    [| 0x66uy; rex 1 (int xmm >>> 3) 0 (hi dst); 0x0Fuy; 0x7Euy;
+       modrm 0b11 (int xmm &&& 7) (lo dst) |]
+
+/// SQRTSD xmm0, xmm0 — Square root of double (F2 0F 51 C0)
+let sqrtsdXmm0 () : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x51uy; 0xC0uy |]
+
+/// CVTSI2SD xmm, r64 — Convert int64 to double (F2 REX.W 0F 2A /r)
+let cvtsi2sdXmmReg (xmm: Xmm) (src: Reg) : byte[] =
+    [| 0xF2uy; rex 1 (int xmm >>> 3) 0 (hi src); 0x0Fuy; 0x2Auy;
+       modrm 0b11 (int xmm &&& 7) (lo src) |]
+
+/// MOVSD xmm1, xmm0 — Move between XMM regs (F2 0F 10 C8 = movsd xmm1, xmm0)
+let movsdXmm1Xmm0 () : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x10uy; 0xC8uy |]

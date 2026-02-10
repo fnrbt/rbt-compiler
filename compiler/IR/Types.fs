@@ -30,6 +30,11 @@ type Op =
 /// Note: Load/Store are first-class IR nodes, not intrinsics
 type Intrinsic =
     | MemBarrier         // Memory fence (mfence) - for lock-free data structures
+    | FloatSqrt          // sqrt(bits) → bits
+    | FloatSin | FloatCos | FloatTan
+    | FloatLog | FloatLog2 | FloatLog10 | FloatExp
+    | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot
+    | FloatFromInt       // int → double bits
 
 /// JS semantics operations (call runtime, may specialize later)
 /// This is a closed set - uniform "op + args" pattern

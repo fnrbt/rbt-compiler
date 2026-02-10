@@ -7,9 +7,39 @@ open Js.Asm.Encoding
 open Js.Asm.StructuredAsm
 open Js.Asm.BackendInterface
 open Js.Asm.X64Codec
+open System.Runtime.InteropServices
 
 // Re-export CallAddr from StructuredAsm for direct calls
 // CallAddr is already available via open Js.Asm.StructuredAsm
+
+// ============================================================================
+// Libm function address resolution (for float intrinsics)
+// ============================================================================
+
+/// Lazily loaded libm handle
+let private libmHandle = lazy (
+    try NativeLibrary.Load("libm.so.6")
+    with _ ->
+    try NativeLibrary.Load("libm")
+    with _ -> NativeLibrary.Load("libc.so.6")
+)
+
+/// Resolve a libm function address by name
+let private getLibmAddr (name: string) : int64 =
+    int64 (NativeLibrary.GetExport(libmHandle.Value, name))
+
+/// Lazily resolved libm function addresses
+let private libmSin   = lazy (getLibmAddr "sin")
+let private libmCos   = lazy (getLibmAddr "cos")
+let private libmTan   = lazy (getLibmAddr "tan")
+let private libmLog   = lazy (getLibmAddr "log")
+let private libmLog2  = lazy (getLibmAddr "log2")
+let private libmLog10 = lazy (getLibmAddr "log10")
+let private libmExp   = lazy (getLibmAddr "exp")
+let private libmCbrt  = lazy (getLibmAddr "cbrt")
+let private libmPow   = lazy (getLibmAddr "pow")
+let private libmAtan2 = lazy (getLibmAddr "atan2")
+let private libmHypot = lazy (getLibmAddr "hypot")
 
 /// Register allocation: VReg -> physical location
 type Location =
@@ -478,6 +508,70 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     // CPU-level intrinsics
     | LowIntrinsic(MemBarrier), [] ->
         Instr(mfence())
+
+    // Float intrinsics — inline SSE (no call needed)
+    | LowIntrinsic(FloatSqrt), [bits] ->
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(sqrtsdXmm0())
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | LowIntrinsic(FloatFromInt), [n] ->
+        seqList [
+            loadAtomTo ctx n Reg.RAX
+            Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // Float intrinsics — unary libm calls (sin, cos, tan, log, etc.)
+    | LowIntrinsic(intr), [bits]
+        when (match intr with
+              | FloatSin | FloatCos | FloatTan
+              | FloatLog | FloatLog2 | FloatLog10
+              | FloatExp | FloatCbrt -> true | _ -> false) ->
+        let funcAddr =
+            match intr with
+            | FloatSin -> libmSin.Value | FloatCos -> libmCos.Value
+            | FloatTan -> libmTan.Value | FloatLog -> libmLog.Value
+            | FloatLog2 -> libmLog2.Value | FloatLog10 -> libmLog10.Value
+            | FloatExp -> libmExp.Value | FloatCbrt -> libmCbrt.Value
+            | _ -> 0L
+        let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
+        let extraStack = if callerSaved.Length % 2 = 1 then 8 else 0
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            yield! (callerSaved |> List.map (fun reg -> Instr(X64.push reg)))
+            if extraStack > 0 then Instr(X64.subImm32 Reg.RSP extraStack) else Nil
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            CallAddr funcAddr
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+            if extraStack > 0 then Instr(X64.addImm32 Reg.RSP extraStack) else Nil
+            yield! (List.rev callerSaved |> List.map (fun reg -> Instr(X64.pop reg)))
+        ]
+
+    // Float intrinsics — binary libm calls (pow, atan2, hypot)
+    | LowIntrinsic(intr), [bits1; bits2]
+        when (match intr with FloatPow | FloatAtan2 | FloatHypot -> true | _ -> false) ->
+        let funcAddr =
+            match intr with
+            | FloatPow -> libmPow.Value | FloatAtan2 -> libmAtan2.Value
+            | FloatHypot -> libmHypot.Value | _ -> 0L
+        let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
+        let extraStack = if callerSaved.Length % 2 = 1 then 8 else 0
+        seqList [
+            loadAtomTo ctx bits1 Reg.RAX
+            loadAtomTo ctx bits2 Reg.RCX
+            yield! (callerSaved |> List.map (fun reg -> Instr(X64.push reg)))
+            if extraStack > 0 then Instr(X64.subImm32 Reg.RSP extraStack) else Nil
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            CallAddr funcAddr
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+            if extraStack > 0 then Instr(X64.addImm32 Reg.RSP extraStack) else Nil
+            yield! (List.rev callerSaved |> List.map (fun reg -> Instr(X64.pop reg)))
+        ]
+
     // Builtins (runtime calls)
     | LowBuiltin("NewRecord"), fields ->
         let size = (List.length fields) * 8

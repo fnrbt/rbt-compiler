@@ -21,6 +21,7 @@ module Pipeline = Js.IR.Pipeline
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 module QLang = Js.QuoteLang.Compile
+module FloatI = Js.QuoteLang.Float
 
 // ============================================================================
 // Registry State
@@ -3280,6 +3281,193 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 Num.create truncated
                 else x
             else x
+        @>
+
+        // =========================================================================
+        // Math builtins using Float intrinsics (SSE/libm)
+        // =========================================================================
+
+        // Math.sqrt: square root via SSE sqrtsd
+        define "__math_sqrt" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.sqrt (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.sqrt (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.sin
+        define "__math_sin" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.sin (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.sin (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.cos
+        define "__math_cos" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.cos (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.cos (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.tan
+        define "__math_tan" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.tan (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.tan (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.log (natural)
+        define "__math_log" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.log (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.log (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.log2
+        define "__math_log2" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.log2 (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.log2 (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.log10
+        define "__math_log10" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.log10 (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.log10 (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.exp
+        define "__math_exp" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.exp (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.exp (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.cbrt
+        define "__math_cbrt" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.cbrt (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.cbrt (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.pow (binary)
+        define "__math_pow" <@ fun (x: Val) (y: Val) ->
+            let xTag = x &&& 7
+            let yTag = y &&& 7
+            let xBits =
+                if xTag = 1 then FloatI.fromInt (decodeSmi x)
+                elif xTag = 0 && x <> 0 then
+                    let absX = toAbsolute x
+                    if load8i absX = 0L then Num.bits absX else 0L
+                else 0L
+            let yBits =
+                if yTag = 1 then FloatI.fromInt (decodeSmi y)
+                elif yTag = 0 && y <> 0 then
+                    let absY = toAbsolute y
+                    if load8i absY = 0L then Num.bits absY else 0L
+                else 0L
+            Num.create (FloatI.pow xBits yBits)
+        @>
+
+        // Math.atan2 (binary)
+        define "__math_atan2" <@ fun (y: Val) (x: Val) ->
+            let yTag = y &&& 7
+            let xTag = x &&& 7
+            let yBits =
+                if yTag = 1 then FloatI.fromInt (decodeSmi y)
+                elif yTag = 0 && y <> 0 then
+                    let absY = toAbsolute y
+                    if load8i absY = 0L then Num.bits absY else 0L
+                else 0L
+            let xBits =
+                if xTag = 1 then FloatI.fromInt (decodeSmi x)
+                elif xTag = 0 && x <> 0 then
+                    let absX = toAbsolute x
+                    if load8i absX = 0L then Num.bits absX else 0L
+                else 0L
+            Num.create (FloatI.atan2 yBits xBits)
+        @>
+
+        // Math.hypot (binary)
+        define "__math_hypot" <@ fun (a: Val) (b: Val) ->
+            let aTag = a &&& 7
+            let bTag = b &&& 7
+            let aBits =
+                if aTag = 1 then FloatI.fromInt (decodeSmi a)
+                elif aTag = 0 && a <> 0 then
+                    let absA = toAbsolute a
+                    if load8i absA = 0L then Num.bits absA else 0L
+                else 0L
+            let bBits =
+                if bTag = 1 then FloatI.fromInt (decodeSmi b)
+                elif bTag = 0 && b <> 0 then
+                    let absB = toAbsolute b
+                    if load8i absB = 0L then Num.bits absB else 0L
+                else 0L
+            Num.create (FloatI.hypot aBits bBits)
         @>
 
         // =========================================================================

@@ -1470,6 +1470,30 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Load(W64, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 4L)])), TInt64, env')
 
     // ========================================================================
+    // Float module: SSE float intrinsics (markers compiled to inline SSE)
+    // ========================================================================
+
+    // Unary float ops: sqrt, sin, cos, tan, log, log2, log10, exp, cbrt, fromInt
+    | Call(None, mi, [arg]) when mi.DeclaringType <> null && mi.DeclaringType.Name = "Float" ->
+        let (argImp, _, env') = compileExpr env arg
+        let intr = match mi.Name with
+                   | "sqrt" -> FloatSqrt | "sin" -> FloatSin | "cos" -> FloatCos
+                   | "tan" -> FloatTan | "log" -> FloatLog | "log2" -> FloatLog2
+                   | "log10" -> FloatLog10 | "exp" -> FloatExp | "cbrt" -> FloatCbrt
+                   | "fromInt" -> FloatFromInt
+                   | _ -> failwithf "Unknown Float method: %s" mi.Name
+        (HL.Intrinsic(intr, [argImp]), TInt64, env')
+
+    // Binary float ops: pow, atan2, hypot
+    | Call(None, mi, [arg1; arg2]) when mi.DeclaringType <> null && mi.DeclaringType.Name = "Float" ->
+        let (arg1Imp, _, env') = compileExpr env arg1
+        let (arg2Imp, _, env'') = compileExpr env' arg2
+        let intr = match mi.Name with
+                   | "pow" -> FloatPow | "atan2" -> FloatAtan2 | "hypot" -> FloatHypot
+                   | _ -> failwithf "Unknown binary Float method: %s" mi.Name
+        (HL.Intrinsic(intr, [arg1Imp; arg2Imp]), TInt64, env'')
+
+    // ========================================================================
     // Lambda and Application (local helper functions)
     // ========================================================================
 
