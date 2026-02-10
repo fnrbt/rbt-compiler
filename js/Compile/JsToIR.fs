@@ -52,7 +52,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | EIndex(arr, idx) -> Set.union (freeVarsExpr arr) (freeVarsExpr idx)
     | EObject props ->
         props |> List.map (fun (k, v) ->
-            let kVars = match k with PropExpr e -> freeVarsExpr e | PropName _ -> Set.empty
+            let kVars = match k with PropExpr e -> freeVarsExpr e | PropName _ | PropSpread -> Set.empty
             Set.union kVars (freeVarsExpr v)) |> Set.unionMany
     | EArray elems -> elems |> List.map freeVarsExpr |> Set.unionMany
     | ENew(ctor, args) ->
@@ -249,7 +249,7 @@ let rec usesThisExpr (expr: Expr) : bool =
     | ETernary(c, t, e) -> usesThisExpr c || usesThisExpr t || usesThisExpr e
     | EIndex(arr, idx) -> usesThisExpr arr || usesThisExpr idx
     | EObject props -> props |> List.exists (fun (k, v) ->
-        (match k with PropExpr e -> usesThisExpr e | PropName _ -> false) || usesThisExpr v)
+        (match k with PropExpr e -> usesThisExpr e | PropName _ | PropSpread -> false) || usesThisExpr v)
     | EArray elems -> elems |> List.exists usesThisExpr
     | ENew(ctor, args) -> usesThisExpr ctor || List.exists usesThisExpr args
     | EFunction _ | EAsyncFunction _ | EGeneratorFunction _ -> false  // Don't recurse into nested functions
@@ -379,7 +379,7 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
     | EObject props ->
         // Object properties cause escaping
         for (k, v) in props do
-            match k with PropExpr e -> escapeAnalysisExpr ctx e | PropName _ -> ()
+            match k with PropExpr e -> escapeAnalysisExpr ctx e | PropName _ | PropSpread -> ()
             match v with
             | EFunction(Some name, _, _) ->
                 ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
@@ -1129,7 +1129,7 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
         Set.unionMany [assignedVarsExpr cond; assignedVarsExpr thenE; assignedVarsExpr elseE]
     | EIndex(arr, idx) -> Set.union (assignedVarsExpr arr) (assignedVarsExpr idx)
     | EObject props -> props |> List.map (fun (k, v) ->
-        let kVars = match k with PropExpr e -> assignedVarsExpr e | PropName _ -> Set.empty
+        let kVars = match k with PropExpr e -> assignedVarsExpr e | PropName _ | PropSpread -> Set.empty
         Set.union kVars (assignedVarsExpr v)) |> Set.unionMany
     | EArray elems -> elems |> List.map assignedVarsExpr |> Set.unionMany
     | ENew(ctor, args) ->
@@ -2363,7 +2363,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ECall(EProperty(EArray _ as arrExpr, methodName), args)
         when (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort" | "flat"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort" | "flat" | "flatMap"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every"
               | "at" | "reduceRight" | "findLast" | "findLastIndex" -> true
@@ -2446,6 +2446,22 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Dynamic key: for simplicity, return false
             (HL.Const(SpecialValues.falseValue()), kPre)
 
+    | ECall(EProperty(EVar mapName, "delete"), [keyExpr])
+        when Set.contains mapName ctx.MapVars ->
+        // map.delete(key) -> set property to undefined, decrement __size, return true
+        let (kE, kPre) = compileExpr ctx keyExpr
+        let keyStrTmp = fresh ctx "mapDelKey"
+        let delTmp = fresh ctx "mapDel"
+        let sizeTmp = fresh ctx "mapDelSize"
+        let newSizeTmp = fresh ctx "mapDelNewSize"
+        let (sizeExpr, sizeStmts) = emitObjGet ctx (HL.Var mapName) (HL.Const 0L)
+        let decrSize = HL.Op(IAdd W64, [HL.Var sizeTmp; HL.Const -8L])  // Smi decrement: subtract (1<<3)
+        let (_, setSizeStmts) = emitObjSet ctx (HL.Var mapName) (HL.Const 0L) (HL.Var newSizeTmp)
+        (HL.Const(SpecialValues.trueValue()), kPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("__to_string", [kE]))
+            HL.Set(delTmp, HL.Builtin("__obj_set_prop", [HL.Var mapName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
+        ] @ sizeStmts @ [HL.Set(sizeTmp, sizeExpr); HL.Set(newSizeTmp, decrSize)] @ setSizeStmts)
+
     // ========================================================================
     // Set method dispatch
     // ========================================================================
@@ -2489,11 +2505,27 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())))
         ])
 
+    | ECall(EProperty(EVar setName, "delete"), [valExpr])
+        when Set.contains setName ctx.SetVars ->
+        // set.delete(value) -> set property to undefined, decrement __size, return true
+        let (vE, vPre) = compileExpr ctx valExpr
+        let keyStrTmp = fresh ctx "setDelKey"
+        let delTmp = fresh ctx "setDel"
+        let sizeTmp = fresh ctx "setDelSize"
+        let newSizeTmp = fresh ctx "setDelNewSize"
+        let (sizeExpr, sizeStmts) = emitObjGet ctx (HL.Var setName) (HL.Const 0L)
+        let decrSize = HL.Op(IAdd W64, [HL.Var sizeTmp; HL.Const -8L])
+        let (_, setSizeStmts) = emitObjSet ctx (HL.Var setName) (HL.Const 0L) (HL.Var newSizeTmp)
+        (HL.Const(SpecialValues.trueValue()), vPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("__smi_to_string", [vE]))
+            HL.Set(delTmp, HL.Builtin("__obj_set_prop", [HL.Var setName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
+        ] @ sizeStmts @ [HL.Set(sizeTmp, sizeExpr); HL.Set(newSizeTmp, decrSize)] @ setSizeStmts)
+
     | ECall(EProperty(EVar arrName, methodName), args)
         when Set.contains arrName ctx.ArrayVars &&
              (match methodName with
               | "push" | "pop" | "shift" | "unshift" | "indexOf"
-              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort" | "flat"
+              | "includes" | "reverse" | "slice" | "join" | "concat" | "fill" | "splice" | "sort" | "flat" | "flatMap"
               | "forEach" | "map" | "filter" | "reduce"
               | "find" | "findIndex" | "some" | "every"
               | "at" | "reduceRight" | "findLast" | "findLastIndex" -> true
@@ -2570,6 +2602,42 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | "flat" ->
             // flat() - flatten one level of nested arrays
             (HL.Builtin("__method_arr_flat", [HL.Var arrName]), List.concat argPres)
+
+        | "flatMap" ->
+            // arr.flatMap(fn) -> for each elem, call fn(elem) which returns array, flatten one level
+            let fnTmp = fresh ctx "fmFn"
+            let (fnPtr, fnPtrStmts) = emitClosureGetFunc ctx (HL.Var fnTmp)
+            let lenTmp = fresh ctx "len"
+            let resultArr = fresh ctx "fmResult"
+            let iTmp = fresh ctx "i"
+            let elemTmp = fresh ctx "elem"
+            let subArrTmp = fresh ctx "sub"
+            let subLenTmp = fresh ctx "subLen"
+            let jTmp = fresh ctx "j"
+            let subElemTmp = fresh ctx "subElem"
+            let innerBody = HL.seqList [
+                HL.Set(subElemTmp, HL.Builtin("__arr_get", [HL.Var subArrTmp; HL.Var jTmp]))
+                HL.Set(fresh ctx "_", HL.Builtin("__method_arr_push", [HL.Var resultArr; HL.Var subElemTmp]))
+                HL.Set(jTmp, HL.Op(IAdd W64, [HL.Var jTmp; HL.Const 8L]))
+            ]
+            let outerBody = HL.seqList [
+                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(subArrTmp, HL.CallIndirect(fnPtr, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(subLenTmp, HL.Builtin("__arr_len_smi", [HL.Var subArrTmp]))
+                HL.Set(jTmp, HL.Const 1L)  // Smi(0)
+                HL.While(HL.JsOp(JsLt, [HL.Var jTmp; HL.Var subLenTmp]), innerBody)
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let allPre =
+                List.concat argPres @
+                [HL.Set(fnTmp, argExprs.[0])] @
+                fnPtrStmts @
+                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [HL.Var lenTmp]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("__small_arr_set_len", [HL.Var resultArr; HL.Const 0L]))] @
+                [HL.Set(iTmp, HL.Const 1L)]
+            ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
+            (HL.Var resultArr, allPre @ [HL.While(HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp]), outerBody)])
 
         // =====================================================================
         // Higher-order array methods: inline expansion with CallIndirect
@@ -3697,8 +3765,61 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Var tmp, cPre @ [stmt])
 
     | EObject props ->
-        let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
-        if hasComputed then
+        let hasSpread = props |> List.exists (fun (k, _) -> match k with PropSpread -> true | _ -> false)
+        let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | _ -> false)
+        if hasSpread then
+            // Object spread: {...src, x: 1} -> allocate empty obj, copy spread sources, set literal props
+            let objTmp = fresh ctx "sobj"
+            let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
+            let (allocExpr, allocPre) = emitObjAlloc ctx 16 emptyShape.Id
+            let mutable targetLayout = Map.empty<string, int>
+            let mutable allPropStmts = []
+            for (key, valueExpr) in props do
+                match key with
+                | PropSpread ->
+                    match valueExpr with
+                    | EVar srcName ->
+                        match Map.tryFind srcName ctx.ObjectLayouts with
+                        | Some srcLayout ->
+                            let sortedSlots = srcLayout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> not (k.StartsWith("__")))
+                            for (prop, srcSlotIdx) in sortedSlots do
+                                let srcSlotConst = HL.Const (int64 srcSlotIdx)
+                                let (getExpr, getStmts) = emitObjGet ctx (HL.Var srcName) srcSlotConst
+                                let tmpVal = fresh ctx "spreadVal"
+                                let tgtSlotIdx =
+                                    match Map.tryFind prop targetLayout with
+                                    | Some idx -> idx
+                                    | None ->
+                                        let idx = nextSlot targetLayout
+                                        targetLayout <- Map.add prop idx targetLayout
+                                        idx
+                                let tgtSlotConst = HL.Const (int64 tgtSlotIdx)
+                                let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) tgtSlotConst (HL.Var tmpVal)
+                                allPropStmts <- allPropStmts @ getStmts @ [HL.Set(tmpVal, getExpr)] @ setStmts
+                        | None -> ()
+                    | _ ->
+                        // Non-variable spread source: compile and use __obj_set_prop fallback
+                        let (srcE, srcPre) = compileExpr ctx valueExpr
+                        let srcTmp = fresh ctx "spreadSrc"
+                        allPropStmts <- allPropStmts @ srcPre @ [HL.Set(srcTmp, srcE)]
+                | PropName prop ->
+                    let (valE, valPre) = compileExpr ctx valueExpr
+                    let tgtSlotIdx =
+                        match Map.tryFind prop targetLayout with
+                        | Some idx -> idx
+                        | None ->
+                            let idx = nextSlot targetLayout
+                            targetLayout <- Map.add prop idx targetLayout
+                            idx
+                    let tgtSlotConst = HL.Const (int64 tgtSlotIdx)
+                    let (_, setStmts) = emitObjSet ctx (HL.Var objTmp) tgtSlotConst valE
+                    allPropStmts <- allPropStmts @ valPre @ setStmts
+                | PropExpr _ -> ()
+            // Update shape
+            let newShape = ctx.Shapes.GetOrCreate(targetLayout)
+            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var objTmp; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
+            (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)] @ allPropStmts @ [shapeWriteStmt])
+        elif hasComputed then
             // Computed property names: allocate empty object, set all properties via runtime builtin
             let objTmp = fresh ctx "cobj"
             let numSlots = props.Length
@@ -3710,6 +3831,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                         match key with
                         | PropName name -> emitStringAlloc ctx name
                         | PropExpr keyExpr -> compileExpr ctx keyExpr
+                        | PropSpread -> compileExpr ctx valueExpr  // shouldn't reach here
                     let (valExpr, valPre) = compileExpr ctx valueExpr
                     let resultTmp = fresh ctx "setProp"
                     namePre @ valPre @ [
@@ -3722,7 +3844,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Build compile-time layout: prop name -> slot index
             let layout =
                 props
-                |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ -> ""), i)
+                |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ | PropSpread -> ""), i)
                 |> Map.ofList
 
             // Get or create shape for this layout
@@ -4792,11 +4914,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         match init with
         | Some (EObject props) ->
             // Object literal: track the layout for property access
-            let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
-            if not hasComputed then
+            let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | _ -> false)
+            let hasSpread = props |> List.exists (fun (k, _) -> match k with PropSpread -> true | _ -> false)
+            if not hasComputed && not hasSpread then
                 let layout =
                     props
-                    |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ -> ""), i)
+                    |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ | PropSpread -> ""), i)
                     |> Map.ofList
                 // For empty objects, preserve pre-scanned index slot reservations
                 let finalLayout =
@@ -4842,7 +4965,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some (ECall(EProperty(EVar arrName, methodName), _) as expr)
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
-                  | "slice" | "map" | "filter" | "concat" | "splice" | "flat" -> true
+                  | "slice" | "map" | "filter" | "concat" | "splice" | "flat" | "flatMap" -> true
                   | _ -> false) ->
             // Array method returning a new array: track result as array variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
@@ -4943,11 +5066,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
         match init with
         | EObject props ->
-            let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
-            if not hasComputed then
+            let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | _ -> false)
+            let hasSpread = props |> List.exists (fun (k, _) -> match k with PropSpread -> true | _ -> false)
+            if not hasComputed && not hasSpread then
                 let layout =
                     props
-                    |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ -> ""), i)
+                    |> List.mapi (fun i (k, _) -> (match k with PropName n -> n | PropExpr _ | PropSpread -> ""), i)
                     |> Map.ofList
                 ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
 
@@ -4963,7 +5087,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | ECall(EProperty(EVar arrName, methodName), _) as expr
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
-                  | "slice" | "map" | "filter" | "concat" | "splice" | "flat" -> true
+                  | "slice" | "map" | "filter" | "concat" | "splice" | "flat" | "flatMap" -> true
                   | _ -> false) ->
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx expr
@@ -5606,9 +5730,10 @@ let rec private preRegisterShapesExpr (ctx: CompileCtx) (expr: Js.Lang.Ast.Expr)
     match expr with
     | Js.Lang.Ast.EObject props ->
         // Register shape for this object literal (only if all keys are PropName)
-        let hasComputed = props |> List.exists (fun (k, _) -> match k with Js.Lang.Ast.PropExpr _ -> true | Js.Lang.Ast.PropName _ -> false)
-        if not hasComputed then
-            let layout = props |> List.mapi (fun i (k, _) -> (match k with Js.Lang.Ast.PropName n -> n | Js.Lang.Ast.PropExpr _ -> ""), i) |> Map.ofList
+        let hasComputed = props |> List.exists (fun (k, _) -> match k with Js.Lang.Ast.PropExpr _ -> true | _ -> false)
+        let hasSpread = props |> List.exists (fun (k, _) -> match k with Js.Lang.Ast.PropSpread -> true | _ -> false)
+        if not hasComputed && not hasSpread then
+            let layout = props |> List.mapi (fun i (k, _) -> (match k with Js.Lang.Ast.PropName n -> n | Js.Lang.Ast.PropExpr _ | Js.Lang.Ast.PropSpread -> ""), i) |> Map.ofList
             ctx.Shapes.GetOrCreate(layout) |> ignore
         // Also scan property keys and values
         props |> List.iter (fun (k, v) ->

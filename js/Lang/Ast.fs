@@ -22,7 +22,7 @@ type UnaryOp =
     | PreInc | PreDec | PostInc | PostDec
 
 /// Property key for object literals
-type PropKey = PropName of string | PropExpr of Expr
+type PropKey = PropName of string | PropExpr of Expr | PropSpread
 
 /// Expression AST
 and Expr =
@@ -176,7 +176,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         args |> List.map exprFreeVars |> List.fold Set.union (exprFreeVars ctor)
     | EObject props ->
         props |> List.map (fun (k, v) ->
-            let kVars = match k with PropExpr e -> exprFreeVars e | PropName _ -> Set.empty
+            let kVars = match k with PropExpr e -> exprFreeVars e | PropName _ | PropSpread -> Set.empty
             Set.union kVars (exprFreeVars v)) |> List.fold Set.union Set.empty
     | EArray items ->
         items |> List.map exprFreeVars |> List.fold Set.union Set.empty

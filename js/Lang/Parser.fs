@@ -231,7 +231,9 @@ and private parseTemplateLiteral state =
 and private parseObjectLiteral state =
     bracketed state TLBrace TRBrace (fun state ->
         sepByUntil state TRBrace TComma (fun state ->
-            if peek state = TLBracket then
+            if matchTok state TDotDotDot then
+                (PropSpread, parseAssignment state)
+            elif peek state = TLBracket then
                 // Computed property name: { [expr]: value }
                 advance state |> ignore  // consume [
                 let keyExpr = parseAssignment state
@@ -1132,6 +1134,31 @@ and private parseFor state =
     match peek state with
     | TVar | TLet | TConst ->
         let declKind = advance state
+        match peek state with
+        | TLBracket | TLBrace ->
+            // Destructuring in for-of: for (const [a, b] of arr) or for (const {x, y} of arr)
+            forOfTmpCounter <- forOfTmpCounter + 1
+            let n = forOfTmpCounter
+            let valueTmp = sprintf "__of_val_%d" n
+            // Always use SVar for loop-internal destructuring temps (re-declared each iteration)
+            let makeDecl nm expr = SVar(nm, Some expr)
+            let stmts = ResizeArray<Stmt>()
+            desugarDestructRecursive state makeDecl (EVar valueTmp) stmts
+            expect state TOf
+            let iterTmp = sprintf "__of_iter_%d" n
+            let resultTmp = sprintf "__of_r_%d" n
+            let iterable = parseExpr state
+            expect state TRParen
+            let body = parseStmt state
+            SBlock [
+                SVar(iterTmp, Some iterable)
+                SWhile(EBool true, SBlock ([
+                    SVar(resultTmp, Some (ECall(EProperty(EVar iterTmp, "next"), [])))
+                    SIf(EProperty(EVar resultTmp, "done"), SBreak None, None)
+                    SVar(valueTmp, Some (EProperty(EVar resultTmp, "value")))
+                ] @ List.ofSeq stmts @ [body]))
+            ]
+        | _ ->
         match advance state with
         | TIdent name ->
             // Now check: is this for-in, for-of, or regular for?

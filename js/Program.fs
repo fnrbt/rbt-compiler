@@ -1795,6 +1795,41 @@ let testLevel30() =
     printfn "  Level 30: %d/%d passed" passed total
     (passed, total)
 
+let testLevel31() =
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Object spread
+    test "Object spread basic" "var a = {x: 1, y: 2}; var b = {...a}; b.x + b.y" "3"
+    test "Object spread override" "var a = {x: 1, y: 2}; var b = {...a, y: 10}; b.y" "10"
+    test "Object spread merge" "var a = {x: 1}; var b = {...a, y: 2}; b.x + b.y" "3"
+    test "Object spread prefix" "var a = {y: 5}; var b = {x: 1, ...a}; b.x + b.y" "6"
+
+    // For-of destructuring (with generator iterables)
+    test "For-of obj destruct" "function* items() { yield {v:1}; yield {v:2}; yield {v:3}; } var s = 0; for (var {v} of items()) { s = s + v; } s" "6"
+    test "For-of arr destruct" "function* pairs() { yield [1,10]; yield [2,20]; } var s = 0; for (var [a, b] of pairs()) { s = s + a + b; } s" "33"
+
+    // Map.delete
+    test "Map delete returns true" "var m = new Map(); m.set('x', 5); m.delete('x')" "true"
+    test "Map delete size" "var m = new Map(); m.set('a', 1); m.set('b', 2); m.delete('a'); m.size" "1"
+    test "Map delete other key" "var m = new Map(); m.set('a', 1); m.set('b', 2); m.delete('a'); m.get('b')" "2"
+
+    // Set.delete
+    test "Set delete returns true" "var s = new Set(); s.add(10); s.delete(10)" "true"
+    test "Set delete size" "var s = new Set(); s.add(1); s.add(2); s.delete(1); s.size" "1"
+
+    // Array.flatMap
+    test "Array flatMap basic" "var a = [1,2,3]; var b = a.flatMap(function(x) { return [x, x * 2]; }); b.length" "6"
+    test "Array flatMap values" "var a = [1,2]; var b = a.flatMap(function(x) { return [x, x * 10]; }); b[0] + b[1] + b[2] + b[3]" "33"
+    test "Array flatMap identity" "var a = [[1,2],[3]]; var b = a.flatMap(function(x) { return x; }); b.length" "3"
+
+    printfn "  Level 31: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1833,6 +1868,7 @@ let runAllTests() =
         testLevel28()
         testLevel29()
         testLevel30()
+        testLevel31()
         testLevel18()
     ]
 
