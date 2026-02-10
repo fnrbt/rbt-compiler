@@ -385,6 +385,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2 |> ignore
 
 // ============================================================================
 // Demo

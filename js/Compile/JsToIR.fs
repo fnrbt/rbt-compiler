@@ -1255,11 +1255,24 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     (HL.ICGet(HL.Var objTmp, propHash, int64 icAddr), [HL.Set(objTmp, HL.Const globalThisOff)])
 
     | EBinary(BinOp.Add, left, right)
-        when (match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
-             (match right with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ->
+        when (let rec isStr = function
+                | EString _ -> true
+                | EVar v -> Set.contains v ctx.StringVars
+                | EBinary(BinOp.Add, l, r) -> isStr l || isStr r
+                | ECall(EProperty(_, "toString"), _) -> true
+                | ECall(EProperty(_, "join"), _) -> true
+                | _ -> false
+             isStr left || isStr right) ->
         // String concatenation — convert non-string side to string first
-        let isLeftString = match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false
-        let isRightString = match right with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false
+        let rec isStrExpr = function
+            | EString _ -> true
+            | EVar v -> Set.contains v ctx.StringVars
+            | EBinary(BinOp.Add, l, r) -> isStrExpr l || isStrExpr r
+            | ECall(EProperty(_, "toString"), _) -> true
+            | ECall(EProperty(_, "join"), _) -> true
+            | _ -> false
+        let isLeftString = isStrExpr left
+        let isRightString = isStrExpr right
         let (l, lPre) = compileExpr ctx left
         let (r, rPre) = compileExpr ctx right
         let lTmp = fresh ctx "concatL"
@@ -3217,6 +3230,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (arrE, arrPre) = compileExpr ctx arrExpr
         (HL.Builtin("__arr_len_smi", [HL.Var arrTmp]), arrPre @ [HL.Set(arrTmp, arrE)])
 
+    // General .length fallback: runtime type-checked (works for function return values etc.)
+    | EProperty(expr, "length")
+        when (match expr with
+              | ECall(EVar _, _) -> true     // fn().length
+              | ECall(EProperty _, _) -> true // obj.fn().length (not already caught above)
+              | _ -> false) ->
+        let (valE, valPre) = compileExpr ctx expr
+        let tmp = fresh ctx "rtLen"
+        (HL.Var tmp, valPre @ [HL.Set(tmp, HL.Builtin("__runtime_length", [valE]))])
+
     | EProperty(EVar objName, prop) ->
         // Property access on known variable: look up slot from layout
         match Map.tryFind objName ctx.ObjectLayouts with
@@ -3464,6 +3487,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
         (HL.Builtin("__arr_set", [HL.Var arrName; idxExpr; valExpr]), idxPre @ valPre)
+
+    | EAssign(EIndex(arr, EVar k), value) when Set.contains k ctx.StringVars ->
+        // String-keyed property assignment: obj[strVar] = value using __obj_set_prop
+        let (arrExpr, arrPre) = compileExpr ctx arr
+        let (valExpr, valPre) = compileExpr ctx value
+        let resultTmp = fresh ctx "setProp"
+        (HL.Var resultTmp, arrPre @ valPre @ [HL.Set(resultTmp, HL.Builtin("__obj_set_prop", [arrExpr; HL.Var k; valExpr]))])
 
     | EAssign(EIndex(arr, idx), value) ->
         // Object-based arr[idx] = value
@@ -3834,6 +3864,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (HL.Var resultTmp, idxPre @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName])); branch])
         | _ ->
             (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
+
+    | EIndex(arr, EVar k) when Set.contains k ctx.StringVars ->
+        // String-keyed property access: obj[strVar] using __obj_get_by_name
+        let (arrExpr, arrPre) = compileExpr ctx arr
+        let resultTmp = fresh ctx "getByName"
+        (HL.Var resultTmp, arrPre @ [HL.Set(resultTmp, HL.Builtin("__obj_get_by_name", [arrExpr; HL.Var k]))])
 
     | EIndex(arr, idx) ->
         // Generic indexed access: arr[idx]
@@ -5233,38 +5269,58 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // for-in: iterate over property names
         let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
         ctx.DeclaredVars <- Set.add varName ctx.DeclaredVars
+        ctx.StringVars <- Set.add varName ctx.StringVars
+
+        // Helper: emit dynamic for-in loop using __obj_keys
+        let emitDynamicForIn (objExpr: HL.Expr) (objPre: HL.Expr list) =
+            let keysTmp = fresh ctx "forInKeys"
+            let lenTmp = fresh ctx "forInLen"
+            let iTmp = fresh ctx "forInIdx"
+            ctx.DeclaredVars <- Set.add keysTmp ctx.DeclaredVars
+            ctx.ArrayVars <- Set.add keysTmp ctx.ArrayVars
+            ctx.DeclaredVars <- Set.add lenTmp ctx.DeclaredVars
+            ctx.DeclaredVars <- Set.add iTmp ctx.DeclaredVars
+            let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+            let isConst = match varDecl with ForConst _ -> true | _ -> false
+            let bodyCtx = { loopCtx with ConstVars = if isConst then Set.add varName loopCtx.ConstVars else loopCtx.ConstVars }
+            let bodyStmt = compileStmt bodyCtx body
+            let loopBody = HL.seqList [
+                HL.Set(varName, HL.Builtin("__arr_get", [HL.Var keysTmp; HL.Var iTmp]))
+                bodyStmt
+                HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
+            ]
+            let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
+            HL.seqList (objPre @ [
+                HL.Set(keysTmp, HL.Builtin("__obj_keys", [objExpr]))
+                HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var keysTmp]))
+                HL.Set(iTmp, HL.Const 1L)  // Smi(0)
+                HL.While(cond, loopBody)
+            ])
 
         // Try to get property names from compile-time layout if available
         match obj with
         | EVar objName ->
             match Map.tryFind objName ctx.ObjectLayouts with
             | Some layout ->
-                // Known layout - enumerate properties at compile time
-                // Create an array of property key Smis (hashes) and iterate
+                // Known layout - unroll loop with compile-time string keys
                 let propNames = layout |> Map.toList |> List.map fst
-
-                // Emit: for each property name, assign to var and execute body
-                // This is loop unrolling since we know properties at compile time
                 let isConst = match varDecl with ForConst _ -> true | _ -> false
                 let stmts =
                     propNames |> List.collect (fun propName ->
-                        // varName = propName (as string index/hash for now)
-                        // In full impl, would be actual string value
-                        // For simplicity, use property hash as Smi
-                        let propHash = Builtins.hashPropertyName propName
+                        let (strVal, strPre) = emitStringAlloc ctx propName
                         let bodyCtx = { ctx with ConstVars = if isConst then Set.add varName ctx.ConstVars else ctx.ConstVars }
                         let bodyStmt = compileStmt bodyCtx body
-                        [HL.Set(varName, HL.Const(propHash * 2L)); bodyStmt]  // *2 for Smi
+                        strPre @ [HL.Set(varName, strVal); bodyStmt]
                     )
                 HL.seqList stmts
             | None ->
-                // Unknown layout - evaluate obj for side effects only (stub)
-                let (_, objPre) = compileExpr ctx obj
-                HL.seqList objPre
+                // Unknown layout - use __obj_keys runtime loop
+                let (objE, objPre) = compileExpr ctx obj
+                emitDynamicForIn objE objPre
         | _ ->
-            // Complex object expression - evaluate for side effects only (stub)
-            let (_, objPre) = compileExpr ctx obj
-            HL.seqList objPre
+            // Complex object expression - use __obj_keys runtime loop
+            let (objE, objPre) = compileExpr ctx obj
+            emitDynamicForIn objE objPre
 
     | SForOf(varDecl, iterable, body) ->
         // for-of is desugared to a regular for loop in the parser

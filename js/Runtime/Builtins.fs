@@ -468,6 +468,58 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "__obj_set_prop" quot.Raw
 
+/// Object property get by string name
+/// Parameters: obj (heap offset), nameStr (tagged string)
+/// Returns: property value (tagged), or undefined if not found
+let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let absPtr = obj + QMarkers.heapBase()
+                let heapTag = load8i absPtr
+                if heapTag = 2L then
+                    // Hash the string name (FNV-1a, same as __obj_set_prop)
+                    let s = Str.open_ (int32 nameStr)
+                    let strLen = Str.length s
+                    let rec hashLoop (i: int64) (h: int64) : int64 =
+                        if i < strLen then
+                            let ch = Str.get s i
+                            let h' = (h ^^^ ch) * 0x100000001b3L
+                            hashLoop (i + 1L) h'
+                        else h
+                    let hash = hashLoop 0L (~~~0x340d631b7bdddcdaL)
+
+                    // Search shape descriptor for matching hash
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let tableIndex = shapeId >>> 8
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+
+                    let rec search (i: int64) : int64 =
+                        if i < propCount then
+                            let pd = descAddr + shapeHeaderSize + i * propDescSize
+                            let h = load64i(pd + descNameHashOffset)
+                            if h = hash then
+                                let slotIdx = int64 (load32i(pd + descSlotIndexOffset))
+                                int64 (load32i(absPtr + 8L + slotIdx * 4L))
+                            else search (i + 1L)
+                        else 3L  // undefined
+                    search 0L
+                else 3L  // undefined
+            else 3L  // undefined
+    @>
+    defineBuiltin "__obj_get_by_name" quot.Raw
+
 /// Object.keys: return array of own property name strings
 /// Parameters: obj (heap offset)
 /// Returns: array of strings (heap offset)

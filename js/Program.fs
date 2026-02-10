@@ -1932,6 +1932,45 @@ let testLevel34() =
     printfn "  Level 34: %d/%d passed" passed total
     (passed, total)
 
+let testLevel35() =
+    printfn "\n=== Level 35: for-in loops ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Known layout: for-in produces string keys
+    test "for-in keys known" "var o = {a: 1, b: 2}; var r = ''; for (var k in o) { r = r + k; } r" "ab"
+    test "for-in values known" "var o = {x: 10, y: 20}; var r = 0; for (var k in o) { r = r + o[k]; } r" "30"
+    test "for-in count known" "var o = {a: 1, b: 2, c: 3}; var n = 0; for (var k in o) { n++; } n" "3"
+
+    // Dynamic: for-in on function parameter (unknown layout)
+    test "for-in keys dynamic" "function keys(o) { var r = ''; for (var k in o) { r = r + k; } return r; } keys({a: 1, b: 2})" "ab"
+    test "for-in values dynamic" "function vals(o) { var r = 0; for (var k in o) { r = r + o[k]; } return r; } vals({x: 5, y: 7})" "12"
+    test "for-in count dynamic" "function cnt(o) { var n = 0; for (var k in o) { n++; } return n; } cnt({a: 1, b: 2, c: 3})" "3"
+
+    // for-in with let/const
+    test "for-in let" "var o = {p: 1, q: 2}; var r = ''; for (let k in o) { r = r + k; } r" "pq"
+
+    // for-in with key concatenation (chained string concat)
+    test "for-in key+val" "var o = {a: 1, b: 2}; var r = ''; for (var k in o) { r = r + k + o[k]; } r" "a1b2"
+
+    // .length on function return values (uses __runtime_length)
+    test "fn().length arr" "function f() { return [1,2,3]; } f().length" "3"
+    test "fn().length str" "function f() { return 'hello'; } f().length" "5"
+
+    // Object.keys().length on dynamic objects
+    test "obj_keys len dynamic" "function kl(o) { return Object.keys(o).length; } kl({a:1, b:2, c:3})" "3"
+
+    // String-keyed assignment: obj[strVar] = value
+    test "for-in copy obj" "var src = {a: 1, b: 2}; var dst = {}; for (var k in src) { dst[k] = src[k]; } dst.a" "1"
+    test "for-in copy obj 2" "var src = {x: 10, y: 20}; var dst = {}; for (var k in src) { dst[k] = src[k]; } dst.y" "20"
+
+    printfn "  Level 35: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1974,6 +2013,7 @@ let runAllTests() =
         testLevel32()
         testLevel33()
         testLevel34()
+        testLevel35()
         testLevel18()
     ]
 

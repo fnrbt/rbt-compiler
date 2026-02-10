@@ -346,6 +346,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             mkSmi (int32 (Arr.length (Arr.open_ arr)))
         @>
 
+        // Runtime-safe length: check heap tag, return array/string length as Smi
+        // HeapTag: Number=0, String=1, Object=2, Function=3, Array=4
+        define "__runtime_length" <@ fun (v: Val) ->
+            let tag = v &&& 7
+            if tag = 0 && v <> 0 then
+                let abs = Arr.open_ v  // same as v + heapBase
+                let ht = int32 (load8i abs)
+                if ht = 4 then
+                    // Array (tag=4): length from header
+                    mkSmi (int32 (Arr.length abs))
+                elif ht = 1 then
+                    // String (tag=1): length from header
+                    mkSmi (int32 (Str.length abs))
+                else 3  // undefined
+            else 3  // undefined
+        @>
+
         // =========================================================================
         // Array method builtins (for Level 14 tests)
         // =========================================================================
