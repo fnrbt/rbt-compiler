@@ -282,6 +282,15 @@ let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
 let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     compileWithFunctions jit source
 
+/// Compile an ES module file (with import/export) through the module graph
+let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
+    let backend = X64Backend() :> IBackend
+    let modules = Js.Compile.ModuleLoader.resolveModules entryPath
+    let prog = Js.Compile.JsToIR.compileModuleGraph modules
+    syncShapeTable()
+    let addr = compileProgramToMachineCode backend jit prog
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 // ============================================================================
 // IC Slow Path Compilation
 // ============================================================================

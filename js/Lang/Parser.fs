@@ -46,6 +46,15 @@ let private expect state tok =
     if not (matchTok state tok) then
         failwithf "Expected %A but got %A" tok (peek state)
 
+/// Try to consume a token as an identifier name (including contextual keywords).
+/// Returns Some name if the current token can be an identifier, None otherwise.
+let private tryConsumeIdent state =
+    match peek state with
+    | TIdent n -> advance state |> ignore; Some n
+    | TFrom -> advance state |> ignore; Some "from"
+    | TAs -> advance state |> ignore; Some "as"
+    | _ -> None
+
 // ============================================================================
 // Combinators
 // ============================================================================
@@ -118,6 +127,9 @@ let rec private parsePrimary state =
         | TThis -> advance state |> ignore; EThis
         | TSuper -> advance state |> ignore; EVar "super"
         | TIdent name -> advance state |> ignore; EVar name
+        // Contextual keywords usable as identifiers
+        | TFrom -> advance state |> ignore; EVar "from"
+        | TAs -> advance state |> ignore; EVar "as"
         | TTemplateNoSub s -> advance state |> ignore; EString s
         | TTemplateHead _ -> parseTemplateLiteral state
         | TLParen -> bracketed state TLParen TRParen parseExpr
@@ -231,6 +243,10 @@ and private parseObjectLiteral state =
                     match peek state with
                     | TIdent n | TString n -> advance state |> ignore; n
                     | TNumber n -> advance state |> ignore; string n
+                    | TFrom -> advance state |> ignore; "from"
+                    | TAs -> advance state |> ignore; "as"
+                    | TImport -> advance state |> ignore; "import"
+                    | TExport -> advance state |> ignore; "export"
                     | _ -> failwith "Expected property name"
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
                 if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
@@ -418,6 +434,10 @@ and private parseCall state =
                 | TYield -> Some "yield"
                 | TAsync -> Some "async"
                 | TAwait -> Some "await"
+                | TFrom -> Some "from"
+                | TAs -> Some "as"
+                | TImport -> Some "import"
+                | TExport -> Some "export"
                 | TGet -> Some "get"
                 | TSet -> Some "set"
                 | _ -> None
@@ -624,6 +644,159 @@ and private parseParameters state =
     names
 
 // ============================================================================
+// Import/Export parsing
+// ============================================================================
+
+/// Expect 'from' keyword (TFrom) and a string literal, return the module path
+and private expectFromPath state =
+    expect state TFrom
+    match advance state with
+    | TString path -> matchTok state TSemi |> ignore; path
+    | _ -> failwith "Expected module path string after 'from'"
+
+/// Parse: import { foo, bar as baz } from "..."
+///        import foo from "..."
+///        import * as ns from "..."
+///        import "..."
+and private parseImport state : Stmt =
+    expect state TImport
+    match peek state with
+    | TString path ->
+        // import "module" (side-effect only)
+        advance state |> ignore
+        matchTok state TSemi |> ignore
+        SImport(ImportSideEffect, path)
+    | TStar ->
+        // import * as ns from "..."
+        advance state |> ignore
+        expect state TAs
+        let ns = match advance state with TIdent n -> n | _ -> failwith "Expected namespace name"
+        let path = expectFromPath state
+        SImport(ImportNamespace ns, path)
+    | TLBrace ->
+        // import { foo, bar as baz } from "..."
+        advance state |> ignore
+        let specs = ResizeArray<string * string>()
+        while not (check state TRBrace) && not (atEnd state) do
+            let imported =
+                match peek state with
+                | TIdent n -> advance state |> ignore; n
+                | TDefault -> advance state |> ignore; "default"
+                | _ -> failwith "Expected identifier in import specifier"
+            let local =
+                if matchTok state TAs then
+                    match advance state with TIdent n -> n | _ -> failwith "Expected local name after 'as'"
+                else imported
+            specs.Add((imported, local))
+            if not (check state TRBrace) then expect state TComma
+        expect state TRBrace
+        let path = expectFromPath state
+        SImport(ImportNamed(List.ofSeq specs), path)
+    | TIdent _ ->
+        // import foo from "..." (default import)
+        let name = match advance state with TIdent n -> n | _ -> failwith "unreachable"
+        // Could be: import foo, { bar } from "..." but we keep it simple for now
+        let path = expectFromPath state
+        SImport(ImportDefault name, path)
+    | _ -> failwith "Unexpected token after 'import'"
+
+/// Parse: export function foo() { ... }
+///        export const x = 5
+///        export { foo, bar as baz }
+///        export default expr
+///        export * from "..."
+///        export { foo } from "..."
+and private parseExport state : Stmt =
+    expect state TExport
+    match peek state with
+    | TDefault ->
+        // export default expr
+        advance state |> ignore
+        let expr =
+            match peek state with
+            | TFunction -> parseFunctionExprOrDecl state
+            | TClass ->
+                // export default class Foo { ... } — parse as class decl, wrap in expression
+                let classStmt = parseClassDecl state
+                match classStmt with
+                | SFunction(name, ps, body) -> EFunction(Some name, ps, body)
+                | SBlock(SFunction(name, ps, body) :: _) -> EFunction(Some name, ps, body)
+                | _ -> failwith "Expected class to desugar to function"
+            | _ ->
+                let e = parseAssignment state
+                matchTok state TSemi |> ignore
+                e
+        SExportDefault expr
+    | TStar ->
+        // export * from "..."
+        advance state |> ignore
+        let path = expectFromPath state
+        SExport(ExportAllFrom path)
+    | TLBrace ->
+        // export { foo, bar as baz } [from "..."]
+        advance state |> ignore
+        let specs = ResizeArray<string * string>()
+        while not (check state TRBrace) && not (atEnd state) do
+            let local =
+                match peek state with
+                | TIdent n -> advance state |> ignore; n
+                | TDefault -> advance state |> ignore; "default"
+                | _ -> failwith "Expected identifier in export specifier"
+            let exported =
+                if matchTok state TAs then
+                    match peek state with
+                    | TIdent n -> advance state |> ignore; n
+                    | TDefault -> advance state |> ignore; "default"
+                    | _ -> failwith "Expected export name after 'as'"
+                else local
+            specs.Add((local, exported))
+            if not (check state TRBrace) then expect state TComma
+        expect state TRBrace
+        let specList = List.ofSeq specs
+        if peek state = TFrom then
+            let path = expectFromPath state
+            SExport(ExportFrom(specList, path))
+        else
+            matchTok state TSemi |> ignore
+            SExport(ExportNames specList)
+    | TFunction ->
+        // export function foo() { ... }
+        let decl = parseFunctionDecl state
+        SExport(ExportDecl decl)
+    | TAsync ->
+        // export async function foo() { ... }
+        let decl = parseAsyncFunctionDecl state
+        SExport(ExportDecl decl)
+    | TClass ->
+        // export class Foo { ... }
+        let decl = parseClassDecl state
+        SExport(ExportDecl decl)
+    | TVar ->
+        let decl = parseVarDecl state
+        SExport(ExportDecl decl)
+    | TLet ->
+        let decl = parseLetDecl state
+        SExport(ExportDecl decl)
+    | TConst ->
+        let decl = parseConstDecl state
+        SExport(ExportDecl decl)
+    | _ -> failwith "Unexpected token after 'export'"
+
+/// Parse function expression or declaration for export default context
+and private parseFunctionExprOrDecl state : Expr =
+    expect state TFunction
+    if matchTok state TStar then
+        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> "") | _ -> None
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
+        let body = parseBlock state
+        EGeneratorFunction(name, parameters, defaultStmts @ body)
+    else
+        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> "") | _ -> None
+        let (parameters, defaultStmts) = parseParametersWithDefaults state
+        let body = parseBlock state
+        EFunction(name, parameters, defaultStmts @ body)
+
+// ============================================================================
 // Statement parsing
 // ============================================================================
 
@@ -639,6 +812,8 @@ and private parseStmt state : Stmt =
     | TConst -> parseConstDecl state
     | TFunction -> parseFunctionDecl state
     | TAsync -> parseAsyncFunctionDecl state
+    | TImport -> parseImport state
+    | TExport -> parseExport state
     | TIf -> parseIf state
     | TWhile -> parseWhile state
     | TDo -> parseDoWhile state
@@ -789,25 +964,25 @@ and private parseVarDecl state =
     | TLBracket | TLBrace ->
         desugarDestructuring state (fun name expr -> SVar(name, Some expr))
     | _ ->
-        match advance state with
-        | TIdent name ->
+        match tryConsumeIdent state with
+        | Some name ->
             let init = optional state TAssign (fun () -> parseAssignment state)
             // Check for multi-var: var a = 1, b = 2
             if peek state = TComma then
                 let decls = ResizeArray<Stmt>()
                 decls.Add(SVar(name, init))
                 while matchTok state TComma do
-                    match advance state with
-                    | TIdent n2 ->
+                    match tryConsumeIdent state with
+                    | Some n2 ->
                         let init2 = optional state TAssign (fun () -> parseAssignment state)
                         decls.Add(SVar(n2, init2))
-                    | _ -> failwith "Expected variable name"
+                    | None -> failwith "Expected variable name"
                 matchTok state TSemi |> ignore
                 SBlock(List.ofSeq decls)
             else
                 matchTok state TSemi |> ignore
                 SVar(name, init)
-        | _ -> failwith "Expected variable name"
+        | None -> failwith "Expected variable name"
 
 and private parseLetDecl state =
     expect state TLet
@@ -815,24 +990,24 @@ and private parseLetDecl state =
     | TLBracket | TLBrace ->
         desugarDestructuring state (fun name expr -> SLet(name, Some expr))
     | _ ->
-        match advance state with
-        | TIdent name ->
+        match tryConsumeIdent state with
+        | Some name ->
             let init = optional state TAssign (fun () -> parseAssignment state)
             if peek state = TComma then
                 let decls = ResizeArray<Stmt>()
                 decls.Add(SLet(name, init))
                 while matchTok state TComma do
-                    match advance state with
-                    | TIdent n2 ->
+                    match tryConsumeIdent state with
+                    | Some n2 ->
                         let init2 = optional state TAssign (fun () -> parseAssignment state)
                         decls.Add(SLet(n2, init2))
-                    | _ -> failwith "Expected variable name"
+                    | None -> failwith "Expected variable name"
                 matchTok state TSemi |> ignore
                 SBlock(List.ofSeq decls)
             else
                 matchTok state TSemi |> ignore
                 SLet(name, init)
-        | _ -> failwith "Expected variable name"
+        | None -> failwith "Expected variable name"
 
 and private parseConstDecl state =
     expect state TConst
@@ -840,16 +1015,16 @@ and private parseConstDecl state =
     | TLBracket | TLBrace ->
         desugarDestructuring state (fun name expr -> SConst(name, expr))
     | _ ->
-        match advance state with
-        | TIdent name ->
+        match tryConsumeIdent state with
+        | Some name ->
             expect state TAssign  // const must have initializer
             let init = parseAssignment state
             if peek state = TComma then
                 let decls = ResizeArray<Stmt>()
                 decls.Add(SConst(name, init))
                 while matchTok state TComma do
-                    match advance state with
-                    | TIdent n2 ->
+                    match tryConsumeIdent state with
+                    | Some n2 ->
                         expect state TAssign
                         let init2 = parseAssignment state
                         decls.Add(SConst(n2, init2))

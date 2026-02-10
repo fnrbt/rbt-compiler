@@ -193,6 +193,42 @@ and freeVarsStmts (stmts: Stmt list) : Set<string> =
     loop Set.empty Set.empty stmts
 
 // ============================================================================
+// Declared Name Collection (for free variable detection)
+// ============================================================================
+
+/// Collect all variable/function names declared in statements.
+/// Recurses into blocks, if/for/while/try/switch so that var declarations
+/// (which hoist to function scope in JS) are captured. Also includes
+/// let/const/function at any level (conservative — safe direction).
+let collectAllDeclaredNames (stmts: Stmt list) : Set<string> =
+    let names = ResizeArray<string>()
+    let rec walk (stmt: Stmt) =
+        match stmt with
+        | SVar(name, _) | SLet(name, _) | SConst(name, _) -> names.Add(name)
+        | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> names.Add(name)
+        | SBlock stmts -> stmts |> List.iter walk
+        | SIf(_, t, e) -> walk t; match e with Some e -> walk e | None -> ()
+        | SWhile(_, body) | SDoWhile(body, _) -> walk body
+        | SFor(init, _, _, body) ->
+            match init with Some i -> walk i | None -> ()
+            walk body
+        | SForIn(varDecl, _, body) | SForOf(varDecl, _, body) ->
+            match varDecl with ForVar n | ForLet n | ForConst n -> names.Add(n)
+            walk body
+        | STry(tryBody, exnVar, catchBody, finallyBody) ->
+            tryBody |> List.iter walk
+            names.Add(exnVar)
+            catchBody |> List.iter walk
+            match finallyBody with Some stmts -> stmts |> List.iter walk | None -> ()
+        | SSwitch(_, cases) ->
+            cases |> List.iter (fun case -> case.Body |> List.iter walk)
+        | SLabel(_, body) -> walk body
+        | SExport(ExportDecl inner) -> walk inner
+        | _ -> ()
+    stmts |> List.iter walk
+    Set.ofSeq names
+
+// ============================================================================
 // 'this' Usage Detection
 // ============================================================================
 
@@ -639,6 +675,11 @@ type CompileCtx = {
     Labels: Map<string, int * HL.Expr option>
     /// Function name -> FuncTable index (pre-allocated, patched after JIT)
     mutable FuncTableIndices: Map<string, int>
+    /// Top-level var names that need globalThis assignment (script scope)
+    GlobalVars: Set<string>
+    /// All declared variable/function names in current scope chain
+    /// Used to detect free variable assignments (undeclared → globalThis set)
+    mutable DeclaredVars: Set<string>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -688,7 +729,9 @@ let makeCtx (escaping: Set<string>) =
       RestParamFunctions = Map.empty
       LoopDepth = 0
       Labels = Map.empty
-      FuncTableIndices = Map.empty }
+      FuncTableIndices = Map.empty
+      GlobalVars = Set.empty
+      DeclaredVars = Set.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -745,6 +788,17 @@ let emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
 
     // Return offset from heap base (convert absolute address to offset)
     (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), allocStmts @ charStmts)
+
+/// Emit __obj_set_prop(globalThis, name, value) for a single variable.
+/// Returns a list of HL.Expr statements to append after the variable's Set.
+let emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
+    let (nameStr, namePre) = emitStringAlloc ctx name
+    let globalThisAbs = Builtins.getGlobalThis()
+    let heapBase = int64 (Js.Value.Tagged.heapBase)
+    let globalThisOff = globalThisAbs - heapBase
+    let tmp = fresh ctx "gs"
+    namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
+        [HL.Const globalThisOff; nameStr; HL.Var name]))]
 
 /// Emit IR for heap number allocation (for floats and large integers)
 /// HeapNumber layout: [header:4][value:8] = 12 bytes (padded to 16)
@@ -1181,8 +1235,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
                 (HL.Var valTmp, [HL.Set(valTmp, HL.Load(W64, boxAddr))])
             | None ->
-                // Regular variable
-                (HL.Var name, [])
+                if Set.contains name ctx.DeclaredVars then
+                    // Regular declared variable
+                    (HL.Var name, [])
+                else
+                    // Free variable: read from globalThis via IC
+                    let propHash = Builtins.hashPropertyName name
+                    let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
+                    let icAddr = ctx.ICData.Allocate(emptyShape.Id, 0)
+                    let globalThisOff = Builtins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
+                    let objTmp = fresh ctx "gobj"
+                    (HL.ICGet(HL.Var objTmp, propHash, int64 icAddr), [HL.Set(objTmp, HL.Const globalThisOff)])
 
     | EBinary(BinOp.Add, left, right)
         when (match left with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) ||
@@ -3273,7 +3336,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Assignment is an expression that returns the assigned value.
             // Return Var name (not v) to avoid duplicating complex expressions
             // when the assignment is used as a statement.
-            (HL.Var name, pre @ [HL.Set(name, v)])
+            if Set.contains name ctx.DeclaredVars || Map.containsKey name ctx.Globals then
+                (HL.Var name, pre @ [HL.Set(name, v)])
+            else
+                // Free variable: set as globalThis property only (no local SSA)
+                let (nameStr, namePre) = emitStringAlloc ctx name
+                let globalThisOff = Builtins.getGlobalThis() - int64 (Js.Value.Tagged.heapBase)
+                let tmp = fresh ctx "gs"
+                (v, pre @ namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
+                    [HL.Const globalThisOff; nameStr; v]))])
 
     | EAssign(EProperty(EVar objName, prop), value) ->
         // Property assignment on known variable
@@ -3638,7 +3709,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (HL.Var arrTmp, [allocStmt] @ elemStmts)
         else
             // Array literal with spread: [...a, x, ...b]
-            // Allocate empty array and push elements
+            // Allocate empty array and push elements, then fix up alloc pointer
+            // so subsequent heap allocations don't overwrite the pushed elements.
             let arrTmp = fresh ctx "sarr"
             let smiZero = HL.Const 1L  // Smi 0
             let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiZero]))
@@ -3673,8 +3745,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                         let (elemE, elemPre) = compileExpr ctx elem
                         elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_push", [HL.Var arrTmp; elemE]))]
                 )
+            // Fix up alloc pointer: pushes wrote past the allocated header.
+            // Call __arr_fixup_alloc which recomputes and bumps the alloc pointer
+            // based on the array's actual length.
+            let allocFixup = [
+                HL.Set(fresh ctx "_", HL.Builtin("__arr_fixup_alloc", [HL.Var arrTmp]))
+            ]
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            (HL.Var arrTmp, [allocStmt] @ pushStmts)
+            (HL.Var arrTmp, [allocStmt] @ pushStmts @ allocFixup)
 
     | EIndex(EVar arrName, idx) when Set.contains arrName ctx.ArrayVars ->
         // JsArray access: arr[idx] using __arr_get builtin
@@ -3906,7 +3984,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
                           KnownFunctions = Set.add funcName ctx.KnownFunctions
-                          BoxedVars = innerBoxedVars }
+                          BoxedVars = innerBoxedVars
+                          DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading preamble
         let captureLoads =
@@ -4070,7 +4149,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
                           KnownFunctions = Set.add funcName ctx.KnownFunctions
-                          AsyncPromiseVar = Some promiseTmp }
+                          AsyncPromiseVar = Some promiseTmp
+                          DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading preamble
         let captureLoads =
@@ -4196,7 +4276,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           Locals = Set.empty
                           KnownFunctions = Set.add funcName (Set.add bodyFuncName ctx.KnownFunctions)
                           GeneratorStateVar = Some genStateTmp
-                          AsyncPromiseVar = None }
+                          AsyncPromiseVar = None
+                          DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList bodyLiftedParams) |> Set.union (Set.ofList bodyCaptured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading for body function
         let bodyCaptureLoads =
@@ -4652,6 +4733,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SVar(name, init) | SLet(name, init) ->
         // var and let both compile to local variable assignment
         // Block scoping for let is handled at a higher level
+        ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
         match init with
         | Some (EObject props) ->
             // Object literal: track the layout for property access
@@ -4803,6 +4885,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // const must have initializer (enforced by parser)
         // Track as const for reassignment check
         ctx.ConstVars <- Set.add name ctx.ConstVars
+        ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
         match init with
         | EObject props ->
             let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | PropName _ -> false)
@@ -4957,6 +5040,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SForIn(varDecl, obj, body) ->
         // for-in: iterate over property names
         let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        ctx.DeclaredVars <- Set.add varName ctx.DeclaredVars
 
         // Try to get property names from compile-time layout if available
         match obj with
@@ -5118,7 +5202,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               Locals = Set.empty
                               KnownFunctions = Set.add name ctx.KnownFunctions
                               BoxedVars = innerBoxedVars
-                              InThisFunction = bodyUsesThis }
+                              InThisFunction = bodyUsesThis
+                              DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
@@ -5225,7 +5310,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
                               KnownFunctions = Set.add name ctx.KnownFunctions
-                              InThisFunction = bodyUsesThis }
+                              InThisFunction = bodyUsesThis
+                              DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (collectAllDeclaredNames body) }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
@@ -5292,7 +5378,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
                           KnownFunctions = Set.add name ctx.KnownFunctions
-                          AsyncPromiseVar = Some promiseTmp }
+                          AsyncPromiseVar = Some promiseTmp
+                          DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
 
         let captureLoads =
             captured |> List.mapi (fun i capturedVar ->
@@ -5589,30 +5676,74 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
         |> List.choose (function SFunction(name, _, _) -> Some name | _ -> None)
         |> Set.ofList
 
-    // Initialize context with known function names
-    let ctx = { ctx with KnownFunctions = funcNames }
+    // Collect all declared names in the top-level scope (for free variable detection)
+    let declaredVars = collectAllDeclaredNames program
+
+    // Initialize context with known function names and declared vars
+    let ctx = { ctx with KnownFunctions = funcNames; DeclaredVars = declaredVars }
 
     // Compile function declarations (adds to ctx.Functions with lambda lifting)
     // For escaping functions, this returns closure allocation code that must run
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)
 
+    // Emit globalThis assignment for escaping top-level functions (script scope)
+    let escapingTopLevel =
+        funcNames |> Set.filter (fun name -> Set.contains name escaping) |> Set.toList
+    let globalSets =
+        if escapingTopLevel.IsEmpty then []
+        else
+            let globalThisAbs = Builtins.getGlobalThis()
+            let heapBase = int64 (Js.Value.Tagged.heapBase)
+            let globalThisOff = globalThisAbs - heapBase
+            escapingTopLevel |> List.collect (fun name ->
+                let (nameStr, namePre) = emitStringAlloc ctx name
+                let tmp = fresh ctx "gs"
+                namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
+                    [HL.Const globalThisOff; nameStr; HL.Var name]))])
+
+    // Collect top-level var names for globalThis assignment (script scope)
+    // Only var declarations, not let/const (per spec)
+    let topLevelVarNames =
+        mainStmts |> List.collect (function
+            | SVar(name, _) -> [name]
+            | SBlock(stmts) ->
+                stmts |> List.choose (function SVar(n, _) -> Some n | _ -> None)
+            | _ -> [])
+        |> Set.ofList
+
     // Compile main code - last expression becomes return value
+    // For top-level var declarations, emit __obj_set_prop(globalThis, name, value)
+    // inline right after the assignment
+    let compileMainStmt stmt =
+        let compiled = compileStmt ctx stmt
+        // If this is a top-level var, append globalThis set
+        match stmt with
+        | SVar(name, _) when Set.contains name topLevelVarNames ->
+            HL.seqList([compiled] @ emitGlobalVarSet ctx name)
+        | SBlock(stmts) ->
+            let varSets = stmts |> List.collect (function
+                | SVar(n, _) when Set.contains n topLevelVarNames -> emitGlobalVarSet ctx n
+                | _ -> [])
+            if varSets.IsEmpty then compiled
+            else HL.seqList([compiled] @ varSets)
+        | _ -> compiled
+
     let compileMainStmts stmts =
         match List.rev stmts with
         | [] -> HL.seqList []
         | lastStmt :: restRev ->
             let rest = List.rev restRev
-            let restCompiled = rest |> List.map (compileStmt ctx)
-            // For the last statement, if it's an expression, return its value
+            let restCompiled = rest |> List.map compileMainStmt
             let lastCompiled =
                 match lastStmt with
                 | SExpr expr ->
                     let (e, pre) = compileExpr ctx expr
                     HL.seqList(pre @ [HL.Return [e]])
-                | other -> compileStmt ctx other
+                | other -> compileMainStmt other
             HL.seqList(restCompiled @ [lastCompiled])
-    // Prepend function initialization (closure allocation) to main body
-    let mainBody = HL.seqList (funcInitCode @ [compileMainStmts mainStmts])
+
+    // Prepend function initialization (closure allocation) + globalSets to main body
+    let mainBody = HL.seqList (funcInitCode @ globalSets @ [compileMainStmts mainStmts])
 
     let funcs = List.rev ctx.Functions
     // Save FuncTable indices for post-JIT patching
@@ -5646,3 +5777,98 @@ let compileToExpr (program: Js.Lang.Ast.Program) : HL.Expr =
 /// Compile to full Module
 let compileToModule (program: Js.Lang.Ast.Program) : HL.Module =
     compileProgramToIR program
+
+/// Mangle variable names in a statement for module scoping
+let private mangleStmtNames (idx: int) (stmt: Stmt) : Stmt =
+    match stmt with
+    | SFunction(name, ps, body) -> SFunction(sprintf "__m%d_%s" idx name, ps, body)
+    | SAsyncFunction(name, ps, body) -> SAsyncFunction(sprintf "__m%d_%s" idx name, ps, body)
+    | SGeneratorFunction(name, ps, body) -> SGeneratorFunction(sprintf "__m%d_%s" idx name, ps, body)
+    | SVar(name, init) -> SVar(sprintf "__m%d_%s" idx name, init)
+    | SLet(name, init) -> SLet(sprintf "__m%d_%s" idx name, init)
+    | SConst(name, init) -> SConst(sprintf "__m%d_%s" idx name, init)
+    | other -> other
+
+/// Compile a module graph (from ModuleLoader) to a single HL.Module.
+/// Strategy: desugar import/export at AST level, concatenate modules in topological order,
+/// then compile as a single program. Import bindings become variable aliases.
+let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : HL.Module =
+    // Build export variable name map: (modulePath, exportedName) -> internalVarName
+    // To avoid collisions, prefix internal names with module index
+    let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList
+
+    let mangle (modIdx: int) (name: string) =
+        if modIdx = modules.Length - 1 then name  // entry module: no mangling
+        else sprintf "__m%d_%s" modIdx name
+
+    // Build export resolution map: (modulePath, exportedName) -> mangled internal name
+    let exportMap =
+        modules |> List.collect (fun m ->
+            let idx = moduleIndex.[m.Path]
+            m.Exports |> Map.toList |> List.map (fun (exported, internalName) ->
+                ((m.Path, exported), mangle idx internalName)))
+        |> Map.ofList
+
+    // Transform each module's AST: strip import/export, add import bindings, mangle names
+    let allStmts =
+        modules |> List.collect (fun m ->
+            let idx = moduleIndex.[m.Path]
+            let isEntry = idx = modules.Length - 1
+
+            // Generate import binding statements
+            let importBindings =
+                m.Imports |> List.collect (fun (depPath, clause) ->
+                    match clause with
+                    | ImportNamed specs ->
+                        specs |> List.map (fun (imported, local) ->
+                            let resolvedName =
+                                match Map.tryFind (depPath, imported) exportMap with
+                                | Some n -> n
+                                | None -> failwithf "Module '%s' does not export '%s'" depPath imported
+                            let localName = if isEntry then local else mangle idx local
+                            SVar(localName, Some (EVar resolvedName)))
+                    | ImportDefault local ->
+                        // Default export is resolved as the "default" key
+                        let resolvedName =
+                            match Map.tryFind (depPath, "default") exportMap with
+                            | Some n -> n
+                            | None -> failwithf "Module '%s' has no default export" depPath
+                        let localName = if isEntry then local else mangle idx local
+                        [SVar(localName, Some (EVar resolvedName))]
+                    | ImportNamespace local ->
+                        // Create an object with all exports as properties
+                        let depMod = modules |> List.find (fun dm -> dm.Path = depPath)
+                        let props =
+                            depMod.Exports |> Map.toList |> List.map (fun (exported, _) ->
+                                let resolvedName = Map.find (depPath, exported) exportMap
+                                (PropName exported, EVar resolvedName))
+                        let localName = if isEntry then local else mangle idx local
+                        [SVar(localName, Some (EObject props))]
+                    | ImportSideEffect -> [])
+
+            // Transform module statements: strip import/export, mangle names
+            let bodyStmts =
+                m.Ast |> List.choose (fun stmt ->
+                    match stmt with
+                    | SImport _ -> None  // handled by importBindings above
+                    | SExport(ExportDecl decl) ->
+                        // Unwrap: export function foo() {} -> function foo() {}
+                        // Mangle names for non-entry modules
+                        if isEntry then Some decl
+                        else Some (mangleStmtNames idx decl)
+                    | SExport(ExportNames _) -> None  // re-export metadata, no codegen needed
+                    | SExport(ExportFrom _) -> None    // re-export from other module
+                    | SExport(ExportAllFrom _) -> None  // re-export all
+                    | SExportDefault expr ->
+                        // export default expr -> var __m{idx}_default = expr
+                        let name = mangle idx "default"
+                        Some (SVar(name, Some expr))
+                    | other ->
+                        if isEntry then Some other
+                        else Some (mangleStmtNames idx other))
+
+            importBindings @ bodyStmts)
+
+    // Compile the concatenated program
+    compileProgramToIR allStmts
+

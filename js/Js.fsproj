@@ -39,6 +39,7 @@
     <Compile Include="Lang\Parser.fs" />
 
     <!-- Compile: JS AST → HighLang -->
+    <Compile Include="Compile\ModuleLoader.fs" />
     <Compile Include="Compile\JsToIR.fs" />
     <Compile Include="Compile\Compile.fs" />
 

@@ -407,13 +407,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let lowLoopBody = lower ctx contBody
                     initParams paramVregs argAtoms (Low.Label(labelName, lowLoopBody))
                 | _ ->
-                    // Body is not a simple AppCont - lower normally, label will be used by AppCont
+                    // Body is not a simple AppCont — use MultiLabel like join points
                     let lowLoopBody = lower ctx contBody
                     let lowBody = lower ctx body
-                    // Body should eventually jump to the loop label
-                    // Combine: lowBody (which ends with init+goto) then the label for the loop
-                    // This is tricky - for now just emit body and hope it works
-                    lowBody
+                    Low.MultiLabel([
+                        (sprintf "__body_%s" name, [], lowBody)
+                        (labelName, paramVregs, lowLoopBody)
+                    ])
             else
                 // Check if this continuation is called from multiple sites
                 let useCount = countAppCont name body

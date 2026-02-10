@@ -20,6 +20,7 @@ type Token =
     | TYield  // generators
     | TClass | TExtends | TSuper | TStatic  // classes
     | TInstanceOf | TDelete  // instanceof, delete
+    | TImport | TExport | TFrom | TAs  // ES modules
     // Operators
     | TPlus | TMinus | TStar | TSlash | TPercent
     | TLt | TGt | TLe | TGe | TEq | TNe | TStrictEq | TStrictNe
@@ -255,6 +256,10 @@ let private readIdent state =
     | "static" -> TStatic
     | "instanceof" -> TInstanceOf
     | "delete" -> TDelete
+    | "import" -> TImport
+    | "export" -> TExport
+    | "from" -> TFrom
+    | "as" -> TAs
     | _ -> TIdent ident
 
 /// Get next token

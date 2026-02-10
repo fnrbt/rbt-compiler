@@ -90,6 +90,13 @@ type LetRecBinding = {
 // Conversion context
 // ============================================================================
 
+/// When inside a LetRec function body, Return should set the return value
+/// variable and jump to the dispatch block instead of emitting TReturn.
+type LetRecReturnInfo = {
+    RetValVar: string
+    DispatchBlock: BlockId
+}
+
 type ConvertCtx = {
     Gen: FreshGen
     Builder: BlockBuilder
@@ -97,6 +104,8 @@ type ConvertCtx = {
     TryStack: TryInfo list
     ExtraFunctions: ResizeArray<CoreFunDef>
     LetRecBindings: Map<string, LetRecBinding>
+    /// When set, we're inside a LetRec function body — Return redirects here
+    LetRecReturn: LetRecReturnInfo option
 }
 
 // ============================================================================
@@ -345,8 +354,15 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     | C.TReturn(values) ->
         let v = if values.IsEmpty then AUndefined
                 else exprToAtom ctx (List.head values)
-        bb.FinishAndStartBlock(TReturn v, bb.NewBlock())
-        AUndefined
+        match ctx.LetRecReturn with
+        | Some info ->
+            // Inside LetRec function body: set return value and jump to dispatch
+            bb.Emit(SSet(info.RetValVar, v))
+            bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
+            AUndefined
+        | None ->
+            bb.FinishAndStartBlock(TReturn v, bb.NewBlock())
+            AUndefined
 
     | C.TLetRec(funs, body) ->
         let bindingInfos =
@@ -367,11 +383,12 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let mainBlock = bb.NewBlock()
         bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
 
-        // Emit each binding body
+        // Emit each binding body — TReturn inside redirects to dispatch block
         for f in funs do
             let info = Map.find f.Name bindingMap
+            let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
             bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
-            let result = convertTerm innerCtx f.Body
+            let result = convertTerm bodyCtx f.Body
             bb.Emit(SSet(info.RetValVar, result))
             bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
 
@@ -464,6 +481,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
         TryStack = []
         ExtraFunctions = extras
         LetRecBindings = Map.empty
+        LetRecReturn = None
     }
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
@@ -487,6 +505,7 @@ let convert (m: C.Module) : CoreModule =
         TryStack = []
         ExtraFunctions = mainExtras
         LetRecBindings = Map.empty
+        LetRecReturn = None
     }
     let mainResult = convertTerm mainCtx m.Main
     let _ = mainBb.Finish(THalt mainResult)

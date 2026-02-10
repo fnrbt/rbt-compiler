@@ -317,6 +317,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             value
         @>
 
+        // Fix up alloc pointer after spread-style pushes.
+        // Spread arrays are allocated with size 0 then pushed past the header.
+        // This re-reads the array's length from the header and bumps the alloc
+        // pointer to account for the actual number of elements.
+        define "__arr_fixup_alloc" <@ fun (arr: int64) ->
+            let a = Arr.open_ arr
+            Arr.finish a |> ignore
+            arr
+        @>
+
         // Pop element from array
         define "__arr_pop" <@ fun (arr: int64) ->
             let a = Arr.open_ arr

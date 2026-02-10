@@ -53,6 +53,17 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 // Full pipeline
 // ============================================================================
 
+/// Flatten top-level CpsLetRec back to CpsProgram for downstream passes
+let private flattenToProgram (expr: CpsExpr) : CpsProgram =
+    let rec extract (e: CpsExpr) =
+        match e with
+        | CpsLetRec(funs, body) ->
+            let moreFuns, innerBody = extract body
+            funs @ moreFuns, innerBody
+        | _ -> [], e
+    let funs, main = extract expr
+    { Functions = funs; Main = main }
+
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compileNew (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
@@ -64,14 +75,20 @@ let compileNew (m: HL.Module) : CpsProgram =
     if t2 > 100L then
         eprintfn "    [pipeline] HLToCore=%dms CoreToCFG=%dms" t1 (t2-t1)
 
-    // Compile each function
+    // Compile each function (may be empty when functions come through Main via LetRec)
     let functions = cfg.Functions |> List.map (fun f ->
         compileFunctionBlocks f.Name f.Params f.Entry f.Blocks)
 
-    // Compile main
+    // Compile main (includes LetRec-bound functions as TLetRec dispatch blocks)
     let main = compileMainBlocks cfg.MainEntry cfg.MainBlocks
 
-    { Functions = functions; Main = main }
+    // Wrap any Module.Functions as CpsLetRec (for backward compat with non-LetRec paths),
+    // then run contification and flatten
+    let expr =
+        if functions.IsEmpty then main
+        else CpsLetRec(functions, main)
+    let contified = Contification.contify expr
+    flattenToProgram contified
 
 // ============================================================================
 // Debug / dump helpers

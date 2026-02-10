@@ -116,6 +116,24 @@ and Stmt =
     | STry of Stmt list * string * Stmt list * Stmt list option  // try { body } catch(e) { handler } finally { cleanup }
     // Switch statement
     | SSwitch of Expr * SwitchCase list  // switch (expr) { cases }
+    // ES Modules
+    | SImport of ImportClause * string           // import { ... } from "path"
+    | SExport of ExportClause                    // export ...
+    | SExportDefault of Expr                     // export default expr
+
+/// Import clause variants
+and ImportClause =
+    | ImportNamed of (string * string) list      // import { foo, bar as baz } from "..."
+    | ImportDefault of string                    // import foo from "..."
+    | ImportNamespace of string                  // import * as foo from "..."
+    | ImportSideEffect                           // import "..."
+
+/// Export clause variants
+and ExportClause =
+    | ExportNames of (string * string) list              // export { foo, bar as baz }
+    | ExportDecl of Stmt                                 // export function foo() {} / export const x = 5
+    | ExportFrom of (string * string) list * string      // export { foo } from "..."
+    | ExportAllFrom of string                            // export * from "..."
 
 /// Switch case: Some expr for case, None for default
 and SwitchCase = {
@@ -128,6 +146,9 @@ and ForVarDecl =
     | ForVar of string   // var x
     | ForLet of string   // let x
     | ForConst of string // const x
+
+/// Source type (script vs module)
+type SourceType = Script | Module
 
 /// Program is a list of statements
 type Program = Stmt list
@@ -252,3 +273,18 @@ and stmtFreeVars (stmt: Stmt) : string list =
                 Set.union testVars bodyVars |> Set.toList)
             |> Set.ofList
         Set.union exprVars caseVars |> Set.toList
+    | SImport _ -> []  // imports introduce bindings, no free vars
+    | SExport(ExportNames _) -> []
+    | SExport(ExportDecl s) -> stmtFreeVars s
+    | SExport(ExportFrom _) -> []
+    | SExport(ExportAllFrom _) -> []
+    | SExportDefault e -> exprFreeVars e |> Set.toList
+
+/// Classify a program as Script or Module based on presence of import/export
+let classifySource (program: Program) : SourceType =
+    let hasModule =
+        program |> List.exists (fun s ->
+            match s with
+            | SImport _ | SExport _ | SExportDefault _ -> true
+            | _ -> false)
+    if hasModule then Module else Script

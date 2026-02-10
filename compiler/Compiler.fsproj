@@ -22,6 +22,7 @@
     <Compile Include="IR\CpsConvert.fs" />
     <Compile Include="IR\SSA.fs" />
     <Compile Include="IR\CpsReadoff.fs" />
+    <Compile Include="IR\Contification.fs" />
     <Compile Include="IR\NewPipeline.fs" />
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
