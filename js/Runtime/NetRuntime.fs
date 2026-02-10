@@ -11,30 +11,30 @@ open Js.Runtime.Heap
 // Global Object (globalThis)
 // ============================================================================
 
-/// Heap offset of the global object (globalThis) as a 32-bit Val
-/// This is set once during prelude loading and holds Array, Math, Promise, etc.
-let mutable private globalThisOffset: int32 = 0
-
 /// Initialize the global object (must be called after heap is initialized)
 let initGlobalThis () : int64 =
-    if globalThisOffset = 0 then
+    if Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) = 0 then
         let objPtr = allocObject()
         // Convert absolute pointer to heap offset (Val)
-        globalThisOffset <- int32 (int64 objPtr - int64 Js.Value.Tagged.heapBase)
-        printfn "  globalThis allocated at offset 0x%X" globalThisOffset
-    int64 globalThisOffset
+        let offset = int32 (int64 objPtr - int64 Js.Value.Tagged.heapBase)
+        Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) offset
+        printfn "  globalThis allocated at offset 0x%X" offset
+    int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
 
 /// Get the global object as heap offset (Val, ready for use in IR constants)
-let getGlobalThis () : int64 = int64 globalThisOffset
+let getGlobalThis () : int64 =
+    int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
 
 /// Set a property on globalThis (called from F# during prelude setup)
 let setGlobalProperty (name: string) (value: int64) : unit =
+    let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
     if globalThisOffset <> 0 then
         let objPtr = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
         setProperty objPtr name (JsValue.FromBits(int32 value)) |> ignore
 
 /// Get a property from globalThis (called from F# for global lookup)
 let getGlobalProperty (name: string) : int64 =
+    let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
     if globalThisOffset <> 0 then
         let objPtr = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
         int64 (getProperty objPtr name).Bits

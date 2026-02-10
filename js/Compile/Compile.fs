@@ -34,38 +34,14 @@ let getBuiltinRegistry () : Js.IR.Types.BuiltinRegistry =
             None }
 
 // ============================================================================
-// Heap State for JIT
+// Context Buffer Accessors
 // ============================================================================
 
-/// Heap state passed to JIT code
-/// Layout matches RuntimeContext offsets for fields used by JIT code.
-/// Fields at specific offsets: AllocPtr(0), HeapBase(8), ShapeTableBase(16), ShapeCount(24),
-/// MicrotaskHead(32), MicrotaskTail(40), ExceptionHandlerChain(112).
-/// Buffer sized to 136 bytes to cover all fields through offset 128.
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type HeapState =
-    val mutable AllocPtr: nativeint       // offset 0
-    val mutable HeapBase: nativeint       // offset 8
-    val mutable ShapeTableBase: nativeint // offset 16 (IC slow path reads this)
-    val mutable ShapeCount: nativeint     // offset 24 (obj_set_prop reads this)
-    val mutable MicrotaskHead: nativeint  // offset 32
-    val mutable MicrotaskTail: nativeint  // offset 40
+/// Get heap base from context (for diagnostics)
+let getHeapStateBase () = readCtx(int ContextOffsets.HeapBase)
 
-/// Global heap state stored as a pinned byte array for stable addressing
-/// 136 bytes to cover ExceptionHandlerChain at offset 112 + MicrotaskQueue at 120/128
-let private heapStateBuffer = Array.zeroCreate<byte> 136
-let private heapStateHandle = GCHandle.Alloc(heapStateBuffer, GCHandleType.Pinned)
-let private heapStatePtr = heapStateHandle.AddrOfPinnedObject()
-
-/// Read/write heap state fields at stable pinned address
-let private readHeapStateField (offset: int) = Marshal.ReadIntPtr(heapStatePtr + nativeint offset)
-let private writeHeapStateField (offset: int) (value: nativeint) = Marshal.WriteIntPtr(heapStatePtr + nativeint offset, value)
-
-/// Get heap base from heap state (for diagnostics)
-let getHeapStateBase () = readHeapStateField 8
-
-/// Get allocation pointer from heap state (JIT's current allocPtr)
-let getHeapStateAllocPtr () = readHeapStateField 0
+/// Get allocation pointer from context (JIT's current allocPtr)
+let getHeapStateAllocPtr () = readCtx(int ContextOffsets.AllocPtr)
 
 /// Shape table for IC slow path (pinned in memory)
 let private maxShapes = 1024
@@ -87,18 +63,15 @@ let syncShapeTable () =
                 |> Seq.map (fun kv -> (Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value))
                 |> Seq.toList
             Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash
-    // Update ShapeTableBase at offset 16 and ShapeCount at offset 24
-    writeHeapStateField 16 (nativeint shapeTableBase)
-    writeHeapStateField 24 (nativeint (List.length allShapes))
-
-/// Get pointer to heap state (stable pinned address)
-let private getHeapStatePtr () = heapStatePtr
+    // Update ShapeTableBase and ShapeCount in context buffer
+    writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
+    writeCtx(int ContextOffsets.ShapeCount) (nativeint (List.length allShapes))
 
 // ============================================================================
 // Compiled Function
 // ============================================================================
 
-/// Compiled function signature: heapStatePtr -> result
+/// Compiled function signature: contextPtr -> result
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type CompiledFuncWithHeap = delegate of nativeint -> int64
 
@@ -159,7 +132,7 @@ let dumpTimingStats () =
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
     runWithLargeStack (fun () ->
-        LowerToLowIR.heapBaseAddr <- int64 (readHeapStateField 8)
+        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let prog: HL.Module = { Functions = []; Main = ir }
         let cpsProg = compileModuleToCps prog
@@ -184,7 +157,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.heapBaseAddr <- int64 (readHeapStateField 8)  // HeapBase at offset 8
+        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
@@ -363,8 +336,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
 
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
-    let ctxPtr = getHeapStatePtr()
-    let ctxAddr = int64 ctxPtr
+    let ctxAddr = int64 contextPtr
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
     compileICSlowPath jit ctxAddr |> ignore
     compileObjSetProp jit ctxAddr |> ignore
@@ -382,12 +354,12 @@ let initHeapState () =
     let allocPtr = heap.FreePtr()
     let heapBase = heap.FromSpaceBase()
     printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X" allocPtr heapBase
-    writeHeapStateField 0 allocPtr
-    writeHeapStateField 8 heapBase
-    writeHeapStateField 16 (nativeint shapeTableBase)
-    writeHeapStateField 24 0n  // ShapeCount (initialized by syncShapeTable)
-    writeHeapStateField 32 0n  // MicrotaskHead
-    writeHeapStateField 40 0n  // MicrotaskTail
+    writeCtx(int ContextOffsets.AllocPtr) allocPtr
+    writeCtx(int ContextOffsets.HeapBase) heapBase
+    writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
+    writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
+    writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.
@@ -399,45 +371,45 @@ let jitValueToAbsolute (v: int64) : int64 =
     let tag = v &&& 7L
     if tag = 0L && v <> 0L then
         // Heap pointer offset: convert to absolute address
-        int64 (readHeapStateField 8) + v
+        readCtx64 (int ContextOffsets.HeapBase) + v
     else
         v
 
 /// Run a compiled function with heap state and process microtask queue
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =
-    // Sync HeapState.AllocPtr with F# heap's nextFree before running JIT code
+    // Sync context AllocPtr with F# heap's nextFree before running JIT code
     // This ensures JIT doesn't overwrite F# allocations
     let heap = Js.Runtime.Heap.get()
-    writeHeapStateField 0 (heap.FreePtr())
+    writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
 
-    let result = func.Invoke(heapStatePtr)
+    let result = func.Invoke(contextPtr)
 
     // Sync F# heap's nextFree with JIT's updated AllocPtr
     // This ensures F# allocations don't overwrite JIT allocations
-    Js.Runtime.Heap.syncWithJitAllocPtr (readHeapStateField 0)
+    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
 
     // Process microtask queue (promise continuations)
     // Queue node layout: [callback:8][arg:8][next:8]
     let mutable iterations = 0
     let maxIterations = 10000  // Prevent infinite loops
-    while readHeapStateField 32 <> 0n && iterations < maxIterations do
+    while readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n && iterations < maxIterations do
         iterations <- iterations + 1
-        let nodePtr = readHeapStateField 32  // MicrotaskHead
+        let nodePtr = readCtx(int ContextOffsets.MicrotaskQueueHead)
         let callback = Marshal.ReadInt64(nodePtr, 0)
         let arg = Marshal.ReadInt64(nodePtr, 8)
         let next = Marshal.ReadInt64(nodePtr, 16)
 
         // Update queue head
-        writeHeapStateField 32 (nativeint next)  // MicrotaskHead
+        writeCtx(int ContextOffsets.MicrotaskQueueHead) (nativeint next)
         if next = 0L then
-            writeHeapStateField 40 0n  // MicrotaskTail
+            writeCtx(int ContextOffsets.MicrotaskQueueTail) 0n
 
         // Call the callback with the argument
-        // Callback signature: (heapState: nativeint, arg: int64) -> int64
+        // Callback signature: (contextPtr: nativeint, arg: int64) -> int64
         if callback <> 0L then
             let callbackPtr = nativeint callback
             let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
-            callbackDelegate.Invoke(heapStatePtr) |> ignore
+            callbackDelegate.Invoke(contextPtr) |> ignore
 
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers use int32 truncation for JsValue.FromBits, or jitValueToAbsolute for pointers
@@ -452,7 +424,7 @@ let demo () =
 
     // Initialize heap state
     initHeapState()
-    printfn "Heap initialized. AllocPtr = 0x%X" (readHeapStateField 0)
+    printfn "Heap initialized. AllocPtr = 0x%X" (readCtx(int ContextOffsets.AllocPtr))
 
     // Create JIT
     use jit = new JitCompiler(1024 * 1024)
@@ -593,11 +565,11 @@ let demo () =
     printfn "Test 9: Object allocation with R12 heap pointer"
     printfn "  Source: var p = {x: 1, y: 2}; p.x"
     let source9 = "var p = {x: 1, y: 2}; p.x"
-    printfn "  AllocPtr before: 0x%X" (readHeapStateField 0)
+    printfn "  AllocPtr before: 0x%X" (readCtx(int ContextOffsets.AllocPtr))
     try
         let func9 = compileUserWithFunctions jit source9
         let result9 = runWithHeap func9
-        printfn "  AllocPtr after: 0x%X" (readHeapStateField 0)
+        printfn "  AllocPtr after: 0x%X" (readCtx(int ContextOffsets.AllocPtr))
         printfn "  Result (raw): %d" result9
         printfn "  Result (decoded): %d" (result9 >>> 3)
         printfn "  Expected: 1"

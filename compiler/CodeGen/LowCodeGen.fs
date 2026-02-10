@@ -1055,7 +1055,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             acc.Add(LabelBlock (List.ofSeq blocks))
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-            let exnChainOffset = 112
+            let exnChainOffset = 112  // RuntimeContext.ExceptionHandlerChain offset
             acc.Add(LabelBlock [
                 ("catch_push", seqList [
                     Instr(X64.subImm32 Reg.RSP 24)
@@ -1084,7 +1084,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             ])
 
         | ThrowWithUnwind(ctxAddr, value) ->
-            let exnChainOffset = 112
+            let exnChainOffset = 112  // RuntimeContext.ExceptionHandlerChain offset
             acc.Add(LabelBlock [
                 ("throw_start", seqList [
                     loadAtom ctx value
@@ -1326,8 +1326,8 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         // R12 = [R13 + 0] (ctx.AllocPtr is at offset 0)
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)  // Use disp8 form since R13 without disp is RIP-relative
         // Load heap base from context into R14
-        // R14 = [R13 + 8] (ctx.HeapBase is at offset 8)
-        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
+        // R14 = [R13 + 48] (ctx.HeapBase at ContextOffsets.HeapBase)
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 48y)
         // Body
         body
     ]
@@ -1361,7 +1361,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         // Load allocation pointer from context into R12
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)
         // Load heap base from context into R14
-        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 48y)
         body
     ]
 
@@ -1488,7 +1488,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         // Load allocation pointer from context into R12
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)
         // Load heap base from context into R14
-        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 48y)
     ]
     let mainBody = compile mainCtx builtins prog.Main
 
@@ -1556,7 +1556,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         Instr(X64.subImm32 Reg.RSP 4096)
         Instr(X64.movRegReg Reg.R13 argReg)
         Instr(movRegMemDisp8 Reg.R12 Reg.R13 0y)
-        Instr(movRegMemDisp8 Reg.R14 Reg.R13 8y)
+        Instr(movRegMemDisp8 Reg.R14 Reg.R13 48y)
     ]
     let mainBody = compile mainCtx builtins prog.Main
     let full = LabelBlock (

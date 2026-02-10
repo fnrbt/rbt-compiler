@@ -551,9 +551,8 @@ let runDemo () =
     let backend = X64Backend() :> IBackend
     let jit = new JitCompiler(1024 * 1024)
 
-    // Create runtime context for intrinsics that need it
-    use ctx = new Js.Runtime.Context.RuntimeContextManager()
-    let ctxAddr = ctx.ContextAddress
+    // Use the global runtime context buffer
+    let ctxAddr = int64 Js.Runtime.Context.contextPtr
 
     let table = init jit ctxAddr
 
