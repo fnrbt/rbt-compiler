@@ -2,6 +2,9 @@
 /// Users open this module to use markers in quotations
 module Js.QuoteLang.QuoteLang
 
+/// Tagged JS value (Smi or heap pointer, 32-bit with 3-bit tag)
+type Val = int32
+
 // ============================================================================
 // Intrinsic functions (markers for the compiler)
 // These are recognized by name in the quotation compiler
@@ -68,7 +71,7 @@ let load8i (addr: int64) : int64 = 0L
 let load16i (addr: int64) : int64 = 0L
 
 /// Load 32-bit value from int64 address (returns int32 — a Val)
-let load32i (addr: int64) : int32 = 0
+let load32i (addr: int64) : Val = 0
 
 /// Load 64-bit value from int64 address
 let load64i (addr: int64) : int64 = 0L
@@ -80,7 +83,7 @@ let store8i (addr: int64) (value: int64) : int64 = 0L
 let store16i (addr: int64) (value: int64) : int64 = 0L
 
 /// Store 32-bit value to int64 address (value is int32 — a Val)
-let store32i (addr: int64) (value: int32) : int32 = 0
+let store32i (addr: int64) (value: Val) : Val = 0
 
 /// Store 64-bit value to int64 address, returns 0
 let store64i (addr: int64) (value: int64) : int64 = 0L
@@ -118,16 +121,16 @@ let inRange (value: int64) (lo: int64) (hi: int64) : int64 = 0L
 // ============================================================================
 
 /// Encode an integer as a Smi: (n << 3) | 1
-let mkSmi (n: int32) : int32 = (n <<< 3) ||| 1
+let mkSmi (n: Val) : Val = (n <<< 3) ||| 1
 
 /// Decode a Smi to integer: v >>> 3 (arithmetic shift)
-let decodeSmi (v: int32) : int32 = v >>> 3
+let decodeSmi (v: Val) : Val = v >>> 3
 
 /// Convert heap offset to absolute pointer: offset + heapBase
-let toAbsolute (offset: int32) : int64 = 0L
+let toAbsolute (offset: Val) : int64 = 0L
 
 /// Convert absolute pointer to heap offset: abs - heapBase
-let toOffset (absPtr: int64) : int32 = 0
+let toOffset (absPtr: int64) : Val = 0
 
 // ============================================================================
 // High-level Str module: JS string operations
@@ -137,7 +140,7 @@ let toOffset (absPtr: int64) : int32 = 0
 
 module Str =
     /// Open a JsVal string for access (converts heap offset → absolute pointer)
-    let open_ (jsval: int32) : int64 = 0L
+    let open_ (jsval: Val) : int64 = 0L
     /// Get byte length
     let length (s: int64) : int64 = 0L
     /// Get byte at index
@@ -147,17 +150,17 @@ module Str =
     /// Allocate a new string of given length (header pre-written, returns absolute ptr)
     let create (len: int64) : int64 = 0L
     /// Finalize: bump alloc pointer, return as JsVal (heap offset)
-    let finish (s: int64) : int32 = 0
+    let finish (s: int64) : Val = 0
     /// Copy len bytes: src[srcOff..] → dst[dstOff..]
     let copy (dst: int64) (dstOff: int64) (src: int64) (srcOff: int64) (len: int64) : unit = ()
     /// Create a string from a compile-time literal (compiler emits byte stores)
-    let literal (s: string) : int32 = 0
+    let literal (s: string) : Val = 0
     /// Extract substring: create + copy + finish in one (returns JsVal offset)
-    let sub (s: int64) (start: int64) (len: int64) : int32 = 0
+    let sub (s: int64) (start: int64) (len: int64) : Val = 0
     /// Find first occurrence of search in s starting at fromIdx, return index or -1
     let find (s: int64) (search: int64) (fromIdx: int64) : int64 = 0L
     /// Create a 1-char string from a byte value (returns JsVal offset)
-    let char (code: int64) : int32 = 0
+    let char (code: int64) : Val = 0
 
 // ============================================================================
 // High-level Arr module: JS small array operations
@@ -168,19 +171,19 @@ module Str =
 
 module Arr =
     /// Open a JsVal array for access (converts heap offset → absolute pointer)
-    let open_ (jsval: int32) : int64 = 0L
+    let open_ (jsval: Val) : int64 = 0L
     /// Get element count
     let length (a: int64) : int64 = 0L
     /// Get element at index (returns Val)
-    let get (a: int64) (i: int64) : int32 = 0
+    let get (a: int64) (i: int64) : Val = 0
     /// Set element at index (value is Val)
-    let set (a: int64) (i: int64) (v: int32) : unit = ()
+    let set (a: int64) (i: int64) (v: Val) : unit = ()
     /// Set element count (mutates header)
     let setLength (a: int64) (n: int64) : unit = ()
     /// Allocate a new array of given count (header pre-written, returns absolute ptr)
     let create (count: int64) : int64 = 0L
     /// Finalize: bump alloc pointer, return as JsVal (heap offset)
-    let finish (a: int64) : int32 = 0
+    let finish (a: int64) : Val = 0
     /// Copy len elements: src[srcIdx..] → dst[dstIdx..]
     let copy (dst: int64) (dstIdx: int64) (src: int64) (srcIdx: int64) (len: int64) : unit = ()
 
@@ -191,7 +194,7 @@ module Arr =
 
 module Num =
     /// Allocate a HeapNumber with given float64 bits, return as JsVal (heap offset)
-    let create (bits: int64) : int32 = 0
+    let create (bits: int64) : Val = 0
     /// Read float64 bits from absolute pointer to HeapNumber
     let bits (absPtr: int64) : int64 = 0L
 

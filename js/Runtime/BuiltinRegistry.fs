@@ -227,23 +227,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             toOffset baseAddr  // return offset from heap base
         @>
 
-        define "__promise_get_state" <@ fun (promise: int32) ->
+        define "__promise_get_state" <@ fun (promise: Val) ->
             let absP = toAbsolute promise
             load32i (absP + PromiseStateOffset)
         @>
 
-        define "__promise_get_value" <@ fun (promise: int32) ->
+        define "__promise_get_value" <@ fun (promise: Val) ->
             let absP = toAbsolute promise
             load32i (absP + PromiseValueOffset)
         @>
 
-        define "__promise_set_continuation" <@ fun (promise: int32) (cont: int32) ->
+        define "__promise_set_continuation" <@ fun (promise: Val) (cont: int32) ->
             let absP = toAbsolute promise
             store32i (absP + PromiseContinuationOffset) cont |> ignore
             0
         @>
 
-        define "__promise_get_continuation" <@ fun (promise: int32) ->
+        define "__promise_get_continuation" <@ fun (promise: Val) ->
             let absP = toAbsolute promise
             load32i (absP + PromiseContinuationOffset)
         @>
@@ -257,7 +257,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // is handled by the __str_eq intrinsic which uses typed pointers
         // TODO: Call __str_eq for heap string comparison once builtin-to-intrinsic
         // calls are supported
-        define "__strict_eq" <@ fun (a: int32) (b: int32) ->
+        define "__strict_eq" <@ fun (a: Val) (b: Val) ->
             if a = b then 1 else 0
         @>
 
@@ -273,14 +273,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Get array shape: 0 = small (inline), 1 = large (trie)
-        define "__arr_shape" <@ fun (arr: int32) ->
+        define "__arr_shape" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let tag = load8i a
             tag - 4L  // 4 -> 0 (small), 5 -> 1 (large)
         @>
 
         // Get array length
-        define "__arr_len" <@ fun (arr: int32) ->
+        define "__arr_len" <@ fun (arr: Val) ->
             Arr.length (Arr.open_ arr)
         @>
 
@@ -292,24 +292,24 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Get element from array (idx is Smi-encoded)
-        define "__arr_get" <@ fun (arr: int32) (idx: int32) ->
+        define "__arr_get" <@ fun (arr: Val) (idx: int32) ->
             Arr.get (Arr.open_ arr) (int64 (decodeSmi idx))
         @>
 
         // Set element in array (idx is Smi-encoded)
-        define "__arr_set" <@ fun (arr: int32) (idx: int32) (value: int32) ->
+        define "__arr_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
             Arr.set (Arr.open_ arr) (int64 (decodeSmi idx)) value
             value
         @>
 
         // Set array length
-        define "__small_arr_set_len" <@ fun (arr: int32) (len: int32) ->
+        define "__small_arr_set_len" <@ fun (arr: Val) (len: int32) ->
             Arr.setLength (Arr.open_ arr) (int64 len)
             len
         @>
 
         // Push element to array
-        define "__arr_push" <@ fun (arr: int32) (value: int32) ->
+        define "__arr_push" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             Arr.set a oldLen value
@@ -321,14 +321,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Spread arrays are allocated with size 0 then pushed past the header.
         // This re-reads the array's length from the header and bumps the alloc
         // pointer to account for the actual number of elements.
-        define "__arr_fixup_alloc" <@ fun (arr: int32) ->
+        define "__arr_fixup_alloc" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             Arr.finish a |> ignore
             arr
         @>
 
         // Pop element from array
-        define "__arr_pop" <@ fun (arr: int32) ->
+        define "__arr_pop" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             if oldLen > 0L then
@@ -341,7 +341,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Get array length as Smi
-        define "__arr_len_smi" <@ fun (arr: int32) ->
+        define "__arr_len_smi" <@ fun (arr: Val) ->
             mkSmi (int32 (Arr.length (Arr.open_ arr)))
         @>
 
@@ -350,7 +350,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // push: append element, return new length as Smi
-        define "__method_arr_push" <@ fun (arr: int32) (value: int32) ->
+        define "__method_arr_push" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             Arr.set a oldLen value
@@ -360,7 +360,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // pop: remove last element, return it
-        define "__method_arr_pop" <@ fun (arr: int32) ->
+        define "__method_arr_pop" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             if oldLen > 0L then
@@ -373,7 +373,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // shift: remove first element, shift remaining left, return removed
-        define "__method_arr_shift" <@ fun (arr: int32) ->
+        define "__method_arr_shift" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             if oldLen > 0L then
@@ -387,7 +387,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // unshift: insert at position 0, return new length as Smi
-        define "__method_arr_unshift" <@ fun (arr: int32) (value: int32) ->
+        define "__method_arr_unshift" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
             let rec shiftUp (i: int64) : int64 =
@@ -403,7 +403,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // indexOf: find element, return Smi index or Smi(-1)
-        define "__method_arr_indexOf" <@ fun (arr: int32) (elem: int32) ->
+        define "__method_arr_indexOf" <@ fun (arr: Val) (elem: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let rec search (i: int64) : int64 =
@@ -415,7 +415,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // includes: check if element exists, return true(5)/false(4)
-        define "__method_arr_includes" <@ fun (arr: int32) (elem: int32) ->
+        define "__method_arr_includes" <@ fun (arr: Val) (elem: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let mutable found = 0L
@@ -427,7 +427,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // reverse: in-place reverse, return arr
-        define "__method_arr_reverse" <@ fun (arr: int32) ->
+        define "__method_arr_reverse" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let rec reverseLoop (lo: int64) (hi: int64) : int64 =
@@ -443,7 +443,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // slice: create new array from range [start, end), Smi-encoded
-        define "__method_arr_slice" <@ fun (arr: int32) (startSmi: int32) (endSmi: int32) ->
+        define "__method_arr_slice" <@ fun (arr: Val) (startSmi: int32) (endSmi: int32) ->
             let a = Arr.open_ arr
             let startIdx = int64 (decodeSmi startSmi)
             let newLen = int64 (decodeSmi endSmi) - startIdx
@@ -453,7 +453,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.concat: concatenate two arrays
-        define "__method_arr_concat" <@ fun (arr: int32) (other: int32) ->
+        define "__method_arr_concat" <@ fun (arr: Val) (other: int32) ->
             let a1 = Arr.open_ arr
             let a2 = Arr.open_ other
             let len1 = Arr.length a1
@@ -465,7 +465,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.fill: fill array elements with a value (mutates, returns array)
-        define "__method_arr_fill" <@ fun (arr: int32) (value: int32) ->
+        define "__method_arr_fill" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             for i = 0 to int len - 1 do
@@ -474,7 +474,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.splice: remove deleteCount elements at start, return removed as new array
-        define "__method_arr_splice" <@ fun (arr: int32) (startSmi: int32) (deleteCountSmi: int32) ->
+        define "__method_arr_splice" <@ fun (arr: Val) (startSmi: int32) (deleteCountSmi: int32) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let start = int64 (decodeSmi startSmi)
@@ -499,7 +499,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.sort: in-place bubble sort, returns original array
-        define "__method_arr_sort_numeric" <@ fun (arr: int32) ->
+        define "__method_arr_sort_numeric" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             let mutable swapped = 1L
@@ -522,7 +522,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Check if a value is a JsArray (heap pointer with tag byte = 4)
-        define "__arr_is_array" <@ fun (value: int32) ->
+        define "__arr_is_array" <@ fun (value: Val) ->
             let tag = value &&& 7
             if tag = 0 then
                 if value <> 0 then
@@ -537,7 +537,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Join array elements as a string with separator
-        define "__method_arr_join" <@ fun (arr: int32) (sep: int32) ->
+        define "__method_arr_join" <@ fun (arr: Val) (sep: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             // Allocate output string buffer (generous estimate, header written at end)
@@ -598,7 +598,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // charAt: return single-char string at index
-        define "__method_str_charAt" <@ fun (str: int32) (idx: int32) ->
+        define "__method_str_charAt" <@ fun (str: Val) (idx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let i = int64 (decodeSmi idx)
@@ -609,7 +609,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // charCodeAt: return char code as Smi, or NaN
-        define "__method_str_charCodeAt" <@ fun (str: int32) (idx: int32) ->
+        define "__method_str_charCodeAt" <@ fun (str: Val) (idx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let i = int64 (decodeSmi idx)
@@ -620,7 +620,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // substring(start, end): extract substring with clamping and swap
-        define "__method_str_substring" <@ fun (str: int32) (startIdx: int32) (endIdx: int32) ->
+        define "__method_str_substring" <@ fun (str: Val) (startIdx: int32) (endIdx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable s' = int64 (decodeSmi startIdx)
@@ -637,7 +637,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // substr(start, length): extract substring by start + length
-        define "__method_str_substr" <@ fun (str: int32) (startIdx: int32) (lengthArg: int32) ->
+        define "__method_str_substr" <@ fun (str: Val) (startIdx: int32) (lengthArg: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable start = int64 ((startIdx - 1) / 8)  // signed Smi decode
@@ -653,7 +653,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // slice(start, end): extract with negative index support
-        define "__method_str_slice" <@ fun (str: int32) (startIdx: int32) (endIdx: int32) ->
+        define "__method_str_slice" <@ fun (str: Val) (startIdx: int32) (endIdx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable start = int64 ((startIdx - 1) / 8)
@@ -670,7 +670,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.sub s start (end_ - start)
         @>
 
-        define "__method_str_indexOf" <@ fun (str: int32) (search: int32) (fromIdx: int32) ->
+        define "__method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             let mutable from' = int64 (decodeSmi fromIdx)
@@ -680,7 +680,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else mkSmi (int32 (Str.find s sr from'))
         @>
 
-        define "__method_str_lastIndexOf" <@ fun (str: int32) (search: int32) ->
+        define "__method_str_lastIndexOf" <@ fun (str: Val) (search: Val) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             // Find all occurrences forward, keep the last one
@@ -696,7 +696,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             mkSmi (int32 found)
         @>
 
-        define "__method_str_toUpperCase" <@ fun (str: int32) ->
+        define "__method_str_toUpperCase" <@ fun (str: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let newStr = Str.create len
@@ -706,7 +706,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        define "__method_str_toLowerCase" <@ fun (str: int32) ->
+        define "__method_str_toLowerCase" <@ fun (str: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let newStr = Str.create len
@@ -716,7 +716,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        define "__method_str_trim" <@ fun (str: int32) ->
+        define "__method_str_trim" <@ fun (str: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable start = 0L
@@ -728,7 +728,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s start (end' - start)
         @>
 
-        define "__method_str_trimStart" <@ fun (str: int32) ->
+        define "__method_str_trimStart" <@ fun (str: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable start = 0L
@@ -737,7 +737,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s start (len - start)
         @>
 
-        define "__method_str_trimEnd" <@ fun (str: int32) ->
+        define "__method_str_trimEnd" <@ fun (str: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let mutable end' = len
@@ -746,13 +746,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s 0L end'
         @>
 
-        define "__method_str_startsWith" <@ fun (str: int32) (prefix: int32) ->
+        define "__method_str_startsWith" <@ fun (str: Val) (prefix: int32) ->
             let s = Str.open_ str
             let p = Str.open_ prefix
             if Str.find s p 0L = 0L then 5 else 4
         @>
 
-        define "__method_str_endsWith" <@ fun (str: int32) (suffix: int32) ->
+        define "__method_str_endsWith" <@ fun (str: Val) (suffix: int32) ->
             let s = Str.open_ str
             let sf = Str.open_ suffix
             let len = Str.length s
@@ -761,13 +761,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if Str.find s sf offset = offset then 5 else 4
         @>
 
-        define "__method_str_includes" <@ fun (str: int32) (search: int32) ->
+        define "__method_str_includes" <@ fun (str: Val) (search: Val) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             if Str.find s sr 0L >= 0L then 5 else 4
         @>
 
-        define "__method_str_repeat" <@ fun (str: int32) (count: int32) ->
+        define "__method_str_repeat" <@ fun (str: Val) (count: int32) ->
             let s = Str.open_ str
             let len = Str.length s
             let n = int64 (decodeSmi count)
@@ -778,7 +778,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        define "__method_str_padStart" <@ fun (str: int32) (targetLen: int32) (fillStr: int32) ->
+        define "__method_str_padStart" <@ fun (str: Val) (targetLen: int32) (fillStr: int32) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr
             let len = Str.length s
@@ -799,7 +799,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "__method_str_padEnd" <@ fun (str: int32) (targetLen: int32) (fillStr: int32) ->
+        define "__method_str_padEnd" <@ fun (str: Val) (targetLen: int32) (fillStr: int32) ->
             let s = Str.open_ str
             let f = Str.open_ fillStr
             let len = Str.length s
@@ -820,7 +820,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "__method_str_replace" <@ fun (str: int32) (search: int32) (replacement: int32) ->
+        define "__method_str_replace" <@ fun (str: Val) (search: Val) (replacement: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             let r = Str.open_ replacement
@@ -840,7 +840,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        define "__method_str_split" <@ fun (str: int32) (sep: int32) ->
+        define "__method_str_split" <@ fun (str: Val) (sep: Val) ->
             let s = Str.open_ str
             let sp = Str.open_ sep
             let len = Str.length s
@@ -890,7 +890,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // String equality: compare byte-by-byte, return tagged bool
-        define "__str_eq" <@ fun (a: int32) (b: int32) ->
+        define "__str_eq" <@ fun (a: Val) (b: Val) ->
             let sa = Str.open_ a
             let sb = Str.open_ b
             let lenA = Str.length sa
@@ -906,7 +906,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // String concatenation
-        define "__str_concat" <@ fun (a: int32) (b: int32) ->
+        define "__str_concat" <@ fun (a: Val) (b: Val) ->
             let sa = Str.open_ a
             let sb = Str.open_ b
             let lenA = Str.length sa
@@ -921,7 +921,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // toString: Smi integer to string conversion
         // =========================================================================
 
-        define "__smi_to_string" <@ fun (value: int32) ->
+        define "__smi_to_string" <@ fun (value: Val) ->
             let num = int64 (decodeSmi value)
             let isNeg = num < 0L
             let mutable n = if isNeg then -num else num
@@ -952,7 +952,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Convert non-Smi values to string representation
-        define "__to_string" <@ fun (value: int32) ->
+        define "__to_string" <@ fun (value: Val) ->
             if value = 5 then Str.literal "true"
             elif value = 4 then Str.literal "false"
             elif value = 2 then Str.literal "null"
@@ -961,7 +961,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Array.flat: flatten one level of nested arrays
-        define "__method_arr_flat" <@ fun (arr: int32) ->
+        define "__method_arr_flat" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
             // First pass: count total elements
@@ -1010,7 +1010,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Number check builtins (Round 4)
         // =========================================================================
 
-        define "__number_isNaN" <@ fun (x: int32) ->
+        define "__number_isNaN" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then 4  // Smi is never NaN -> false
             elif tag = 0 && x <> 0 then
@@ -1025,7 +1025,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else 4
         @>
 
-        define "__number_isFinite" <@ fun (x: int32) ->
+        define "__number_isFinite" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then 5  // Smi is always finite -> true
             elif tag = 0 && x <> 0 then
@@ -1039,7 +1039,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else 4
         @>
 
-        define "__number_isInteger" <@ fun (x: int32) ->
+        define "__number_isInteger" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then 5  // Smi is always integer -> true
             elif tag = 0 && x <> 0 then
@@ -1069,7 +1069,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // parseInt: parse string to integer, return as Smi
-        define "__parseInt" <@ fun (str: int32) ->
+        define "__parseInt" <@ fun (str: Val) ->
             let tag = str &&& 7
             if tag = 1 then str  // already Smi
             elif tag = 0 && str <> 0 then
@@ -1098,7 +1098,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Number: convert value to number (identity for Smi)
-        define "__to_number" <@ fun (value: int32) ->
+        define "__to_number" <@ fun (value: Val) ->
             let tag = value &&& 7
             if tag = 1 then value  // Already Smi
             else 1  // return 0 as Smi for non-numeric
@@ -3151,7 +3151,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Math.abs: clear sign bit for HeapNumber, negate-if-negative for Smi
-        define "__math_abs" <@ fun (x: int32) ->
+        define "__math_abs" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then
                 // Smi: decode, abs, re-encode
@@ -3171,7 +3171,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Math.floor: round towards negative infinity
         // Smi → identity (already integer)
         // HeapNumber → IEEE 754 bit manipulation
-        define "__math_floor" <@ fun (x: int32) ->
+        define "__math_floor" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then x  // Smi is already integer
             elif tag = 0 && x <> 0 then
@@ -3206,7 +3206,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Math.ceil: round towards positive infinity
         // ceil(x) = -floor(-x)
-        define "__math_ceil" <@ fun (x: int32) ->
+        define "__math_ceil" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then x  // Smi is already integer
             elif tag = 0 && x <> 0 then
@@ -3240,7 +3240,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Math.round: round to nearest integer (ties to +Infinity)
         // round(x) = floor(x + 0.5) for positive, ceil(x - 0.5) for negative
         // Simplified: if fractional part >= 0.5, round away from zero
-        define "__math_round" <@ fun (x: int32) ->
+        define "__math_round" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then x  // Smi is already integer
             elif tag = 0 && x <> 0 then
@@ -3287,7 +3287,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // Object.prototype.toString: return "[object Object]" string literal
-        define "__method_obj_toString" <@ fun (obj: int32) ->
+        define "__method_obj_toString" <@ fun (obj: Val) ->
             Str.literal "[object Object]"
         @>
 

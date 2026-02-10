@@ -15,47 +15,47 @@ open Js.Runtime.BuiltinRegistry
 // ============================================================================
 
 /// String content equality (byte-by-byte comparison)
-let stringEqual (lenA: int32) (ptrA: int64) (lenB: int32) (ptrB: int64) : int32 =
+let stringEqual (lenA: int32) (ptrA: int64) (lenB: int32) (ptrB: int64) : Val =
     failwith "builtin"
 
 /// Allocate a string from a literal (returns JsVal as int32)
-let allocString (hash: int64) : int32 =
+let allocString (hash: int64) : Val =
     failwith "builtin"
 
 /// Strict equality (===) operator
-let strictEqual (a: int32) (b: int32) : int32 =
+let strictEqual (a: Val) (b: Val) : Val =
     failwith "builtin"
 
 /// typeof operator
-let typeofOp (x: int32) : int32 =
+let typeofOp (x: Val) : Val =
     failwith "builtin"
 
 /// ToBoolean abstract operation (truthiness)
-let toBoolean (x: int32) : int32 =
+let toBoolean (x: Val) : Val =
     failwith "builtin"
 
 /// Abstract equality (==) with type coercion
-let abstractEqual (a: int32) (b: int32) : int32 =
+let abstractEqual (a: Val) (b: Val) : Val =
     failwith "builtin"
 
 /// JavaScript + operator (addition or string concatenation)
-let jsAdd (a: int32) (b: int32) : int32 =
+let jsAdd (a: Val) (b: Val) : Val =
     failwith "builtin"
 
 /// JavaScript - operator (subtraction with coercion)
-let jsSub (a: int32) (b: int32) : int32 =
+let jsSub (a: Val) (b: Val) : Val =
     failwith "builtin"
 
 /// JavaScript < operator (less than with coercion)
-let jsLessThan (a: int32) (b: int32) : int32 =
+let jsLessThan (a: Val) (b: Val) : Val =
     failwith "builtin"
 
 /// ToNumber abstract operation (ECMAScript 7.1.4)
-let toNumber (x: int32) : int32 =
+let toNumber (x: Val) : Val =
     failwith "builtin"
 
 /// Allocate a HeapNumber on the heap (bits are IEEE754 int64, returns Val)
-let allocNumber (bits: int64) : int32 =
+let allocNumber (bits: int64) : Val =
     failwith "builtin"
 
 // ============================================================================
@@ -65,12 +65,12 @@ let allocNumber (bits: int64) : int32 =
 
 // Hash values for typeof result strings (will be resolved to actual string pointers)
 module TypeofStrings =
-    let mutable numberPtr: int32 = 0
-    let mutable stringPtr: int32 = 0
-    let mutable booleanPtr: int32 = 0
-    let mutable undefinedPtr: int32 = 0
-    let mutable objectPtr: int32 = 0
-    let mutable functionPtr: int32 = 0
+    let mutable numberPtr: Val = 0
+    let mutable stringPtr: Val = 0
+    let mutable booleanPtr: Val = 0
+    let mutable undefinedPtr: Val = 0
+    let mutable objectPtr: Val = 0
+    let mutable functionPtr: Val = 0
 
 // ============================================================================
 // Heap tag constants (as int64 for QuoteLang)
@@ -178,7 +178,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ strictEqual @>
-        <@ fun (a: int32) (b: int32) ->
+        <@ fun (a: Val) (b: Val) ->
             // Fast path: reference/bit equality (handles most primitives)
             if a = b then
                 // But need to check for NaN === NaN case (should be false)
@@ -257,7 +257,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ typeofOp @>
-        <@ fun (x: int32) ->
+        <@ fun (x: Val) ->
             let tag = x &&& int32 Tag.Mask
             if tag = int32 Tag.Null then
                 // typeof null === "object" (historical quirk)
@@ -295,7 +295,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ toBoolean @>
-        <@ fun (x: int32) ->
+        <@ fun (x: Val) ->
             let tag = x &&& int32 Tag.Mask
             if tag = int32 Tag.Null || tag = int32 Tag.Undefined then
                 int32 Tag.False
@@ -334,7 +334,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ abstractEqual @>
-        <@ fun (a: int32) (b: int32) ->
+        <@ fun (a: Val) (b: Val) ->
             // Just reference equality for now
             // Full implementation would need type coercion
             if a = b then int32 Tag.True else int32 Tag.False
@@ -346,7 +346,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ jsAdd @>
-        <@ fun (a: int32) (b: int32) ->
+        <@ fun (a: Val) (b: Val) ->
             // Smi + Smi: (a-1) + b preserves tag
             a + b - 1
         @>
@@ -357,7 +357,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ jsSub @>
-        <@ fun (a: int32) (b: int32) ->
+        <@ fun (a: Val) (b: Val) ->
             // Smi - Smi: a - b + 1 preserves tag
             a - b + 1
         @>
@@ -371,7 +371,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ jsLessThan @>
-        <@ fun (a: int32) (b: int32) ->
+        <@ fun (a: Val) (b: Val) ->
             // Smi encoding preserves order, so direct comparison works
             if a < b then int32 Tag.True else int32 Tag.False
         @>
@@ -391,7 +391,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ toBoolean @>
-        <@ fun (x: int32) ->
+        <@ fun (x: Val) ->
             match jsVal (int64 x) with
             | Null -> int32 Tag.False
             | Undefined -> int32 Tag.False
@@ -450,7 +450,7 @@ let register () =
     // =========================================================================
     registerBuiltin
         <@ toNumber @>
-        <@ fun (x: int32) ->
+        <@ fun (x: Val) ->
             match jsVal (int64 x) with
             | Undefined ->
                 allocNumber Float64.QuietNaN
