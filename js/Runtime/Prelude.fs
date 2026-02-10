@@ -84,10 +84,10 @@ var String = {
 };
 
 var Object = {
-    keys: function(obj) { return []; },
-    values: function(obj) { return []; },
-    entries: function(obj) { return []; },
-    assign: function(target, source) { return target; }
+    keys: function(obj) { return __obj_keys(obj); },
+    values: function(obj) { return __obj_values(obj); },
+    entries: function(obj) { return __obj_entries(obj); },
+    assign: function(target, source) { return __obj_assign(target, source); }
 };
 
 var JSON = {

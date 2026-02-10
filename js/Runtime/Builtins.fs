@@ -87,7 +87,7 @@ let defineBuiltin (name: string) (quotation: Expr) : Builtin =
 /// Used during JS compilation to pre-register shapes for IC initialization
 /// ObjectSize uses 32-bit layout: 4 + propCount * 4 (rounded up to 8)
 /// Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
-let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64 * int) list) =
+let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64 * int * int32) list) =
     let tableIndex = shapeId >>> 8  // Extract counter from packed ID
     let descAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
     let propCount = List.length props
@@ -100,12 +100,12 @@ let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64
     Marshal.WriteInt32(descAddr + 4n, objSize)
     Marshal.WriteInt64(descAddr + 8n, 0L)  // padding
 
-    // Write property descriptors
-    props |> List.iteri (fun i (nameHash, slotIndex) ->
+    // Write property descriptors (hash, slotIndex, nameStr tagged value)
+    props |> List.iteri (fun i (nameHash, slotIndex, nameStr) ->
         let propDescAddr = descAddr + 16n + nativeint (i * 16)
         Marshal.WriteInt64(propDescAddr, nameHash)
         Marshal.WriteInt32(propDescAddr + 8n, slotIndex)
-        Marshal.WriteInt32(propDescAddr + 12n, 0)
+        Marshal.WriteInt32(propDescAddr + 12n, nameStr)
     )
 
 /// Write IC data directly (compile-time only)
@@ -399,6 +399,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let heapTagObject = 2L
 
     let quot = <@
@@ -438,21 +439,23 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             let objSize = (rawSize + 7L) &&& ~~~7L
             store32i(newDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
 
-            // 5. Copy existing property descriptors from old shape
+            // 5. Copy existing property descriptors from old shape (hash, slotIndex, nameStr)
             let rec copyDescs (j: int64) : int64 =
                 if j < curPropCount then
                     let srcDesc = curDescAddr + shapeHeaderSize + j * propDescSize
                     let dstDesc = newDescAddr + shapeHeaderSize + j * propDescSize
                     store64i(dstDesc + descNameHashOffset) (load64i(srcDesc + descNameHashOffset)) |> ignore
                     store32i(dstDesc + descSlotIndexOffset) (load32i(srcDesc + descSlotIndexOffset)) |> ignore
+                    store32i(dstDesc + descNameStrOffset) (load32i(srcDesc + descNameStrOffset)) |> ignore
                     copyDescs (j + 1L)
                 else 0L
             copyDescs 0L |> ignore
 
-            // 6. Add new property descriptor (slot = curPropCount)
+            // 6. Add new property descriptor (slot = curPropCount, nameStr = string value)
             let newPropDesc = newDescAddr + shapeHeaderSize + curPropCount * propDescSize
             store64i(newPropDesc + descNameHashOffset) hash |> ignore
             store32i(newPropDesc + descSlotIndexOffset) (int32 curPropCount) |> ignore
+            store32i(newPropDesc + descNameStrOffset) (int32 nameStr) |> ignore
 
             // 7. Update object's shape to new shape (32-bit at offset 4)
             store32i(absPtr + 4L) (int32 newShapeId) |> ignore
@@ -464,6 +467,179 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             value
     @>
     defineBuiltin "__obj_set_prop" quot.Raw
+
+/// Object.keys: return array of own property name strings
+/// Parameters: obj (heap offset)
+/// Returns: array of strings (heap offset)
+let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let absPtr = obj + QMarkers.heapBase()
+                let heapTag = load8i absPtr
+                if heapTag = 2L then
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let tableIndex = shapeId >>> 8
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                    let arr = Arr.create propCount
+                    let rec fill (i: int64) : int64 =
+                        if i < propCount then
+                            let pd = descAddr + shapeHeaderSize + i * propDescSize
+                            let nameStr = load32i(pd + descNameStrOffset)
+                            Arr.set arr i nameStr
+                            fill (i + 1L)
+                        else 0L
+                    fill 0L |> ignore
+                    int64 (Arr.finish arr)
+                else int64 (Arr.finish (Arr.create 0L))
+            else int64 (Arr.finish (Arr.create 0L))
+    @>
+    defineBuiltin "__obj_keys" quot.Raw
+
+/// Object.values: return array of own property values
+/// Parameters: obj (heap offset)
+/// Returns: array of values (heap offset)
+let createObjValuesBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let absPtr = obj + QMarkers.heapBase()
+                let heapTag = load8i absPtr
+                if heapTag = 2L then
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let tableIndex = shapeId >>> 8
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                    let arr = Arr.create propCount
+                    let rec fill (i: int64) : int64 =
+                        if i < propCount then
+                            let pd = descAddr + shapeHeaderSize + i * propDescSize
+                            let slotIdx = int64 (load32i(pd + descSlotIndexOffset))
+                            let value = load32i(absPtr + 8L + slotIdx * 4L)
+                            Arr.set arr i value
+                            fill (i + 1L)
+                        else 0L
+                    fill 0L |> ignore
+                    int64 (Arr.finish arr)
+                else int64 (Arr.finish (Arr.create 0L))
+            else int64 (Arr.finish (Arr.create 0L))
+    @>
+    defineBuiltin "__obj_values" quot.Raw
+
+/// Object.entries: return array of [key, value] pairs
+/// Parameters: obj (heap offset)
+/// Returns: array of 2-element arrays (heap offset)
+let createObjEntriesBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let absPtr = obj + QMarkers.heapBase()
+                let heapTag = load8i absPtr
+                if heapTag = 2L then
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let tableIndex = shapeId >>> 8
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                    // Manually allocate outer array and bump allocPtr
+                    // so inner pair arrays don't overlap
+                    let outerBase = QMarkers.allocPtr()
+                    // Write uniform header: tag=4 (Array), count in upper 16 bits
+                    store32i outerBase (4 ||| (int32 propCount <<< 16)) |> ignore
+                    // Bump past outer array: 4 (header) + propCount * 4 (slots), aligned to 8
+                    let outerSize = 4L + propCount * 4L
+                    let outerAligned = (outerSize + 7L) &&& ~~~7L
+                    QMarkers.allocPtrSet (outerBase + outerAligned) |> ignore
+                    // Now create inner [key, value] pairs
+                    let rec fill (i: int64) : int64 =
+                        if i < propCount then
+                            let pd = descAddr + shapeHeaderSize + i * propDescSize
+                            let nameStr = load32i(pd + descNameStrOffset)
+                            let slotIdx = int64 (load32i(pd + descSlotIndexOffset))
+                            let value = load32i(absPtr + 8L + slotIdx * 4L)
+                            let pair = Arr.create 2L
+                            Arr.set pair 0L nameStr
+                            Arr.set pair 1L value
+                            let pairVal = Arr.finish pair
+                            // Write pair offset into outer array slot
+                            store32i (outerBase + 4L + i * 4L) pairVal |> ignore
+                            fill (i + 1L)
+                        else 0L
+                    fill 0L |> ignore
+                    int64 (toOffset outerBase)
+                else int64 (Arr.finish (Arr.create 0L))
+            else int64 (Arr.finish (Arr.create 0L))
+    @>
+    defineBuiltin "__obj_entries" quot.Raw
+
+/// Object.assign: copy properties from source to target
+/// Parameters: target (heap offset), source (heap offset)
+/// Returns: target (heap offset)
+/// Uses callIndirect to call __obj_set_prop for each property
+let createObjAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+
+    let quot = <@
+        fun (target: int64) (source: int64) ->
+            let tag = source &&& 7L
+            if tag = 0L && source <> 0L then
+                let absPtr = source + QMarkers.heapBase()
+                let heapTag = load8i absPtr
+                if heapTag = 2L then
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let tableIndex = shapeId >>> 8
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                    let rec copyProps (i: int64) : int64 =
+                        if i < propCount then
+                            let pd = descAddr + shapeHeaderSize + i * propDescSize
+                            let nameStr = int64 (load32i(pd + descNameStrOffset))
+                            let slotIdx = int64 (load32i(pd + descSlotIndexOffset))
+                            let value = int64 (load32i(absPtr + 8L + slotIdx * 4L))
+                            callIndirect3 objSetPropAddr target nameStr value |> ignore
+                            copyProps (i + 1L)
+                        else 0L
+                    copyProps 0L |> ignore
+                target
+            else target
+    @>
+    defineBuiltin "__obj_assign" quot.Raw
 
 /// Allocate IC data slot - monomorphic version
 /// Parameters: ctxAddr, shapeId, slotIndex

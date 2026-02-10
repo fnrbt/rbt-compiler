@@ -10,6 +10,17 @@ open Js.IR.Types
 // Alias for HighLang to avoid conflicts with Js.Lang.Ast.Expr
 module HL = Js.IR.HighLang
 
+/// Global names defined by the prelude (not captured by closures)
+let private isPreludeGlobal (name: string) : bool =
+    match name with
+    | "Array" | "Promise" | "Math" | "Object" | "console" -> true
+    | "parseInt" | "parseFloat" | "Number" | "String" -> true
+    | "JSON" | "Date" | "isNaN" | "isFinite" -> true
+    | "NaN" | "Infinity" -> true
+    | "undefined" | "null" | "true" | "false" -> true
+    | "globalThis" -> true
+    | _ -> false
+
 // Special values using 3-bit tagging scheme
 // No longer stored in heap - these are immediate values encoded in the tag bits
 // Tag constants are int64 since HL.Lit(LInt n) uses int64
@@ -1991,16 +2002,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (arrE, arrPre) = compileExpr ctx (EArray keys)
                 (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
             | None ->
-                // Unknown layout — return empty array
+                // Unknown layout — call runtime builtin
+                let (objE, objPre) = compileExpr ctx (EVar objName)
                 let arrTmp = fresh ctx "objKeys"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                let (arrE, arrPre) = compileExpr ctx (EArray [])
-                (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
+                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_keys", [objE]))])
         | _ ->
+            let (objE, objPre) = compileExpr ctx objArg
             let arrTmp = fresh ctx "objKeys"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            let (arrE, arrPre) = compileExpr ctx (EArray [])
-            (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
+            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_keys", [objE]))])
 
     | ECall(EProperty(EVar "Object", "values"), [objArg]) ->
         // Object.values(obj) -> array of property values
@@ -2015,15 +2026,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (arrE, arrPre) = compileExpr ctx (EArray values)
                 (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
             | None ->
+                let (objE, objPre) = compileExpr ctx (EVar objName)
                 let arrTmp = fresh ctx "objVals"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                let (arrE, arrPre) = compileExpr ctx (EArray [])
-                (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
+                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_values", [objE]))])
         | _ ->
+            let (objE, objPre) = compileExpr ctx objArg
             let arrTmp = fresh ctx "objVals"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            let (arrE, arrPre) = compileExpr ctx (EArray [])
-            (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
+            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_values", [objE]))])
 
     | ECall(EProperty(EVar "Object", "entries"), [objArg]) ->
         // Object.entries(obj) -> array of [key, value] pairs
@@ -2039,15 +2050,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (arrE, arrPre) = compileExpr ctx (EArray entries)
                 (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
             | None ->
+                let (objE, objPre) = compileExpr ctx (EVar objName)
                 let arrTmp = fresh ctx "objEntries"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                let (arrE, arrPre) = compileExpr ctx (EArray [])
-                (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
+                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_entries", [objE]))])
         | _ ->
+            let (objE, objPre) = compileExpr ctx objArg
             let arrTmp = fresh ctx "objEntries"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            let (arrE, arrPre) = compileExpr ctx (EArray [])
-            (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
+            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_entries", [objE]))])
 
     // ========================================================================
     // Object.assign (compile-time property copy)
@@ -2057,6 +2068,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar targetName ->
             // Process each source left-to-right, merging properties into target
             let mutable allPre = []
+            let mutable usedRuntimeAssign = false
             let mutable targetLayout =
                 match Map.tryFind targetName ctx.ObjectLayouts with
                 | Some l -> l
@@ -2083,7 +2095,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                             let tgtSlotConst = HL.Const (int64 tgtSlotIdx)
                             let (_, setStmts) = emitObjSet ctx (HL.Var targetName) tgtSlotConst (HL.Var tmpVal)
                             allPre <- allPre @ getStmts @ [HL.Set(tmpVal, getExpr)] @ setStmts
-                    | None -> ()
+                    | None ->
+                        // Unknown source layout — use runtime assign
+                        usedRuntimeAssign <- true
+                        let (srcE, srcPre) = compileExpr ctx (EVar srcName)
+                        let assignTmp = fresh ctx "assignR"
+                        allPre <- allPre @ srcPre @ [HL.Set(assignTmp, HL.Builtin("__obj_assign", [HL.Var targetName; srcE]))]
                 | EObject props ->
                     // Inline object literal source: compile each value and assign to target
                     for (key, valExpr) in props do
@@ -2101,12 +2118,21 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                             let (_, setStmts) = emitObjSet ctx (HL.Var targetName) tgtSlotConst vE
                             allPre <- allPre @ vPre @ setStmts
                         | PropExpr _ -> () // Skip computed property keys
-                | _ -> ()
-            // Update target layout and shape
-            ctx.ObjectLayouts <- Map.add targetName targetLayout ctx.ObjectLayouts
-            let newShape = ctx.Shapes.GetOrCreate(targetLayout)
-            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var targetName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
-            (HL.Var targetName, allPre @ [shapeWriteStmt])
+                | _ ->
+                    // Non-variable source — use runtime assign
+                    usedRuntimeAssign <- true
+                    let (srcE, srcPre) = compileExpr ctx src
+                    let assignTmp = fresh ctx "assignR"
+                    allPre <- allPre @ srcPre @ [HL.Set(assignTmp, HL.Builtin("__obj_assign", [HL.Var targetName; srcE]))]
+            if usedRuntimeAssign then
+                // Runtime assign handles shapes — don't overwrite
+                (HL.Var targetName, allPre)
+            else
+                // Update target layout and shape (compile-time only)
+                ctx.ObjectLayouts <- Map.add targetName targetLayout ctx.ObjectLayouts
+                let newShape = ctx.Shapes.GetOrCreate(targetLayout)
+                let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var targetName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
+                (HL.Var targetName, allPre @ [shapeWriteStmt])
         | _ ->
             // Non-variable target: fall through to undefined
             (HL.Const Js.Value.Tagged.jsUndefined, [])
@@ -4081,6 +4107,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> Set.remove funcName  // Named function expressions can reference themselves
             |> fun s -> Set.difference s paramSet
             |> fun s -> Set.difference s ctx.KnownFunctions
+            |> Set.filter (fun name -> not (isPreludeGlobal name))  // Globals handled by compile-time patterns
             |> Set.toList
             |> List.sort  // Deterministic order
 
@@ -4256,6 +4283,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> Set.remove funcName
             |> fun s -> Set.difference s paramSet
             |> fun s -> Set.difference s ctx.KnownFunctions
+            |> Set.filter (fun name -> not (isPreludeGlobal name))
             |> Set.toList
             |> List.sort
 
@@ -4372,6 +4400,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> Set.remove funcName
             |> fun s -> Set.difference s paramSet
             |> fun s -> Set.difference s ctx.KnownFunctions
+            |> Set.filter (fun name -> not (isPreludeGlobal name))
             |> Set.toList
             |> List.sort
 
@@ -5319,6 +5348,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             |> Set.remove name  // Recursive calls aren't captures
             |> fun s -> Set.difference s paramSet
             |> fun s -> Set.difference s ctx.KnownFunctions  // Other functions aren't captures
+            |> Set.filter (fun name -> not (isPreludeGlobal name))
             |> Set.toList
             |> List.sort  // Deterministic order
 
@@ -5523,6 +5553,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             |> Set.remove name
             |> fun s -> Set.difference s paramSet
             |> fun s -> Set.difference s ctx.KnownFunctions
+            |> Set.filter (fun name -> not (isPreludeGlobal name))
             |> Set.toList
             |> List.sort
 

@@ -1905,6 +1905,33 @@ let testLevel33() =
     printfn "  Level 33: %d/%d passed" passed total
     (passed, total)
 
+let testLevel34() =
+    printfn "\n=== Level 34: Runtime Object.keys/values/entries/assign ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Dynamic Object.keys — pass object through function to defeat compile-time analysis
+    test "dynamic Object.keys[0]" "function keys(o) { return Object.keys(o); } keys({foo: 1})[0]" "foo"
+    test "dynamic Object.keys[1]" "function keys(o) { return Object.keys(o); } keys({a: 1, b: 2})[1]" "b"
+
+    // Dynamic Object.values
+    test "dynamic Object.values[0]" "function vals(o) { return Object.values(o); } vals({a: 10, b: 20})[0]" "10"
+    test "dynamic Object.values[1]" "function vals(o) { return Object.values(o); } vals({x: 1, y: 2})[1]" "2"
+
+    // Dynamic Object.entries
+    test "dynamic entries key" "function ent(o) { return Object.entries(o); } ent({a: 42})[0][0]" "a"
+    test "dynamic entries val" "function ent(o) { return Object.entries(o); } ent({a: 42})[0][1]" "42"
+
+    // Dynamic Object.assign
+    test "dynamic Object.assign ret" "function merge(a, b) { Object.assign(a, b); return a; } var x = {a: 1}; var y = {b: 2}; var z = merge(x, y); z.a" "1"
+
+    printfn "  Level 34: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -1946,6 +1973,7 @@ let runAllTests() =
         testLevel31()
         testLevel32()
         testLevel33()
+        testLevel34()
         testLevel18()
     ]
 

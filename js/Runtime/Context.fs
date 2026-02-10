@@ -28,12 +28,12 @@ type PropHash = int64
 // ============================================================================
 
 /// Single property descriptor within a shape
-/// 16 bytes: hash + slot index + padding
+/// 16 bytes: hash + slot index + name string
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type PropDescriptor =
     val mutable NameHash: int64    // Property name hash (8 bytes)
     val mutable SlotIndex: int32   // Slot index within object (4 bytes)
-    val mutable Padding: int32     // Padding for alignment (4 bytes)
+    val mutable NameStr: int32     // Tagged string value for property name (4 bytes)
 
 /// Shape descriptor header (variable size follows)
 /// Fixed part: 16 bytes, followed by PropDescriptor array

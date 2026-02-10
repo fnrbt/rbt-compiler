@@ -49,18 +49,32 @@ let private shapeTableBuffer = Array.zeroCreate<byte> (maxShapes * ShapeDescript
 let private shapeTableHandle = GCHandle.Alloc(shapeTableBuffer, GCHandleType.Pinned)
 let private shapeTableBase = int64 (shapeTableHandle.AddrOfPinnedObject())
 
+/// Cache of property name → heap string tagged value (avoids re-allocating)
+let private propNameStringCache = System.Collections.Generic.Dictionary<string, int32>()
+
 /// Sync all registered shapes to the shape table
 /// Must be called after compilation (when all shapes are known) and before JIT execution
 let syncShapeTable () =
     let allShapes = Js.Object.Shape.registry.AllShapes()
     // printfn "  syncShapeTable: %d shapes" (List.length allShapes)
+    let heap = Js.Runtime.Heap.get()
     for shape in allShapes do
         // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
         let tableIndex = shape.Id >>> 8
         if tableIndex >= 0L && tableIndex < int64 maxShapes then
             let propsWithHash =
                 shape.PropertyMap
-                |> Seq.map (fun kv -> (Js.Runtime.Builtins.hashPropertyName kv.Key, kv.Value))
+                |> Seq.map (fun kv ->
+                    let nameHash = Js.Runtime.Builtins.hashPropertyName kv.Key
+                    // Allocate string on heap (cached to avoid duplicates)
+                    let nameStr =
+                        match propNameStringCache.TryGetValue(kv.Key) with
+                        | true, cached -> cached
+                        | false, _ ->
+                            let v = heap.AllocStringValue(kv.Key).Bits
+                            propNameStringCache.[kv.Key] <- v
+                            v
+                    (nameHash, kv.Value, nameStr))
                 |> Seq.toList
             Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash
     // Update ShapeTableBase and ShapeCount in context buffer
@@ -334,12 +348,43 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     | _ ->
         failwith "Expected exactly one function in obj_set_prop program"
 
+/// Helper: compile a Builtins.Builtin to native code and register it
+let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
+    let backend = X64Backend() :> IBackend
+    let funDef : HL.FunDef = {
+        Name = builtin.Name
+        Params = builtin.Parameters
+        ResultCount = 1
+        Body = builtin.Body
+    }
+    let prog : HL.Module = {
+        Functions = [funDef]
+        Main = HL.Return [HL.Const 0L]
+    }
+    let cpsProg = Pipeline.compile prog
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg
+    match lowProg.Functions with
+    | [lowFunc] ->
+        let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
+        let addr = jit.WriteCode(code)
+        let funcAddr = int64 addr
+        Js.Runtime.BuiltinRegistry.registerByAddress builtin.Name funcAddr paramCount
+        funcAddr
+    | _ ->
+        failwithf "Expected exactly one function compiling %s" builtin.Name
+
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
     compileICSlowPath jit ctxAddr |> ignore
-    compileObjSetProp jit ctxAddr |> ignore
+    let objSetPropAddr = compileObjSetProp jit ctxAddr
+    // Compile Object.keys/values/entries/assign builtins
+    compileSingleBuiltin jit (createObjKeysBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
 
 // ============================================================================
 // Demo
