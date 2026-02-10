@@ -142,7 +142,7 @@ let compileFunctionBody (expr: Expr) : string list * HL.Expr =
         |> Map.ofList
 
     // Compile body with parameters in scope
-    let (stmt, _) = quotationToStmtTyped paramEnv body
+    let (stmt, _, _) = compileExpr paramEnv body
     (parameters |> List.map (fun p -> p.Name), stmt)
 
 /// Compile a quotation to a Module (with lifted local functions)
@@ -168,7 +168,7 @@ let compileToProgram (expr: Expr) : HL.Module =
 
         // Use context-aware compilation for function bodies (they may call other local funcs)
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
-        let (stmt, _) = quotationToStmtWithCtx ctx lf.Body
+        let (stmt, _) = compileStmtWithCtx ctx lf.Body
         {
             Name = lf.Name
             Params = allParams |> List.map (fun p -> p.Name)
@@ -179,7 +179,7 @@ let compileToProgram (expr: Expr) : HL.Module =
 
     // Compile main expression with local function context
     let mainCtx = { TypeEnv = Map.empty; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
-    let (mainStmt, _) = quotationToStmtWithCtx mainCtx lifted.Main
+    let (mainStmt, _) = compileStmtWithCtx mainCtx lifted.Main
 
     { Functions = funDefs; Main = mainStmt }
 
@@ -205,7 +205,7 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
             |> List.map (fun p -> (p.Name, TInt64))
             |> Map.ofList
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
-        let (stmt, _) = quotationToStmtWithCtx ctx lf.Body
+        let (stmt, _) = compileStmtWithCtx ctx lf.Body
         { Name = lf.Name; Params = allParams |> List.map (fun p -> p.Name); ResultCount = 1; Body = stmt } : HL.FunDef
     )
 
@@ -215,7 +215,7 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
         |> List.map (fun p -> (p.Name, TInt64))
         |> Map.ofList
     let mainCtx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
-    let (mainBody, _) = quotationToStmtWithCtx mainCtx lifted.Main
+    let (mainBody, _) = compileStmtWithCtx mainCtx lifted.Main
 
     // The named function itself
     let mainFunDef : HL.FunDef = {

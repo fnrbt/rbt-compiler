@@ -41,6 +41,7 @@ let registerBuiltinMethod (mi: MethodInfo) : unit =
 type TrackedType =
     | TInt64
     | TInt32
+    | TInt16
     | TInt8
     | TPtr                           // Untyped pointer
     | TStructPtr of StructLayout     // Pointer to struct
@@ -61,11 +62,60 @@ type CompileCtx = {
 let emptyCtx = { TypeEnv = Map.empty; LocalFuncs = Set.empty; FuncFreeVars = Map.empty }
 
 // ============================================================================
+// JsVal/HeapVal Pattern Matching Helpers
+// ============================================================================
+
+/// Check if an expression is a JsVal match (contains jsVal discriminator call)
+let rec isJsValMatch (expr: Expr) : bool =
+    match expr with
+    | IfThenElse(cond, _, elseExpr) ->
+        containsJsValCall cond || isJsValMatch elseExpr
+    | _ -> false
+
+and containsJsValCall (expr: Expr) : bool =
+    match expr with
+    | Call(None, mi, _) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" -> true
+    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
+        containsJsValCall left || containsJsValCall right
+    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+        containsJsValCall left || containsJsValCall right
+    | _ -> false
+
+/// Check if an expression is a HeapVal match
+let rec isHeapValMatch (expr: Expr) : bool =
+    match expr with
+    | IfThenElse(cond, _, elseExpr) ->
+        containsHeapValCall cond || isHeapValMatch elseExpr
+    | _ -> false
+
+and containsHeapValCall (expr: Expr) : bool =
+    match expr with
+    | Call(None, mi, _) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" -> true
+    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
+        containsHeapValCall left || containsHeapValCall right
+    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+        containsHeapValCall left || containsHeapValCall right
+    | _ -> false
+
+/// Extract the discriminated variable from a match expression
+let rec extractMatchTarget (expr: Expr) : Expr option =
+    match expr with
+    | IfThenElse(cond, _, _) -> extractTargetFromCond cond
+    | _ -> None
+
+and extractTargetFromCond (expr: Expr) : Expr option =
+    match expr with
+    | Call(None, mi, [arg]) when mi.Name = "jsVal" || mi.Name = "heapVal" -> Some arg
+    | SpecificCall <@ (=) @> (_, _, [left; _]) -> extractTargetFromCond left
+    | Call(None, mi, [left; _]) when mi.Name = "op_Equality" -> extractTargetFromCond left
+    | _ -> None
+
+// ============================================================================
 // Quotation to Expr with type tracking
 // ============================================================================
 
-/// Convert quotation to imperative expression with struct/array support
-let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+/// Compile quotation to HL expression with type tracking
+let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     match expr with
     | DerivedPatterns.Int32 n -> (HL.Lit (HL.LInt (int64 n)), TInt64, env)
     | DerivedPatterns.Int64 n -> (HL.Lit (HL.LInt n), TInt64, env)
@@ -90,7 +140,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // fromPtr<T>(ptr) - reinterpret pointer as struct
     | Call(None, mi, [ptrExpr]) when mi.Name = "fromPtr" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         let structType = mi.GetGenericArguments().[0]
         let layout = getStructLayout structType
         // fromPtr is a no-op - just pass through the pointer with type info
@@ -98,78 +148,96 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // fromPtrArray<T>(ptr, len) - reinterpret pointer as array
     | Call(None, mi, [ptrExpr; _lenExpr]) when mi.Name = "fromPtrArray" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
         (ptrImp, TArrayPtr elemLayout, env')
 
     // toPtr(value) - extract pointer from typed reference
     | Call(None, mi, [valueExpr]) when mi.Name = "toPtr" ->
-        let (valueImp, _, env') = quotationToImpTyped env valueExpr
+        let (valueImp, _, env') = compileExpr env valueExpr
         (valueImp, TPtr, env')
 
-    // load8/load32/load64 (nativeint address)
+    // load8/load16/load32/load64 (nativeint address)
     | Call(None, mi, [ptrExpr]) when mi.Name = "load8" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W8, ptrImp), TInt64, env')
 
+    | Call(None, mi, [ptrExpr]) when mi.Name = "load16" ->
+        let (ptrImp, _, env') = compileExpr env ptrExpr
+        (HL.Load(W16, ptrImp), TInt64, env')
+
     | Call(None, mi, [ptrExpr]) when mi.Name = "load32" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W32, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load64" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W64, ptrImp), TInt64, env')
 
     // load8i/load32i/load64i (int64 address)
     | Call(None, mi, [addrExpr]) when mi.Name = "load8i" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W8, addrImp), TInt64, env')
 
+    | Call(None, mi, [addrExpr]) when mi.Name = "load16i" ->
+        let (addrImp, _, env') = compileExpr env addrExpr
+        (HL.Load(W16, addrImp), TInt64, env')
+
     | Call(None, mi, [addrExpr]) when mi.Name = "load32i" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W32, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W64, addrImp), TInt64, env')
 
     // Ignore - evaluate for side effects, return unit (0)
     | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         // Evaluate arg for side effects, result is unit (0)
         (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), TInt64, env')
 
-    // store8/store32/store64
+    // store8/store16/store32/store64
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store8" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W8, ptrImp, valueImp), TInt64, env'')
 
+    | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store16" ->
+        let (ptrImp, _, env') = compileExpr env ptrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        (HL.Store(W16, ptrImp, valueImp), TInt64, env'')
+
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store32" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W32, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store64" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W64, ptrImp, valueImp), TInt64, env'')
 
-    // store8i/store32i/store64i (int64 address)
+    // store8i/store16i/store32i/store64i (int64 address)
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store8i" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W8, addrImp, valueImp), TInt64, env'')
 
+    | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store16i" ->
+        let (addrImp, _, env') = compileExpr env addrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        (HL.Store(W16, addrImp, valueImp), TInt64, env'')
+
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store32i" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W32, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store64i" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W64, addrImp, valueImp), TInt64, env'')
 
     // memBarrier - memory fence for lock-free data structures
@@ -178,21 +246,21 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // callIndirect1/2/3 - indirect function calls
     | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
-        let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr
-        let (arg1Imp, _, env'') = quotationToImpTyped env' arg1Expr
+        let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
+        let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         (HL.CallIndirect(funcPtrImp, [arg1Imp]), TInt64, env'')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
-        let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr
-        let (arg1Imp, _, env'') = quotationToImpTyped env' arg1Expr
-        let (arg2Imp, _, env''') = quotationToImpTyped env'' arg2Expr
+        let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
+        let (arg1Imp, _, env'') = compileExpr env' arg1Expr
+        let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         (HL.CallIndirect(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr]) when mi.Name = "callIndirect3" ->
-        let (funcPtrImp, _, env') = quotationToImpTyped env funcPtrExpr
-        let (arg1Imp, _, env'') = quotationToImpTyped env' arg1Expr
-        let (arg2Imp, _, env''') = quotationToImpTyped env'' arg2Expr
-        let (arg3Imp, _, env'''') = quotationToImpTyped env''' arg3Expr
+        let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
+        let (arg1Imp, _, env'') = compileExpr env' arg1Expr
+        let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
+        let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
         (HL.CallIndirect(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
 
     // sizeOf<T>
@@ -208,7 +276,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // allocPtrSet(value) - set heap allocation pointer, return old value
     | Call(None, mi, [valueExpr]) when mi.Name = "allocPtrSet" ->
-        let (valueImp, _, env') = quotationToImpTyped env valueExpr
+        let (valueImp, _, env') = compileExpr env valueExpr
         (HL.Builtin("AllocPtrSet", [valueImp]), TInt64, env')
 
     // heapBase() - get heap base register (R14)
@@ -227,7 +295,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Struct field access: obj.Field
     | PropertyGet(Some objExpr, propInfo, []) ->
-        let (objImp, objType, env') = quotationToImpTyped env objExpr
+        let (objImp, objType, env') = compileExpr env objExpr
         match objType with
         | TStructPtr layout ->
             // Known struct type - compute field offset
@@ -259,8 +327,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Array indexing: arr.[i]
     | Call(None, mi, [arrExpr; idxExpr]) when mi.Name = "GetArray" ->
-        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
-        let (idxImp, _, env'') = quotationToImpTyped env' idxExpr
+        let (arrImp, arrType, env') = compileExpr env arrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
         match arrType with
         | TArrayPtr elemLayout ->
             // Typed array - compute offset: ptr + idx * elemSize
@@ -285,95 +353,95 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Arithmetic: +, -, *, /
     | SpecificCall <@ (+) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IAdd W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (-) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ISub W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (*) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IMul W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (/) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IDiv W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (%) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IRem W64, [leftImp; rightImp]), TInt64, env'')
 
     // Unary negation: -x becomes 0 - x
     | Call(None, mi, [arg]) when mi.Name = "op_UnaryNegation" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(ISub W64, [HL.Lit (HL.LInt 0L); argImp]), TInt64, env')
 
     // Comparisons
     | SpecificCall <@ (=) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ICmp(W64, Eq), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<>) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ICmp(W64, Ne), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ICmp(W64, Lt), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<=) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ICmp(W64, Le), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (>) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ICmp(W64, Gt), [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (>=) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(ICmp(W64, Ge), [leftImp; rightImp]), TInt64, env'')
 
     // Bitwise operations
     | SpecificCall <@ (&&&) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IAnd W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (|||) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IOr W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (^^^) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IXor W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (<<<) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IShl W64, [leftImp; rightImp]), TInt64, env'')
 
     | SpecificCall <@ (>>>) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         (HL.Op(IShr W64, [leftImp; rightImp]), TInt64, env'')
 
     // Bitwise NOT (~~~)
     | SpecificCall <@ (~~~) @> (_, _, [arg]) ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         // Implement as XOR with -1 (all bits set)
         (HL.Op(IXor W64, [argImp; HL.Lit (HL.LInt -1L)]), TInt64, env')
 
@@ -383,29 +451,35 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // If-then-else as expression
     | IfThenElse(cond, thenExpr, elseExpr) ->
-        let (condImp, _, env') = quotationToImpTyped env cond
-        let (thenImp, thenType, env'') = quotationToImpTyped env' thenExpr
-        let (elseImp, _, env''') = quotationToImpTyped env'' elseExpr
-        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-        (HL.If(condImp, thenImp, elseImp), thenType, env''')
+        // Check if this is a JsVal or HeapVal match expression
+        if isJsValMatch expr then
+            compileJsValMatch env expr
+        elif isHeapValMatch expr then
+            compileHeapValMatch env expr
+        else
+            let (condImp, _, env') = compileExpr env cond
+            let (thenImp, thenType, env'') = compileExpr env' thenExpr
+            let (elseImp, _, env''') = compileExpr env'' elseExpr
+            // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+            (HL.If(condImp, thenImp, elseImp), thenType, env''')
 
     // Boolean && (short-circuit AND) - F# compiles to IfThenElse but we can also match directly
     | SpecificCall <@ (&&) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         // a && b = if a then b else false
         (HL.If(leftImp, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
 
     // Boolean || (short-circuit OR)
     | SpecificCall <@ (||) @> (_, _, [left; right]) ->
-        let (leftImp, _, env') = quotationToImpTyped env left
-        let (rightImp, _, env'') = quotationToImpTyped env' right
+        let (leftImp, _, env') = compileExpr env left
+        let (rightImp, _, env'') = compileExpr env' right
         // a || b = if a then true (1) else b
         (HL.If(leftImp, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
 
     // Boolean not
     | SpecificCall <@ not @> (_, _, [arg]) ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         // not x = x == 0 (comparing to 0 gives 1 if false, 0 if true... wait that's backwards)
         // not x = 1 - x (for boolean 0/1 values)
         (HL.Op(ISub W64, [HL.Lit (HL.LInt 1L); argImp]), TInt64, env')
@@ -424,21 +498,21 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             if usesParam then
                 // Normal case: substitute argument for parameter in body
                 let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
-                quotationToImpTyped env substituted
+                compileExpr env substituted
             else
                 // Body doesn't use param (e.g., ignore) - evaluate arg for side effects, then body
-                let (argImp, _, env') = quotationToImpTyped env arg
-                let (bodyImp, bodyType, env'') = quotationToImpTyped env' body
+                let (argImp, _, env') = compileExpr env arg
+                let (bodyImp, bodyType, env'') = compileExpr env' body
                 (HL.Seq(argImp, bodyImp), bodyType, env'')
         | _ ->
             // Non-lambda function - compile arg and func, then use CallIndirect
-            let (argImp, argType, env') = quotationToImpTyped env arg
-            let (funcImp, _, env'') = quotationToImpTyped env' func
+            let (argImp, argType, env') = compileExpr env arg
+            let (funcImp, _, env'') = compileExpr env' func
             (HL.CallIndirect(funcImp, [argImp]), TInt64, env'')
 
     // int64: 'T -> int64 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
-        let (argImp, argType, env') = quotationToImpTyped env arg
+        let (argImp, argType, env') = compileExpr env arg
         // If arg is int32, sign-extend by shifting left then right (arithmetic)
         // Or we can just use the value as-is since Load W32 already sign-extends
         match argType with
@@ -452,11 +526,14 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 56L)])
             let extended = HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 56L)])
             (extended, TInt64, env')
+        | TInt16 ->
+            // Zero extend 16-bit to 64-bit: mask with 0xFFFF (unsigned code units)
+            (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFL)]), TInt64, env')
         | _ -> (argImp, TInt64, env')  // Already 64-bit or unknown
 
     // int32: 'T -> int32 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt32" || mi.Name = "ToInt" ->
-        let (argImp, argType, env') = quotationToImpTyped env arg
+        let (argImp, argType, env') = compileExpr env arg
         // Truncate to 32 bits by masking with 0xFFFFFFFF
         (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)]), TInt32, env')
 
@@ -467,18 +544,20 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // deref: Ptr<'T> -> 'T (load through typed pointer)
     // Also matches: !*p (op_TwiddleBangMultiply)
     | Call(None, mi, [ptrExpr]) when mi.Name = "deref" || mi.Name = "op_TwiddleBangMultiply" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Get element type from generic arg of Ptr<'T>
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
         let elemSize = layoutSize elemLayout
         let loadWidth = match elemSize with
                         | 1 -> W8
+                        | 2 -> W16
                         | 4 -> W32
                         | 8 -> W64
                         | _ -> W64
         let resultType = match elemSize with
                          | 1 -> TInt8
+                         | 2 -> TInt16
                          | 4 -> TInt32
                          | _ -> TInt64
         (HL.Load(loadWidth, ptrImp), resultType, env')
@@ -486,7 +565,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // fieldPtr: ('T -> 'F) -> Ptr<'T> -> Ptr<'F> (get pointer to struct field)
     // Also matches: p .*-> (fun x -> x.Field) (op_DotMultiplyMinusGreater)
     | Call(None, mi, [fieldLambda; ptrExpr]) when mi.Name = "fieldPtr" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Extract field name from lambda
         let fieldName, fieldType =
             match fieldLambda with
@@ -510,7 +589,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // p .*-> f (infix operator version - args are swapped)
     | Call(None, mi, [ptrExpr; fieldLambda]) when mi.Name = "op_DotMultiplyMinusGreater" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Extract field name from lambda
         let fieldName, fieldType =
             match fieldLambda with
@@ -535,8 +614,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // elemPtr: Arr<'T> -> int64 -> Ptr<'T> (get pointer to array element)
     // Also matches: arr .@. i (op_DotAtDot)
     | Call(None, mi, [arrExpr; idxExpr]) when mi.Name = "elemPtr" || mi.Name = "op_DotAtDot" ->
-        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
-        let (idxImp, _, env'') = quotationToImpTyped env' idxExpr
+        let (arrImp, arrType, env') = compileExpr env arrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
         // Get element type from generic arg of Arr<'T>
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -555,21 +634,21 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // ptrAdd: int64 -> Ptr<'T> -> Ptr<'T> (pointer arithmetic, offset in bytes)
     | Call(None, mi, [offsetExpr; ptrExpr]) when mi.Name = "ptrAdd" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
-        let (offsetImp, _, env'') = quotationToImpTyped env' offsetExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
+        let (offsetImp, _, env'') = compileExpr env' offsetExpr
         let addr = HL.Op(IAdd W64, [ptrImp; offsetImp])
         (addr, ptrType, env'')  // Preserve pointer type
 
     // p .+. offset (op_DotPlusDot)
     | Call(None, mi, [ptrExpr; offsetExpr]) when mi.Name = "op_DotPlusDot" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
-        let (offsetImp, _, env'') = quotationToImpTyped env' offsetExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
+        let (offsetImp, _, env'') = compileExpr env' offsetExpr
         let addr = HL.Op(IAdd W64, [ptrImp; offsetImp])
         (addr, ptrType, env'')
 
     // ptr<'T>(addr) - create typed pointer from raw address
     | Call(None, mi, [addrExpr]) when mi.Name = "ptr" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
         let resultType = match elemLayout with
@@ -579,19 +658,19 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // arr<'T>(base, len) - create typed array from base + length
     | Call(None, mi, [baseExpr; _lenExpr]) when mi.Name = "arr" ->
-        let (baseImp, _, env') = quotationToImpTyped env baseExpr
+        let (baseImp, _, env') = compileExpr env baseExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
         (baseImp, TArrayPtr elemLayout, env')
 
     // raw(ptr) - extract raw address from typed pointer
     | Call(None, mi, [ptrExpr]) when mi.Name = "raw" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         (ptrImp, TInt64, env')
 
     // cast<'U>(ptr) - cast pointer type
     | Call(None, mi, [ptrExpr]) when mi.Name = "cast" ->
-        let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, _, env') = compileExpr env ptrExpr
         let targetType = mi.GetGenericArguments().[0]  // First generic arg is target type
         let targetLayout = typeToLayout targetType
         let resultType = match targetLayout with
@@ -601,7 +680,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // basePtr(arr) - get base pointer from array
     | Call(None, mi, [arrExpr]) when mi.Name = "basePtr" ->
-        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
+        let (arrImp, arrType, env') = compileExpr env arrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
         let resultType = match elemLayout with
@@ -611,7 +690,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // arrLen(arr) - get array length
     | Call(None, mi, [arrExpr]) when mi.Name = "arrLen" ->
-        let (arrImp, _, env') = quotationToImpTyped env arrExpr
+        let (arrImp, _, env') = compileExpr env arrExpr
         // For Arr struct, length is second field (offset 8)
         let lenAddr = HL.Op(IAdd W64, [arrImp; HL.Lit (HL.LInt 8L)])
         (HL.Load(W64, lenAddr), TInt64, env')
@@ -629,19 +708,19 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // jsVal: int64 -> JsVal (discriminate by 3 low tag bits)
     | Call(None, mi, [arg]) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         // The discriminator returns the raw value - pattern matching extracts the DU case
         (argImp, TJsVal, env')
 
     // heapVal: int64 -> HeapVal (discriminate by header tag byte)
     | Call(None, mi, [arg]) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         // The discriminator returns the raw pointer - pattern matching extracts the DU case
         (argImp, THeapVal, env')
 
     // toRaw: JsVal -> int64 (convert DU back to raw)
     | Call(None, mi, [arg]) when mi.Name = "toRaw" && mi.DeclaringType.Name = "JsTypes" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (argImp, TInt64, env')
 
     // ========================================================================
@@ -651,14 +730,14 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // Check if this is a call to a registered builtin marker function
     | Call(None, mi, args) when isRegisteredBuiltin mi ->
         let compiledArgs = args |> List.map (fun a ->
-            let (imp, _, _) = quotationToImpTyped env a
+            let (imp, _, _) = compileExpr env a
             imp)
         (HL.Builtin(mi.Name, compiledArgs), TInt64, env)
 
     // UnionCaseTest - for pattern matching on DUs
     // Returns comparison result (used in If condition)
     | UnionCaseTest(target, unionCase) ->
-        let (targetImp, _, _) = quotationToImpTyped env target
+        let (targetImp, _, _) = compileExpr env target
         // JsVal tag constants: Heap=0, Smi=1, Null=2, Undefined=3, False=4, True=5
         // HeapVal tag constants (header byte): Number=0, String=1, Object=2, Function=3, Array=4
         match unionCase.Name with
@@ -706,106 +785,106 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // JsObject.header: int64 -> Ptr<JsObjectHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsObject" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>), env')
 
     // JsObject.slots: Ptr<JsObjectHeader> -> int64 -> Arr<JsObjectSlot>
     | Call(None, mi, [hdrExpr; nExpr]) when mi.Name = "slots" && mi.DeclaringType.Name = "JsObject" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
-        let (_, _, env'') = quotationToImpTyped env' nExpr  // n is for type info only
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (_, _, env'') = compileExpr env' nExpr  // n is for type info only
         let slotsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // ObjectHeader = 4 bytes
         (slotsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)), env'')
 
     // JsObject.shapeId: Ptr<JsObjectHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "shapeId" && mi.DeclaringType.Name = "JsObject" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W32, hdrImp), TInt32, env')  // ShapeId is at offset 0
 
     // JsArray.header: int64 -> Ptr<JsArrayHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsArray" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayHeader>), env')
 
     // JsArray.elems: Ptr<JsArrayHeader> -> Arr<JsArrayElem>
     | Call(None, mi, [hdrExpr]) when mi.Name = "elems" && mi.DeclaringType.Name = "JsArray" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         // Elements start after 8-byte header (tag:4 + length:4)
         let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
     // JsArray.elemsN: Ptr<JsArrayHeader> -> int64 -> Arr<JsArrayElem>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "elemsN" && mi.DeclaringType.Name = "JsArray" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
     // JsArray.tag: Ptr<JsArrayHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsArray" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W32, hdrImp), TInt32, env')  // Tag is at offset 0
 
     // JsArray.length: Ptr<JsArrayHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsArray" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // Length at offset 4
         (HL.Load(W32, lenAddr), TInt32, env')
 
     // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit
     | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "JsArray" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
-        let (lenImp, _, env'') = quotationToImpTyped env' lenExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (lenImp, _, env'') = compileExpr env' lenExpr
         let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
         (HL.Store(W32, lenAddr, lenImp), TInt64, env'')
 
     // JsString.header: int64 -> Ptr<JsStringHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsString" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringHeader>), env')
 
     // JsString.chars: Ptr<JsStringHeader> -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr]) when mi.Name = "chars" && mi.DeclaringType.Name = "JsString" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])  // StringHeader = 8 bytes
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.charsN: Ptr<JsStringHeader> -> int64 -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "charsN" && mi.DeclaringType.Name = "JsString" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.tag: Ptr<JsStringHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsString" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W32, hdrImp), TInt32, env')
 
     // JsString.length: Ptr<JsStringHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsString" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
         (HL.Load(W32, lenAddr), TInt32, env')
 
     // JsNumber.header: int64 -> Ptr<JsNumberHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsNumber" ->
-        let (addrImp, _, env') = quotationToImpTyped env addrExpr
+        let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>), env')
 
     // JsNumber.valuePtr: Ptr<JsNumberHeader> -> Ptr<JsNumberValue>
     | Call(None, mi, [hdrExpr]) when mi.Name = "valuePtr" && mi.DeclaringType.Name = "JsNumber" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let valAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])  // NumberHeader = 8 bytes
         (valAddr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberValue>), env')
 
     // JsNumber.bits: Ptr<JsNumberHeader> -> int64
     | Call(None, mi, [hdrExpr]) when mi.Name = "bits" && mi.DeclaringType.Name = "JsNumber" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
         let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (HL.Load(W64, bitsAddr), TInt64, env')
 
     // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit
     | Call(None, mi, [hdrExpr; bitsExpr]) when mi.Name = "setBits" && mi.DeclaringType.Name = "JsNumber" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
-        let (bitsImp, _, env'') = quotationToImpTyped env' bitsExpr
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (bitsImp, _, env'') = compileExpr env' bitsExpr
         let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (HL.Store(W64, bitsAddr, bitsImp), TInt64, env'')
 
@@ -829,7 +908,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             | _ -> None
         match extractDerefPtr value with
         | Some (ptrExpr, structType) ->
-            let (ptrImp, _, env') = quotationToImpTyped env ptrExpr
+            let (ptrImp, _, env') = compileExpr env ptrExpr
             let structLayout = getStructLayout structType
             match findField structLayout fi.Name with
             | Some field ->
@@ -849,17 +928,17 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             | None -> failwithf "Field '%s' not found in struct '%s'" fi.Name structLayout.Name
         | None ->
             // Not a deref, compile normally with general Let handler
-            let (valueImp, valueType, env') = quotationToImpTyped env value
+            let (valueImp, valueType, env') = compileExpr env value
             let env'' = Map.add var.Name valueType env'
             let bodyExpr = Expr.FieldGet(Expr.Var var, fi)
-            let (bodyImp, bodyType, env''') = quotationToImpTyped env'' bodyExpr
+            let (bodyImp, bodyType, env''') = compileExpr env'' bodyExpr
             (HL.Let([var.Name], valueImp, bodyImp), bodyType, env''')
 
     // General Let expression handler
     | Let(var, value, body) ->
-        let (valueImp, valueType, env') = quotationToImpTyped env value
+        let (valueImp, valueType, env') = compileExpr env value
         let env'' = Map.add var.Name valueType env'
-        let (bodyImp, bodyType, env''') = quotationToImpTyped env'' body
+        let (bodyImp, bodyType, env''') = compileExpr env'' body
         (HL.Let([var.Name], valueImp, bodyImp), bodyType, env''')
 
     // FieldGet on a struct variable - load from the struct's address + field offset
@@ -896,36 +975,36 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // mkSmi: int64 -> int64 = (n << 3) | 1
     | Call(None, mi, [arg]) when mi.Name = "mkSmi" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 3L)])
         (HL.Op(IOr W64, [shifted; HL.Lit (HL.LInt 1L)]), TInt64, env')
 
     // decodeSmi: int64 -> int64 = v >>> 3 (arithmetic right shift)
     | Call(None, mi, [arg]) when mi.Name = "decodeSmi" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(IShr W64, [argImp; HL.Lit (HL.LInt 3L)]), TInt64, env')
 
     // toAbsolute: int64 -> int64 = offset + heapBase
     | Call(None, mi, [arg]) when mi.Name = "toAbsolute" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // toOffset: int64 -> int64 = absPtr - heapBase
     | Call(None, mi, [arg]) when mi.Name = "toOffset" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(ISub W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // signExtend32: int64 -> int64 = (x << 32) >> 32
     | Call(None, mi, [arg]) when mi.Name = "signExtend32" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
         (HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)]), TInt64, env')
 
     // inRange: int64 -> int64 -> int64 -> int64 = (value >= lo && value < hi) ? 1 : 0
     | Call(None, mi, [valueExpr; loExpr; hiExpr]) when mi.Name = "inRange" ->
-        let (valueImp, _, env') = quotationToImpTyped env valueExpr
-        let (loImp, _, env'') = quotationToImpTyped env' loExpr
-        let (hiImp, _, env''') = quotationToImpTyped env'' hiExpr
+        let (valueImp, _, env') = compileExpr env valueExpr
+        let (loImp, _, env'') = compileExpr env' loExpr
+        let (hiImp, _, env''') = compileExpr env'' hiExpr
         let geLo = HL.Op(ICmp(W64, Ge), [valueImp; loImp])
         let ltHi = HL.Op(ICmp(W64, Lt), [valueImp; hiImp])
         (HL.Op(IAnd W64, [geLo; ltHi]), TInt64, env''')
@@ -936,32 +1015,34 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Str.open_: int64 → int64 (heap offset → absolute pointer)
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Str" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // Str.length: int64 → int64 (upper 16 bits of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Str" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(IShrU W64, [HL.Load(W32, argImp); HL.Lit (HL.LInt 16L)]), TInt64, env')
 
-    // Str.get: int64 → int64 → int64 (load8 at offset 4 + i)
+    // Str.get: int64 → int64 → int64 (load16 at offset 4 + i*2)
     | Call(None, mi, [sExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Str" ->
-        let (sImp, _, env') = quotationToImpTyped env sExpr
-        let (iImp, _, env'') = quotationToImpTyped env' iExpr
-        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); iImp])])
-        (HL.Load(W8, addr), TInt64, env'')
+        let (sImp, _, env') = compileExpr env sExpr
+        let (iImp, _, env'') = compileExpr env' iExpr
+        let byteOff = HL.Op(IShl W64, [iImp; HL.Lit (HL.LInt 1L)])
+        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteOff])])
+        (HL.Load(W16, addr), TInt64, env'')
 
-    // Str.set: int64 → int64 → int64 → unit (store8 at offset 4 + i)
+    // Str.set: int64 → int64 → int64 → unit (store16 at offset 4 + i*2)
     | Call(None, mi, [sExpr; iExpr; chExpr]) when mi.Name = "set" && mi.DeclaringType.Name = "Str" ->
-        let (sImp, _, env') = quotationToImpTyped env sExpr
-        let (iImp, _, env'') = quotationToImpTyped env' iExpr
-        let (chImp, _, env''') = quotationToImpTyped env'' chExpr
-        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); iImp])])
-        (HL.Store(W8, addr, chImp), TInt64, env''')
+        let (sImp, _, env') = compileExpr env sExpr
+        let (iImp, _, env'') = compileExpr env' iExpr
+        let (chImp, _, env''') = compileExpr env'' chExpr
+        let byteOff = HL.Op(IShl W64, [iImp; HL.Lit (HL.LInt 1L)])
+        let addr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteOff])])
+        (HL.Store(W16, addr, chImp), TInt64, env''')
 
     // Str.create: int64 → int64 (alloc + write uniform header, return absolute ptr)
     | Call(None, mi, [lenExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Str" ->
-        let (lenImp, _, env') = quotationToImpTyped env lenExpr
+        let (lenImp, _, env') = compileExpr env lenExpr
         let v = "__str_alloc"
         // header = tag(1) | (len << 16)
         let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 1L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
@@ -969,31 +1050,34 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             HL.Seq(HL.Store(W32, HL.Var v, header),
                 HL.Var v)), TInt64, env')
 
-    // Str.finish: int64 → int64 (read len from uniform header, align(4+len), bump alloc, return offset)
+    // Str.finish: int64 → int64 (read len from uniform header, align(4+len*2), bump alloc, return offset)
     | Call(None, mi, [sExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Str" ->
-        let (sImp, _, env') = quotationToImpTyped env sExpr
-        // len = load32(s) >>> 16; total = 4 + len; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
+        let (sImp, _, env') = compileExpr env sExpr
+        // len = load32(s) >>> 16; total = 4 + len*2; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
         let len = HL.Op(IShrU W64, [HL.Load(W32, sImp); HL.Lit (HL.LInt 16L)])
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); len])
+        let byteLen = HL.Op(IShl W64, [len; HL.Lit (HL.LInt 1L)])
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [sImp; aligned])])
         let offset = HL.Op(ISub W64, [sImp; HL.Builtin("HeapBase", [])])
         (HL.Seq(bump, offset), TInt64, env')
 
-    // Str.copy: dst dstOff src srcOff len → unit (byte copy loop)
+    // Str.copy: dst dstOff src srcOff len → unit (W16 copy loop, 2-byte stride)
     | Call(None, mi, [dstExpr; dstOffExpr; srcExpr; srcOffExpr; lenExpr])
         when mi.Name = "copy" && mi.DeclaringType.Name = "Str" ->
-        let (dstImp, _, e1) = quotationToImpTyped env dstExpr
-        let (dstOffImp, _, e2) = quotationToImpTyped e1 dstOffExpr
-        let (srcImp, _, e3) = quotationToImpTyped e2 srcExpr
-        let (srcOffImp, _, e4) = quotationToImpTyped e3 srcOffExpr
-        let (lenImp, _, e5) = quotationToImpTyped e4 lenExpr
-        // let __i = 0 in let __len = len in loop { if __i < __len then store8(dst+4+dstOff+__i, load8(src+4+srcOff+__i)); __i++; continue else break }
+        let (dstImp, _, e1) = compileExpr env dstExpr
+        let (dstOffImp, _, e2) = compileExpr e1 dstOffExpr
+        let (srcImp, _, e3) = compileExpr e2 srcExpr
+        let (srcOffImp, _, e4) = compileExpr e3 srcOffExpr
+        let (lenImp, _, e5) = compileExpr e4 lenExpr
+        // i counts code units; byte offset = (srcOff + i) * 2
         let iVar = "__copy_i"
         let endVar = "__copy_len"
-        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IAdd W64, [srcOffImp; HL.Var iVar])])])
-        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IAdd W64, [dstOffImp; HL.Var iVar])])])
-        let copyOne = HL.Store(W8, dstAddr, HL.Load(W8, srcAddr))
+        let srcByteOff = HL.Op(IShl W64, [HL.Op(IAdd W64, [srcOffImp; HL.Var iVar]); HL.Lit (HL.LInt 1L)])
+        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); srcByteOff])])
+        let dstByteOff = HL.Op(IShl W64, [HL.Op(IAdd W64, [dstOffImp; HL.Var iVar]); HL.Lit (HL.LInt 1L)])
+        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); dstByteOff])])
+        let copyOne = HL.Store(W16, dstAddr, HL.Load(W16, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var iVar; HL.Var endVar]),
                 HL.Seq(copyOne,
@@ -1004,42 +1088,43 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
             HL.Let([endVar], lenImp,
                 HL.Loop(loopBody))), TInt64, e5)
 
-    // Str.literal: string → int64 (compile-time string → alloc + byte stores + finish)
+    // Str.literal: string → int64 (compile-time string → alloc + W16 stores + finish)
     | Call(None, mi, [Patterns.Value((:? string as s), _)])
         when mi.Name = "literal" && mi.DeclaringType.Name = "Str" ->
-        let bytes = System.Text.Encoding.UTF8.GetBytes(s)
-        let len = bytes.Length
+        let chars = s.ToCharArray()
+        let len = chars.Length
         let v = "__str_lit"
-        // allocPtr, write uniform header, write each byte, align, bump, return offset
-        let mutable body : HL.Expr = HL.Var v  // will be wrapped
-        // Build byte stores from end to start (so we can nest Seq right-associatively)
-        let header = 1L ||| (int64 len <<< 16)  // tag=1 | slotCount=len
+        // allocPtr, write uniform header, write each code unit (W16), align, bump, return offset
+        let header = 1L ||| (int64 len <<< 16)  // tag=1 | slotCount=len (code unit count)
         let stores = [
             yield HL.Store(W32, HL.Var v, HL.Lit (HL.LInt header))  // uniform header
             for i = 0 to len - 1 do
-                let addr = HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt (int64 (4 + i)))])
-                yield HL.Store(W8, addr, HL.Lit (HL.LInt (int64 bytes.[i])))
+                let addr = HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt (int64 (4 + i * 2)))])
+                yield HL.Store(W16, addr, HL.Lit (HL.LInt (int64 (uint16 chars.[i]))))
         ]
-        let alignedSize = (4 + len + 7) &&& ~~~7
+        let alignedSize = (4 + len * 2 + 7) &&& ~~~7
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt (int64 alignedSize))])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
         let allStmts = stores @ [bump; offset]
         let seqAll = allStmts |> List.rev |> List.reduce (fun acc s -> HL.Seq(s, acc))
         (HL.Let([v], HL.Builtin("AllocPtr", []), seqAll), TInt64, env)
 
-    // Str.sub: int64 → int64 → int64 → int64 (create + copy + finish in one)
+    // Str.sub: int64 → int64 → int64 → int64 (create + W16 copy + finish in one)
     | Call(None, mi, [sExpr; startExpr; lenExpr])
         when mi.Name = "sub" && mi.DeclaringType.Name = "Str" ->
-        let (sImp, _, e1) = quotationToImpTyped env sExpr
-        let (startImp, _, e2) = quotationToImpTyped e1 startExpr
-        let (lenImp, _, e3) = quotationToImpTyped e2 lenExpr
-        // newStr = allocPtr(); write uniform header; copy bytes; align+bump; return offset
+        let (sImp, _, e1) = compileExpr env sExpr
+        let (startImp, _, e2) = compileExpr e1 startExpr
+        let (lenImp, _, e3) = compileExpr e2 lenExpr
+        // newStr = allocPtr(); write uniform header; copy code units (W16); align+bump; return offset
         let v = "__str_sub"
         let iVar = "__sub_i"
         let endVar = "__sub_len"
-        let srcAddr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IAdd W64, [startImp; HL.Var iVar])])])
-        let dstAddr = HL.Op(IAdd W64, [HL.Var v; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Var iVar])])
-        let copyOne = HL.Store(W8, dstAddr, HL.Load(W8, srcAddr))
+        // i counts code units; byte offset = (startImp + i) * 2 for src, i * 2 for dst
+        let srcByteOff = HL.Op(IShl W64, [HL.Op(IAdd W64, [startImp; HL.Var iVar]); HL.Lit (HL.LInt 1L)])
+        let srcAddr = HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); srcByteOff])])
+        let dstByteOff = HL.Op(IShl W64, [HL.Var iVar; HL.Lit (HL.LInt 1L)])
+        let dstAddr = HL.Op(IAdd W64, [HL.Var v; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); dstByteOff])])
+        let copyOne = HL.Store(W16, dstAddr, HL.Load(W16, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var iVar; HL.Var endVar]),
                 HL.Seq(copyOne,
@@ -1047,7 +1132,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
                         HL.Continue 0)),
                 HL.Break(0, []))
         let readLen = HL.Op(IShrU W64, [HL.Load(W32, HL.Var v); HL.Lit (HL.LInt 16L)])
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); readLen])
+        let byteLen = HL.Op(IShl W64, [readLen; HL.Lit (HL.LInt 1L)])
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; aligned])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
@@ -1063,9 +1149,9 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // Str.find: int64 → int64 → int64 → int64 (find substring, return index or -1)
     | Call(None, mi, [sExpr; searchExpr; fromExpr])
         when mi.Name = "find" && mi.DeclaringType.Name = "Str" ->
-        let (sImp, _, e1) = quotationToImpTyped env sExpr
-        let (searchImp, _, e2) = quotationToImpTyped e1 searchExpr
-        let (fromImp, _, e3) = quotationToImpTyped e2 fromExpr
+        let (sImp, _, e1) = compileExpr env sExpr
+        let (searchImp, _, e2) = compileExpr e1 searchExpr
+        let (fromImp, _, e3) = compileExpr e2 fromExpr
         // Emit: let found = -1; let i = from; while i <= sLen - searchLen do
         //   let matches = 1; let k = 0; while k < searchLen do
         //     if s[i+k] != search[k] then matches = 0; k = searchLen
@@ -1080,8 +1166,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
         let sLenVar = "__find_slen"
         let srLenVar = "__find_srlen"
         let lit n = HL.Lit (HL.LInt n)
-        let sGet idx = HL.Load(W8, HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [lit 4L; idx])]))
-        let srGet idx = HL.Load(W8, HL.Op(IAdd W64, [searchImp; HL.Op(IAdd W64, [lit 4L; idx])]))
+        let sGet idx = HL.Load(W16, HL.Op(IAdd W64, [sImp; HL.Op(IAdd W64, [lit 4L; HL.Op(IShl W64, [idx; lit 1L])])]))
+        let srGet idx = HL.Load(W16, HL.Op(IAdd W64, [searchImp; HL.Op(IAdd W64, [lit 4L; HL.Op(IShl W64, [idx; lit 1L])])]))
         // Inner loop: compare bytes
         let innerBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var kVar; HL.Var srLenVar]),
@@ -1118,17 +1204,17 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
                             HL.Let([srLenVar], srLen,
                                 HL.Seq(HL.Loop(outerBody), HL.Var foundVar))))))), TInt64, e3)
 
-    // Str.char: int64 → int64 (create 1-byte string, return JsVal offset)
+    // Str.char: int64 → int64 (create 1-code-unit string, return JsVal offset)
     | Call(None, mi, [codeExpr]) when mi.Name = "char" && mi.DeclaringType.Name = "Str" ->
-        let (codeImp, _, env') = quotationToImpTyped env codeExpr
+        let (codeImp, _, env') = compileExpr env codeExpr
         let v = "__str_char"
         let header = 1L ||| (1L <<< 16)  // tag=1, slotCount=1
         let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt header))
-        let storeByte = HL.Store(W8, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), codeImp)
-        let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 8L)])])  // 4+1 aligned to 8
+        let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), codeImp)
+        let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 8L)])])  // 4+2 aligned to 8
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(storeHeader, HL.Seq(storeByte, HL.Seq(bump, offset)))), TInt64, env')
+            HL.Seq(storeHeader, HL.Seq(storeCodeUnit, HL.Seq(bump, offset)))), TInt64, env')
 
     // ========================================================================
     // Utf8 module: code-point-level UTF-8 operations
@@ -1136,8 +1222,8 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Utf8.decode: dataBase → bytePos → (codePoint << 3) | byteWidth
     | Call(None, mi, [baseExpr; posExpr]) when mi.Name = "decode" && mi.DeclaringType.Name = "Utf8" ->
-        let (baseImp, _, e1) = quotationToImpTyped env baseExpr
-        let (posImp, _, e2) = quotationToImpTyped e1 posExpr
+        let (baseImp, _, e1) = compileExpr env baseExpr
+        let (posImp, _, e2) = compileExpr e1 posExpr
         let lit n = HL.Lit (HL.LInt n)
         let b0Var = "__utf8_b0"
         let b1Var = "__utf8_b1"
@@ -1197,9 +1283,9 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Utf8.encode: dataBase → bytePos → codePoint → bytesWritten (1-4)
     | Call(None, mi, [baseExpr; posExpr; cpExpr]) when mi.Name = "encode" && mi.DeclaringType.Name = "Utf8" ->
-        let (baseImp, _, e1) = quotationToImpTyped env baseExpr
-        let (posImp, _, e2) = quotationToImpTyped e1 posExpr
-        let (cpImp, _, e3) = quotationToImpTyped e2 cpExpr
+        let (baseImp, _, e1) = compileExpr env baseExpr
+        let (posImp, _, e2) = compileExpr e1 posExpr
+        let (cpImp, _, e3) = compileExpr e2 cpExpr
         let lit n = HL.Lit (HL.LInt n)
         let cpVar = "__utf8e_cp"
         let addr0 = HL.Op(IAdd W64, [baseImp; posImp])
@@ -1243,33 +1329,33 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Arr.open_: int64 → int64 (heap offset → absolute pointer)
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Arr" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // Arr.length: int64 → int64 (upper 16 bits of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Arr" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Op(IShrU W64, [HL.Load(W32, argImp); HL.Lit (HL.LInt 16L)]), TInt64, env')
 
     // Arr.get: int64 → int64 → int64 (load32 at offset 4 + i*4)
     | Call(None, mi, [aExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Arr" ->
-        let (aImp, _, env') = quotationToImpTyped env aExpr
-        let (iImp, _, env'') = quotationToImpTyped env' iExpr
+        let (aImp, _, env') = compileExpr env aExpr
+        let (iImp, _, env'') = compileExpr env' iExpr
         let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
         (HL.Load(W32, addr), TInt64, env'')
 
     // Arr.set: int64 → int64 → int64 → unit (store32 at offset 4 + i*4)
     | Call(None, mi, [aExpr; iExpr; vExpr]) when mi.Name = "set" && mi.DeclaringType.Name = "Arr" ->
-        let (aImp, _, env') = quotationToImpTyped env aExpr
-        let (iImp, _, env'') = quotationToImpTyped env' iExpr
-        let (vImp, _, env''') = quotationToImpTyped env'' vExpr
+        let (aImp, _, env') = compileExpr env aExpr
+        let (iImp, _, env'') = compileExpr env' iExpr
+        let (vImp, _, env''') = compileExpr env'' vExpr
         let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
         (HL.Store(W32, addr, vImp), TInt64, env''')
 
     // Arr.setLength: int64 → int64 → unit (update upper 16 bits of header)
     | Call(None, mi, [aExpr; nExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "Arr" ->
-        let (aImp, _, env') = quotationToImpTyped env aExpr
-        let (nImp, _, env'') = quotationToImpTyped env' nExpr
+        let (aImp, _, env') = compileExpr env aExpr
+        let (nImp, _, env'') = compileExpr env' nExpr
         // header = (load32(a) & 0xFFFF) | (n << 16)
         let oldLow = HL.Op(IAnd W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 0xFFFFL)])
         let newHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nImp; HL.Lit (HL.LInt 16L)])])
@@ -1277,7 +1363,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Arr.create: int64 → int64 (alloc + write uniform header, return absolute ptr)
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
-        let (countImp, _, env') = quotationToImpTyped env countExpr
+        let (countImp, _, env') = compileExpr env countExpr
         let v = "__arr_alloc"
         // header = tag(4) | (count << 16)
         let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 4L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
@@ -1287,7 +1373,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Arr.finish: int64 → int64 (read len from header, align(4+len*4), bump alloc, return offset)
     | Call(None, mi, [aExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Arr" ->
-        let (aImp, _, env') = quotationToImpTyped env aExpr
+        let (aImp, _, env') = compileExpr env aExpr
         let len = HL.Op(IShrU W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 16L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
@@ -1298,11 +1384,11 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // Arr.copy: dst dstIdx src srcIdx len → unit (element copy loop, 32-bit elements)
     | Call(None, mi, [dstExpr; dstIdxExpr; srcExpr; srcIdxExpr; lenExpr])
         when mi.Name = "copy" && mi.DeclaringType.Name = "Arr" ->
-        let (dstImp, _, e1) = quotationToImpTyped env dstExpr
-        let (dstIdxImp, _, e2) = quotationToImpTyped e1 dstIdxExpr
-        let (srcImp, _, e3) = quotationToImpTyped e2 srcExpr
-        let (srcIdxImp, _, e4) = quotationToImpTyped e3 srcIdxExpr
-        let (lenImp, _, e5) = quotationToImpTyped e4 lenExpr
+        let (dstImp, _, e1) = compileExpr env dstExpr
+        let (dstIdxImp, _, e2) = compileExpr e1 dstIdxExpr
+        let (srcImp, _, e3) = compileExpr e2 srcExpr
+        let (srcIdxImp, _, e4) = compileExpr e3 srcIdxExpr
+        let (lenImp, _, e5) = compileExpr e4 lenExpr
         let iVar = "__arrcopy_i"
         let endVar = "__arrcopy_len"
         let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
@@ -1324,7 +1410,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Num.create: int64 → int64 (alloc 16 bytes, write uniform header + bits, return offset)
     | Call(None, mi, [bitsExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Num" ->
-        let (bitsImp, _, env') = quotationToImpTyped env bitsExpr
+        let (bitsImp, _, env') = compileExpr env bitsExpr
         let v = "__num_alloc"
         let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 0L))  // uniform header: tag=0, slotCount=0
         let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), bitsImp)
@@ -1335,7 +1421,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
 
     // Num.bits: int64 → int64 (load64 at offset 4)
     | Call(None, mi, [arg]) when mi.Name = "bits" && mi.DeclaringType.Name = "Num" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
+        let (argImp, _, env') = compileExpr env arg
         (HL.Load(W64, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 4L)])), TInt64, env')
 
     // ========================================================================
@@ -1345,7 +1431,7 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
     // Lambda: fun x -> body
     | Lambda(var, body) ->
         let env' = Map.add var.Name TInt64 env
-        let (bodyImp, _, _) = quotationToImpTyped env' body
+        let (bodyImp, _, _) = compileExpr env' body
         (HL.Lambda([var.Name], bodyImp), TInt64, env)
 
     // Application: f x (collect all args for nested applications)
@@ -1357,22 +1443,22 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
                 (func, args @ [arg])
             | _ -> (expr, [])
         let (func, args) = collectArgs expr
-        let compiledArgs = args |> List.map (fun a -> let (imp, _, _) = quotationToImpTyped env a in imp)
+        let compiledArgs = args |> List.map (fun a -> let (imp, _, _) = compileExpr env a in imp)
         match func with
         | Var v ->
             (HL.Call(v.Name, compiledArgs), TInt64, env)
         | _ ->
-            let (funcImp, _, _) = quotationToImpTyped env func
+            let (funcImp, _, _) = compileExpr env func
             (HL.CallIndirect(funcImp, compiledArgs), TInt64, env)
 
     // ========================================================================
     // For loops: for i = start to end_ do body
     // ========================================================================
     | ForIntegerRangeLoop(var, startExpr, endExpr, body) ->
-        let (startImp, _, env') = quotationToImpTyped env startExpr
-        let (endImp, _, env'') = quotationToImpTyped env' endExpr
+        let (startImp, _, env') = compileExpr env startExpr
+        let (endImp, _, env'') = compileExpr env' endExpr
         let env''' = Map.add var.Name TInt64 env''
-        let (bodyImp, _, _) = quotationToImpTyped env''' body
+        let (bodyImp, _, _) = compileExpr env''' body
         let endVar = sprintf "__end_%s" var.Name
         // let i = start in let __end = end_ in loop { if i <= __end then { body; i := i + 1; continue } else break }
         let loopBody =
@@ -1398,227 +1484,38 @@ let rec quotationToImpTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType 
                 | _ -> (List.rev acc, e)
             let (paramNames, funcBody) = extractLambda [] expr
             let env' = paramNames |> List.fold (fun e p -> Map.add p TInt64 e) env
-            let (bodyImp, _, _) = quotationToImpTyped env' funcBody
+            let (bodyImp, _, _) = compileExpr env' funcBody
             (var.Name, paramNames, bodyImp))
-        let (mainImp, mainType, env') = quotationToImpTyped env body
+        let (mainImp, mainType, env') = compileExpr env body
         (HL.LetRec(hlBindings, mainImp), mainType, env')
 
-    | _ -> failwithf "Unsupported expression in typed quotation: %A" expr
-
-// ============================================================================
-// Context-aware compilation (handles local functions)
-// ============================================================================
-
-/// Collect arguments from nested Applications
-let rec collectAppArgs (expr: Expr) : Expr * Expr list =
-    match expr with
-    | Application(f, arg) ->
-        let (func, args) = collectAppArgs f
-        (func, args @ [arg])
-    | _ -> (expr, [])
-
-/// Convert quotation to imperative expression with local function support
-let rec quotationToImpWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedType * CompileCtx =
-    match expr with
-    // Application - check if it's a call to a local function
-    | Application(_, _) ->
-        let (func, args) = collectAppArgs expr
-        match func with
-        | Var v when Set.contains v.Name ctx.LocalFuncs ->
-            // Call to a local function
-            let (argImps, ctx') =
-                args |> List.fold (fun (imps, c) arg ->
-                    let (imp, _, c') = quotationToImpWithCtx c arg
-                    (imps @ [imp], c')
-                ) ([], ctx)
-            // Add captured variables as extra arguments
-            let extraArgs =
-                ctx.FuncFreeVars
-                |> Map.tryFind v.Name
-                |> Option.defaultValue []
-                |> List.map HL.Var
-            (HL.Call(v.Name, argImps @ extraArgs), TInt64, ctx')
-        | _ ->
-            failwithf "Unsupported application: %A" expr
-
-    // Delegate to the basic version for other cases
-    | _ ->
-        let (imp, typ, env') = quotationToImpTyped ctx.TypeEnv expr
-        (imp, typ, { ctx with TypeEnv = env' })
-
-/// Convert quotation statement with local function support
-let rec quotationToStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
-    match expr with
-    | Let(var, value, body) ->
-        let (valueImp, valueType, ctx') = quotationToImpWithCtx ctx value
-        let ctx'' = { ctx' with TypeEnv = Map.add var.Name valueType ctx'.TypeEnv }
-        let (bodyStmt, ctx''') = quotationToStmtWithCtx ctx'' body
-        (HL.Let([var.Name], valueImp, bodyStmt), ctx''')
-
-    | IfThenElse(cond, thenBranch, elseBranch) ->
-        let (condImp, _, ctx') = quotationToImpWithCtx ctx cond
-        let (thenStmt, _) = quotationToStmtWithCtx ctx' thenBranch
-        let (elseStmt, _) = quotationToStmtWithCtx ctx' elseBranch
-        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-        (HL.If(condImp, thenStmt, elseStmt), ctx')
-
+    // Sequential: expr1; expr2 (evaluate first for side effects, return second)
     | Sequential(first, second) ->
-        let (firstStmt, ctx') = quotationToStmtWithCtx ctx first
-        let (secondStmt, ctx'') = quotationToStmtWithCtx ctx' second
-        (HL.Seq(firstStmt, secondStmt), ctx'')
+        let (firstImp, _, env') = compileExpr env first
+        let (secondImp, secondType, env'') = compileExpr env' second
+        (HL.Seq(firstImp, secondImp), secondType, env'')
 
+    // ========================================================================
+    // Statement-like patterns (return unit/TInt64)
+    // ========================================================================
+
+    // While loop: while cond do body
     | WhileLoop(cond, body) ->
-        let (condImp, _, ctx') = quotationToImpWithCtx ctx cond
-        let (bodyStmt, _) = quotationToStmtWithCtx ctx' body
+        let (condImp, _, env') = compileExpr env cond
+        let (bodyImp, _, _) = compileExpr env' body
         // while cond do body → loop { if cond then { body; continue } else break }
-        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), ctx')
+        (HL.Loop(HL.If(condImp, HL.Seq(bodyImp, HL.Continue 0), HL.Break(0, []))), TInt64, env')
 
     // Mutable variable assignment: x <- value
     | VarSet(var, value) ->
-        let (valueImp, _, ctx') = quotationToImpWithCtx ctx value
+        let (valueImp, _, env') = compileExpr env value
         // Set mutates var, returns the assigned value, sequence with unit
-        (HL.Seq(HL.Set(var.Name, valueImp), HL.Lit(HL.LInt 0L)), ctx')
-
-    // Sequential with application - the app is not terminal, discard result
-    | Sequential(Application(_, _) as app, rest) ->
-        let (appImp, _, ctx') = quotationToImpWithCtx ctx app
-        let (restStmt, ctx'') = quotationToStmtWithCtx ctx' rest
-        // Use Let with _ to discard result
-        (HL.Let(["_"], appImp, restStmt), ctx'')
-
-    // Terminal expression (including Application - return the result)
-    | expr ->
-        let (imp, _, ctx') = quotationToImpWithCtx ctx expr
-        (HL.Return [imp], ctx')
-
-// ============================================================================
-// JsVal/HeapVal Pattern Matching Compilation
-// ============================================================================
-
-// Tag constants for JsVal (3 low bits) — use Tag module from Js.IR.Types
-// Tag constants for HeapVal (header byte) — use HeapTag module from Js.IR.Types
-
-/// Check if an expression is a JsVal match (contains jsVal discriminator call)
-let rec isJsValMatch (expr: Expr) : bool =
-    match expr with
-    | IfThenElse(cond, _, elseExpr) ->
-        containsJsValCall cond || isJsValMatch elseExpr
-    | _ -> false
-
-and containsJsValCall (expr: Expr) : bool =
-    match expr with
-    | Call(None, mi, _) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" -> true
-    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
-        containsJsValCall left || containsJsValCall right
-    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
-        containsJsValCall left || containsJsValCall right
-    | _ -> false
-
-/// Check if an expression is a HeapVal match
-let rec isHeapValMatch (expr: Expr) : bool =
-    match expr with
-    | IfThenElse(cond, _, elseExpr) ->
-        containsHeapValCall cond || isHeapValMatch elseExpr
-    | _ -> false
-
-and containsHeapValCall (expr: Expr) : bool =
-    match expr with
-    | Call(None, mi, _) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" -> true
-    | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
-        containsHeapValCall left || containsHeapValCall right
-    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
-        containsHeapValCall left || containsHeapValCall right
-    | _ -> false
-
-/// Extract the discriminated variable from a match expression
-let rec extractMatchTarget (expr: Expr) : Expr option =
-    match expr with
-    | IfThenElse(cond, _, _) -> extractTargetFromCond cond
-    | _ -> None
-
-and extractTargetFromCond (expr: Expr) : Expr option =
-    match expr with
-    | Call(None, mi, [arg]) when mi.Name = "jsVal" || mi.Name = "heapVal" -> Some arg
-    | SpecificCall <@ (=) @> (_, _, [left; _]) -> extractTargetFromCond left
-    | Call(None, mi, [left; _]) when mi.Name = "op_Equality" -> extractTargetFromCond left
-    | _ -> None
-
-/// Convert quotation statement with type tracking
-/// NOTE: This function and the JsVal/HeapVal match compilers are mutually recursive
-let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
-    match expr with
-    | Let(var, value, body) ->
-        let (valueImp, valueType, env') = quotationToImpTyped env value
-        let env'' = Map.add var.Name valueType env'
-        let (bodyStmt, env''') = quotationToStmtTyped env'' body
-        (HL.Let([var.Name], valueImp, bodyStmt), env''')
-
-    | IfThenElse(cond, thenBranch, elseBranch) ->
-        // Check if this is a JsVal or HeapVal match expression
-        if isJsValMatch expr then
-            compileJsValMatch env expr
-        elif isHeapValMatch expr then
-            compileHeapValMatch env expr
-        else
-            let (condImp, _, env') = quotationToImpTyped env cond
-            let (thenStmt, _) = quotationToStmtTyped env' thenBranch
-            let (elseStmt, _) = quotationToStmtTyped env' elseBranch
-            (HL.If(condImp, thenStmt, elseStmt), env')
-
-    | Sequential(first, second) ->
-        let (firstStmt, env') = quotationToStmtTyped env first
-        let (secondStmt, env'') = quotationToStmtTyped env' second
-        (HL.Seq(firstStmt, secondStmt), env'')
-
-    | WhileLoop(cond, body) ->
-        let (condImp, _, env') = quotationToImpTyped env cond
-        let (bodyStmt, _) = quotationToStmtTyped env' body
-        // while cond do body → loop { if cond then { body; continue } else break }
-        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), env')
-
-    // For loop: for i = start to end_ do body
-    | ForIntegerRangeLoop(var, startExpr, endExpr, body) ->
-        let (startImp, _, env') = quotationToImpTyped env startExpr
-        let (endImp, _, env'') = quotationToImpTyped env' endExpr
-        let env''' = Map.add var.Name TInt64 env''
-        let (bodyStmt, _) = quotationToStmtTyped env''' body
-        let endVar = sprintf "__end_%s" var.Name
-        let loopBody =
-            HL.If(
-                HL.Op(ICmp(W64, Le), [HL.Var var.Name; HL.Var endVar]),
-                HL.Seq(bodyStmt,
-                    HL.Seq(HL.Set(var.Name, HL.Op(IAdd W64, [HL.Var var.Name; HL.Lit (HL.LInt 1L)])),
-                        HL.Continue 0)),
-                HL.Break(0, []))
-        (HL.Let([var.Name], startImp,
-            HL.Let([endVar], endImp,
-                HL.Loop(loopBody))), env'')
-
-    // LetRecursive: let rec f x = ... in body
-    | LetRecursive(bindings, body) ->
-        let hlBindings = bindings |> List.map (fun (var, expr) ->
-            let rec extractLambda acc e =
-                match e with
-                | Lambda(p, b) -> extractLambda (p.Name :: acc) b
-                | _ -> (List.rev acc, e)
-            let (paramNames, funcBody) = extractLambda [] expr
-            let env' = paramNames |> List.fold (fun e p -> Map.add p TInt64 e) env
-            let (bodyImp, _, _) = quotationToImpTyped env' funcBody
-            (var.Name, paramNames, bodyImp))
-        let (mainStmt, env') = quotationToStmtTyped env body
-        (HL.LetRec(hlBindings, mainStmt), env')
-
-    // Mutable variable assignment: x <- value
-    | VarSet(var, value) ->
-        let (valueImp, _, env') = quotationToImpTyped env value
-        // Set mutates var, returns the assigned value, sequence with unit
-        (HL.Seq(HL.Set(var.Name, valueImp), HL.Lit(HL.LInt 0L)), env')
+        (HL.Seq(HL.Set(var.Name, valueImp), HL.Lit(HL.LInt 0L)), TInt64, env')
 
     // Store to struct field: obj.Field <- value
     | PropertySet(Some objExpr, propInfo, [], valueExpr) ->
-        let (objImp, objType, env') = quotationToImpTyped env objExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (objImp, objType, env') = compileExpr env objExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         match objType with
         | TStructPtr layout ->
             let fieldName = propInfo.Name
@@ -1634,7 +1531,7 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
                           else HL.Op(IAdd W64, [objImp; HL.Lit (HL.LInt (int64 field.Offset))])
                 // Store expression - bind result to _ to discard
                 let storeExpr = HL.Store(storeWidth, ptr, valueImp)
-                (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+                (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), TInt64, env'')
             | None ->
                 failwithf "Field '%s' not found in struct '%s'" fieldName layout.Name
         | _ ->
@@ -1642,9 +1539,9 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
 
     // Store to array element: arr.[i] <- value
     | Call(None, mi, [arrExpr; idxExpr; valueExpr]) when mi.Name = "SetArray" ->
-        let (arrImp, arrType, env') = quotationToImpTyped env arrExpr
-        let (idxImp, _, env'') = quotationToImpTyped env' idxExpr
-        let (valueImp, _, env''') = quotationToImpTyped env'' valueExpr
+        let (arrImp, arrType, env') = compileExpr env arrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
         match arrType with
         | TArrayPtr elemLayout ->
             let elemSize = layoutSize elemLayout
@@ -1656,19 +1553,16 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
             let addr = if elemSize = 1 then HL.Op(IAdd W64, [arrImp; idxImp])
                        else HL.Op(IAdd W64, [arrImp; HL.Op(IMul W64, [idxImp; HL.Lit (HL.LInt (int64 elemSize))])])
             let storeExpr = HL.Store(storeWidth, addr, valueImp)
-            (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env''')
+            (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), TInt64, env''')
         | _ ->
             failwithf "Cannot index non-array type"
 
-    // ========================================================================
     // Typed pointer store functions
-    // ========================================================================
-
     // store: Ptr<'T> -> 'T -> unit (store through pointer)
     // Also matches: p *<- v (op_MultiplyLessMinus)
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store" || mi.Name = "op_MultiplyLessMinus" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
-        let (valueImp, _, env'') = quotationToImpTyped env' valueExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
         // Get element type from generic arg
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -1679,11 +1573,11 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
                          | 8 -> W64
                          | _ -> W64
         let storeExpr = HL.Store(storeWidth, ptrImp, valueImp)
-        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), TInt64, env'')
 
     // modify: Ptr<'T> -> ('T -> 'T) -> unit (load, apply f, store)
     | Call(None, mi, [ptrExpr; funcExpr]) when mi.Name = "modify" ->
-        let (ptrImp, ptrType, env') = quotationToImpTyped env ptrExpr
+        let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Get element type from generic arg
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -1701,65 +1595,28 @@ let rec quotationToStmtTyped (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
             | Lambda(v, body) ->
                 // Compile body with v bound to loaded value
                 let env'' = Map.add v.Name TInt64 env'
-                let (bodyImp, _, _) = quotationToImpTyped env'' body
+                let (bodyImp, _, _) = compileExpr env'' body
                 // Substitute the load for the variable reference
                 HL.Let([v.Name], loadExpr, bodyImp)
             | _ -> failwithf "Expected lambda for modify operator"
         // Store new value
         let storeExpr = HL.Let(["_newVal"], newValueExpr,
                             HL.Store(width, ptrImp, HL.Var "_newVal"))
-        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env')
+        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), TInt64, env')
 
-    // Ignore - side-effect only statement (must NOT wrap in Return!)
-    | Call(None, mi, [arg]) when mi.Name = "Ignore" ->
-        let (argImp, _, env') = quotationToImpTyped env arg
-        // Evaluate arg for side effects, result is unit (0)
-        (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), env')
+    | _ -> failwithf "Unsupported expression in typed quotation: %A" expr
 
-    // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit (statement version)
-    | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "JsArray" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
-        let (lenImp, _, env'') = quotationToImpTyped env' lenExpr
-        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
-        let storeExpr = HL.Store(W32, lenAddr, lenImp)
-        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
+// ============================================================================
+// JsVal/HeapVal Pattern Matching Compilation
+// ============================================================================
 
-    // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit (statement version)
-    | Call(None, mi, [hdrExpr; bitsExpr]) when mi.Name = "setBits" && mi.DeclaringType.Name = "JsNumber" ->
-        let (hdrImp, _, env') = quotationToImpTyped env hdrExpr
-        let (bitsImp, _, env'') = quotationToImpTyped env' bitsExpr
-        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
-        let storeExpr = HL.Store(W64, bitsAddr, bitsImp)
-        (HL.Let(["_"], storeExpr, HL.Lit(HL.LInt 0L)), env'')
-
-    // Pipe to ignore: x |> ignore - side-effect only statement
-    | Call(None, mi, [arg; func]) when mi.Name = "op_PipeRight" ->
-        match func with
-        | Lambda(param, body) ->
-            // Check if body uses the parameter
-            let usesParam = body.GetFreeVars() |> Seq.exists (fun v -> v = param)
-            if usesParam then
-                // Normal pipe - substitute and compile as statement
-                let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
-                quotationToStmtTyped env substituted
-            else
-                // Body doesn't use param (e.g., ignore) - evaluate arg for side effects only
-                let (argImp, _, env') = quotationToImpTyped env arg
-                (HL.Seq(argImp, HL.Lit(HL.LInt 0L)), env')
-        | _ ->
-            // Non-lambda function - compile as expression (implicit return)
-            let (imp, _, env') = quotationToImpTyped env expr
-            (imp, env')
-
-    // Terminal expression - no explicit Return needed, ANF/CPS handle implicit returns
-    | expr ->
-        let (imp, _, env') = quotationToImpTyped env expr
-        (imp, env')
+// Tag constants for JsVal (3 low bits) — use Tag module from Js.IR.Types
+// Tag constants for HeapVal (header byte) — use HeapTag module from Js.IR.Types
 
 /// Compile a JsVal match expression
 /// Converts: match jsVal x with | Null -> e1 | Undefined -> e2 | Bool b -> e3 | Smi n -> e4 | Heap p -> e5
 /// To: let tag = x &&& 7 in if tag = 2 then e1 elif tag = 3 then e2 elif (tag &&& 6) = 4 then e3 elif tag = 1 then e4 else e5
-and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
+and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     // First, extract the target variable from the match
     let targetVar =
         match extractMatchTarget expr with
@@ -1771,23 +1628,23 @@ and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
     let tagExpr = HL.Op(IAnd W64, [HL.Var targetVar; HL.Lit (HL.LInt Tag.Mask)])
     compileJsValCases env targetVar tagExpr expr
 
-and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TypeEnv =
+and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     match expr with
     | IfThenElse(cond, thenBranch, elseBranch) ->
         // Check what case this condition represents
         match detectJsValCase cond with
         | Some "Null" ->
-            let (thenImp, env') = quotationToStmtTyped env thenBranch
-            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            let (thenImp, _, env') = compileExpr env thenBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
             // tag = 2 (Null)
             let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Null)])
-            (HL.If(cmp, thenImp, elseImp), env')
+            (HL.If(cmp, thenImp, elseImp), TInt64, env')
         | Some "Undefined" ->
-            let (thenImp, env') = quotationToStmtTyped env thenBranch
-            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
+            let (thenImp, _, env') = compileExpr env thenBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
             // tag = 3 (Undefined)
             let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Undefined)])
-            (HL.If(cmp, thenImp, elseImp), env')
+            (HL.If(cmp, thenImp, elseImp), TInt64, env')
         | Some "Bool" ->
             // Extract bound variable for boolean value
             let boolVar = extractBoundVar cond "Bool"
@@ -1796,9 +1653,9 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             // Bind bool value: (tag &&& 1) = 1 means true
             let boolValue = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 1L)])
             let env' = Map.add boolVar TInt64 env
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isBool, HL.Let([boolVar], boolValue, thenImp), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
+            (HL.If(isBool, HL.Let([boolVar], boolValue, thenImp), elseImp), TInt64, env'')
         | Some "Smi" ->
             // Extract bound variable for Smi value
             let smiVar = extractBoundVar cond "Smi"
@@ -1807,9 +1664,9 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             // Bind Smi value: value >>> 3
             let smiValue = HL.Op(IShr W64, [HL.Var targetVar; HL.Lit (HL.LInt 3L)])
             let env' = Map.add smiVar TInt32 env
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isSmi, HL.Let([smiVar], smiValue, thenImp), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
+            (HL.If(isSmi, HL.Let([smiVar], smiValue, thenImp), elseImp), TInt64, env'')
         | Some "Heap" ->
             // Extract bound variable for heap pointer
             let heapVar = extractBoundVar cond "Heap"
@@ -1820,15 +1677,15 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             // Bind heap pointer: convert offset to absolute address (offset + heapBase)
             let absPtr = HL.Op(IAdd W64, [HL.Var targetVar; HL.Builtin("HeapBase", [])])
             let env' = Map.add heapVar TInt64 env
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isValidHeap, HL.Let([heapVar], absPtr, thenImp), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
+            (HL.If(isValidHeap, HL.Let([heapVar], absPtr, thenImp), elseImp), TInt64, env'')
         | _ ->
             // Unknown case - treat as default
-            quotationToStmtTyped env thenBranch
+            compileExpr env thenBranch
     | _ ->
         // Default case (or non-matching expression)
-        quotationToStmtTyped env expr
+        compileExpr env expr
 
 and detectJsValCase (cond: Expr) : string option =
     // Look for patterns like: jsVal x = Null, jsVal x = Bool b, etc.
@@ -1861,7 +1718,7 @@ and extractVarFromUnion (expr: Expr) (caseName: string) : string =
 /// Compile a HeapVal match expression
 /// Converts: match heapVal p with | Number n -> e1 | String(len, s) -> e2 | ...
 /// To: let tag = load8(p) in if tag = 0 then e1 elif tag = 1 then e2 ...
-and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
+and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     // Extract the target pointer variable
     let targetVar =
         match extractMatchTarget expr with
@@ -1873,7 +1730,7 @@ and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TypeEnv =
     let tagExpr = HL.Load(W8, HL.Var targetVar)
     compileHeapValCases env targetVar tagExpr expr
 
-and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TypeEnv =
+and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     match expr with
     | IfThenElse(cond, thenBranch, elseBranch) ->
         match detectHeapValCase cond with
@@ -1881,9 +1738,9 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
             let ptrVar = extractHeapValVar cond "Number" 0
             let isNumber = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Number)])
             let env' = Map.add ptrVar TPtr env
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isNumber, HL.Let([ptrVar], HL.Var targetVar, thenImp), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isNumber, HL.Let([ptrVar], HL.Var targetVar, thenImp), elseImp), TInt64, env'')
         | Some "String" ->
             let lenVar = extractHeapValVar cond "String" 0
             let ptrVar = extractHeapValVar cond "String" 1
@@ -1891,9 +1748,9 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
             // Load length from header (offset 4, 32-bit)
             let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isString, HL.Let([lenVar], lenExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isString, HL.Let([lenVar], lenExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), TInt64, env'')
         | Some "Object" ->
             let shapeVar = extractHeapValVar cond "Object" 0
             let ptrVar = extractHeapValVar cond "Object" 1
@@ -1901,9 +1758,9 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
             // Load shapeId from header (offset 4, 32-bit)
             let shapeExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add shapeVar TInt32 (Map.add ptrVar TPtr env)
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isObject, HL.Let([shapeVar], shapeExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isObject, HL.Let([shapeVar], shapeExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), TInt64, env'')
         | Some "Function" ->
             let funcIdVar = extractHeapValVar cond "Function" 0
             let ptrVar = extractHeapValVar cond "Function" 1
@@ -1911,9 +1768,9 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
             // Load funcId from header (offset 4, 32-bit)
             let funcIdExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add funcIdVar TInt32 (Map.add ptrVar TPtr env)
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isFunction, HL.Let([funcIdVar], funcIdExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isFunction, HL.Let([funcIdVar], funcIdExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), TInt64, env'')
         | Some "Array" ->
             let lenVar = extractHeapValVar cond "Array" 0
             let ptrVar = extractHeapValVar cond "Array" 1
@@ -1921,13 +1778,13 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (e
             // Load length from header (offset 4, 32-bit)
             let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetVar; HL.Lit (HL.LInt 4L)]))
             let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
-            let (thenImp, env'') = quotationToStmtTyped env' thenBranch
-            let (elseImp, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isArray, HL.Let([lenVar], lenExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), env'')
+            let (thenImp, _, env'') = compileExpr env' thenBranch
+            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
+            (HL.If(isArray, HL.Let([lenVar], lenExpr, HL.Let([ptrVar], HL.Var targetVar, thenImp)), elseImp), TInt64, env'')
         | _ ->
-            quotationToStmtTyped env thenBranch
+            compileExpr env thenBranch
     | _ ->
-        quotationToStmtTyped env expr
+        compileExpr env expr
 
 and detectHeapValCase (cond: Expr) : string option =
     match cond with
@@ -1955,7 +1812,94 @@ and extractVarFromHeapValUnion (expr: Expr) (caseName: string) (idx: int) : stri
         else "_"
     | _ -> "_"
 
+// ============================================================================
+// Context-aware compilation (handles local functions)
+// ============================================================================
+
+/// Collect arguments from nested Applications
+let rec collectAppArgs (expr: Expr) : Expr * Expr list =
+    match expr with
+    | Application(f, arg) ->
+        let (func, args) = collectAppArgs f
+        (func, args @ [arg])
+    | _ -> (expr, [])
+
+/// Compile quotation expression with local function support
+let rec compileExprWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedType * CompileCtx =
+    match expr with
+    // Application - check if it's a call to a local function
+    | Application(_, _) ->
+        let (func, args) = collectAppArgs expr
+        match func with
+        | Var v when Set.contains v.Name ctx.LocalFuncs ->
+            // Call to a local function
+            let (argImps, ctx') =
+                args |> List.fold (fun (imps, c) arg ->
+                    let (imp, _, c') = compileExprWithCtx c arg
+                    (imps @ [imp], c')
+                ) ([], ctx)
+            // Add captured variables as extra arguments
+            let extraArgs =
+                ctx.FuncFreeVars
+                |> Map.tryFind v.Name
+                |> Option.defaultValue []
+                |> List.map HL.Var
+            (HL.Call(v.Name, argImps @ extraArgs), TInt64, ctx')
+        | _ ->
+            failwithf "Unsupported application: %A" expr
+
+    // Delegate to the basic version for other cases
+    | _ ->
+        let (imp, typ, env') = compileExpr ctx.TypeEnv expr
+        (imp, typ, { ctx with TypeEnv = env' })
+
+/// Compile quotation statement with local function support (tracks CompileCtx)
+let rec compileStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    match expr with
+    | Let(var, value, body) ->
+        let (valueImp, valueType, ctx') = compileExprWithCtx ctx value
+        let ctx'' = { ctx' with TypeEnv = Map.add var.Name valueType ctx'.TypeEnv }
+        let (bodyStmt, ctx''') = compileStmtWithCtx ctx'' body
+        (HL.Let([var.Name], valueImp, bodyStmt), ctx''')
+
+    | IfThenElse(cond, thenBranch, elseBranch) ->
+        let (condImp, _, ctx') = compileExprWithCtx ctx cond
+        let (thenStmt, _) = compileStmtWithCtx ctx' thenBranch
+        let (elseStmt, _) = compileStmtWithCtx ctx' elseBranch
+        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        (HL.If(condImp, thenStmt, elseStmt), ctx')
+
+    | Sequential(first, second) ->
+        let (firstStmt, ctx') = compileStmtWithCtx ctx first
+        let (secondStmt, ctx'') = compileStmtWithCtx ctx' second
+        (HL.Seq(firstStmt, secondStmt), ctx'')
+
+    | WhileLoop(cond, body) ->
+        let (condImp, _, ctx') = compileExprWithCtx ctx cond
+        let (bodyStmt, _) = compileStmtWithCtx ctx' body
+        // while cond do body → loop { if cond then { body; continue } else break }
+        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), ctx')
+
+    // Mutable variable assignment: x <- value
+    | VarSet(var, value) ->
+        let (valueImp, _, ctx') = compileExprWithCtx ctx value
+        // Set mutates var, returns the assigned value, sequence with unit
+        (HL.Seq(HL.Set(var.Name, valueImp), HL.Lit(HL.LInt 0L)), ctx')
+
+    // Sequential with application - the app is not terminal, discard result
+    | Sequential(Application(_, _) as app, rest) ->
+        let (appImp, _, ctx') = compileExprWithCtx ctx app
+        let (restStmt, ctx'') = compileStmtWithCtx ctx' rest
+        // Use Let with _ to discard result
+        (HL.Let(["_"], appImp, restStmt), ctx'')
+
+    // Terminal expression (including Application - return the result)
+    | expr ->
+        let (imp, _, ctx') = compileExprWithCtx ctx expr
+        (HL.Return [imp], ctx')
+
 /// Top-level: compile typed quotation to imperative statement
 let compileTypedQuotation (expr: Expr) : HL.Expr =
-    let (stmt, _) = quotationToStmtTyped Map.empty expr
-    stmt
+    let (result, _, _) = compileExpr Map.empty expr
+    result
