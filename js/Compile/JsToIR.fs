@@ -6191,12 +6191,13 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let finName = fresh ctx "_finally"
             let finallyStmt = HL.seqList(finBody |> List.map (compileStmt ctx))
             let hasCatch = not catchBody.IsEmpty
-            let tryStmt = HL.seqList((tryBody |> List.map (compileStmt ctx)) @ [HL.JsCall(finName, jsUndefined, [])])
+            let finCall = HL.Call(finName, [])
+            let tryStmt = HL.seqList((tryBody |> List.map (compileStmt ctx)) @ [finCall])
             let catchStmt =
                 if hasCatch then
-                    HL.seqList((catchBody |> List.map (compileStmt ctx)) @ [HL.JsCall(finName, jsUndefined, [])])
+                    HL.seqList((catchBody |> List.map (compileStmt ctx)) @ [finCall])
                 else
-                    HL.seqList([HL.JsCall(finName, jsUndefined, []); HL.Throw(0, [HL.Var exnVar])])
+                    HL.seqList([finCall; HL.Throw(0, [HL.Var exnVar])])
             let tryCatch = HL.Try(tryStmt, [(0, [exnVar], catchStmt)], None)
             HL.LetRec([(finName, [], finallyStmt)], tryCatch)
         | None ->
