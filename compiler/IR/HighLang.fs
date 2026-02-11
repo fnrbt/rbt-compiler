@@ -78,6 +78,8 @@ type Expr =
     | JsCall of func:string * thisArg:Expr * args:Expr list    // JS call with 'this'
     | JsCallIndirect of addr:Expr * thisArg:Expr * args:Expr list  // indirect JS call
     | This                                              // JavaScript 'this' reference
+    | JsArgCount                                        // JsCall arg count from [RBP+24]
+    | JsArgsBase                                        // JsCall args base address (RBP+32)
     | FuncAddr of name:string                           // get function address by name
     | ICGet of obj:Expr * propHash:int64 * icDataAddr:int64  // inline cache get
 
@@ -248,6 +250,8 @@ let rec prettyPrint (expr: Expr) : string =
     | JsCallIndirect(addr, thisArg, args) ->
         sprintf "js_call_indirect(%s)(%s)(%s)" (prettyPrint addr) (prettyPrint thisArg) (args |> List.map prettyPrint |> String.concat ", ")
     | This -> "this"
+    | JsArgCount -> "js_arg_count"
+    | JsArgsBase -> "js_args_base"
     | FuncAddr name -> sprintf "&%s" name
     | ICGet(obj, propHash, icDataAddr) ->
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
@@ -302,7 +306,7 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | Rethrow _ -> Set.empty
     | JsCall(_, thisArg, args) -> Set.union (modifiedVars thisArg) (args |> List.map modifiedVars |> Set.unionMany)
     | JsCallIndirect(addr, thisArg, args) -> Set.unionMany [modifiedVars addr; modifiedVars thisArg; args |> List.map modifiedVars |> Set.unionMany]
-    | This -> Set.empty
+    | This | JsArgCount | JsArgsBase -> Set.empty
     | FuncAddr _ -> Set.empty
     | ICGet(obj, _, _) -> modifiedVars obj
     | Await(promise, _) -> modifiedVars promise

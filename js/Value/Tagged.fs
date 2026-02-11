@@ -35,7 +35,7 @@ module Tag =
     [<Literal>]
     let True      = 0b101L
     [<Literal>]
-    let Reserved1 = 0b110L
+    let Symbol    = 0b110L
     [<Literal>]
     let Reserved2 = 0b111L
     [<Literal>]
@@ -81,6 +81,27 @@ let inline mkHeap (offset: int32) : int32 = offset  // Already has low 3 bits = 
 
 /// Create a boolean value
 let inline mkBool (b: bool) : int32 = if b then int32 Tag.True else int32 Tag.False
+
+/// Create a well-known symbol immediate from an ID
+/// Encoding: (id << 3) | 0b110  e.g. Symbol.iterator = (1 << 3) | 6 = 14
+let inline mkSymbol (id: int32) : int32 = (id <<< 3) ||| int32 Tag.Symbol
+
+/// Extract symbol ID from a well-known symbol immediate
+let inline symbolId (v: int32) : int32 = v >>> 3
+
+/// Check if value is a well-known symbol immediate (tag = 110)
+let inline isSymbolImmediate (v: int32) = getTag v = Tag.Symbol
+
+/// Well-known symbol IDs
+module WellKnownSymbol =
+    [<Literal>]
+    let Iterator = 1
+    [<Literal>]
+    let ToPrimitive = 2
+    [<Literal>]
+    let ToStringTag = 3
+    [<Literal>]
+    let HasInstance = 4
 
 /// Null constant
 let jsNull : int32 = int32 Tag.Null
@@ -137,6 +158,10 @@ module HeapTag =
     let Function = 3uy
     [<Literal>]
     let Array = 4uy
+    [<Literal>]
+    let Symbol = 5uy
+    [<Literal>]
+    let RegExp = 6uy
 
 // ============================================================================
 // Heap Object Header (64-bit, read in one load)
@@ -254,6 +279,7 @@ type JsValue =
 
     override this.ToString() =
         if this.IsSmi then sprintf "%d" (this.ToSmi())
+        elif isSymbolImmediate this.Bits then sprintf "Symbol(%d)" (symbolId this.Bits)
         elif isFunction this.Bits then "function"
         elif this.IsHeapObject then sprintf "[HeapObject 0x%08X]" this.Bits
         elif isNull this.Bits then "null"

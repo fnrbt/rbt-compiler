@@ -89,6 +89,10 @@ type RuntimeContext =
     // Validity cells for proto IC caching
     val mutable ValidityCellBase: int64       // [144:8] Base address of validity cell array
     val mutable NextValidityCell: int64       // [152:8] Next byte offset to allocate (starts at 4)
+    // Function prototype for method dispatch on closures
+    val mutable FunctionProtoAddr: int64      // [160:8] Compressed pointer to Function.prototype object (0 = not set)
+    // Property flags table (per-shape per-slot flags for defineProperty)
+    val mutable PropFlagsBase: int64          // [168:8] Base address of property flags array
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -117,6 +121,10 @@ module ContextOffsets =
     // Validity cells
     let ValidityCellBase = 144L
     let NextValidityCell = 152L
+    // Function prototype
+    let FunctionProtoAddr = 160L
+    // Property flags
+    let PropFlagsBase = 168L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -130,7 +138,7 @@ module CatchFrameOffsets =
 // Single RuntimeContext buffer shared by JIT code and managed runtime
 // ============================================================================
 
-let private contextBuffer = Array.zeroCreate<byte> 160
+let private contextBuffer = Array.zeroCreate<byte> 176
 let private contextHandle = GCHandle.Alloc(contextBuffer, GCHandleType.Pinned)
 let contextPtr = contextHandle.AddrOfPinnedObject()
 

@@ -51,11 +51,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | EBinary(_, left, right) -> Set.union (freeVarsExpr left) (freeVarsExpr right)
     | EUnary(_, operand) -> freeVarsExpr operand
     | ECall(callee, args) ->
-        // Don't count intrinsic names (starting with __) as free variables
-        let calleeVars =
-            match callee with
-            | EVar name when name.StartsWith("__") -> Set.empty
-            | _ -> freeVarsExpr callee
+        let calleeVars = freeVarsExpr callee
         let argVars = args |> List.map freeVarsExpr |> Set.unionMany
         Set.union calleeVars argVars
     | EProperty(obj, _) -> freeVarsExpr obj
@@ -107,6 +103,7 @@ let rec freeVarsExpr (expr: Expr) : Set<string> =
     | ESpread e -> freeVarsExpr e
     | EComma exprs -> exprs |> List.map freeVarsExpr |> List.fold Set.union Set.empty
     | ERegex _ -> Set.empty
+    | EBuiltinCall(_, args) -> args |> List.map freeVarsExpr |> Set.unionMany
 
 /// Find free variables in a statement
 and freeVarsStmt (stmt: Stmt) : Set<string> =
@@ -274,6 +271,7 @@ let rec usesThisExpr (expr: Expr) : bool =
     | ESpread e -> usesThisExpr e
     | EComma exprs -> exprs |> List.exists usesThisExpr
     | ERegex _ -> false
+    | EBuiltinCall(_, args) -> args |> List.exists usesThisExpr
 
 /// Check if a list of statements uses 'this' keyword (top level only, not nested functions)
 and usesThisStmts (stmts: Stmt list) : bool =
@@ -438,6 +436,7 @@ let rec private escapeAnalysisExpr (ctx: EscapeCtx) (expr: Expr) : unit =
     | ESpread e -> escapeAnalysisExpr ctx e
     | EComma exprs -> for e in exprs do escapeAnalysisExpr ctx e
     | ERegex _ -> ()
+    | EBuiltinCall(_, args) -> for e in args do escapeAnalysisExpr ctx e
 
 /// Check if a statement causes values to escape
 and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
@@ -661,6 +660,8 @@ type CompileCtx = {
     GeneratorStateVar: string option
     /// Whether we're inside a function that uses 'this' (has __this param)
     InThisFunction: bool
+    /// Whether we're inside an escaping function (has __closure param prepended to JsCall args)
+    InEscapingFunction: bool
     /// Global values from prelude (Array, Math, Promise, etc.)
     /// Maps global name -> int64 value (heap pointer or immediate)
     Globals: Map<string, int64>
@@ -677,6 +678,10 @@ type CompileCtx = {
     mutable MapVars: Set<string>
     /// Variables known to hold Set objects (for Set method dispatch)
     mutable SetVars: Set<string>
+    /// Variables known to hold WeakMap objects
+    mutable WeakMapVars: Set<string>
+    /// Variables known to hold WeakSet objects
+    mutable WeakSetVars: Set<string>
     /// Variables known to hold RegExp values (for regex method dispatch)
     mutable RegExpVars: Set<string>
     /// Functions that use 'this' keyword (constructors) - need __this as extra param
@@ -714,7 +719,7 @@ let fresh (ctx: CompileCtx) (prefix: string) =
 /// Returns a map of global name -> int64 value
 let private getPreludeGlobals () : Map<string, int64> =
     let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
-                        "JSON"; "console"; "Date";
+                        "Symbol"; "JSON"; "console"; "Date";
                         "isNaN"; "isFinite"; "parseInt"; "parseFloat";
                         "NaN"; "Infinity"]
     globalNames
@@ -741,6 +746,7 @@ let makeCtx (escaping: Set<string>) =
       AsyncPromiseVar = None
       GeneratorStateVar = None
       InThisFunction = false
+      InEscapingFunction = false
       Globals = getPreludeGlobals()
       BoxedVars = Map.empty
       ArrayVars = Set.empty
@@ -748,6 +754,8 @@ let makeCtx (escaping: Set<string>) =
       StringVars = Set.empty
       MapVars = Set.empty
       SetVars = Set.empty
+      WeakMapVars = Set.empty
+      WeakSetVars = Set.empty
       RegExpVars = Set.empty
       ThisFunctions = Set.empty
       ConstructorLayouts = Map.empty
@@ -824,7 +832,7 @@ let emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
     let (nameStr, namePre) = emitStringAlloc ctx name
     let globalThisOff = NetRuntime.getGlobalThis()
     let tmp = fresh ctx "gs"
-    namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
+    namePre @ [HL.Set(tmp, HL.Builtin("obj_set_prop",
         [HL.Const globalThisOff; nameStr; HL.Var name]))]
 
 /// Emit IR for heap number allocation (for floats and large integers)
@@ -1160,6 +1168,7 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | ESpread e -> assignedVarsExpr e
     | EComma exprs -> exprs |> List.map assignedVarsExpr |> Set.unionMany
     | ERegex _ -> Set.empty
+    | EBuiltinCall(_, args) -> args |> List.map assignedVarsExpr |> Set.unionMany
 
 /// Find all variables that are assigned in a list of statements
 and private assignedVarsStmt (stmt: Stmt) : Set<string> =
@@ -1302,8 +1311,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 toStringStmts.Add(HL.Set(lTmp, l))
                 toStringStmts.Add(HL.Set(strTmp,
                     HL.If(isSmi,
-                        HL.Builtin("__smi_to_string", [HL.Var lTmp]),
-                        HL.Builtin("__to_string", [HL.Var lTmp]))))
+                        HL.Builtin("smi_to_string", [HL.Var lTmp]),
+                        HL.Builtin("to_string", [HL.Var lTmp]))))
                 ctx.StringVars <- Set.add strTmp ctx.StringVars
                 HL.Var strTmp
         let rStrTmp =
@@ -1317,11 +1326,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 toStringStmts.Add(HL.Set(rTmp, r))
                 toStringStmts.Add(HL.Set(strTmp,
                     HL.If(isSmi,
-                        HL.Builtin("__smi_to_string", [HL.Var rTmp]),
-                        HL.Builtin("__to_string", [HL.Var rTmp]))))
+                        HL.Builtin("smi_to_string", [HL.Var rTmp]),
+                        HL.Builtin("to_string", [HL.Var rTmp]))))
                 ctx.StringVars <- Set.add strTmp ctx.StringVars
                 HL.Var strTmp
-        let resultExpr = HL.Builtin("__str_concat", [lStrTmp; rStrTmp])
+        let resultExpr = HL.Builtin("str_concat", [lStrTmp; rStrTmp])
         let resultTmp = fresh ctx "concatResult"
         ctx.StringVars <- Set.add resultTmp ctx.StringVars
         (HL.Var resultTmp, lPre @ rPre @ (toStringStmts |> Seq.toList) @ [HL.Set(resultTmp, resultExpr)])
@@ -1337,6 +1346,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | "string"    -> 25L // (3 << 3) | 1
             | "object"    -> 33L // (4 << 3) | 1
             | "function"  -> 41L // (5 << 3) | 1
+            | "symbol"    -> 49L // (6 << 3) | 1
             | _ -> -1L
         let (e, pre) = compileExpr ctx (EUnary(UnaryOp.TypeOf, operand))
         let cmpResult = HL.Op(ICmp(W64, Eq), [e; HL.Const typeCode])
@@ -1353,6 +1363,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | "string"    -> 25L
             | "object"    -> 33L
             | "function"  -> 41L
+            | "symbol"    -> 49L
             | _ -> -1L
         let (e, pre) = compileExpr ctx (EUnary(UnaryOp.TypeOf, operand))
         let cmpResult = HL.Op(ICmp(W64, Ne), [e; HL.Const typeCode])
@@ -1367,7 +1378,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (r, rPre) = compileExpr ctx right
         let lTmp = fresh ctx "eqL"
         let rTmp = fresh ctx "eqR"
-        let eqResult = HL.Builtin("__str_eq", [HL.Var lTmp; HL.Var rTmp])
+        let eqResult = HL.Builtin("str_eq", [HL.Var lTmp; HL.Var rTmp])
         match op with
         | BinOp.StrictNe | BinOp.Ne ->
             // Flip: if eq returns 5(true), we want 4(false) and vice versa
@@ -1567,7 +1578,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Const(SpecialValues.trueValue()),
          objPre @ [HL.Set(objTmp, objExpr)] @
          propStrPre @
-         [HL.Set(delTmp, HL.Builtin("__obj_set_prop", [HL.Var objTmp; propStrExpr; HL.Const(SpecialValues.undefinedValue())]))])
+         [HL.Set(delTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; propStrExpr; HL.Const(SpecialValues.undefinedValue())]))])
 
     | EUnary(UnaryOp.Delete, EIndex(obj, idx)) ->
         // delete obj[idx] -> set property to undefined, return true
@@ -1578,7 +1589,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Const(SpecialValues.trueValue()),
          objPre @ [HL.Set(objTmp, objExpr)] @
          idxPre @
-         [HL.Set(delTmp, HL.Builtin("__obj_set_prop", [HL.Var objTmp; idxExpr; HL.Const(SpecialValues.undefinedValue())]))])
+         [HL.Set(delTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; idxExpr; HL.Const(SpecialValues.undefinedValue())]))])
 
     | EUnary(UnaryOp.Delete, _) ->
         // delete on non-property returns true in non-strict mode
@@ -1609,6 +1620,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // "string"    = (3 << 3) | 1 = 25
         // "object"    = (4 << 3) | 1 = 33
         // "function"  = (5 << 3) | 1 = 41
+        // "symbol"    = (6 << 3) | 1 = 49
         let (e, pre) = compileExpr ctx operand
         let typeofResult = fresh ctx "typeofval"
 
@@ -1647,6 +1659,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(typeofResult, HL.Const 9L),
                 HL.Lit(HL.LInt 0L))
 
+            // Check for symbol immediate (tag = 110) -> "symbol"
+            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Symbol]),
+                HL.Set(typeofResult, HL.Const 49L),
+                HL.Lit(HL.LInt 0L))
+
             // Check for heap (tag = 000 and value != 0) -> check heap tag
             HL.If(HL.Op(IAnd W64, [
                     HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Heap]);
@@ -1673,6 +1690,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     // Array(4) -> "object"
                     HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 4L]),
                         HL.Set(typeofResult, HL.Const 33L),
+                        HL.Lit(HL.LInt 0L))
+                    // Symbol(5) -> "symbol"
+                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 5L]),
+                        HL.Set(typeofResult, HL.Const 49L),
                         HL.Lit(HL.LInt 0L))
                 ],
                 HL.Lit(HL.LInt 0L))
@@ -1863,8 +1884,43 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | _ ->
             (HL.Const 0L, [])
 
-    | ECall(EVar name, args) when name.StartsWith("__") ->
-        // Builtin call - emit HL.Builtin, resolved at codegen time
+    | EBuiltinCall("this_arg", []) ->
+        (HL.This, [])
+
+    | EBuiltinCall("build_arguments", []) ->
+        // Build the 'arguments' array from the actual JsCall frame args
+        let rawArgc = fresh ctx "rawArgc"
+        let argsBase = fresh ctx "argsBase"
+        let smiUserArgc = fresh ctx "smiUserArgc"
+        let argArr = fresh ctx "argArr"
+        let byteOff = fresh ctx "byteOff"
+        let smiIdx = fresh ctx "smiIdx"
+        let argVal = fresh ctx "argVal"
+        let smiMaxOff = fresh ctx "smiMaxOff"
+        let skipCount = if ctx.InEscapingFunction then 1 else 0
+        let smiSkipDelta = int64 (skipCount * 8)
+        let byteOffStart = int64 (skipCount * 8)
+        let prologue = [
+            HL.Set(rawArgc, HL.JsArgCount)
+            HL.Set(argsBase, HL.JsArgsBase)
+            HL.Set(smiMaxOff, HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var rawArgc; HL.Const 3L]); HL.Const 1L]))
+            HL.Set(smiUserArgc, if smiSkipDelta > 0L then HL.Op(ISub W64, [HL.Var smiMaxOff; HL.Const smiSkipDelta]) else HL.Var smiMaxOff)
+            HL.Set(argArr, HL.Builtin("arr_alloc", [HL.Var smiUserArgc]))
+            HL.Set(byteOff, HL.Const byteOffStart)
+            HL.Set(smiIdx, HL.Const 1L)
+        ]
+        let loopBody = HL.seqList [
+            HL.Set(argVal, HL.Load(W64, HL.Op(IAdd W64, [HL.Var argsBase; HL.Var byteOff])))
+            HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var argArr; HL.Var smiIdx; HL.Var argVal]))
+            HL.Set(byteOff, HL.Op(IAdd W64, [HL.Var byteOff; HL.Const 8L]))
+            HL.Set(smiIdx, HL.Op(IAdd W64, [HL.Var smiIdx; HL.Const 8L]))
+        ]
+        let loopCond = HL.JsOp(JsLt, [HL.Var smiIdx; HL.Var smiUserArgc])
+        ctx.ArrayVars <- Set.add argArr ctx.ArrayVars
+        (HL.Var argArr, prologue @ [HL.While(loopCond, loopBody)])
+
+    | EBuiltinCall(name, args) ->
+        // Registered builtin call — $name in prelude maps to builtin
         let (argExprs, argPres) =
             args |> List.map (compileExpr ctx) |> List.unzip
         let allPre = List.concat argPres
@@ -2013,33 +2069,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     // Object.keys / Object.values / Object.entries (compile-time layout analysis)
     // ========================================================================
     | ECall(EProperty(EVar "Object", "keys"), [objArg]) ->
-        // Object.keys(obj) -> array of property names
-        // For compile-time known layouts, build array from layout keys
-        match objArg with
-        | EVar objName ->
-            match Map.tryFind objName ctx.ObjectLayouts with
-            | Some layout ->
-                let keys = layout |> Map.toList |> List.sortBy snd |> List.map (fun (k, _) -> EString k)
-                // Filter out internal properties
-                let keys = keys |> List.filter (fun e -> match e with EString s -> not (s.StartsWith("__")) | _ -> true)
-                let arrTmp = fresh ctx "objKeys"
-                ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
-                let (arrE, arrPre) = compileExpr ctx (EArray keys)
-                (HL.Var arrTmp, arrPre @ [HL.Set(arrTmp, arrE)])
-            | None ->
-                // Unknown layout — call runtime builtin
-                let (objE, objPre) = compileExpr ctx (EVar objName)
-                let arrTmp = fresh ctx "objKeys"
-                ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
-                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_keys", [objE]))])
-        | _ ->
-            let (objE, objPre) = compileExpr ctx objArg
-            let arrTmp = fresh ctx "objKeys"
-            ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
-            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_keys", [objE]))])
+        // Object.keys(obj) -> array of enumerable property names
+        // Always use runtime builtin to respect defineProperty flags
+        let (objE, objPre) = compileExpr ctx objArg
+        let arrTmp = fresh ctx "objKeys"
+        ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
+        ctx.StringArrayVars <- Set.add arrTmp ctx.StringArrayVars
+        (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("obj_keys_enum", [objE]))])
 
     | ECall(EProperty(EVar "Object", "values"), [objArg]) ->
         // Object.values(obj) -> array of property values
@@ -2047,7 +2083,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar objName ->
             match Map.tryFind objName ctx.ObjectLayouts with
             | Some layout ->
-                let sortedSlots = layout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> not (k.StartsWith("__")))
+                let sortedSlots = layout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> k <> "__proto__")
                 let values = sortedSlots |> List.map (fun (k, _) -> EProperty(EVar objName, k))
                 let arrTmp = fresh ctx "objVals"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
@@ -2057,12 +2093,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (objE, objPre) = compileExpr ctx (EVar objName)
                 let arrTmp = fresh ctx "objVals"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_values", [objE]))])
+                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("obj_values", [objE]))])
         | _ ->
             let (objE, objPre) = compileExpr ctx objArg
             let arrTmp = fresh ctx "objVals"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_values", [objE]))])
+            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("obj_values", [objE]))])
 
     | ECall(EProperty(EVar "Object", "entries"), [objArg]) ->
         // Object.entries(obj) -> array of [key, value] pairs
@@ -2070,7 +2106,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar objName ->
             match Map.tryFind objName ctx.ObjectLayouts with
             | Some layout ->
-                let sortedSlots = layout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> not (k.StartsWith("__")))
+                let sortedSlots = layout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> k <> "__proto__")
                 let entries = sortedSlots |> List.map (fun (k, _) ->
                     EArray [EString k; EProperty(EVar objName, k)])
                 let arrTmp = fresh ctx "objEntries"
@@ -2081,12 +2117,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (objE, objPre) = compileExpr ctx (EVar objName)
                 let arrTmp = fresh ctx "objEntries"
                 ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_entries", [objE]))])
+                (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("obj_entries", [objE]))])
         | _ ->
             let (objE, objPre) = compileExpr ctx objArg
             let arrTmp = fresh ctx "objEntries"
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
-            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("__obj_entries", [objE]))])
+            (HL.Var arrTmp, objPre @ [HL.Set(arrTmp, HL.Builtin("obj_entries", [objE]))])
 
     // ========================================================================
     // Object.assign (compile-time property copy)
@@ -2106,7 +2142,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 | EVar srcName ->
                     match Map.tryFind srcName ctx.ObjectLayouts with
                     | Some srcLayout ->
-                        let sortedSlots = srcLayout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> not (k.StartsWith("__")))
+                        let sortedSlots = srcLayout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> k <> "__proto__")
                         for (prop, srcSlotIdx) in sortedSlots do
                             // Read from source
                             let srcSlotConst = HL.Const (int64 srcSlotIdx)
@@ -2128,7 +2164,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                         usedRuntimeAssign <- true
                         let (srcE, srcPre) = compileExpr ctx (EVar srcName)
                         let assignTmp = fresh ctx "assignR"
-                        allPre <- allPre @ srcPre @ [HL.Set(assignTmp, HL.Builtin("__obj_assign", [HL.Var targetName; srcE]))]
+                        allPre <- allPre @ srcPre @ [HL.Set(assignTmp, HL.Builtin("obj_assign", [HL.Var targetName; srcE]))]
                 | EObject props ->
                     // Inline object literal source: compile each value and assign to target
                     for (key, valExpr) in props do
@@ -2151,7 +2187,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     usedRuntimeAssign <- true
                     let (srcE, srcPre) = compileExpr ctx src
                     let assignTmp = fresh ctx "assignR"
-                    allPre <- allPre @ srcPre @ [HL.Set(assignTmp, HL.Builtin("__obj_assign", [HL.Var targetName; srcE]))]
+                    allPre <- allPre @ srcPre @ [HL.Set(assignTmp, HL.Builtin("obj_assign", [HL.Var targetName; srcE]))]
             if usedRuntimeAssign then
                 // Runtime assign handles shapes — don't overwrite
                 (HL.Var targetName, allPre)
@@ -2203,7 +2239,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let check = HL.Op(ICmp(W64, Ne), [HL.Var valTmp; HL.Const Js.Value.Tagged.jsUndefined])
         let boolResult = HL.If(check, HL.Const(Js.Value.Tagged.Tag.True), HL.Const(Js.Value.Tagged.Tag.False))
         (HL.Var resultTmp, objPre @ propPre @ [
-            HL.Set(valTmp, HL.Builtin("__obj_get_by_name", [objE; propE]))
+            HL.Set(valTmp, HL.Builtin("obj_get_by_name", [objE; propE]))
             HL.Set(resultTmp, boolResult)
         ])
 
@@ -2309,8 +2345,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let incrSize = HL.Op(IAdd W64, [HL.Var sizeTmp; HL.Const 8L])  // Smi increment: add (1<<3)
         let (_, setSizeStmts) = emitObjSet ctx (HL.Var mapName) (HL.Const 0L) (HL.Var newSizeTmp)
         (HL.Var mapName, kPre @ vPre @ [
-            HL.Set(keyStrTmp, HL.Builtin("__to_string", [kE]))
-            HL.Set(setTmp, HL.Builtin("__obj_set_prop", [HL.Var mapName; HL.Var keyStrTmp; vE]))
+            HL.Set(keyStrTmp, HL.Builtin("to_string", [kE]))
+            HL.Set(setTmp, HL.Builtin("obj_set_prop", [HL.Var mapName; HL.Var keyStrTmp; vE]))
         ] @ sizeStmts @ [HL.Set(sizeTmp, sizeExpr); HL.Set(newSizeTmp, incrSize)] @ setSizeStmts)
 
     | ECall(EProperty(EVar mapName, "get"), [keyExpr])
@@ -2333,7 +2369,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
             let icAddr = ctx.ICData.Allocate(emptyShape.Id, 0)
             let mapTmp = fresh ctx "mapObj"
-            (HL.ICGet(HL.Var mapTmp, propHash, int64 icAddr), kPre @ [HL.Set(keyStrTmp, HL.Builtin("__to_string", [kE])); HL.Set(mapTmp, HL.Var mapName)])
+            (HL.ICGet(HL.Var mapTmp, propHash, int64 icAddr), kPre @ [HL.Set(keyStrTmp, HL.Builtin("to_string", [kE])); HL.Set(mapTmp, HL.Var mapName)])
 
     | ECall(EProperty(EVar mapName, "has"), [keyExpr])
         when Set.contains mapName ctx.MapVars ->
@@ -2375,8 +2411,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let decrSize = HL.Op(IAdd W64, [HL.Var sizeTmp; HL.Const -8L])  // Smi decrement: subtract (1<<3)
         let (_, setSizeStmts) = emitObjSet ctx (HL.Var mapName) (HL.Const 0L) (HL.Var newSizeTmp)
         (HL.Const(SpecialValues.trueValue()), kPre @ [
-            HL.Set(keyStrTmp, HL.Builtin("__to_string", [kE]))
-            HL.Set(delTmp, HL.Builtin("__obj_set_prop", [HL.Var mapName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
+            HL.Set(keyStrTmp, HL.Builtin("to_string", [kE]))
+            HL.Set(delTmp, HL.Builtin("obj_set_prop", [HL.Var mapName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
         ] @ sizeStmts @ [HL.Set(sizeTmp, sizeExpr); HL.Set(newSizeTmp, decrSize)] @ setSizeStmts)
 
     // ========================================================================
@@ -2395,8 +2431,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (_, setSizeStmts) = emitObjSet ctx (HL.Var setName) (HL.Const 0L) (HL.Var newSizeTmp)
         // Use __smi_to_string for numeric keys (most common case)
         (HL.Var setName, vPre @ [
-            HL.Set(keyStrTmp, HL.Builtin("__smi_to_string", [vE]))
-            HL.Set(setTmp, HL.Builtin("__obj_set_prop", [HL.Var setName; HL.Var keyStrTmp; HL.Const(SpecialValues.trueValue())]))
+            HL.Set(keyStrTmp, HL.Builtin("smi_to_string", [vE]))
+            HL.Set(setTmp, HL.Builtin("obj_set_prop", [HL.Var setName; HL.Var keyStrTmp; HL.Const(SpecialValues.trueValue())]))
         ] @ sizeStmts @ [HL.Set(sizeTmp, sizeExpr); HL.Set(newSizeTmp, incrSize)] @ setSizeStmts)
 
     | ECall(EProperty(EVar setName, "has"), [valExpr])
@@ -2434,8 +2470,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let decrSize = HL.Op(IAdd W64, [HL.Var sizeTmp; HL.Const -8L])
         let (_, setSizeStmts) = emitObjSet ctx (HL.Var setName) (HL.Const 0L) (HL.Var newSizeTmp)
         (HL.Const(SpecialValues.trueValue()), vPre @ [
-            HL.Set(keyStrTmp, HL.Builtin("__smi_to_string", [vE]))
-            HL.Set(delTmp, HL.Builtin("__obj_set_prop", [HL.Var setName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
+            HL.Set(keyStrTmp, HL.Builtin("smi_to_string", [vE]))
+            HL.Set(delTmp, HL.Builtin("obj_set_prop", [HL.Var setName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
         ] @ sizeStmts @ [HL.Set(sizeTmp, sizeExpr); HL.Set(newSizeTmp, decrSize)] @ setSizeStmts)
 
     | ECall(EProperty(EVar mapName, "clear"), [])
@@ -2460,6 +2496,100 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Const(SpecialValues.undefinedValue()),
          allocPre @ [HL.Set(setName, allocExpr)] @ setStmts)
 
+    // ========================================================================
+    // WeakMap method dispatch
+    // ========================================================================
+    | ECall(EProperty(EVar wmName, "set"), [keyExpr; valExpr])
+        when Set.contains wmName ctx.WeakMapVars ->
+        // weakmap.set(key, value) -> convert key ptr to string, __obj_set_prop
+        let (kE, kPre) = compileExpr ctx keyExpr
+        let (vE, vPre) = compileExpr ctx valExpr
+        let keyStrTmp = fresh ctx "wmkey"
+        let setTmp = fresh ctx "wmset"
+        (HL.Var wmName, kPre @ vPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [kE]))
+            HL.Set(setTmp, HL.Builtin("obj_set_prop", [HL.Var wmName; HL.Var keyStrTmp; vE]))
+        ])
+
+    | ECall(EProperty(EVar wmName, "get"), [keyExpr])
+        when Set.contains wmName ctx.WeakMapVars ->
+        // weakmap.get(key) -> convert key ptr to string, lookup
+        let (kE, kPre) = compileExpr ctx keyExpr
+        let keyStrTmp = fresh ctx "wmkey"
+        let resultTmp = fresh ctx "wmget"
+        (HL.Var resultTmp, kPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [kE]))
+            HL.Set(resultTmp, HL.Builtin("obj_get_by_name", [HL.Var wmName; HL.Var keyStrTmp]))
+        ])
+
+    | ECall(EProperty(EVar wmName, "has"), [keyExpr])
+        when Set.contains wmName ctx.WeakMapVars ->
+        // weakmap.has(key) -> convert key to string, check if not undefined
+        let (kE, kPre) = compileExpr ctx keyExpr
+        let keyStrTmp = fresh ctx "wmkey"
+        let valTmp = fresh ctx "wmhas"
+        let resultTmp = fresh ctx "wmhasRes"
+        let isUndefined = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+        (HL.Var resultTmp, kPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [kE]))
+            HL.Set(valTmp, HL.Builtin("obj_get_by_name", [HL.Var wmName; HL.Var keyStrTmp]))
+            HL.If(isUndefined,
+                HL.Set(resultTmp, HL.Const(SpecialValues.falseValue())),
+                HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())))
+        ])
+
+    | ECall(EProperty(EVar wmName, "delete"), [keyExpr])
+        when Set.contains wmName ctx.WeakMapVars ->
+        // weakmap.delete(key) -> set to undefined
+        let (kE, kPre) = compileExpr ctx keyExpr
+        let keyStrTmp = fresh ctx "wmkey"
+        let delTmp = fresh ctx "wmdel"
+        (HL.Const(SpecialValues.trueValue()), kPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [kE]))
+            HL.Set(delTmp, HL.Builtin("obj_set_prop", [HL.Var wmName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
+        ])
+
+    // ========================================================================
+    // WeakSet method dispatch
+    // ========================================================================
+    | ECall(EProperty(EVar wsName, "add"), [valExpr])
+        when Set.contains wsName ctx.WeakSetVars ->
+        // weakset.add(value) -> convert ptr to string, set to true
+        let (vE, vPre) = compileExpr ctx valExpr
+        let keyStrTmp = fresh ctx "wskey"
+        let addTmp = fresh ctx "wsadd"
+        (HL.Var wsName, vPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [vE]))
+            HL.Set(addTmp, HL.Builtin("obj_set_prop", [HL.Var wsName; HL.Var keyStrTmp; HL.Const(SpecialValues.trueValue())]))
+        ])
+
+    | ECall(EProperty(EVar wsName, "has"), [valExpr])
+        when Set.contains wsName ctx.WeakSetVars ->
+        // weakset.has(value) -> check if property exists
+        let (vE, vPre) = compileExpr ctx valExpr
+        let keyStrTmp = fresh ctx "wskey"
+        let valTmp = fresh ctx "wshas"
+        let resultTmp = fresh ctx "wshasRes"
+        let isUndefined = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+        (HL.Var resultTmp, vPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [vE]))
+            HL.Set(valTmp, HL.Builtin("obj_get_by_name", [HL.Var wsName; HL.Var keyStrTmp]))
+            HL.If(isUndefined,
+                HL.Set(resultTmp, HL.Const(SpecialValues.falseValue())),
+                HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())))
+        ])
+
+    | ECall(EProperty(EVar wsName, "delete"), [valExpr])
+        when Set.contains wsName ctx.WeakSetVars ->
+        // weakset.delete(value) -> set to undefined
+        let (vE, vPre) = compileExpr ctx valExpr
+        let keyStrTmp = fresh ctx "wskey"
+        let delTmp = fresh ctx "wsdel"
+        (HL.Const(SpecialValues.trueValue()), vPre @ [
+            HL.Set(keyStrTmp, HL.Builtin("ptr_to_string", [vE]))
+            HL.Set(delTmp, HL.Builtin("obj_set_prop", [HL.Var wsName; HL.Var keyStrTmp; HL.Const(SpecialValues.undefinedValue())]))
+        ])
+
     | ECall(EProperty(EVar arrName, methodName), args)
         when Set.contains arrName ctx.ArrayVars &&
              (match methodName with
@@ -2471,7 +2601,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
               | _ -> false) ->
         // Array method dispatch: arr.method(args) using builtins
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
-        let builtinName = sprintf "__method_arr_%s" methodName
+        let builtinName = sprintf "method_arr_%s" methodName
         match methodName with
         | "push" when args.Length > 1 ->
             // Multiple push: push each arg sequentially, return last result
@@ -2479,7 +2609,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 argExprs |> List.mapi (fun i arg ->
                     let pre = argPres.[i]
                     let resultTmp = fresh ctx "pushret"
-                    pre @ [HL.Set(resultTmp, HL.Builtin("__method_arr_push", [HL.Var arrName; arg]))])
+                    pre @ [HL.Set(resultTmp, HL.Builtin("method_arr_push", [HL.Var arrName; arg]))])
                 |> List.concat
             let lastResult = fresh ctx "lastpush"
             // The last push call's result is already in the last resultTmp
@@ -2488,7 +2618,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let lastTmp = ref ""
             for i in 0 .. argExprs.Length - 1 do
                 let tmp = fresh ctx "pushret"
-                stmts.Value <- stmts.Value @ argPres.[i] @ [HL.Set(tmp, HL.Builtin("__method_arr_push", [HL.Var arrName; argExprs.[i]]))]
+                stmts.Value <- stmts.Value @ argPres.[i] @ [HL.Set(tmp, HL.Builtin("method_arr_push", [HL.Var arrName; argExprs.[i]]))]
                 lastTmp.Value <- tmp
             (HL.Var lastTmp.Value, stmts.Value)
         | "unshift" when args.Length > 1 ->
@@ -2498,49 +2628,49 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let lastTmp = ref ""
             for i in (argExprs.Length - 1) .. -1 .. 0 do
                 let tmp = fresh ctx "unshiftret"
-                stmts.Value <- stmts.Value @ argPres.[i] @ [HL.Set(tmp, HL.Builtin("__method_arr_unshift", [HL.Var arrName; argExprs.[i]]))]
+                stmts.Value <- stmts.Value @ argPres.[i] @ [HL.Set(tmp, HL.Builtin("method_arr_unshift", [HL.Var arrName; argExprs.[i]]))]
                 lastTmp.Value <- tmp
             (HL.Var lastTmp.Value, stmts.Value)
         | "slice" when args.Length = 0 ->
             // slice() with no args = slice(0, length)
             let lenTmp = fresh ctx "sliceLen"
             let smiZero = HL.Const 1L  // Smi(0) = (0 << 3) | 1 = 1
-            (HL.Builtin("__method_arr_slice", [HL.Var arrName; smiZero; HL.Var lenTmp]),
-             [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))])
+            (HL.Builtin("method_arr_slice", [HL.Var arrName; smiZero; HL.Var lenTmp]),
+             [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))])
         | "slice" when args.Length = 1 ->
             // slice(start) = slice(start, length)
             let lenTmp = fresh ctx "sliceLen"
-            (HL.Builtin("__method_arr_slice", [HL.Var arrName; argExprs.[0]; HL.Var lenTmp]),
-             List.concat argPres @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))])
+            (HL.Builtin("method_arr_slice", [HL.Var arrName; argExprs.[0]; HL.Var lenTmp]),
+             List.concat argPres @ [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))])
         | "slice" ->
             // slice(start, end)
             (HL.Builtin(builtinName, HL.Var arrName :: argExprs), List.concat argPres)
         | "join" when args.Length = 0 ->
             // join() with no args = join with undefined (default comma)
-            (HL.Builtin("__method_arr_join", [HL.Var arrName; HL.Const Js.Value.Tagged.jsUndefined]), [])
+            (HL.Builtin("method_arr_join", [HL.Var arrName; HL.Const Js.Value.Tagged.jsUndefined]), [])
         | "join" ->
             // join(separator)
-            (HL.Builtin("__method_arr_join", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+            (HL.Builtin("method_arr_join", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
         | "concat" ->
             // concat(other) - concatenate two arrays
-            (HL.Builtin("__method_arr_concat", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+            (HL.Builtin("method_arr_concat", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
         | "fill" ->
             // fill(value) - fill array with value, returns array
-            (HL.Builtin("__method_arr_fill", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+            (HL.Builtin("method_arr_fill", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
         | "splice" when args.Length >= 2 ->
             // splice(start, deleteCount) - remove elements, return removed array
-            (HL.Builtin("__method_arr_splice", [HL.Var arrName; argExprs.[0]; argExprs.[1]]), List.concat argPres)
+            (HL.Builtin("method_arr_splice", [HL.Var arrName; argExprs.[0]; argExprs.[1]]), List.concat argPres)
         | "splice" when args.Length = 1 ->
             // splice(start) - remove from start to end
             let lenTmp = fresh ctx "spliceLen"
-            (HL.Builtin("__method_arr_splice", [HL.Var arrName; argExprs.[0]; HL.Var lenTmp]),
-             List.concat argPres @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))])
+            (HL.Builtin("method_arr_splice", [HL.Var arrName; argExprs.[0]; HL.Var lenTmp]),
+             List.concat argPres @ [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))])
         | "sort" ->
             // sort() - numeric sort in-place (no comparator support yet)
-            (HL.Builtin("__method_arr_sort_numeric", [HL.Var arrName]), List.concat argPres)
+            (HL.Builtin("method_arr_sort_numeric", [HL.Var arrName]), List.concat argPres)
         | "flat" ->
             // flat() - flatten one level of nested arrays
-            (HL.Builtin("__method_arr_flat", [HL.Var arrName]), List.concat argPres)
+            (HL.Builtin("method_arr_flat", [HL.Var arrName]), List.concat argPres)
 
         | "flatMap" ->
             // arr.flatMap(fn) -> for each elem, call fn(elem) which returns array, flatten one level
@@ -2555,14 +2685,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let jTmp = fresh ctx "j"
             let subElemTmp = fresh ctx "subElem"
             let innerBody = HL.seqList [
-                HL.Set(subElemTmp, HL.Builtin("__arr_get", [HL.Var subArrTmp; HL.Var jTmp]))
-                HL.Set(fresh ctx "_", HL.Builtin("__method_arr_push", [HL.Var resultArr; HL.Var subElemTmp]))
+                HL.Set(subElemTmp, HL.Builtin("arr_get", [HL.Var subArrTmp; HL.Var jTmp]))
+                HL.Set(fresh ctx "_", HL.Builtin("method_arr_push", [HL.Var resultArr; HL.Var subElemTmp]))
                 HL.Set(jTmp, HL.Op(IAdd W64, [HL.Var jTmp; HL.Const 8L]))
             ]
             let outerBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(subArrTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.Set(subLenTmp, HL.Builtin("__arr_len_smi", [HL.Var subArrTmp]))
+                HL.Set(subLenTmp, HL.Builtin("arr_len_smi", [HL.Var subArrTmp]))
                 HL.Set(jTmp, HL.Const 1L)  // Smi(0)
                 HL.While(HL.JsOp(JsLt, [HL.Var jTmp; HL.Var subLenTmp]), innerBody)
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
@@ -2571,9 +2701,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
-                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [HL.Var lenTmp]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("__small_arr_set_len", [HL.Var resultArr; HL.Const 0L]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultArr, HL.Builtin("arr_alloc", [HL.Var lenTmp]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("small_arr_set_len", [HL.Var resultArr; HL.Const 0L]))] @
                 [HL.Set(iTmp, HL.Const 1L)]
             ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
             (HL.Var resultArr, allPre @ [HL.While(HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp]), outerBody)])
@@ -2591,7 +2721,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let callRes = fresh ctx "feres"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(callRes, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
@@ -2600,7 +2730,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(iTmp, HL.Const 1L)]  // Smi(0) = 1
             (HL.Const Js.Value.Tagged.jsUndefined, allPre @ [HL.While(cond, loopBody)])
 
@@ -2614,9 +2744,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let mappedTmp = fresh ctx "mapped"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(mappedTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.Set(fresh ctx "_", HL.Builtin("__arr_set", [HL.Var resultArr; HL.Var iTmp; HL.Var mappedTmp]))
+                HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var resultArr; HL.Var iTmp; HL.Var mappedTmp]))
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
             let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
@@ -2624,8 +2754,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
-                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [HL.Var lenTmp]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultArr, HL.Builtin("arr_alloc", [HL.Var lenTmp]))] @
                 [HL.Set(iTmp, HL.Const 1L)]
             // Track result as array var for chaining
             ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
@@ -2641,12 +2771,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 // If test is truthy (not false=4, not undefined=3, not null=2, not 0=Smi(0)=1)
                 // Simple check: test != false(4) and test != Smi(0)=1
                 HL.If(HL.Var testTmp,
-                    HL.Set(fresh ctx "_", HL.Builtin("__method_arr_push", [HL.Var resultArr; HL.Var elemTmp])),
+                    HL.Set(fresh ctx "_", HL.Builtin("method_arr_push", [HL.Var resultArr; HL.Var elemTmp])),
                     HL.seqList [])
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
@@ -2657,9 +2787,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
-                [HL.Set(resultArr, HL.Builtin("__arr_alloc", [HL.Var lenTmp]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("__small_arr_set_len", [HL.Var resultArr; HL.Const 0L]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(resultArr, HL.Builtin("arr_alloc", [HL.Var lenTmp]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("small_arr_set_len", [HL.Var resultArr; HL.Const 0L]))] @
                 [HL.Set(iTmp, HL.Const 1L)]
             ctx.ArrayVars <- Set.add resultArr ctx.ArrayVars
             (HL.Var resultArr, allPre @ [HL.While(cond, loopBody)])
@@ -2673,7 +2803,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let iTmp = fresh ctx "i"
             let elemTmp = fresh ctx "elem"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(accTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
@@ -2684,7 +2814,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(accTmp, initVal)] @
                 [HL.Set(iTmp, HL.Const 1L)]
             (HL.Var accTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2699,7 +2829,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
@@ -2714,7 +2844,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(resultTmp, HL.Const Js.Value.Tagged.jsUndefined)] @
                 [HL.Set(iTmp, HL.Const 1L)]
             (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2730,7 +2860,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let testTmp = fresh ctx "test"
             let smiNeg1 = HL.Const ((-1L <<< 3) ||| 1L)  // Smi(-1)
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
@@ -2755,7 +2885,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(resultTmp, smiNeg1)] @
                 [HL.Set(iTmp, HL.Const 1L)]
             (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2770,7 +2900,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
@@ -2785,7 +2915,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))] @
                 [HL.Set(iTmp, HL.Const 1L)]
             (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2800,7 +2930,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [],  // truthy - continue
@@ -2815,7 +2945,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))] @
                 [HL.Set(iTmp, HL.Const 1L)]
             (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2831,12 +2961,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Check if idx is negative: compute adjusted = idx + len
             let allPre = idxPre @ [
                 HL.Set(idxTmp, idxExpr)
-                HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))
+                HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))
                 // If idx < 0, use idx + len, else use idx
                 HL.Set(negCheck, HL.JsOp(JsOp.JsLt, [HL.Var idxTmp; HL.Const 1L]))  // idx < Smi(0)
                 HL.Set(adjTmp, HL.Op(IAdd W64, [HL.Var idxTmp; HL.Op(ISub W64, [HL.Var lenTmp; HL.Const 1L])]))  // Smi add: idx + len
                 HL.Set(idxTmp, HL.If(HL.Var negCheck, HL.Var adjTmp, HL.Var idxTmp))
-                HL.Set(resultTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var idxTmp]))
+                HL.Set(resultTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var idxTmp]))
             ]
             (HL.Var resultTmp, allPre)
 
@@ -2850,7 +2980,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let loopBody = HL.seqList [
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))  // decrement Smi
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(accTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
             ]
             // Loop while i > 0 (Smi 0 = 1), i.e. i >= Smi(1) = 9
@@ -2860,7 +2990,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(accTmp, initVal)] @
                 [HL.Set(iTmp, HL.Var lenTmp)]  // start at len, will decrement before first access
             (HL.Var accTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2876,7 +3006,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
@@ -2890,7 +3020,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(resultTmp, HL.Const Js.Value.Tagged.jsUndefined)] @
                 [HL.Set(iTmp, HL.Var lenTmp)]
             (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2907,7 +3037,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let smiNeg1 = HL.Const ((-1L <<< 3) ||| 1L)
             let loopBody = HL.seqList [
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))
-                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrName; HL.Var iTmp]))
+                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
@@ -2921,7 +3051,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 List.concat argPres @
                 [HL.Set(fnTmp, argExprs.[0])] @
                 fnPtrStmts @
-                [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName]))] @
+                [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))] @
                 [HL.Set(resultTmp, smiNeg1)] @
                 [HL.Set(iTmp, HL.Var lenTmp)]
             (HL.Var resultTmp, allPre @ [HL.While(cond, loopBody)])
@@ -2936,7 +3066,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let reTmp = fresh ctx "re"
         let (strE, strPre) = compileExpr ctx strArg
         let strTmp = fresh ctx "str"
-        let resultExpr = HL.Builtin("__regex_test", [HL.Var reTmp; HL.Var strTmp])
+        let resultExpr = HL.Builtin("regex_test", [HL.Var reTmp; HL.Var strTmp])
         (resultExpr, rePre @ [HL.Set(reTmp, reE)] @ strPre @ [HL.Set(strTmp, strE)])
 
     | ECall(EProperty(reExpr, "exec"), [strArg])
@@ -2946,7 +3076,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (strE, strPre) = compileExpr ctx strArg
         let strTmp = fresh ctx "str"
         let resultTmp = fresh ctx "execResult"
-        let resultExpr = HL.Builtin("__regex_exec_from", [HL.Var reTmp; HL.Var strTmp; HL.Const 0L])
+        let resultExpr = HL.Builtin("regex_exec_from", [HL.Var reTmp; HL.Var strTmp; HL.Const 0L])
         ctx.ArrayVars <- Set.add resultTmp ctx.ArrayVars
         (HL.Var resultTmp, rePre @ [HL.Set(reTmp, reE)] @ strPre @ [HL.Set(strTmp, strE); HL.Set(resultTmp, resultExpr)])
 
@@ -2959,7 +3089,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (reE, rePre) = compileExpr ctx reArg
         let reTmp = fresh ctx "re"
         let resultTmp = fresh ctx "matchResult"
-        let resultExpr = HL.Builtin("__str_match_re", [HL.Var strTmp; HL.Var reTmp])
+        let resultExpr = HL.Builtin("str_match_re", [HL.Var strTmp; HL.Var reTmp])
         ctx.ArrayVars <- Set.add resultTmp ctx.ArrayVars
         (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE)] @ rePre @ [HL.Set(reTmp, reE); HL.Set(resultTmp, resultExpr)])
 
@@ -2973,7 +3103,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (replE, replPre) = compileExpr ctx replArg
         let replTmp = fresh ctx "repl"
         let resultTmp = fresh ctx "replResult"
-        let resultExpr = HL.Builtin("__str_replace_re", [HL.Var strTmp; HL.Var reTmp; HL.Var replTmp])
+        let resultExpr = HL.Builtin("str_replace_re", [HL.Var strTmp; HL.Var reTmp; HL.Var replTmp])
         ctx.StringVars <- Set.add resultTmp ctx.StringVars
         (HL.Var resultTmp, strPre @ [HL.Set(strTmp, strE)] @ rePre @ [HL.Set(reTmp, reE)] @ replPre @ [HL.Set(replTmp, replE); HL.Set(resultTmp, resultExpr)])
 
@@ -2984,13 +3114,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let strTmp = fresh ctx "str"
         let (reE, rePre) = compileExpr ctx reArg
         let reTmp = fresh ctx "re"
-        let resultExpr = HL.Builtin("__str_search_re", [HL.Var strTmp; HL.Var reTmp])
+        let resultExpr = HL.Builtin("str_search_re", [HL.Var strTmp; HL.Var reTmp])
         (resultExpr, strPre @ [HL.Set(strTmp, strE)] @ rePre @ [HL.Set(reTmp, reE)])
 
     | ECall(EProperty(strExpr, methodName), args)
         when (match strExpr with EString _ -> true | EVar v -> Set.contains v ctx.StringVars | _ -> false) &&
              (match methodName with
-              | "charAt" | "charCodeAt" | "substring" | "substr" | "slice"
+              | "charAt" | "charCodeAt" | "codePointAt" | "substring" | "substr" | "slice"
               | "indexOf" | "lastIndexOf" | "includes" | "split" | "replace" | "replaceAll"
               | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
               | "startsWith" | "endsWith" | "repeat" | "padStart" | "padEnd"
@@ -3000,13 +3130,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (strE, strPre) = compileExpr ctx strExpr
         let strTmp = fresh ctx "str"
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
-        let builtinName = sprintf "__method_str_%s" methodName
+        let builtinName = sprintf "method_str_%s" methodName
         let builtinArgs =
             match methodName with
             | "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" ->
                 // No args (unary)
                 [HL.Var strTmp]
-            | "charAt" | "charCodeAt" | "startsWith" | "endsWith" | "includes" | "repeat" | "lastIndexOf" ->
+            | "charAt" | "charCodeAt" | "codePointAt" | "startsWith" | "endsWith" | "includes" | "repeat" | "lastIndexOf" ->
                 // One arg
                 let arg0 = if argExprs.Length > 0 then argExprs.[0] else HL.Const 1L  // default Smi(0)
                 [HL.Var strTmp; arg0]
@@ -3070,7 +3200,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(negCheck, HL.JsOp(JsOp.JsLt, [HL.Var idxTmp; HL.Const 1L]))
                 HL.Set(adjTmp, HL.Op(IAdd W64, [HL.Var idxTmp; HL.Op(ISub W64, [HL.Var lenTmp; HL.Const 1L])]))
                 HL.Set(idxTmp, HL.If(HL.Var negCheck, HL.Var adjTmp, HL.Var idxTmp))
-                HL.Set(strResult, HL.Builtin("__method_str_charAt", [HL.Var strTmp; HL.Var idxTmp]))
+                HL.Set(strResult, HL.Builtin("method_str_charAt", [HL.Var strTmp; HL.Var idxTmp]))
             ]
             (HL.Var strResult, pre)
         | "concat" ->
@@ -3081,7 +3211,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             for argE in argExprs do
                 let tmpName = fresh ctx "concatTmp"
                 ctx.StringVars <- Set.add tmpName ctx.StringVars
-                extraPre <- extraPre @ [HL.Set(tmpName, HL.Builtin("__str_concat", [curExpr; argE]))]
+                extraPre <- extraPre @ [HL.Set(tmpName, HL.Builtin("str_concat", [curExpr; argE]))]
                 curExpr <- HL.Var tmpName
             (curExpr, allPre @ extraPre)
         | _ ->
@@ -3168,10 +3298,63 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             else if List.isEmpty argExprs then [HL.Const(SpecialValues.undefinedValue())]
             else argExprs
         // Call with closure as first argument; pass 'this' for prototype methods
+        // Always pass receiver as thisArg in JsCall convention (accessible via `this` keyword at [RBP+16])
         let callArgs =
             if passThis then HL.Var methodTmp :: HL.Var objTmp :: paddedArgs
             else HL.Var methodTmp :: paddedArgs
-        (HL.JsCallIndirect(funcPtr, jsUndefined, callArgs), allPre)
+        (HL.JsCallIndirect(funcPtr, HL.Var objTmp, callArgs), allPre)
+
+    | ECall(EIndex(obj, idx), args) ->
+        // Computed property method call: obj[expr](args)
+        // 1. Evaluate obj and idx
+        // 2. Get method via symbol/string/smi dispatch
+        // 3. Extract function pointer from closure
+        // 4. Call with this=obj
+
+        let (objExpr, objPre) = compileExpr ctx obj
+        let (idxExpr, idxPre) = compileExpr ctx idx
+        let objTmp = fresh ctx "crecv"
+        let idxTmp = fresh ctx "cidx"
+        let methodTmp = fresh ctx "cmethod"
+
+        // Compile arguments
+        let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
+
+        // Dispatch on idx type to get the method value
+        let idxTag = HL.Op(IAnd W64, [HL.Var idxTmp; HL.Const 7L])
+        // Symbol path (tag = 6)
+        let isSymbol = HL.Op(ICmp(W64, Eq), [idxTag; HL.Const Js.Value.Tagged.Tag.Symbol])
+        let symKeyTmp = fresh ctx "csymKey"
+        ctx.StringVars <- Set.add symKeyTmp ctx.StringVars
+        let symbolGet = HL.seqList [
+            HL.Set(symKeyTmp, HL.Builtin("symbol_to_key", [HL.Var idxTmp]))
+            HL.Set(methodTmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; HL.Var symKeyTmp]))
+        ]
+        // String path (heap tag = 1)
+        let isHeap = HL.Op(IAnd W64, [
+            HL.Op(ICmp(W64, Eq), [idxTag; HL.Const 0L]);
+            HL.Op(ICmp(W64, Ne), [HL.Var idxTmp; HL.Const 0L])])
+        let heapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var idxTmp; HL.HeapBase]))
+        let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
+        let stringGet = HL.Set(methodTmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; HL.Var idxTmp]))
+        // Smi path: slot-based get
+        let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
+        let (smiGetExpr, smiGetStmts) = emitGenericIndexGet ctx (HL.Var objTmp) slotIdx
+        let smiGet = HL.seqList (smiGetStmts @ [HL.Set(methodTmp, smiGetExpr)])
+        let getBranch = HL.If(isSymbol, symbolGet, HL.If(isString, stringGet, smiGet))
+
+        // Extract function pointer from method closure
+        let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var methodTmp)
+
+        let allPre =
+            objPre @ idxPre @
+            [HL.Set(objTmp, objExpr); HL.Set(idxTmp, idxExpr); getBranch] @
+            List.concat argPres @
+            funcPtrStmts
+
+        // Call with this=obj, closure as first arg
+        let callArgs = HL.Var methodTmp :: argExprs
+        (HL.JsCallIndirect(funcPtr, HL.Var objTmp, callArgs), allPre)
 
     | ECall(EFunction(_, _, _) as funcExpr, args) ->
         // IIFE: immediately invoked function expression
@@ -3263,7 +3446,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EProperty(EVar arrName, "length") when Set.contains arrName ctx.ArrayVars ->
         // JsArray .length access using builtin
-        (HL.Builtin("__arr_len_smi", [HL.Var arrName]), [])
+        (HL.Builtin("arr_len_smi", [HL.Var arrName]), [])
 
     | EProperty(arrExpr, "length")
         when (match arrExpr with
@@ -3285,7 +3468,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let arrTmp = fresh ctx "arrLen"
         ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
         let (arrE, arrPre) = compileExpr ctx arrExpr
-        (HL.Builtin("__arr_len_smi", [HL.Var arrTmp]), arrPre @ [HL.Set(arrTmp, arrE)])
+        (HL.Builtin("arr_len_smi", [HL.Var arrTmp]), arrPre @ [HL.Set(arrTmp, arrE)])
 
     // General .length fallback: runtime type-checked (works for function return values etc.)
     | EProperty(expr, "length")
@@ -3295,7 +3478,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
               | _ -> false) ->
         let (valE, valPre) = compileExpr ctx expr
         let tmp = fresh ctx "rtLen"
-        (HL.Var tmp, valPre @ [HL.Set(tmp, HL.Builtin("__runtime_length", [valE]))])
+        (HL.Var tmp, valPre @ [HL.Set(tmp, HL.Builtin("runtime_length", [valE]))])
 
     | EProperty(EVar ctorName, "prototype")
         when Map.containsKey ctorName ctx.PrototypeValues ->
@@ -3445,7 +3628,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (nameStr, namePre) = emitStringAlloc ctx name
                 let globalThisOff = NetRuntime.getGlobalThis()
                 let tmp = fresh ctx "gs"
-                (v, pre @ namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
+                (v, pre @ namePre @ [HL.Set(tmp, HL.Builtin("obj_set_prop",
                     [HL.Const globalThisOff; nameStr; v]))])
 
     | EAssign(EProperty(EVar ctorName, "prototype"), value)
@@ -3508,7 +3691,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         if not (Map.containsKey prop layout) then
             let slotIdx = nextSlot layout
             ctx.ObjectLayouts <- Map.add protoVar (Map.add prop slotIdx layout) ctx.ObjectLayouts
-        (HL.Var setResult, protoAllocStmts @ valPre @ namePre @ [HL.Set(setResult, HL.Builtin("__obj_set_prop", [HL.Var protoVar; nameStr; valExpr]))])
+        (HL.Var setResult, protoAllocStmts @ valPre @ namePre @ [HL.Set(setResult, HL.Builtin("obj_set_prop", [HL.Var protoVar; nameStr; valExpr]))])
 
     | EAssign(EProperty(EVar objName, prop), value) ->
         // Property assignment on known variable
@@ -3616,7 +3799,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // JsArray index assignment: arr[idx] = value using __arr_set builtin
         let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
-        (HL.Builtin("__arr_set", [HL.Var arrName; idxExpr; valExpr]), idxPre @ valPre)
+        (HL.Builtin("arr_set", [HL.Var arrName; idxExpr; valExpr]), idxPre @ valPre)
 
     | EAssign(EIndex(arr, idx), value) when isStringExpr ctx idx ->
         // String-keyed property assignment: obj[strExpr] = value using __obj_set_prop
@@ -3624,11 +3807,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
         let resultTmp = fresh ctx "setProp"
-        (HL.Var resultTmp, arrPre @ idxPre @ valPre @ [HL.Set(resultTmp, HL.Builtin("__obj_set_prop", [arrExpr; idxExpr; valExpr]))])
+        (HL.Var resultTmp, arrPre @ idxPre @ valPre @ [HL.Set(resultTmp, HL.Builtin("obj_set_prop", [arrExpr; idxExpr; valExpr]))])
 
     | EAssign(EIndex(arr, idx), value) ->
         // Object-based arr[idx] = value
-        // Runtime check: if idx is a string, use __obj_set_prop; else use Smi slot index
+        // Runtime check: symbol key, string key, or Smi slot index
         match arr, idx with
         | EVar arrName, ENumber n when canBeSmi n ->
             let intIdx = int n
@@ -3643,20 +3826,28 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let arrTmp = fresh ctx "arr"
         let idxTmp = fresh ctx "idx"
         let valTmp = fresh ctx "setVal"
-        // Check if idx is a string (tag=0, heap tag=1)
         let idxTag = HL.Op(IAnd W64, [HL.Var idxTmp; HL.Const 7L])
+        // Check if idx is a symbol immediate (tag = 6)
+        let isSymbol = HL.Op(ICmp(W64, Eq), [idxTag; HL.Const Js.Value.Tagged.Tag.Symbol])
+        let symKeyTmp = fresh ctx "symSetKey"
+        ctx.StringVars <- Set.add symKeyTmp ctx.StringVars
+        let symbolSet = HL.seqList [
+            HL.Set(symKeyTmp, HL.Builtin("symbol_to_key", [HL.Var idxTmp]))
+            HL.Set(valTmp, HL.Builtin("obj_set_prop", [HL.Var arrTmp; HL.Var symKeyTmp; valExpr]))
+        ]
+        // Check if idx is a string (tag=0, heap tag=1)
         let isHeap = HL.Op(IAnd W64, [
             HL.Op(ICmp(W64, Eq), [idxTag; HL.Const 0L]);
             HL.Op(ICmp(W64, Ne), [HL.Var idxTmp; HL.Const 0L])])
         let heapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var idxTmp; HL.HeapBase]))
         let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
         // String path: __obj_set_prop
-        let strSet = HL.Set(valTmp, HL.Builtin("__obj_set_prop", [HL.Var arrTmp; HL.Var idxTmp; valExpr]))
+        let strSet = HL.Set(valTmp, HL.Builtin("obj_set_prop", [HL.Var arrTmp; HL.Var idxTmp; valExpr]))
         // Smi path: slot-based set
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
         let (_, smiSetStmts) = emitGenericIndexSet ctx (HL.Var arrTmp) slotIdx valExpr
         let smiSet = HL.seqList (smiSetStmts @ [HL.Set(valTmp, valExpr)])
-        let branch = HL.If(isString, strSet, smiSet)
+        let branch = HL.If(isSymbol, symbolSet, HL.If(isString, strSet, smiSet))
         (HL.Var valTmp, arrPre @ idxPre @ valPre @
             [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr); branch])
 
@@ -3841,7 +4032,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     | EVar srcName ->
                         match Map.tryFind srcName ctx.ObjectLayouts with
                         | Some srcLayout ->
-                            let sortedSlots = srcLayout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> not (k.StartsWith("__")))
+                            let sortedSlots = srcLayout |> Map.toList |> List.sortBy snd |> List.filter (fun (k, _) -> k <> "__proto__")
                             for (prop, srcSlotIdx) in sortedSlots do
                                 let srcSlotConst = HL.Const (int64 srcSlotIdx)
                                 let (getExpr, getStmts) = emitObjGet ctx (HL.Var srcName) srcSlotConst
@@ -3890,12 +4081,23 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let (nameExpr, namePre) =
                         match key with
                         | PropName name -> emitStringAlloc ctx name
-                        | PropExpr keyExpr -> compileExpr ctx keyExpr
+                        | PropExpr keyExpr ->
+                            // Computed key may be a symbol - convert via __symbol_to_key if so
+                            let (kE, kPre) = compileExpr ctx keyExpr
+                            let kTmp = fresh ctx "ckey"
+                            let kTag = HL.Op(IAnd W64, [HL.Var kTmp; HL.Const 7L])
+                            let isSymbol = HL.Op(ICmp(W64, Eq), [kTag; HL.Const Js.Value.Tagged.Tag.Symbol])
+                            let resolvedTmp = fresh ctx "rkey"
+                            ctx.StringVars <- Set.add resolvedTmp ctx.StringVars
+                            let resolve = HL.If(isSymbol,
+                                HL.Set(resolvedTmp, HL.Builtin("symbol_to_key", [HL.Var kTmp])),
+                                HL.Set(resolvedTmp, HL.Var kTmp))
+                            (HL.Var resolvedTmp, kPre @ [HL.Set(kTmp, kE); resolve])
                         | PropSpread -> compileExpr ctx valueExpr  // shouldn't reach here
                     let (valExpr, valPre) = compileExpr ctx valueExpr
                     let resultTmp = fresh ctx "setProp"
                     namePre @ valPre @ [
-                        HL.Set(resultTmp, HL.Builtin("__obj_set_prop", [HL.Var objTmp; nameExpr; valExpr]))
+                        HL.Set(resultTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; nameExpr; valExpr]))
                     ]
                 )
             (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)] @ propStmts)
@@ -3936,12 +4138,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let arrTmp = fresh ctx "arr"
             let numElems = int64 elems.Length
             let smiLen = HL.Const ((numElems <<< 3) ||| 1L)
-            let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiLen]))
+            let allocStmt = HL.Set(arrTmp, HL.Builtin("arr_alloc", [smiLen]))
             let elemStmts =
                 elems |> List.mapi (fun i elem ->
                     let (elemE, elemPre) = compileExpr ctx elem
                     let smiIdx = HL.Const ((int64 i <<< 3) ||| 1L)
-                    elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_set", [HL.Var arrTmp; smiIdx; elemE]))])
+                    elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var arrTmp; smiIdx; elemE]))])
                 |> List.concat
             (HL.Var arrTmp, [allocStmt] @ elemStmts)
         else
@@ -3950,7 +4152,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // so subsequent heap allocations don't overwrite the pushed elements.
             let arrTmp = fresh ctx "sarr"
             let smiZero = HL.Const 1L  // Smi 0
-            let allocStmt = HL.Set(arrTmp, HL.Builtin("__arr_alloc", [smiZero]))
+            let allocStmt = HL.Set(arrTmp, HL.Builtin("arr_alloc", [smiZero]))
             let pushStmts =
                 elems |> List.collect (fun elem ->
                     match elem with
@@ -3963,13 +4165,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                         let elemTmp = fresh ctx "se"
                         let smiOne = HL.Const ((1L <<< 3) ||| 1L)  // Smi 1
                         // Get length as Smi
-                        let lenExpr = HL.Builtin("__arr_len_smi", [HL.Var srcTmp])
+                        let lenExpr = HL.Builtin("arr_len_smi", [HL.Var srcTmp])
                         // Loop: for (i = 0; i < len; i++)
                         let loop = HL.While(
                             HL.Op(ICmp(W64, Lt), [HL.Var idxTmp; HL.Var lenTmp]),
                             HL.seqList [
-                                HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var srcTmp; HL.Var idxTmp]))
-                                HL.Set(fresh ctx "_", HL.Builtin("__arr_push", [HL.Var arrTmp; HL.Var elemTmp]))
+                                HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var srcTmp; HL.Var idxTmp]))
+                                HL.Set(fresh ctx "_", HL.Builtin("arr_push", [HL.Var arrTmp; HL.Var elemTmp]))
                                 HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; smiOne]))
                             ])
                         innerPre @ [
@@ -3980,13 +4182,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                         ]
                     | _ ->
                         let (elemE, elemPre) = compileExpr ctx elem
-                        elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("__arr_push", [HL.Var arrTmp; elemE]))]
+                        elemPre @ [HL.Set(fresh ctx "_", HL.Builtin("arr_push", [HL.Var arrTmp; elemE]))]
                 )
             // Fix up alloc pointer: pushes wrote past the allocated header.
             // Call __arr_fixup_alloc which recomputes and bumps the alloc pointer
             // based on the array's actual length.
             let allocFixup = [
-                HL.Set(fresh ctx "_", HL.Builtin("__arr_fixup_alloc", [HL.Var arrTmp]))
+                HL.Set(fresh ctx "_", HL.Builtin("arr_fixup_alloc", [HL.Var arrTmp]))
             ]
             ctx.ArrayVars <- Set.add arrTmp ctx.ArrayVars
             (HL.Var arrTmp, [allocStmt] @ pushStmts @ allocFixup)
@@ -4001,29 +4203,36 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let resultTmp = fresh ctx "arrElem"
             let lenTmp = fresh ctx "arrLen"
             let check = HL.Op(ICmp(W64, Lt), [idxExpr; HL.Var lenTmp])
-            let getExpr = HL.Builtin("__arr_get", [HL.Var arrName; idxExpr])
+            let getExpr = HL.Builtin("arr_get", [HL.Var arrName; idxExpr])
             let branch = HL.If(check, HL.Set(resultTmp, getExpr), HL.Set(resultTmp, HL.Const Js.Value.Tagged.jsUndefined))
-            (HL.Var resultTmp, idxPre @ [HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrName])); branch])
+            (HL.Var resultTmp, idxPre @ [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName])); branch])
         | _ ->
-            (HL.Builtin("__arr_get", [HL.Var arrName; idxExpr]), idxPre)
+            (HL.Builtin("arr_get", [HL.Var arrName; idxExpr]), idxPre)
 
     | EIndex(arr, idx) when isStringExpr ctx idx ->
         // String-keyed property access: obj[strExpr] using __obj_get_by_name
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
         let resultTmp = fresh ctx "getByName"
-        (HL.Var resultTmp, arrPre @ idxPre @ [HL.Set(resultTmp, HL.Builtin("__obj_get_by_name", [arrExpr; idxExpr]))])
+        (HL.Var resultTmp, arrPre @ idxPre @ [HL.Set(resultTmp, HL.Builtin("obj_get_by_name", [arrExpr; idxExpr]))])
 
     | EIndex(arr, idx) ->
         // Generic indexed access: arr[idx]
-        // Runtime check: if idx is a string (tag=0, heap tag=1), use __obj_get_by_name
-        // Otherwise: treat as Smi numeric index
+        // Runtime check: string key, symbol key, or Smi numeric index
         let (arrExpr, arrPre) = compileExpr ctx arr
         let (idxExpr, idxPre) = compileExpr ctx idx
         let arrTmp = fresh ctx "iarr"
         let idxTmp = fresh ctx "iidx"
         let resultTmp = fresh ctx "idxResult"
         let idxTag = HL.Op(IAnd W64, [HL.Var idxTmp; HL.Const 7L])
+        // Check if idx is a symbol immediate (tag = 6)
+        let isSymbol = HL.Op(ICmp(W64, Eq), [idxTag; HL.Const Js.Value.Tagged.Tag.Symbol])
+        let symKeyTmp = fresh ctx "symKey"
+        ctx.StringVars <- Set.add symKeyTmp ctx.StringVars
+        let symbolGet = HL.seqList [
+            HL.Set(symKeyTmp, HL.Builtin("symbol_to_key", [HL.Var idxTmp]))
+            HL.Set(resultTmp, HL.Builtin("obj_get_by_name", [HL.Var arrTmp; HL.Var symKeyTmp]))
+        ]
         // Check if idx is heap pointer (tag=0) and non-null
         let isHeap = HL.Op(IAnd W64, [
             HL.Op(ICmp(W64, Eq), [idxTag; HL.Const 0L]);
@@ -4032,12 +4241,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let heapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var idxTmp; HL.HeapBase]))
         let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
         // String path: __obj_get_by_name
-        let stringGet = HL.Set(resultTmp, HL.Builtin("__obj_get_by_name", [HL.Var arrTmp; HL.Var idxTmp]))
+        let stringGet = HL.Set(resultTmp, HL.Builtin("obj_get_by_name", [HL.Var arrTmp; HL.Var idxTmp]))
         // Smi path: slot-based get
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
         let (smiGetExpr, smiGetStmts) = emitGenericIndexGet ctx (HL.Var arrTmp) slotIdx
         let smiGet = HL.seqList (smiGetStmts @ [HL.Set(resultTmp, smiGetExpr)])
-        let branch = HL.If(isString, stringGet, smiGet)
+        let branch = HL.If(isSymbol, symbolGet, HL.If(isString, stringGet, smiGet))
         (HL.Var resultTmp, arrPre @ idxPre @ [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr); branch])
 
     | EThis ->
@@ -4096,14 +4305,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (_, setSizeStmts) = emitObjSet ctx (HL.Var mapTmp) (HL.Const 0L) (HL.Var newSizeTmp)
         let loopBody = HL.seqList [
             // Get pair from entries array
-            HL.Set(pairTmp, HL.Builtin("__arr_get", [HL.Var arrTmp; HL.Var iTmp]))
+            HL.Set(pairTmp, HL.Builtin("arr_get", [HL.Var arrTmp; HL.Var iTmp]))
             // Get key = pair[0] (Smi index 0 = 1L)
-            HL.Set(keyTmp, HL.Builtin("__arr_get", [HL.Var pairTmp; HL.Const 1L]))
+            HL.Set(keyTmp, HL.Builtin("arr_get", [HL.Var pairTmp; HL.Const 1L]))
             // Get value = pair[1] (Smi index 1 = 9L)
-            HL.Set(valTmp, HL.Builtin("__arr_get", [HL.Var pairTmp; HL.Const 9L]))
+            HL.Set(valTmp, HL.Builtin("arr_get", [HL.Var pairTmp; HL.Const 9L]))
             // Convert key to string and set property
-            HL.Set(keyStrTmp, HL.Builtin("__to_string", [HL.Var keyTmp]))
-            HL.Set(setPropTmp, HL.Builtin("__obj_set_prop", [HL.Var mapTmp; HL.Var keyStrTmp; HL.Var valTmp]))
+            HL.Set(keyStrTmp, HL.Builtin("to_string", [HL.Var keyTmp]))
+            HL.Set(setPropTmp, HL.Builtin("obj_set_prop", [HL.Var mapTmp; HL.Var keyStrTmp; HL.Var valTmp]))
             // Increment __size
             HL.seqList sizeStmts
             HL.Set(sizeTmp, sizeExpr)
@@ -4114,7 +4323,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let allStmts =
             allocPre @ [HL.Set(mapTmp, allocExpr)] @ initSizeStmts @ arrPre @
             [HL.Set(arrTmp, arrE)
-             HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrTmp]))
+             HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrTmp]))
              HL.Set(iTmp, HL.Const 1L)
              HL.While(HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp]), loopBody)]
         (HL.Var mapTmp, allStmts)
@@ -4154,9 +4363,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let incrSize = HL.Op(IAdd W64, [HL.Var sizeTmp; HL.Const 8L])
         let (_, setSizeStmts) = emitObjSet ctx (HL.Var setTmp) (HL.Const 0L) (HL.Var newSizeTmp)
         let loopBody = HL.seqList [
-            HL.Set(elemTmp, HL.Builtin("__arr_get", [HL.Var arrTmp; HL.Var iTmp]))
-            HL.Set(keyStrTmp, HL.Builtin("__smi_to_string", [HL.Var elemTmp]))
-            HL.Set(addTmp, HL.Builtin("__obj_set_prop", [HL.Var setTmp; HL.Var keyStrTmp; HL.Const(SpecialValues.trueValue())]))
+            HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrTmp; HL.Var iTmp]))
+            HL.Set(keyStrTmp, HL.Builtin("smi_to_string", [HL.Var elemTmp]))
+            HL.Set(addTmp, HL.Builtin("obj_set_prop", [HL.Var setTmp; HL.Var keyStrTmp; HL.Const(SpecialValues.trueValue())]))
             // Increment __size
             HL.seqList sizeStmts
             HL.Set(sizeTmp, sizeExpr)
@@ -4167,10 +4376,27 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let allStmts =
             allocPre @ [HL.Set(setTmp, allocExpr)] @ initSizeStmts @ arrPre @
             [HL.Set(arrTmp, arrE)
-             HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var arrTmp]))
+             HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrTmp]))
              HL.Set(iTmp, HL.Const 1L)
              HL.While(HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp]), loopBody)]
         (HL.Var setTmp, allStmts)
+
+    // ========================================================================
+    // WeakMap / WeakSet (Round 8)
+    // ========================================================================
+    | ENew(EVar "WeakMap", []) ->
+        // new WeakMap() -> allocate empty object (no size tracking needed)
+        let objTmp = fresh ctx "wmap"
+        let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
+        let (allocExpr, allocPre) = emitObjAlloc ctx 16 emptyShape.Id
+        (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)])
+
+    | ENew(EVar "WeakSet", []) ->
+        // new WeakSet() -> allocate empty object
+        let objTmp = fresh ctx "wset"
+        let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
+        let (allocExpr, allocPre) = emitObjAlloc ctx 16 emptyShape.Id
+        (HL.Var objTmp, allocPre @ [HL.Set(objTmp, allocExpr)])
 
     // new RegExp(pattern) or new RegExp(pattern, flags)
     | ENew(EVar "RegExp", args) when args.Length >= 1 && args.Length <= 2 ->
@@ -4181,7 +4407,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (flagsE, flagsPre) = compileExpr ctx flagsArg
         let flagsTmp = fresh ctx "re_flags"
         let compiledTmp = fresh ctx "re_new"
-        let compileCall = HL.Builtin("__regex_compile", [HL.Var patTmp; HL.Var flagsTmp])
+        let compileCall = HL.Builtin("regex_compile", [HL.Var patTmp; HL.Var flagsTmp])
         ctx.RegExpVars <- Set.add compiledTmp ctx.RegExpVars
         (HL.Var compiledTmp, patPre @ [HL.Set(patTmp, patE)] @ flagsPre @ [HL.Set(flagsTmp, flagsE); HL.Set(compiledTmp, compileCall)])
 
@@ -4255,7 +4481,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [HL.Set(newObjTmp, newObjExpr)] @
             protoSetStmts @
             ctorStrPre @
-            [HL.Set(ctorTagTmp, HL.Builtin("__obj_set_prop", [HL.Var newObjTmp; ctorStrExpr; HL.Const ctorSmi]))]
+            [HL.Set(ctorTagTmp, HL.Builtin("obj_set_prop", [HL.Var newObjTmp; ctorStrExpr; HL.Const ctorSmi]))]
 
         (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
 
@@ -4321,7 +4547,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> Set.remove funcName  // Named function expressions can reference themselves
             |> fun s -> Set.difference s paramSet
             |> fun s -> Set.difference s ctx.KnownFunctions
-            |> Set.filter (fun name -> not (isPreludeGlobal name))  // Globals handled by compile-time patterns
+            |> Set.filter (fun name -> not (isPreludeGlobal name))
             |> Set.toList
             |> List.sort  // Deterministic order
 
@@ -4365,6 +4591,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           KnownFunctions = Set.add funcName ctx.KnownFunctions
                           BoxedVars = innerBoxedVars
                           InThisFunction = bodyUsesThis
+                          InEscapingFunction = true
                           DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading preamble
@@ -4473,8 +4700,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let promiseValue =
                 let stateTmp = fresh ctx "promiseState"
                 let valueTmpResult = fresh ctx "promiseVal"
-                let stateExpr = HL.Builtin("__promise_get_state", [HL.Var valueTmp])
-                let valueExpr = HL.Builtin("__promise_get_value", [HL.Var valueTmp])
+                let stateExpr = HL.Builtin("promise_get_state", [HL.Var valueTmp])
+                let valueExpr = HL.Builtin("promise_get_value", [HL.Var valueTmp])
                 HL.seqList [
                     HL.Set(stateTmp, stateExpr)
                     HL.Set(valueTmpResult,
@@ -4545,7 +4772,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ) |> List.concat
 
         // Create promise via builtin call
-        let promiseCreateExpr = HL.Builtin("__promise_create", [HL.Const 0L])
+        let promiseCreateExpr = HL.Builtin("promise_create", [HL.Const 0L])
 
         // Compile body statements (which may contain await expressions)
         // The body will use SReturn which will resolve the promise and return it
@@ -4663,6 +4890,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           KnownFunctions = Set.add funcName (Set.add bodyFuncName ctx.KnownFunctions)
                           GeneratorStateVar = Some genStateTmp
                           AsyncPromiseVar = None
+                          InEscapingFunction = true
                           DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList bodyLiftedParams) |> Set.union (Set.ofList bodyCaptured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading for body function
@@ -4678,7 +4906,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let bodyExpr = HL.seqList (
             bodyCaptureLoads @
             bodyStmts @
-            [HL.Set(fresh funcCtx "_done", HL.Builtin("__gen_set_done", [HL.Var genStateTmp]))
+            [HL.Set(fresh funcCtx "_done", HL.Builtin("gen_set_done", [HL.Var genStateTmp]))
              HL.Return [HL.Const(SpecialValues.undefinedValue())]]
         )
 
@@ -4839,7 +5067,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let returnBody = HL.seqList (
             retGenStateLoadStmts @
             [HL.Set(retGsVar, retGenStateLoad)
-             HL.Set(fresh returnCtx "_", HL.Builtin("__gen_set_done", [HL.Var retGsVar]))] @
+             HL.Set(fresh returnCtx "_", HL.Builtin("gen_set_done", [HL.Var retGsVar]))] @
             retDoneAllocPre @ [HL.Set(retDoneObj, retDoneAlloc)] @
             retSetVal @ retSetDone @
             [HL.Return [HL.Var retDoneObj]]
@@ -4940,7 +5168,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ) |> List.concat
 
         // Create genState
-        let genStateCreate = HL.Builtin("__gen_create", [HL.Const 0L])
+        let genStateCreate = HL.Builtin("gen_create", [HL.Const 0L])
 
         // Create body closure (captures genState + params + outer captures)
         let (bodyClosureAlloc, bodyAllocStmts) = emitClosureAlloc ctx (List.length bodyCaptured)
@@ -5048,8 +5276,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     // Non-Smi: use __to_string builtin (handles bool, null, undefined, heap strings)
                     let toStrExpr =
                         HL.If(isSmi,
-                            HL.Builtin("__smi_to_string", [HL.Var valTmp]),
-                            HL.Builtin("__to_string", [HL.Var valTmp]))
+                            HL.Builtin("smi_to_string", [HL.Var valTmp]),
+                            HL.Builtin("to_string", [HL.Var valTmp]))
                     ctx.StringVars <- Set.add resultTmp ctx.StringVars
                     segments.Add((HL.Var resultTmp, exprPre @ [
                         HL.Set(valTmp, exprVal)
@@ -5071,7 +5299,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let (segExpr, segPre) = segments.[i]
                 let segTmp = fresh ctx "tmplSeg"
                 let resultTmp = fresh ctx "tmplR"
-                let concatExpr = HL.Builtin("__str_concat", [accExpr; HL.Var segTmp])
+                let concatExpr = HL.Builtin("str_concat", [accExpr; HL.Var segTmp])
                 accPre <- accPre @ segPre @ [
                     HL.Set(segTmp, segExpr)
                     HL.Set(resultTmp, concatExpr)
@@ -5089,7 +5317,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (flagsExpr, flagsPre) = emitStringAlloc ctx flags
         let flagsTmp = fresh ctx "re_flags"
         let compiledTmp = fresh ctx "re_compiled"
-        let compileCall = HL.Builtin("__regex_compile", [HL.Var patTmp; HL.Var flagsTmp])
+        let compileCall = HL.Builtin("regex_compile", [HL.Var patTmp; HL.Var flagsTmp])
         let allPre = patPre @ [HL.Set(patTmp, patExpr)] @ flagsPre @ [HL.Set(flagsTmp, flagsExpr); HL.Set(compiledTmp, compileCall)]
         ctx.RegExpVars <- Set.add compiledTmp ctx.RegExpVars
         (HL.Var compiledTmp, allPre)
@@ -5146,6 +5374,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx (EArray elems)
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | Some (EBuiltinCall("build_arguments", []) as expr) ->
+            // $build_arguments() returns an array: track as array variable
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | Some (ENew(EVar "Map", _) as expr) ->
             // Map constructor: track as MapVar
             ctx.MapVars <- Set.add name ctx.MapVars
@@ -5155,6 +5389,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some (ENew(EVar "Set", _) as expr) ->
             // Set constructor: track as SetVar
             ctx.SetVars <- Set.add name ctx.SetVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (ENew(EVar "WeakMap", _) as expr) ->
+            ctx.WeakMapVars <- Set.add name ctx.WeakMapVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | Some (ENew(EVar "WeakSet", _) as expr) ->
+            ctx.WeakSetVars <- Set.add name ctx.WeakSetVars
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
@@ -5333,6 +5577,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
+        | ENew(EVar "WeakMap", _) as expr ->
+            ctx.WeakMapVars <- Set.add name ctx.WeakMapVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
+        | ENew(EVar "WeakSet", _) as expr ->
+            ctx.WeakSetVars <- Set.add name ctx.WeakSetVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
+
         | ECall(EProperty(EVar arrName, methodName), _) as expr
             when Set.contains arrName ctx.ArrayVars &&
                  (match methodName with
@@ -5505,14 +5759,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ctx.ConstVars <- savedConstVars
             ctx.LoopDepth <- savedLoopDepth
             let loopBody = HL.seqList [
-                HL.Set(varName, HL.Builtin("__arr_get", [HL.Var keysTmp; HL.Var iTmp]))
+                HL.Set(varName, HL.Builtin("arr_get", [HL.Var keysTmp; HL.Var iTmp]))
                 bodyStmt
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
             let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
             HL.seqList (objPre @ [
-                HL.Set(keysTmp, HL.Builtin("__obj_keys", [objExpr]))
-                HL.Set(lenTmp, HL.Builtin("__arr_len_smi", [HL.Var keysTmp]))
+                HL.Set(keysTmp, HL.Builtin("obj_keys_enum", [objExpr]))
+                HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var keysTmp]))
                 HL.Set(iTmp, HL.Const 1L)  // Smi(0)
                 HL.While(cond, loopBody)
             ])
@@ -5558,7 +5812,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | None -> (HL.Const(SpecialValues.undefinedValue()), [])
             let doneTmp = fresh ctx "_done"
             HL.seqList(pre @ [
-                HL.Set(doneTmp, HL.Builtin("__gen_set_done", [HL.Var genStateVar]))
+                HL.Set(doneTmp, HL.Builtin("gen_set_done", [HL.Var genStateVar]))
                 HL.Return [value]
             ])
         | None ->
@@ -5676,6 +5930,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               KnownFunctions = Set.add name ctx.KnownFunctions
                               BoxedVars = innerBoxedVars
                               InThisFunction = bodyUsesThis
+                              InEscapingFunction = true
                               DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
@@ -5786,6 +6041,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               Locals = Set.empty
                               KnownFunctions = Set.add name ctx.KnownFunctions
                               InThisFunction = bodyUsesThis
+                              InEscapingFunction = false
                               DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (collectAllDeclaredNames body) }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
@@ -5856,6 +6112,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                           Locals = Set.empty
                           KnownFunctions = Set.add name ctx.KnownFunctions
                           AsyncPromiseVar = Some promiseTmp
+                          InEscapingFunction = true
                           DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
 
         let captureLoads =
@@ -5865,7 +6122,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ) |> List.concat
 
         // Create promise via builtin call
-        let promiseCreateExpr = HL.Builtin("__promise_create", [HL.Const 0L])
+        let promiseCreateExpr = HL.Builtin("promise_create", [HL.Const 0L])
 
         // Compile body statements - SReturn will handle promise resolution
         let bodyStmts = body |> List.map (compileStmt funcCtx)
@@ -6179,7 +6436,7 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
             escapingTopLevel |> List.collect (fun name ->
                 let (nameStr, namePre) = emitStringAlloc ctx name
                 let tmp = fresh ctx "gs"
-                namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
+                namePre @ [HL.Set(tmp, HL.Builtin("obj_set_prop",
                     [HL.Const globalThisOff; nameStr; HL.Var name]))])
 
     // Collect top-level var names for globalThis assignment (script scope)

@@ -139,7 +139,7 @@ let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, Fu
         | CpsLetJsNewObject(_, props, body) ->
             for (_, v) in props do checkValue v
             walk enclosing body
-        | CpsLetThis(_, body) -> walk enclosing body
+        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) -> walk enclosing body
         | CpsLetFuncAddr(_, funcName, body) ->
             if names.Contains(funcName) then escaped.Add(funcName) |> ignore
             walk enclosing body
@@ -257,6 +257,10 @@ let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsEx
             CpsLetJsNewObject(v', props', walk body)
         | CpsLetThis(v, body) ->
             let v' = bind v in CpsLetThis(v', walk body)
+        | CpsLetJsArgCount(v, body) ->
+            let v' = bind v in CpsLetJsArgCount(v', walk body)
+        | CpsLetJsArgsBase(v, body) ->
+            let v' = bind v in CpsLetJsArgsBase(v', walk body)
         | CpsLetFuncAddr(v, fn, body) ->
             let v' = bind v in CpsLetFuncAddr(v', fn, walk body)
         | CpsLetICGet(v, obj, ph, ic, body) ->
@@ -335,6 +339,8 @@ let private rewriteCalls (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, walk body)
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, walk body)
         | CpsLetThis(v, body) -> CpsLetThis(v, walk body)
+        | CpsLetJsArgCount(v, body) -> CpsLetJsArgCount(v, walk body)
+        | CpsLetJsArgsBase(v, body) -> CpsLetJsArgsBase(v, walk body)
         | CpsLetFuncAddr(v, fn, body) -> CpsLetFuncAddr(v, fn, walk body)
         | CpsLetICGet(v, obj, ph, ic, body) -> CpsLetICGet(v, obj, ph, ic, walk body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
@@ -467,6 +473,8 @@ let rec contify (expr: CpsExpr) : CpsExpr =
     | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, contify body)
     | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, contify body)
     | CpsLetThis(v, body) -> CpsLetThis(v, contify body)
+    | CpsLetJsArgCount(v, body) -> CpsLetJsArgCount(v, contify body)
+    | CpsLetJsArgsBase(v, body) -> CpsLetJsArgsBase(v, contify body)
     | CpsLetFuncAddr(v, fn, body) -> CpsLetFuncAddr(v, fn, contify body)
     | CpsLetICGet(v, obj, ph, ic, body) -> CpsLetICGet(v, obj, ph, ic, contify body)
     | CpsLetCont(name, pars, kind, contBody, body) ->

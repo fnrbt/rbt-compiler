@@ -50,7 +50,7 @@ let rec stmtMayThrow (s: Stmt) : bool =
 /// Does an expression potentially throw?
 and exprMayThrow (e: Expr) : bool =
     match e with
-    | EAtom _ | EOp _ | EFuncAddr _ | EThis | EEnvGet _ -> false
+    | EAtom _ | EOp _ | EFuncAddr _ | EThis | EJsArgCount | EJsArgsBase | EEnvGet _ -> false
     | EJsOp _ -> true  // type coercion may throw
     | ELoad _ -> false
     | EJsPropGet _ | EJsPropGetDyn _ -> true  // getters may throw

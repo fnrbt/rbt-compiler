@@ -20,6 +20,8 @@ module Low = Js.IR.LowIR
 module Pipeline = Js.IR.Pipeline
 open Js.IR.LowCodeGen
 open Js.IR.Types
+open Js.Asm.Encoding
+open Js.Asm.X64Codec
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -48,6 +50,13 @@ let private maxShapes = 1024
 let private shapeTableBuffer = Array.zeroCreate<byte> (maxShapes * ShapeDescriptorSize)
 let private shapeTableHandle = GCHandle.Alloc(shapeTableBuffer, GCHandleType.Pinned)
 let private shapeTableBase = int64 (shapeTableHandle.AddrOfPinnedObject())
+
+/// Property flags table: 1 byte per (shapeId, slotIndex) pair
+/// Byte value: 0 = default (writable+enumerable+configurable all true)
+///             bit 0 = writable, bit 1 = enumerable, bit 2 = configurable, bit 7 = "flags set"
+let private propFlagsBuffer = Array.zeroCreate<byte> (maxShapes * MaxPropsPerShape)
+let private propFlagsHandle = GCHandle.Alloc(propFlagsBuffer, GCHandleType.Pinned)
+let private propFlagsBase = int64 (propFlagsHandle.AddrOfPinnedObject())
 
 /// Cache of property name → heap string tagged value (avoids re-allocating)
 let private propNameStringCache = System.Collections.Generic.Dictionary<string, int32>()
@@ -270,6 +279,16 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     // Create callable delegate
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
+/// Compile prelude source: parse → rewrite $builtins → compile
+let compilePrelude (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let backend = X64Backend() :> IBackend
+    let ast = parse source
+    let ast = Js.Lang.Ast.rewriteBuiltins ast
+    let prog = compileProgramToIR ast
+    syncShapeTable()
+    let addr = compileProgramToMachineCode backend jit prog
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 /// Compile JS source (convenience wrapper)
 let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     compileWithFunctions jit source
@@ -304,7 +323,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // Slow path signature: (obj, propHash, icDataAddr) -> value
     // Create a function definition
     let funDef : HL.FunDef = {
-        Name = "__ic_slow_get"
+        Name = "ic_slow_get"
         Params = intrinsic.Parameters
         ResultCount = 1
         Body = intrinsic.Body
@@ -340,7 +359,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
     let intrinsic = createObjSetPropBuiltin ctxAddr
     let funDef : HL.FunDef = {
-        Name = "__obj_set_prop"
+        Name = "obj_set_prop"
         Params = intrinsic.Parameters
         ResultCount = 1
         Body = intrinsic.Body
@@ -357,8 +376,8 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
         let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
         let addr = jit.WriteCode(code)
         let funcAddr = int64 addr
-        // Register as a builtin so HL.Builtin("__obj_set_prop", ...) can call it
-        Js.Runtime.BuiltinRegistry.registerByAddress "__obj_set_prop" funcAddr 3
+        // Register as a builtin so HL.Builtin("obj_set_prop", ...) can call it
+        Js.Runtime.BuiltinRegistry.registerByAddress "obj_set_prop" funcAddr 3
         printfn "obj_set_prop compiled at 0x%X" funcAddr
         funcAddr
     | _ ->
@@ -390,6 +409,152 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     | _ ->
         failwithf "Expected exactly one function compiling %s" builtin.Name
 
+/// Hand-assembled __fn_apply(fn, thisArg, argsArray) trampoline
+/// Calls fn with thisArg as the JsCall 'this' slot and argsArray elements as arguments
+/// Supports arbitrary argument count (dynamic JsCall frame setup)
+let private compileFnApply (jit: JitCompiler) : int64 =
+    let buf = CodeBuffer()
+    // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
+    // R12=allocPtr, R13=ctxPtr, R14=heapBase (all callee-saved, pinned)
+
+    // Prologue
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)        // callee-saved, we use it
+    buf.Emit(X64.push Reg.R15)        // callee-saved, we use it
+
+    // Load parameters: [RBP+16]=fn, [RBP+24]=thisArg, [RBP+32]=argsArray
+    buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)    // RBX = fn (closure, heap offset)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)    // RCX = thisArg
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 32y)    // RDX = argsArray
+
+    // Extract function pointer from closure via function table
+    // fn is a heap offset with tag=000. absolute = R14 + fn
+    // Closure layout: [tag:1=3][flags:1][reserved:2][funcId:4][capturedVars...]
+    // funcId is a Smi at offset 4. Code addr is in FuncTable[idx].
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)          // RSI = fn heap offset
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // RSI = absolute closure address
+    // Read 32-bit Smi funcId at offset 4, sign-extend to 64-bit
+    // MOVSXD RSI, [RSI+4]: REX.W 63 /r with mod=01 disp8
+    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])   // movsxd rsi, [rsi+4]
+    // Clear low 3 bits to get byte offset: smi & ~7
+    buf.Emit(andImm32 Reg.RSI -8)                     // RSI = funcId & ~7 = idx * 8
+    // Load code pointer from function table
+    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)      // RAX = funcTableBase
+    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)           // RSI = funcTableBase + idx*8
+    buf.Emit(movRegMem Reg.RSI Reg.RSI)               // RSI = funcTable[idx] = code pointer
+
+    // Save RSP before dynamic pushes (use R15, callee-saved)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Check if argsArray is a valid heap pointer (tag=0, non-null)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+    buf.Emit(andImm32 Reg.RAX 7)                     // tag = argsArray & 7
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzNoArgsPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                          // JNE .no_args (patch later)
+
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    let jzNoArgsPos = buf.Position
+    buf.Emit(X64.jeRel32 0)                           // JE .no_args (patch later)
+
+    // argsArray is valid. Get absolute address and length
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)           // RAX = absolute array addr
+    // Array header: [tag:8][flags:8][count:16] packed in first 4 bytes
+    // Elements start at offset 4: [elem0:4][elem1:4]...
+    buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)    // RDI = header word (32-bit, zero-extended)
+    buf.Emit(X64.shrImm Reg.RDI 16)                   // RDI = element count (upper 16 bits)
+
+    // Test if length is 0
+    buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+    let jzZeroLenPos = buf.Position
+    buf.Emit(X64.jeRel32 0)                           // JE .zero_len (patch later)
+
+    // Push array elements in reverse order: args[len-1]..args[0]
+    // Element i is at [RAX + 4 + i*4], 32-bit sign-extended to 64-bit
+    // Start from i = len-1, go down to 0
+    // R8 = loop counter (starts at len-1)
+    // R9 = base of elements (RAX + 4)
+    buf.Emit(X64.addImm32 Reg.RAX 4)                 // RAX = base of elements
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.subImm32 Reg.R8 1)                  // R8 = len - 1
+
+    // .push_loop:
+    let pushLoopPos = buf.Position
+    // Compute element address: RAX + R8*4
+    // Use R9 = R8 * 4, then R9 = RAX + R9
+    buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
+    buf.Emit(X64.shlImm Reg.R9 2)                    // R9 = R8 * 4
+    buf.Emit(X64.addRegReg Reg.R9 Reg.RAX)           // R9 = base + R8*4
+    // MOVSXD R10, [R9] — read 32-bit, sign-extend to 64-bit
+    // Encoding: REX.W(48+r) 63 /r  with mod=00 r/m=R9(01)
+    buf.Emit([| 0x4Duy; 0x63uy; 0x11uy |])           // movsxd r10, [r9]
+    buf.Emit(X64.push Reg.R10)
+
+    // R8--; if R8 >= 0, loop
+    buf.Emit(X64.subImm32 Reg.R8 1)
+    // JGE .push_loop (0F 8D rel32)
+    let jgeOffset = pushLoopPos - (buf.Position + 6)  // rel32 from end of JGE instruction
+    buf.Emit([| 0x0Fuy; 0x8Duy |])
+    buf.Emit(System.BitConverter.GetBytes(int32 jgeOffset))
+
+    // .push_done: push closure, argCount, thisArg
+    let pushDonePos = buf.Position
+
+    // Push closure as first arg
+    buf.Emit(X64.push Reg.RBX)
+
+    // Push argCount = array_len + 1 (closure counts as first arg)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.addImm32 Reg.RAX 1)                 // argCount = len + 1
+    buf.Emit(X64.push Reg.RAX)
+
+    // Push thisArg
+    buf.Emit(X64.push Reg.RCX)
+
+    // Call the function
+    buf.Emit(callReg Reg.RSI)
+
+    // Restore RSP (undo all dynamic pushes)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+
+    // Epilogue
+    let epiloguePos = buf.Position
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    // .no_args: call with just the closure (no array args)
+    let noArgsPos = buf.Position
+    // Patch the two jumps to .no_args
+    buf.PatchInt32(jnzNoArgsPos + 2, noArgsPos - (jnzNoArgsPos + 6))
+    buf.PatchInt32(jzNoArgsPos + 2, noArgsPos - (jzNoArgsPos + 6))
+
+    // .zero_len: same as no_args
+    buf.PatchInt32(jzZeroLenPos + 2, noArgsPos - (jzZeroLenPos + 6))
+
+    // Push closure only, argCount=1, thisArg
+    buf.Emit(X64.push Reg.RBX)                       // closure
+    buf.Emit(X64.movImm64 Reg.RAX 1UL)               // argCount = 1
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RCX)                       // thisArg
+    buf.Emit(callReg Reg.RSI)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    // Jump to epilogue
+    let jmpEpilogueOffset = epiloguePos - (buf.Position + 2)
+    buf.Emit(X64.jmpRel8 (int8 jmpEpilogueOffset))
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "fn_apply" funcAddr 3
+    printfn "  compiled fn_apply (%d bytes) @ 0x%X" code.Length funcAddr
+    funcAddr
+
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
@@ -402,7 +567,11 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
+    compileFnApply jit |> ignore
 
 // ============================================================================
 // Demo
@@ -421,6 +590,7 @@ let initHeapState () =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    writeCtx64 (int ContextOffsets.PropFlagsBase) propFlagsBase
     writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
     // Initialize validity cells for proto IC caching

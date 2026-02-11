@@ -14,7 +14,7 @@ open Js.Runtime.NetRuntime
 /// Methods delegate to __ builtins compiled as native intrinsics
 let private preludeSource = """
 var Array = {
-    isArray: function(x) { return __arr_is_array(x); },
+    isArray: function(x) { return $arr_is_array(x); },
     from: function(arr, mapFn) {
         if (mapFn) {
             var result = [];
@@ -29,7 +29,7 @@ var Array = {
         }
         return result2;
     },
-    of: function() { return []; }
+    of: function() { return $build_arguments(); }
 };
 
 var Math = {
@@ -41,35 +41,35 @@ var Math = {
     LOG10E: 0,
     SQRT2: 1,
     SQRT1_2: 1,
-    abs: function(x) { return __math_abs(x); },
-    floor: function(x) { return __math_floor(x); },
-    ceil: function(x) { return __math_ceil(x); },
-    round: function(x) { return __math_round(x); },
+    abs: function(x) { return $math_abs(x); },
+    floor: function(x) { return $math_floor(x); },
+    ceil: function(x) { return $math_ceil(x); },
+    round: function(x) { return $math_round(x); },
     max: function(a, b) { return a > b ? a : b; },
     min: function(a, b) { return a < b ? a : b; },
-    trunc: function(x) { return x > 0 ? __math_floor(x) : __math_ceil(x); },
+    trunc: function(x) { return x > 0 ? $math_floor(x) : $math_ceil(x); },
     sign: function(x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); },
     random: function() { return 0; },
-    pow: function(x, y) { return __math_pow(x, y); },
-    sqrt: function(x) { return __math_sqrt(x); },
-    log: function(x) { return __math_log(x); },
-    log2: function(x) { return __math_log2(x); },
-    log10: function(x) { return __math_log10(x); },
-    exp: function(x) { return __math_exp(x); },
-    sin: function(x) { return __math_sin(x); },
-    cos: function(x) { return __math_cos(x); },
-    tan: function(x) { return __math_tan(x); },
-    cbrt: function(x) { return __math_cbrt(x); },
-    atan2: function(y, x) { return __math_atan2(y, x); },
-    hypot: function(a, b) { return __math_hypot(a, b); }
+    pow: function(x, y) { return $math_pow(x, y); },
+    sqrt: function(x) { return $math_sqrt(x); },
+    log: function(x) { return $math_log(x); },
+    log2: function(x) { return $math_log2(x); },
+    log10: function(x) { return $math_log10(x); },
+    exp: function(x) { return $math_exp(x); },
+    sin: function(x) { return $math_sin(x); },
+    cos: function(x) { return $math_cos(x); },
+    tan: function(x) { return $math_tan(x); },
+    cbrt: function(x) { return $math_cbrt(x); },
+    atan2: function(y, x) { return $math_atan2(y, x); },
+    hypot: function(a, b) { return $math_hypot(a, b); }
 };
 
 var Number = {
-    isNaN: function(x) { return __number_isNaN(x); },
-    isFinite: function(x) { return __number_isFinite(x); },
-    isInteger: function(x) { return __number_isInteger(x); },
-    parseInt: function(s) { return __parseInt(s); },
-    parseFloat: function(s) { return __to_number(s); },
+    isNaN: function(x) { return $number_isNaN(x); },
+    isFinite: function(x) { return $number_isFinite(x); },
+    isInteger: function(x) { return $number_isInteger(x); },
+    parseInt: function(s) { return $parseInt(s); },
+    parseFloat: function(s) { return $to_number(s); },
     MAX_SAFE_INTEGER: 9007199254740991,
     MIN_SAFE_INTEGER: -9007199254740991,
     EPSILON: 0,
@@ -79,20 +79,92 @@ var Number = {
 };
 
 var String = {
-    fromCharCode: function(code) { return __str_fromCharCode(code); },
-    fromCodePoint: function(code) { return __str_fromCharCode(code); }
+    fromCharCode: function(code) { return $str_fromCharCode(code); },
+    fromCodePoint: function(code) { return $str_fromCharCode(code); }
 };
 
 var Object = {
-    keys: function(obj) { return __obj_keys(obj); },
-    values: function(obj) { return __obj_values(obj); },
-    entries: function(obj) { return __obj_entries(obj); },
-    assign: function(target, source) { return __obj_assign(target, source); }
+    keys: function(obj) { return $obj_keys_enum(obj); },
+    values: function(obj) { return $obj_values(obj); },
+    entries: function(obj) { return $obj_entries(obj); },
+    assign: function(target, source) { return $obj_assign(target, source); },
+    defineProperty: function(obj, key, desc) {
+        var value = desc.value;
+        $obj_set_prop(obj, key, value);
+        var w = desc.writable;
+        var e = desc.enumerable;
+        var c = desc.configurable;
+        var flags = 0;
+        if (w === undefined || w) flags = flags + 1;
+        if (e === undefined || e) flags = flags + 2;
+        if (c === undefined || c) flags = flags + 4;
+        $obj_set_prop_flags(obj, key, flags);
+        return obj;
+    },
+    getPrototypeOf: function(obj) { return undefined; },
+    getOwnPropertyDescriptor: function(obj, key) {
+        var flags = $obj_get_prop_flags(obj, key);
+        if (flags === -1) return undefined;
+        var value = $obj_get_by_name(obj, key);
+        return {
+            value: value,
+            writable: (flags & 1) !== 0,
+            enumerable: (flags & 2) !== 0,
+            configurable: (flags & 4) !== 0
+        };
+    },
+    getOwnPropertyNames: function(obj) { return $obj_keys(obj); },
+    create: function(proto) { return {}; },
+    freeze: function(obj) { return obj; },
+    seal: function(obj) { return obj; },
+    isFrozen: function(obj) { return false; },
+    isSealed: function(obj) { return false; },
+    prototype: {
+        toString: function() {
+            var self = $this_arg();
+            return $obj_tostring_tag(self);
+        }
+    }
+};
+
+var __FunctionProto = {
+    call: function(thisArg) {
+        var fn = $this_arg();
+        var allArgs = $build_arguments();
+        var callArgs = [];
+        for (var i = 1; i < allArgs.length; i++) {
+            callArgs.push(allArgs[i]);
+        }
+        return $fn_apply(fn, thisArg, callArgs);
+    },
+    apply: function(thisArg, argsArray) {
+        var fn = $this_arg();
+        return $fn_apply(fn, thisArg, argsArray);
+    },
+    bind: function(thisArg) {
+        var fn = $this_arg();
+        var allArgs = $build_arguments();
+        var boundArgs = [];
+        for (var i = 1; i < allArgs.length; i++) {
+            boundArgs.push(allArgs[i]);
+        }
+        return function() {
+            var callArgs = [];
+            for (var j = 0; j < boundArgs.length; j++) {
+                callArgs.push(boundArgs[j]);
+            }
+            var innerArgs = $build_arguments();
+            for (var k = 0; k < innerArgs.length; k++) {
+                callArgs.push(innerArgs[k]);
+            }
+            return $fn_apply(fn, thisArg, callArgs);
+        };
+    }
 };
 
 var JSON = {
-    stringify: function(x) { return __to_string(x); },
-    parse: function(s) { return __parseInt(s); }
+    stringify: function(x) { return $json_stringify(x); },
+    parse: function(s) { return $json_parse(s); }
 };
 
 var console = {
@@ -105,10 +177,17 @@ var Date = {
     now: function() { return 0; }
 };
 
-var isNaN = function(x) { return __number_isNaN(x); };
-var isFinite = function(x) { return __number_isFinite(x); };
-var parseInt = function(s) { return __parseInt(s); };
-var parseFloat = function(s) { return __to_number(s); };
+var Symbol = {
+    iterator: $symbol_wellknown(1),
+    toPrimitive: $symbol_wellknown(2),
+    toStringTag: $symbol_wellknown(3),
+    hasInstance: $symbol_wellknown(4)
+};
+
+var isNaN = function(x) { return $number_isNaN(x); };
+var isFinite = function(x) { return $number_isFinite(x); };
+var parseInt = function(s) { return $parseInt(s); };
+var parseFloat = function(s) { return $to_number(s); };
 
 var __globals = {
     Array: Array,
@@ -116,13 +195,15 @@ var __globals = {
     Number: Number,
     String: String,
     Object: Object,
+    Symbol: Symbol,
     JSON: JSON,
     console: console,
     Date: Date,
     isNaN: isNaN,
     isFinite: isFinite,
     parseInt: parseInt,
-    parseFloat: parseFloat
+    parseFloat: parseFloat,
+    __FunctionProto: __FunctionProto
 };
 __globals
 """
@@ -153,8 +234,8 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
     // Parse and analyze
     let ast = Js.Lang.Parser.parse preludeSource
 
-    // Compile with builtin access
-    let func = compileWithFunctions jit preludeSource
+    // Compile with builtin access ($ syntax → EBuiltinCall rewrite)
+    let func = compilePrelude jit preludeSource
 
     // Run to initialize globals - returns the __globals object
     let result = runWithHeap func
@@ -173,7 +254,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
 
         // Extract and register each global object
         let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
-                           "JSON"; "console"; "Date";
+                           "Symbol"; "JSON"; "console"; "Date";
                            "isNaN"; "isFinite"; "parseInt"; "parseFloat"]
         let mutable registered = 0
         for name in globalNames do
@@ -206,6 +287,12 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         let infValue = Js.Runtime.Heap.allocNumber System.Double.PositiveInfinity
         Js.Runtime.NetRuntime.setGlobal "Infinity" (int64 infValue.Bits)
 
+        // Store Function.prototype address in RuntimeContext for IC slow path
+        let fnProtoValue = getGlobalProp "__FunctionProto"
+        if int32 fnProtoValue <> Js.Value.Tagged.jsUndefined && (fnProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr) fnProtoValue
+            printfn "  Function.prototype stored at offset %d" fnProtoValue
+
         printfn "  Prelude loaded (%d globals)" registered
     else
         printfn "  Prelude failed to return globals object (tag=%d)" tag
@@ -214,7 +301,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
 let isGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
-    | "parseInt" | "parseFloat" | "Number" | "String" -> true
+    | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" -> true
     | "JSON" | "Date" | "isNaN" | "isFinite" -> true
     | "NaN" | "Infinity" -> true
     | "undefined" | "null" | "true" | "false" -> true

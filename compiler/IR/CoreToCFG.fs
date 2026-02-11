@@ -175,6 +175,10 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
         bb.Emit(SLet([r], EFuncAddr name))
     | C.EThis ->
         bb.Emit(SLet([r], EThis))
+    | C.EJsArgCount ->
+        bb.Emit(SLet([r], EJsArgCount))
+    | C.EJsArgsBase ->
+        bb.Emit(SLet([r], EJsArgsBase))
     | C.EICGet(obj, h, ic) ->
         let o = exprToAtom ctx obj
         bb.Emit(SLet([r], EICGet(o, h, ic)))

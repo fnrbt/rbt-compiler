@@ -80,6 +80,8 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             CpsLetJsNewObject(v, props |> List.map (fun (k, a) -> (k, atomToValue a)), body)
         | EFuncAddr name -> CpsLetFuncAddr(v, name, body)
         | EThis -> CpsLetThis(v, body)
+        | EJsArgCount -> CpsLetJsArgCount(v, body)
+        | EJsArgsBase -> CpsLetJsArgsBase(v, body)
         | EICGet(obj, h, ic) -> CpsLetICGet(v, atomToValue obj, h, ic, body)
         | EAllocBox a -> CpsLetAllocBox(v, atomToValue a, body)
         | ELoadBox a -> CpsLetLoadBox(v, atomToValue a, body)
@@ -103,7 +105,7 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         failwith "SSet should not exist after SSA construction"
     | SAwait(r, p, ap) ->
         // Await becomes a builtin call + continuation for now
-        CpsLetPrim(r, CpsBuiltin "__await", [atomToValue p; CpsVar ap], body)
+        CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], body)
     | SYield(r, v, genState) ->
         // Yield: save continuation to generator state, halt with yielded value
         // The rest of the code (body) becomes the resume continuation
@@ -114,14 +116,14 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         let throwVal = yieldGen.Fresh("_throwVal")
         let isThrow = yieldGen.Fresh("_isThrow")
         let throwCheckBody =
-            CpsLetPrim(throwVal, CpsBuiltin "__gen_check_throw", [CpsVar genState],
+            CpsLetPrim(throwVal, CpsBuiltin "gen_check_throw", [CpsVar genState],
                 CpsLetPrim(isThrow, CpsOp (ICmp(W64, Ne)), [CpsVar throwVal; CpsConst 3L],
                     CpsIf(CpsVar isThrow,
                         CpsHalt(CpsVar throwVal),
                         body)))
         CpsLetCont(kResume, [r], AwaitResume,
             throwCheckBody,
-            CpsLetPrim("_ysc", CpsBuiltin "__gen_save_cont",
+            CpsLetPrim("_ysc", CpsBuiltin "gen_save_cont",
                 [CpsVar genState; CpsVar kResume],
                 CpsHalt(atomToValue v)))
 
@@ -183,7 +185,7 @@ let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * st
         | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
         | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
         | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-        | CpsLetThis(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
         | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
         | CpsClosureCall(_, _, _, body)
         | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
@@ -216,7 +218,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<string> =
         | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
         | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
         | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-        | CpsLetThis(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
         | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
         | CpsClosureCall(_, _, _, body)
         | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
@@ -258,7 +260,7 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
                         | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
                         | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
                         | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
-                        | CpsLetThis(_, b) | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
+                        | CpsLetThis(_, b) | CpsLetJsArgCount(_, b) | CpsLetJsArgsBase(_, b) | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
                         | CpsCall(_, _, _, b) | CpsCallIndirect(_, _, _, b)
                         | CpsClosureCall(_, _, _, b)
                         | CpsJsCall(_, _, _, _, b) | CpsJsCallIndirect(_, _, _, _, b) ->
@@ -310,6 +312,8 @@ let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr
     | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, rewriteEscaping mustEscape body)
     | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, rewriteEscaping mustEscape body)
     | CpsLetThis(v, body) -> CpsLetThis(v, rewriteEscaping mustEscape body)
+    | CpsLetJsArgCount(v, body) -> CpsLetJsArgCount(v, rewriteEscaping mustEscape body)
+    | CpsLetJsArgsBase(v, body) -> CpsLetJsArgsBase(v, rewriteEscaping mustEscape body)
     | CpsLetFuncAddr(v, f, body) -> CpsLetFuncAddr(v, f, rewriteEscaping mustEscape body)
     | CpsLetICGet(v, obj, h, ic, body) -> CpsLetICGet(v, obj, h, ic, rewriteEscaping mustEscape body)
     | CpsCall(v, f, args, body) -> CpsCall(v, f, args, rewriteEscaping mustEscape body)

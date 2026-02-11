@@ -26,7 +26,7 @@ let exprReads (e: Expr) : Set<Var> =
     | EJsPropGet(a, _) -> atomReads a
     | EJsPropGetDyn(a, b) | EJsArrayGet(a, b) -> Set.union (atomReads a) (atomReads b)
     | EJsNewObject props -> props |> List.map (snd >> atomReads) |> Set.unionMany
-    | EFuncAddr _ | EThis | EEnvGet _ -> Set.empty
+    | EFuncAddr _ | EThis | EJsArgCount | EJsArgsBase | EEnvGet _ -> Set.empty
     | EICGet(a, _, _) -> atomReads a
     | EMakeClosure(_, caps) -> caps |> List.map atomReads |> Set.unionMany
 

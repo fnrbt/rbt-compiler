@@ -65,6 +65,8 @@ type LExpr =
     | LLetJsNewArray of var: string * elems: LValue list * body: LExpr
     | LLetJsNewObject of var: string * props: (string * LValue) list * body: LExpr
     | LLetThis of var: string * body: LExpr
+    | LLetJsArgCount of var: string * body: LExpr
+    | LLetJsArgsBase of var: string * body: LExpr
     | LLetFuncAddr of var: string * funcName: string * body: LExpr
     | LLetICGet of var: string * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
 
@@ -180,7 +182,7 @@ let rec freeVarsL (e: LExpr) : Set<string> =
         let propFvs = props |> List.map (snd >> freeValue) |> Set.unionMany
         Set.union propFvs (Set.remove var (freeVarsL body))
 
-    | LLetThis(var, body) ->
+    | LLetThis(var, body) | LLetJsArgCount(var, body) | LLetJsArgsBase(var, body) ->
         Set.remove var (freeVarsL body)
 
     | LLetFuncAddr(var, _, body) ->
@@ -265,7 +267,7 @@ let countUses (e: CpsExpr) : Map<string, int> =
         | CpsJsArraySet(arr, idx, value, body) -> countValue arr; countValue idx; countValue value; loop body
         | CpsLetJsNewArray(_, elems, body) -> countValues elems; loop body
         | CpsLetJsNewObject(_, props, body) -> List.iter (snd >> countValue) props; loop body
-        | CpsLetThis(_, body) -> loop body
+        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) -> loop body
         | CpsLetFuncAddr(_, _, body) -> loop body
         | CpsLetICGet(_, obj, _, _, body) -> countValue obj; loop body
         | CpsCall(_, _, args, body) -> countValues args; loop body
@@ -492,6 +494,20 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
             let copies, ctx', wrapper = createCopies ctx var uses
             let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
             let frame = fun result -> LLetThis(var, wrapper result)
+            loop ctx'' body ((ctx'', frame) :: stack)
+
+        | CpsLetJsArgCount(var, body) ->
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let copies, ctx', wrapper = createCopies ctx var uses
+            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
+            let frame = fun result -> LLetJsArgCount(var, wrapper result)
+            loop ctx'' body ((ctx'', frame) :: stack)
+
+        | CpsLetJsArgsBase(var, body) ->
+            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+            let copies, ctx', wrapper = createCopies ctx var uses
+            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
+            let frame = fun result -> LLetJsArgsBase(var, wrapper result)
             loop ctx'' body ((ctx'', frame) :: stack)
 
         | CpsLetFuncAddr(var, funcName, body) ->

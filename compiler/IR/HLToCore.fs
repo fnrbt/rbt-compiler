@@ -50,7 +50,7 @@ let rec wrapStmts (stmts: C.Stmt list) (term: C.Term) : C.Term =
 /// Check if an HL expression is "simple" (no control flow, directly translatable to Expr)
 let rec isSimple (e: HL.Expr) : bool =
     match e with
-    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _ -> true
+    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ -> true
     | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
     | HL.Call(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
         args |> List.forall isSimple
@@ -106,7 +106,7 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
 let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     match e with
     // Already terminal / leaf
-    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _ -> e
+    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ -> e
     // Compound expressions: lift CF from sub-expressions
     | HL.Op(op, args) ->
         let args', binds = liftArgs gen args
@@ -246,6 +246,8 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     | HL.Lit lit -> [], litToExpr lit
     | HL.Var x -> [], C.EVar x
     | HL.This -> [], C.EThis
+    | HL.JsArgCount -> [], C.EJsArgCount
+    | HL.JsArgsBase -> [], C.EJsArgsBase
     | HL.FuncAddr name -> [], C.EFuncAddr name
 
     | HL.Op(op, args) ->
@@ -406,7 +408,7 @@ and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
 and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Values in tail position → THalt
-    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _
+    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _
     | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
     | HL.Call _ | HL.CallIndirect _ | HL.JsCall _ | HL.JsCallIndirect _
@@ -523,7 +525,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Expressions that would normally fall through → TContinue(0) instead
-    | HL.Lit _ | HL.Var _ | HL.This | HL.FuncAddr _
+    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _
     | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
     | HL.Call _ | HL.CallIndirect _ | HL.JsCall _ | HL.JsCallIndirect _
@@ -609,7 +611,7 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
             convertTerm gen handler
         | _ ->
             let tagVar = gen.Fresh("exn_tag")
-            let tagStmt = C.SLet(tagVar, C.EBuiltin("__get_exn_tag", []))
+            let tagStmt = C.SLet(tagVar, C.EBuiltin("get_exn_tag", []))
             wrapStmts [tagStmt] (convertCatchChain gen catches catchAll tagVar)
     let tryTerm = C.TTry(bodyTerm, exnVar, handlerTerm)
     // Pre-define catch binding variables so they dominate the entire try scope
@@ -626,7 +628,7 @@ and convertCatchChain (gen: FreshGen) (catches: (int * string list * HL.Expr) li
     | (tag, binds, handler) :: rest ->
         let cmpExpr = C.EPrim(ICmp(W64, Eq), [C.EVar tagVar; C.ELit(int64 tag)])
         let bindStmts = binds |> List.mapi (fun i name ->
-            C.SSet(name, C.EBuiltin("__get_exn_payload", [C.ELit(int64 i)])))
+            C.SSet(name, C.EBuiltin("get_exn_payload", [C.ELit(int64 i)])))
         let matchTerm = wrapStmts bindStmts (convertTerm gen handler)
         let nextTerm = convertCatchChain gen rest catchAll tagVar
         C.TIf(cmpExpr, matchTerm, nextTerm)

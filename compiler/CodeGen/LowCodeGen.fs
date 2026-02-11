@@ -856,7 +856,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
 
     // Exception payload - after ThrowWithUnwind jumps to handler, RAX has the exception value
-    | LowBuiltin("__get_exn_payload"), _ ->
+    | LowBuiltin("get_exn_payload"), _ ->
         // RAX already contains the exception value from ThrowWithUnwind
         seqList []
 
@@ -948,6 +948,18 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
         | LetThis(vr, body) ->
             let loc = allocate ctx vr
             acc.Add(Instr(movRegMemDisp8 Reg.RAX Reg.RBP 16y))
+            acc.Add(storeTo ctx loc)
+            current <- body
+        | LetJsArgCount(vr, body) ->
+            let loc = allocate ctx vr
+            acc.Add(Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y))
+            acc.Add(storeTo ctx loc)
+            current <- body
+        | LetJsArgsBase(vr, body) ->
+            let loc = allocate ctx vr
+            // lea RAX, [RBP+32]
+            acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RBP))
+            acc.Add(Instr(X64.addImm32 Reg.RAX 32))
             acc.Add(storeTo ctx loc)
             current <- body
         | LetJsPropGet(vr, _, _, body) ->

@@ -108,7 +108,7 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
     | LJsArraySet(_, _, _, body) -> containsAppCont contName body
     | LLetJsNewArray(_, _, body) -> containsAppCont contName body
     | LLetJsNewObject(_, _, body) -> containsAppCont contName body
-    | LLetThis(_, body) -> containsAppCont contName body
+    | LLetThis(_, body) | LLetJsArgCount(_, body) | LLetJsArgsBase(_, body) -> containsAppCont contName body
     | LLetFuncAddr(_, _, body) -> containsAppCont contName body
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
     | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
@@ -136,7 +136,7 @@ let rec countAppCont (contName: string) (e: LExpr) : int =
     | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
     | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
     | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
-    | LLetThis(_, body) | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+    | LLetThis(_, body) | LLetJsArgCount(_, body) | LLetJsArgsBase(_, body) | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body)
     | LJsCall(_, _, _, _, body) | LJsCallIndirect(_, _, _, _, body) ->
@@ -363,6 +363,14 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     | LLetThis(var, body) ->
         let vreg = bindVar ctx var
         Low.LetThis(vreg, lower ctx body)
+
+    | LLetJsArgCount(var, body) ->
+        let vreg = bindVar ctx var
+        Low.LetJsArgCount(vreg, lower ctx body)
+
+    | LLetJsArgsBase(var, body) ->
+        let vreg = bindVar ctx var
+        Low.LetJsArgsBase(vreg, lower ctx body)
 
     | LLetFuncAddr(var, funcName, body) ->
         let vreg = bindVar ctx var

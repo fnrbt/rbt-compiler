@@ -73,6 +73,8 @@ and Expr =
     | EComma of Expr list  // (a, b, c) -> evaluates all, returns c
     // Regex literal
     | ERegex of string * string  // /pattern/flags
+    // Builtin call (only available in prelude via $ syntax)
+    | EBuiltinCall of string * Expr list  // $name(args) → calls registered builtin
 
 /// Statement AST
 and Stmt =
@@ -204,6 +206,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | ESpread e -> exprFreeVars e
     | EComma exprs -> exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ERegex _ -> Set.empty
+    | EBuiltinCall(_, args) -> args |> List.map exprFreeVars |> List.fold Set.union Set.empty
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with
@@ -279,6 +282,70 @@ and stmtFreeVars (stmt: Stmt) : string list =
     | SExport(ExportFrom _) -> []
     | SExport(ExportAllFrom _) -> []
     | SExportDefault e -> exprFreeVars e |> Set.toList
+
+/// Rewrite $name calls to EBuiltinCall nodes (prelude-only AST pass)
+/// Converts ECall(EVar "$name", args) → EBuiltinCall("name", args)
+let rec private rewriteExpr (expr: Expr) : Expr =
+    match expr with
+    | ECall(EVar name, args) when name.Length > 1 && name.[0] = '$' ->
+        EBuiltinCall(name.Substring(1), args |> List.map rewriteExpr)
+    | ECall(fn, args) -> ECall(rewriteExpr fn, args |> List.map rewriteExpr)
+    | ENew(ctor, args) -> ENew(rewriteExpr ctor, args |> List.map rewriteExpr)
+    | EBinary(op, a, b) -> EBinary(op, rewriteExpr a, rewriteExpr b)
+    | EUnary(op, e) -> EUnary(op, rewriteExpr e)
+    | EProperty(obj, name) -> EProperty(rewriteExpr obj, name)
+    | EIndex(obj, idx) -> EIndex(rewriteExpr obj, rewriteExpr idx)
+    | EObject props -> EObject(props |> List.map (fun (k, v) ->
+        let k' = match k with PropExpr e -> PropExpr(rewriteExpr e) | other -> other
+        (k', rewriteExpr v)))
+    | EArray items -> EArray(items |> List.map rewriteExpr)
+    | EAssign(lhs, rhs) -> EAssign(rewriteExpr lhs, rewriteExpr rhs)
+    | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteExpr lhs, rewriteExpr rhs)
+    | ETernary(c, t, f) -> ETernary(rewriteExpr c, rewriteExpr t, rewriteExpr f)
+    | EFunction(name, parms, body) -> EFunction(name, parms, body |> List.map rewriteStmt)
+    | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, body |> List.map rewriteStmt)
+    | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, body |> List.map rewriteStmt)
+    | EAwait e -> EAwait(rewriteExpr e)
+    | EYield e -> EYield(rewriteExpr e)
+    | EYieldStar e -> EYieldStar(rewriteExpr e)
+    | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, exprs |> List.map rewriteExpr)
+    | ESpread e -> ESpread(rewriteExpr e)
+    | EComma exprs -> EComma(exprs |> List.map rewriteExpr)
+    | EBuiltinCall(name, args) -> EBuiltinCall(name, args |> List.map rewriteExpr)
+    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ -> expr
+
+and private rewriteStmt (stmt: Stmt) : Stmt =
+    match stmt with
+    | SVar(name, Some e) -> SVar(name, Some(rewriteExpr e))
+    | SLet(name, Some e) -> SLet(name, Some(rewriteExpr e))
+    | SConst(name, e) -> SConst(name, rewriteExpr e)
+    | SExpr e -> SExpr(rewriteExpr e)
+    | SBlock stmts -> SBlock(stmts |> List.map rewriteStmt)
+    | SIf(cond, t, e) -> SIf(rewriteExpr cond, rewriteStmt t, e |> Option.map rewriteStmt)
+    | SWhile(cond, body) -> SWhile(rewriteExpr cond, rewriteStmt body)
+    | SDoWhile(body, cond) -> SDoWhile(rewriteStmt body, rewriteExpr cond)
+    | SFor(init, cond, incr, body) ->
+        SFor(init |> Option.map rewriteStmt, cond |> Option.map rewriteExpr, incr |> Option.map rewriteExpr, rewriteStmt body)
+    | SForIn(v, obj, body) -> SForIn(v, rewriteExpr obj, rewriteStmt body)
+    | SForOf(v, iter, body) -> SForOf(v, rewriteExpr iter, rewriteStmt body)
+    | SFunction(name, parms, body) -> SFunction(name, parms, body |> List.map rewriteStmt)
+    | SAsyncFunction(name, parms, body) -> SAsyncFunction(name, parms, body |> List.map rewriteStmt)
+    | SGeneratorFunction(name, parms, body) -> SGeneratorFunction(name, parms, body |> List.map rewriteStmt)
+    | SReturn(Some e) -> SReturn(Some(rewriteExpr e))
+    | SThrow e -> SThrow(rewriteExpr e)
+    | SLabel(lbl, s) -> SLabel(lbl, rewriteStmt s)
+    | STry(body, exn, catch, fin) ->
+        STry(body |> List.map rewriteStmt, exn, catch |> List.map rewriteStmt, fin |> Option.map (List.map rewriteStmt))
+    | SSwitch(e, cases) ->
+        SSwitch(rewriteExpr e, cases |> List.map (fun c ->
+            { Test = c.Test |> Option.map rewriteExpr; Body = c.Body |> List.map rewriteStmt }))
+    | SExport(ExportDecl s) -> SExport(ExportDecl(rewriteStmt s))
+    | SExportDefault e -> SExportDefault(rewriteExpr e)
+    | other -> other
+
+/// Rewrite a program's $name(...) calls into EBuiltinCall nodes (for prelude compilation)
+let rewriteBuiltins (program: Program) : Program =
+    program |> List.map rewriteStmt
 
 /// Classify a program as Script or Module based on presence of import/export
 let classifySource (program: Program) : SourceType =

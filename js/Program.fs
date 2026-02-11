@@ -2386,6 +2386,212 @@ let testLevel39() =
     printfn "  Level 39: %d/%d passed" passed total
     (passed, total)
 
+/// Level 40: Function.prototype.call/apply/bind
+let testLevel40() =
+    printfn "\n=== Level 40: Function.prototype.call/apply/bind ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Direct __fn_apply test — undefined argsArray
+    test "fn_apply undef" "var f = function() { return 42; }; __fn_apply(f, null, undefined)" "42"
+
+    // Direct __fn_apply test — empty array (no args path)
+    test "fn_apply no args" "var f = function() { return 42; }; __fn_apply(f, null, [])" "42"
+
+    // Direct __fn_apply test — one arg
+    test "fn_apply one" "var f = function(a) { return a; }; __fn_apply(f, null, [42])" "42"
+
+    // Direct __fn_apply test — with args
+    test "fn_apply basic" "var f = function(a,b) { return a + b; }; __fn_apply(f, null, [1, 2])" "3"
+
+    // Function.prototype.call
+    test "f.call basic" "function f(a,b) { return a + b; } f.call(null, 1, 2)" "3"
+    test "f.call one arg" "function f(a) { return a * 10; } f.call(null, 5)" "50"
+    test "f.call no args" "function f() { return 42; } f.call(null)" "42"
+    test "f.call three args" "function f(a,b,c) { return a + b + c; } f.call(null, 10, 20, 30)" "60"
+
+    // Function.prototype.apply
+    test "f.apply basic" "function f(a,b) { return a + b; } f.apply(null, [1, 2])" "3"
+    test "f.apply one arg" "function f(a) { return a * 10; } f.apply(null, [5])" "50"
+    test "f.apply no args" "function f() { return 42; } f.apply(null, [])" "42"
+    test "f.apply null array" "function f() { return 42; } f.apply(null, null)" "42"
+
+    // Function.prototype.bind
+    test "f.bind basic" "function f(a,b) { return a + b; } var g = f.bind(null, 10); g(20)" "30"
+    test "f.bind no partial" "function f(a) { return a * 2; } var g = f.bind(null); g(5)" "10"
+    test "fn_apply three" "var f = function(a,b,c) { return a + b + c; }; __fn_apply(f, null, [1, 2, 3])" "6"
+    test "bind2 ret a" "function f(a,b,c) { return a; } var g = f.bind(null, 1, 2); g(3)" "1"
+    test "bind2 ret b" "function f(a,b,c) { return b; } var g = f.bind(null, 1, 2); g(3)" "2"
+    test "bind2 ret c" "function f(a,b,c) { return c; } var g = f.bind(null, 1, 2); g(3)" "3"
+    test "f.bind two partial" "function f(a,b,c) { return a + b + c; } var g = f.bind(null, 1, 2); g(3)" "6"
+
+    printfn "  Level 40: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 41: toString/valueOf coercion protocol
+let testLevel41() =
+    printfn "\n=== Level 41: toString/valueOf coercion ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Object.prototype.toString.call with various types
+    test "tostring number" "Object.prototype.toString.call(42)" "[object Number]"
+    test "tostring string" "Object.prototype.toString.call('hello')" "[object String]"
+    test "tostring bool" "Object.prototype.toString.call(true)" "[object Boolean]"
+    test "tostring null" "Object.prototype.toString.call(null)" "[object Null]"
+    test "tostring undefined" "Object.prototype.toString.call(undefined)" "[object Undefined]"
+    test "tostring array" "Object.prototype.toString.call([1,2,3])" "[object Array]"
+    test "tostring object" "Object.prototype.toString.call({})" "[object Object]"
+    test "tostring function" "Object.prototype.toString.call(function(){})" "[object Function]"
+    test "tostring false" "Object.prototype.toString.call(false)" "[object Boolean]"
+    test "tostring zero" "Object.prototype.toString.call(0)" "[object Number]"
+    test "tostring float" "Object.prototype.toString.call(3.14)" "[object Number]"
+
+    printfn "  Level 41: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 42: Symbol basics
+let testLevel42() =
+    printfn "\n=== Level 42: Symbol basics ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // typeof Symbol.iterator === "symbol"
+    test "typeof symbol" "typeof Symbol.iterator === 'symbol'" "true"
+    test "typeof sym ne string" "typeof Symbol.iterator === 'string'" "false"
+
+    // Well-known symbols are unique
+    test "sym iter ne prim" "Symbol.iterator !== Symbol.toPrimitive" "true"
+    test "sym iter eq iter" "Symbol.iterator === Symbol.iterator" "true"
+
+    // Symbol-keyed property access
+    test "sym prop set get" "var o = {}; o[Symbol.iterator] = 42; o[Symbol.iterator]" "42"
+    test "sym prop func" "var o = {}; o[Symbol.iterator] = function() { return 1; }; o[Symbol.iterator]()" "1"
+
+    // Symbol property doesn't interfere with string properties
+    test "sym no collide" "var o = {x: 10}; o[Symbol.iterator] = 20; o.x" "10"
+    test "sym coexist" "var o = {x: 10}; o[Symbol.iterator] = 20; o[Symbol.iterator]" "20"
+
+    // Custom iterable (manual iterator protocol, not for-of yet)
+    // Computed property key in object literal
+    test "sym obj literal" "var o = { [Symbol.iterator]: 99 }; o[Symbol.iterator]" "99"
+    test "sym obj lit func" "var o = { [Symbol.iterator]: function() { return 7; } }; o[Symbol.iterator]()" "7"
+
+    test "custom iter manual" """var obj = {};
+obj[Symbol.iterator] = function() {
+    var i = 0;
+    return {
+        next: function() {
+            i = i + 1;
+            if (i <= 3) return {value: i, done: false};
+            return {value: undefined, done: true};
+        }
+    };
+};
+var iter = obj[Symbol.iterator]();
+var r = [];
+var step = iter.next();
+while (!step.done) { r.push(step.value); step = iter.next(); }
+r.join(',')""" "1,2,3"
+
+    printfn "  Level 42: %d/%d passed" passed total
+    (passed, total)
+
+let testLevel43() =
+    printfn "\n=== Level 43: WeakMap & WeakSet ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // WeakMap basic CRUD
+    test "wm set get" "var wm = new WeakMap(); var k = {}; wm.set(k, 42); wm.get(k)" "42"
+    test "wm has true" "var wm = new WeakMap(); var k = {}; wm.set(k, 1); wm.has(k)" "true"
+    test "wm has false" "var wm = new WeakMap(); var k = {}; wm.has(k)" "false"
+    test "wm delete" "var wm = new WeakMap(); var k = {}; wm.set(k, 1); wm.delete(k); wm.has(k)" "false"
+    test "wm diff keys" "var wm = new WeakMap(); var a = {}; var b = {}; wm.set(a, 1); wm.set(b, 2); wm.get(a)" "1"
+    test "wm overwrite" "var wm = new WeakMap(); var k = {}; wm.set(k, 1); wm.set(k, 99); wm.get(k)" "99"
+    test "wm get undef" "var wm = new WeakMap(); var k = {}; var r = wm.get(k); r === undefined" "true"
+
+    // WeakSet basic CRUD
+    test "ws add has" "var ws = new WeakSet(); var k = {}; ws.add(k); ws.has(k)" "true"
+    test "ws has false" "var ws = new WeakSet(); var k = {}; ws.has(k)" "false"
+    test "ws delete" "var ws = new WeakSet(); var k = {}; ws.add(k); ws.delete(k); ws.has(k)" "false"
+    test "ws diff objs" "var ws = new WeakSet(); var a = {}; var b = {}; ws.add(a); ws.has(b)" "false"
+    test "ws multi add" "var ws = new WeakSet(); var a = {}; var b = {}; ws.add(a); ws.add(b); ws.has(a)" "true"
+
+    printfn "  Level 43: %d/%d passed" passed total
+    (passed, total)
+
+let testLevel44() =
+    printfn "\n=== Level 44: Standard library extras ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // for-of with arrays
+    test "for-of arr" "var s = 0; for (var x of [1,2,3]) { s = s + x; } s" "6"
+    test "for-of arr str" "var r = []; for (var x of ['a','b']) { r.push(x); } r.join(',')" "a,b"
+
+    // for-of with generators (should still work)
+    test "for-of gen isarr" "function* g() { yield 1; } Array.isArray(g())" "false"
+    test "for-of gen next" "function* g() { yield 1; } var it = g(); it.next().value" "1"
+    // Manual desugar equivalent
+    test "for-of gen manual" """function* g() { yield 1; yield 2; }
+var _src = g();
+var _s = 0;
+if (Array.isArray(_src)) {
+    var _arr = _src;
+    for (var _i = 0; _i < _arr.length; _i++) { _s = _s + _arr[_i]; }
+} else {
+    while (true) { var _r = _src.next(); if (_r.done) break; _s = _s + _r.value; }
+}
+_s""" "3"
+    test "for-of gen simple" "function* g() { yield 1; yield 2; } var s = 0; for (var x of g()) { s = s + x; } s" "3"
+
+    // JSON.stringify
+    test "json num" "JSON.stringify(42)" "42"
+    test "json str" """JSON.stringify("hello")""" "\"hello\""
+    test "json true" "JSON.stringify(true)" "true"
+    test "json false" "JSON.stringify(false)" "false"
+    test "json null" "JSON.stringify(null)" "null"
+
+    // JSON.parse
+    test "json parse num" "JSON.parse('42')" "42"
+    test "json parse true" "JSON.parse('true') === true" "true"
+    test "json parse false" "JSON.parse('false') === false" "true"
+    test "json parse null" "JSON.parse('null') === null" "true"
+
+    // Array.of
+    test "arr of empty" "Array.of().length" "0"
+
+    // String.prototype.codePointAt
+    test "codePointAt 0" "'abc'.codePointAt(0)" "97"
+    test "codePointAt 1" "'abc'.codePointAt(1)" "98"
+
+    // String.fromCharCode (already exists in prelude)
+    test "fromCharCode" "String.fromCharCode(65)" "A"
+
+    printfn "  Level 44: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -2433,6 +2639,11 @@ let runAllTests() =
         testLevel37()
         testLevel38()
         testLevel39()
+        testLevel40()
+        testLevel41()
+        testLevel42()
+        testLevel43()
+        testLevel44()
         testLevel18()
     ]
 

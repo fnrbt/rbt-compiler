@@ -26,6 +26,8 @@ type Expr =
     | EJsNewObject of (string * Expr) list
     | EFuncAddr of string
     | EThis
+    | EJsArgCount
+    | EJsArgsBase
     | EICGet of Expr * int64 * int64
     | ECall of string * Expr list
     | ECallIndirect of Expr * Expr list
@@ -104,6 +106,8 @@ let rec prettyExpr (e: Expr) : string =
         sprintf "{ %s }" ps
     | EFuncAddr name -> sprintf "&%s" name
     | EThis -> "this"
+    | EJsArgCount -> "js_arg_count"
+    | EJsArgsBase -> "js_args_base"
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyExpr obj) h ic
     | ECall(f, args) -> sprintf "%s(%s)" f (exprs args)
     | ECallIndirect(addr, args) -> sprintf "call_indirect(%s)(%s)" (prettyExpr addr) (exprs args)

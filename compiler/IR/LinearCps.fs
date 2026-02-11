@@ -79,6 +79,8 @@ type Expr =
     // Stack layout: [args...][argCount][this][retAddr][savedRBP]
     // 'this' is at RBP+16
     | LetThis of var:string * body:Expr
+    | LetJsArgCount of var:string * body:Expr   // argCount from [RBP+24]
+    | LetJsArgsBase of var:string * body:Expr   // args base addr (RBP+32)
 
     // Exception handling (two-continuation CPS)
     // Throw jumps to exception continuation with value

@@ -83,6 +83,8 @@ type Expr =
     // Read 'this' from JavaScript stack frame
     // 'this' is at RBP+16 in JS calling convention
     | LetThis of VReg * body:Expr
+    | LetJsArgCount of VReg * body:Expr
+    | LetJsArgsBase of VReg * body:Expr
 
     // Exception handling (two-continuation CPS)
     // Throw jumps to exception continuation label with value
@@ -367,6 +369,16 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
             vars.[v] <- r
             LetThis(r, go body)
 
+        | LinearCps.LetJsArgCount(v, body) ->
+            let r = fresh()
+            vars.[v] <- r
+            LetJsArgCount(r, go body)
+
+        | LinearCps.LetJsArgsBase(v, body) ->
+            let r = fresh()
+            vars.[v] <- r
+            LetJsArgsBase(r, go body)
+
         | LinearCps.Halt(value) -> Return(atomOf value)
 
         | LinearCps.Throw(contLabel, value) ->
@@ -433,14 +445,14 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                     vars.[asyncPromise] <- reg
                     reg
             LetAtom(promiseReg, atomOf promise,
-                LetPrim(stateReg, LowBuiltin "__promise_get_state", [Vreg promiseReg],
+                LetPrim(stateReg, LowBuiltin "promise_get_state", [Vreg promiseReg],
                     Case(Vreg stateReg,
                         // state != 0: pending - save continuation and return async promise
                         // TODO: properly save continuation closure here
                         // For now, just return the async function's promise
                         Return(Vreg asyncPromiseReg),
                         // state == 0: resolved - get value and continue
-                        LetPrim(r, LowBuiltin "__promise_get_value", [Vreg promiseReg],
+                        LetPrim(r, LowBuiltin "promise_get_value", [Vreg promiseReg],
                             go body))))
 
         | LinearCps.If(cond, thenBranch, elseBranch) ->
@@ -544,7 +556,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                         | LinearCps.Store(_, _, _, b) -> containsThrow b
                         | LinearCps.LetPtrAdd(_, _, _, b) -> containsThrow b
                         | LinearCps.LetFuncAddr(_, _, b) -> containsThrow b
-                        | LinearCps.LetThis(_, b) -> containsThrow b
+                        | LinearCps.LetThis(_, b) | LinearCps.LetJsArgCount(_, b) | LinearCps.LetJsArgsBase(_, b) -> containsThrow b
                         | LinearCps.JsCall(_, _, _, _, b) -> containsThrow b
                         | LinearCps.JsCallIndirect(_, _, _, _, b) -> containsThrow b
                         | LinearCps.PushCatchFrame(_, _, body, after) -> containsThrow body || containsThrow after

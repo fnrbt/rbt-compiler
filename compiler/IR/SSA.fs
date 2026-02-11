@@ -157,7 +157,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | EJsArrayGet(a, b) -> EJsArrayGet(renameAtom a, renameAtom b)
         | EJsNewArray args -> EJsNewArray(args |> List.map renameAtom)
         | EJsNewObject props -> EJsNewObject(props |> List.map (fun (k, v) -> (k, renameAtom v)))
-        | EFuncAddr _ | EThis | EEnvGet _ -> e
+        | EFuncAddr _ | EThis | EJsArgCount | EJsArgsBase | EEnvGet _ -> e
         | EICGet(a, h, ic) -> EICGet(renameAtom a, h, ic)
         | EAllocBox a -> EAllocBox(renameAtom a)
         | ELoadBox a -> ELoadBox(renameAtom a)
