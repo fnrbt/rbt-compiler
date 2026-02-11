@@ -69,7 +69,7 @@ let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
 let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * MethodInfo option>()
 
 /// Rewrite HL.Builtin(name, args) → HL.Call(name, args) for intra-module references
-let private rewriteBuiltinCalls (names: Set<string>) (expr: HL.Expr) : HL.Expr =
+let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
     let rec rw e =
         match e with
         | HL.Builtin(name, args) when Set.contains name names -> HL.Call(name, List.map rw args)
@@ -108,6 +108,9 @@ let private rewriteBuiltinCalls (names: Set<string>) (expr: HL.Expr) : HL.Expr =
         | HL.Await(p, ap) -> HL.Await(rw p, ap)
         | HL.Yield(v, gs) -> HL.Yield(rw v, gs)
     rw expr
+
+let private rewriteBuiltinCalls (names: Set<string>) (expr: HL.Expr) : HL.Expr =
+    rewriteBuiltinCallsPublic names expr
 
 /// Compile all pending builtins as a single HL.Module
 let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
@@ -1008,6 +1011,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             elif value = 2 then Str.literal "null"
             elif value = 3 then Str.literal "undefined"
             else value  // heap string pass-through
+        @>
+
+        // Get 3-bit tag: 0=heap, 1=Smi, 2=null, 3=undefined, 4=false, 5=true, 6=symbol
+        define "value_tag" <@ fun (value: Val) -> mkSmi (value &&& 7) @>
+
+        // Get heap tag byte: 0=HeapNumber, 1=String, 2=Object, 3=Function, 4=Array, 5=Symbol
+        define "heap_tag" <@ fun (value: Val) ->
+            if value &&& 7 = 0 && value <> 0 then
+                mkSmi (int32 (load8i (toAbsolute value)))
+            else mkSmi 0
         @>
 
         // JS logical NOT with proper falsy semantics
@@ -3612,57 +3625,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        // __json_stringify: basic JSON serialization (non-recursive, single level)
-        define "json_stringify" <@ fun (value: Val) ->
-            let tag = value &&& 7
-            if value = 2 then Str.literal "null"          // null
-            elif value = 3 then 3                          // undefined -> return undefined
-            elif value = 5 then Str.literal "true"         // true
-            elif value = 4 then Str.literal "false"        // false
-            elif tag = 1 then
-                // Smi -> number string
-                let num = int64 (decodeSmi value)
-                let isNeg = num < 0L
-                let mutable n = if isNeg then -num else num
-                let mutable digitCount = 0L
-                let mutable tmp = n
-                if tmp = 0L then digitCount <- 1L
-                else
-                    while tmp > 0L do
-                        digitCount <- digitCount + 1L
-                        tmp <- tmp / 10L
-                let strLen = if isNeg then digitCount + 1L else digitCount
-                let newStr = Str.create strLen
-                let mutable pos = strLen - 1L
-                if n = 0L then Str.set newStr 0L 48L
-                else
-                    while n > 0L do
-                        Str.set newStr pos (n % 10L + 48L)
-                        n <- n / 10L
-                        pos <- pos - 1L
-                if isNeg then Str.set newStr 0L 45L
-                Str.finish newStr
-            elif tag = 0 && value <> 0 then
-                // Heap pointer - check type
-                let absPtr = heapBase() + int64 value
-                let heapTag = load8i absPtr
-                if heapTag = 1L then
-                    // String -> wrap in quotes
-                    let s = Str.open_ value
-                    let sLen = Str.length s
-                    let newStr = Str.create (sLen + 2L)
-                    Str.set newStr 0L 34L  // "
-                    Str.copy newStr 1L s 0L sLen
-                    Str.set newStr (sLen + 1L) 34L  // "
-                    Str.finish newStr
-                elif heapTag = 0L then
-                    // HeapNumber -> use __to_string
-                    value  // fall through
-                else
-                    // Object or array -> simple representation
-                    Str.literal "[object Object]"
-            else 3  // undefined for other types
-        @>
+        // json_stringify is now compiled in Builtins.fs with full object/array support
 
         // __json_parse: basic JSON parsing (just parseInt for now)
         define "json_parse" <@ fun (value: Val) ->

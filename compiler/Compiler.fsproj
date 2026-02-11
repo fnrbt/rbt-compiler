@@ -20,7 +20,7 @@
     <Compile Include="IR\BoxingDecision.fs" />
     <Compile Include="IR\CpsConvert.fs" />
     <Compile Include="IR\SSA.fs" />
-    <Compile Include="IR\CpsReadoff.fs" />
+    <Compile Include="IR\CpsEmit.fs" />
     <Compile Include="IR\Contification.fs" />
     <Compile Include="IR\Pipeline.fs" />
     <Compile Include="IR\Linearity.fs" />

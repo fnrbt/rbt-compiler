@@ -1,4 +1,4 @@
-/// Compilation pipeline: HighLang → Core (tree) → CFG → Dominators → Boxing → SSA → CPS readoff
+/// Compilation pipeline: HighLang → Core (tree) → CFG → Dominators → Boxing → SSA → CPS emit
 /// Output is CpsConvert.CpsProgram, feeding into Linearity → LowerToLowIR → LowCodeGen.
 module Js.IR.Pipeline
 
@@ -31,7 +31,7 @@ let private compileFunctionBlocks (name: string) (params: Var list) (entry: Bloc
     let ssa = SSA.constructSSA cfg dom
 
     // CPS readoff
-    CpsReadoff.readoffFunction ssa dom
+    CpsEmit.emitFunction ssa dom
 
 /// Compile main blocks (not wrapped in a function)
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
@@ -43,7 +43,7 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
     let dom = Dominators.computeDominators cfg
               |> Dominators.computeDomFrontiers cfg
     let ssa = SSA.constructSSA cfg dom
-    CpsReadoff.readoffMain ssa dom
+    CpsEmit.emitMain ssa dom
 
 // ============================================================================
 // Full pipeline

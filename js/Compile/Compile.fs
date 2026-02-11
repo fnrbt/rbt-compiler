@@ -383,6 +383,96 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     | _ ->
         failwith "Expected exactly one function in obj_set_prop program"
 
+/// Test LetRec pipeline: compile HL modules with LetRec and check for errors
+let testLetRecPipeline () =
+    let mutable passed = 0
+    let mutable failed = 0
+    let testCase (name: string) (prog: HL.Module) =
+        try
+            let cpsProg = Pipeline.compile prog
+            let linearProg = Linearity.linearizeProgram cpsProg
+            let _lowProg = LowerToLowIR.lowerProgram linearProg false
+            passed <- passed + 1
+        with ex ->
+            eprintfn "  [letrec-test] %s: FAILED: %s" name ex.Message
+            failed <- failed + 1
+
+    // Test 1: Simple recursive factorial
+    let factBody =
+        HL.If(
+            HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]),
+            HL.Lit(HL.LInt 1L),
+            HL.Op(IMul W64, [HL.Var "n"; HL.Call("fact", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])])])
+        )
+    testCase "simple-fact" {
+        Functions = [{ Name = "test1"; Params = ["x"]; ResultCount = 1
+                       Body = HL.LetRec([("fact", ["n"], factBody)], HL.Call("fact", [HL.Var "x"])) }]
+        Main = HL.Return [HL.Const 0L] }
+
+    // Test 2: Two mutually recursive functions (isEven/isOdd)
+    let isEvenBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
+                           HL.Call("isOdd", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+    let isOddBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
+                          HL.Call("isEven", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+    testCase "mutual-rec" {
+        Functions = [{ Name = "test2"; Params = ["x"]; ResultCount = 1
+                       Body = HL.LetRec([("isEven", ["n"], isEvenBody); ("isOdd", ["n"], isOddBody)],
+                                        HL.Call("isEven", [HL.Var "x"])) }]
+        Main = HL.Return [HL.Const 0L] }
+
+    // Test 3: Recursive function with while loop in body
+    let sumBody =
+        HL.Let(["acc"], HL.Lit(HL.LInt 0L),
+            HL.Let(["i"], HL.Lit(HL.LInt 0L),
+                HL.Seq(HL.Loop(HL.If(
+                    HL.Op(ICmp(W64, Lt), [HL.Var "i"; HL.Var "n"]),
+                    HL.Seq(HL.Set("acc", HL.Op(IAdd W64, [HL.Var "acc"; HL.Var "i"])),
+                           HL.Seq(HL.Set("i", HL.Op(IAdd W64, [HL.Var "i"; HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
+                    HL.Break(0, []))), HL.Var "acc")))
+    testCase "rec-with-loop" {
+        Functions = [{ Name = "test3"; Params = ["x"]; ResultCount = 1
+                       Body = HL.LetRec([("sum", ["n"], sumBody)], HL.Call("sum", [HL.Var "x"])) }]
+        Main = HL.Return [HL.Const 0L] }
+
+    // Test 4: Multiple calls to same letrec function (multiple call sites)
+    testCase "multi-callsite" {
+        Functions = [{ Name = "test4"; Params = ["x"]; ResultCount = 1
+                       Body = HL.LetRec([("fact", ["n"], factBody)],
+                                        HL.Op(IAdd W64, [HL.Call("fact", [HL.Var "x"]);
+                                                         HL.Call("fact", [HL.Op(IAdd W64, [HL.Var "x"; HL.Lit(HL.LInt 1L)])])])) }]
+        Main = HL.Return [HL.Const 0L] }
+
+    // Test 5: Complex mutual recursion with loops + cross-calls (mimics JSON stringify)
+    let writeValBody =
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "v"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "v"; HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
+                HL.Call("writeArr", [HL.Var "v"])))
+    let writeArrBody =
+        HL.Let(["i"], HL.Lit(HL.LInt 0L),
+            HL.Seq(HL.Loop(HL.If(
+                HL.Op(ICmp(W64, Lt), [HL.Var "i"; HL.Var "arr"]),
+                HL.Seq(HL.Call("writeVal", [HL.Var "i"]),
+                       HL.Seq(HL.Set("i", HL.Op(IAdd W64, [HL.Var "i"; HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
+                HL.Break(0, []))), HL.Var "arr"))
+    testCase "complex-mutual" {
+        Functions = [{ Name = "test5"; Params = ["x"]; ResultCount = 1
+                       Body = HL.LetRec([("writeVal", ["v"], writeValBody); ("writeArr", ["arr"], writeArrBody)],
+                                        HL.Call("writeVal", [HL.Var "x"])) }]
+        Main = HL.Return [HL.Const 0L] }
+
+    // Test 6: 4 mutually recursive functions
+    let mkBody next retVal =
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
+              HL.Call(next, [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+    testCase "4-way-mutual" {
+        Functions = [{ Name = "test6"; Params = ["x"]; ResultCount = 1
+                       Body = HL.LetRec([("fA", ["n"], mkBody "fB" 0L); ("fB", ["n"], mkBody "fC" 1L);
+                                         ("fC", ["n"], mkBody "fD" 2L); ("fD", ["n"], mkBody "fA" 3L)],
+                                        HL.Call("fA", [HL.Var "x"])) }]
+        Main = HL.Return [HL.Const 0L] }
+
+    printfn "  [letrec-test] %d/%d passed" passed (passed + failed)
+
 /// Helper: compile a Builtins.Builtin to native code and register it
 let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
     let backend = X64Backend() :> IBackend
@@ -408,6 +498,31 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
         funcAddr
     | _ ->
         failwithf "Expected exactly one function compiling %s" builtin.Name
+
+/// Helper: compile multiple builtins as a single module (enables cross-calling via HL.Call)
+/// Builtins can call each other by emitting HL.Builtin("name", args) which gets
+/// rewritten to HL.Call("name", args) for builtins in the same batch.
+let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Builtins.Builtin * int) list) =
+    let backend = X64Backend() :> IBackend
+    let nameSet = builtins |> List.map (fun (b, _) -> b.Name) |> Set.ofList
+    let funDefs = builtins |> List.map (fun (b, _) ->
+        { HL.FunDef.Name = b.Name; HL.FunDef.Params = b.Parameters;
+          HL.FunDef.ResultCount = 1;
+          HL.FunDef.Body = Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic nameSet b.Body })
+    let prog : HL.Module = {
+        Functions = funDefs
+        Main = HL.Return [HL.Const 0L]
+    }
+    let cpsProg = Pipeline.compile prog
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg false
+    let registry = getBuiltinRegistry()
+    let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels backend registry lowProg false
+    let codeBase = jit.WriteCode(code)
+    for (b, paramCount) in builtins do
+        let offset = Map.tryFind b.Name labelOffsets |> Option.defaultValue 0
+        let addr = int64 codeBase + int64 offset
+        Js.Runtime.BuiltinRegistry.registerByAddress b.Name addr paramCount
 
 /// Hand-assembled __fn_apply(fn, thisArg, argsArray) trampoline
 /// Calls fn with thisArg as the JsCall 'this' slot and argsArray elements as arguments
@@ -559,6 +674,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
+    testLetRecPipeline () |> ignore
     compileICSlowPath jit ctxAddr |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr
     // Compile Object.keys/values/entries/assign builtins
@@ -571,6 +687,14 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
+    // JSON.stringify: register marker functions, then batch-compile all 4 builtins
+    registerJsonMarkers()
+    compileBatchBuiltins jit [
+        (createJsonWriteBuiltin(), 3)
+        (createJsonWriteArrBuiltin(), 3)
+        (createJsonWriteObjBuiltin ctxAddr, 3)
+        (createJsonStringifyBuiltin(), 1)
+    ]
     compileFnApply jit |> ignore
 
 // ============================================================================

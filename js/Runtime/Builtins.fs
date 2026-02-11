@@ -1848,3 +1848,218 @@ let createInvalidateValidityCellBuiltin (ctxAddr: int64) : Builtin =
                 0L
     @>
     defineBuiltin "invalidate_validity_cell" quot.Raw
+
+/// JSON.stringify: split into 4 functions compiled as a batch
+/// Marker functions for inter-builtin calling via registerBuiltin pattern
+let jsonWrite (buf: int64) (pos: int64) (v: int64) : int64 = failwith "builtin"
+let jsonWriteArr (buf: int64) (pos: int64) (arrVal: int64) : int64 = failwith "builtin"
+let jsonWriteObj (buf: int64) (pos: int64) (objVal: int64) : int64 = failwith "builtin"
+
+/// Create all 4 JSON builtins (call registerJsonBuiltins to register them)
+let createJsonStringifyBuiltin () : Builtin =
+    let quot = <@
+        fun (value: int64) ->
+            let buf = QMarkers.allocPtr()
+            let finalPos = jsonWrite buf 0L value
+            if finalPos = -1L then
+                int64 3  // undefined
+            else
+                let header = (finalPos <<< 16) ||| 1L
+                store32i buf (int32 header) |> ignore
+                let totalBytes = 4L + finalPos * 2L
+                let aligned = (totalBytes + 7L) &&& ~~~7L
+                QMarkers.allocPtrSet (buf + aligned) |> ignore
+                int64 (toOffset buf)
+    @>
+    defineBuiltin "json_stringify" quot.Raw
+
+let createJsonWriteBuiltin () : Builtin =
+    let quot = <@
+        fun (buf: int64) (pos: int64) (v: int64) ->
+            let vi = int32 v
+            if vi = 2 then
+                store16i (buf + 4L + pos * 2L) 110L |> ignore
+                store16i (buf + 4L + (pos+1L) * 2L) 117L |> ignore
+                store16i (buf + 4L + (pos+2L) * 2L) 108L |> ignore
+                store16i (buf + 4L + (pos+3L) * 2L) 108L |> ignore
+                pos + 4L
+            elif vi = 3 then -1L
+            elif vi = 5 then
+                store16i (buf + 4L + pos * 2L) 116L |> ignore
+                store16i (buf + 4L + (pos+1L) * 2L) 114L |> ignore
+                store16i (buf + 4L + (pos+2L) * 2L) 117L |> ignore
+                store16i (buf + 4L + (pos+3L) * 2L) 101L |> ignore
+                pos + 4L
+            elif vi = 4 then
+                store16i (buf + 4L + pos * 2L) 102L |> ignore
+                store16i (buf + 4L + (pos+1L) * 2L) 97L |> ignore
+                store16i (buf + 4L + (pos+2L) * 2L) 108L |> ignore
+                store16i (buf + 4L + (pos+3L) * 2L) 115L |> ignore
+                store16i (buf + 4L + (pos+4L) * 2L) 101L |> ignore
+                pos + 5L
+            elif (vi &&& 7) = 1 then
+                // Smi → decimal number
+                let num = int64 vi >>> 3
+                let isNeg = num < 0L
+                let mutable n = if isNeg then -num else num
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                let startPos = if isNeg then pos + 1L else pos
+                let endPos = startPos + digitCount
+                let mutable wp = endPos - 1L
+                if n = 0L then store16i (buf + 4L + startPos * 2L) 48L |> ignore
+                else
+                    while n > 0L do
+                        store16i (buf + 4L + wp * 2L) (n % 10L + 48L) |> ignore
+                        n <- n / 10L
+                        wp <- wp - 1L
+                if isNeg then store16i (buf + 4L + pos * 2L) 45L |> ignore
+                endPos
+            elif (vi &&& 7) = 0 && vi <> 0 then
+                let absPtr = v + QMarkers.heapBase()
+                let heapTag = load8i absPtr
+                if heapTag = 1L then
+                    // String → quoted with escaping
+                    store16i (buf + 4L + pos * 2L) 34L |> ignore
+                    let mutable wp = pos + 1L
+                    let strLen = (int64 (load32i absPtr)) >>> 16
+                    let mutable si = 0L
+                    while si < strLen do
+                        let ch = load16i (absPtr + 4L + si * 2L)
+                        if ch = 34L then
+                            store16i (buf + 4L + wp * 2L) 92L |> ignore
+                            wp <- wp + 1L
+                            store16i (buf + 4L + wp * 2L) 34L |> ignore
+                            wp <- wp + 1L
+                        elif ch = 92L then
+                            store16i (buf + 4L + wp * 2L) 92L |> ignore
+                            wp <- wp + 1L
+                            store16i (buf + 4L + wp * 2L) 92L |> ignore
+                            wp <- wp + 1L
+                        elif ch = 10L then
+                            store16i (buf + 4L + wp * 2L) 92L |> ignore
+                            wp <- wp + 1L
+                            store16i (buf + 4L + wp * 2L) 110L |> ignore
+                            wp <- wp + 1L
+                        else
+                            store16i (buf + 4L + wp * 2L) ch |> ignore
+                            wp <- wp + 1L
+                        si <- si + 1L
+                    store16i (buf + 4L + wp * 2L) 34L |> ignore
+                    wp + 1L
+                elif heapTag = 4L then jsonWriteArr buf pos v
+                elif heapTag = 2L then jsonWriteObj buf pos v
+                elif heapTag = 0L then
+                    store16i (buf + 4L + pos * 2L) 48L |> ignore
+                    pos + 1L
+                elif heapTag = 3L then -1L
+                else
+                    store16i (buf + 4L + pos * 2L) 110L |> ignore
+                    store16i (buf + 4L + (pos+1L) * 2L) 117L |> ignore
+                    store16i (buf + 4L + (pos+2L) * 2L) 108L |> ignore
+                    store16i (buf + 4L + (pos+3L) * 2L) 108L |> ignore
+                    pos + 4L
+            else
+                store16i (buf + 4L + pos * 2L) 110L |> ignore
+                store16i (buf + 4L + (pos+1L) * 2L) 117L |> ignore
+                store16i (buf + 4L + (pos+2L) * 2L) 108L |> ignore
+                store16i (buf + 4L + (pos+3L) * 2L) 108L |> ignore
+                pos + 4L
+    @>
+    defineBuiltin "jsonWrite" quot.Raw
+
+let createJsonWriteArrBuiltin () : Builtin =
+    let quot = <@
+        fun (buf: int64) (pos: int64) (arrVal: int64) ->
+            let absPtr = arrVal + QMarkers.heapBase()
+            store16i (buf + 4L + pos * 2L) 91L |> ignore  // '['
+            let mutable wp = pos + 1L
+            let arrLen = (int64 (load32i absPtr)) >>> 16
+            let mutable i = 0L
+            while i < arrLen do
+                if i > 0L then
+                    store16i (buf + 4L + wp * 2L) 44L |> ignore
+                    wp <- wp + 1L
+                let elem = int64 (load32i (absPtr + 4L + i * 4L))
+                let newPos = jsonWrite buf wp elem
+                if newPos = -1L then
+                    store16i (buf + 4L + wp * 2L) 110L |> ignore
+                    store16i (buf + 4L + (wp+1L) * 2L) 117L |> ignore
+                    store16i (buf + 4L + (wp+2L) * 2L) 108L |> ignore
+                    store16i (buf + 4L + (wp+3L) * 2L) 108L |> ignore
+                    wp <- wp + 4L
+                else
+                    wp <- newPos
+                i <- i + 1L
+            store16i (buf + 4L + wp * 2L) 93L |> ignore  // ']'
+            wp + 1L
+    @>
+    defineBuiltin "jsonWriteArr" quot.Raw
+
+let createJsonWriteObjBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+
+    let quot = <@
+        fun (buf: int64) (pos: int64) (objVal: int64) ->
+            let absPtr = objVal + QMarkers.heapBase()
+            store16i (buf + 4L + pos * 2L) 123L |> ignore  // '{'
+            let mutable wp = pos + 1L
+            let shapeId = int64 (load32i(absPtr + 4L))
+            let tableIndex = shapeId >>> 8
+            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+            let descAddr = shapeTableBase + tableIndex * shapeDescSize
+            let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+            let mutable i = 0L
+            let mutable first = 1L
+            while i < propCount do
+                let pd = descAddr + shapeHeaderSize + i * propDescSize
+                let slotIdx = int64 (load32i(pd + descSlotIndexOffset))
+                let pval = int64 (load32i(absPtr + 8L + slotIdx * 4L))
+                let pvi = int32 pval
+                let skip =
+                    if pvi = 3 then 1L
+                    elif (pvi &&& 7) = 0 && pvi <> 0 then
+                        if load8i (pval + QMarkers.heapBase()) = 3L then 1L else 0L
+                    else 0L
+                if skip = 0L then
+                    if first = 0L then
+                        store16i (buf + 4L + wp * 2L) 44L |> ignore
+                        wp <- wp + 1L
+                    first <- 0L
+                    // Write key as quoted string
+                    let nameAbsPtr = int64 (load32i(pd + descNameStrOffset)) + QMarkers.heapBase()
+                    store16i (buf + 4L + wp * 2L) 34L |> ignore
+                    wp <- wp + 1L
+                    let keyLen = (int64 (load32i nameAbsPtr)) >>> 16
+                    let mutable ki = 0L
+                    while ki < keyLen do
+                        store16i (buf + 4L + wp * 2L) (load16i (nameAbsPtr + 4L + ki * 2L)) |> ignore
+                        wp <- wp + 1L
+                        ki <- ki + 1L
+                    store16i (buf + 4L + wp * 2L) 34L |> ignore
+                    wp <- wp + 1L
+                    store16i (buf + 4L + wp * 2L) 58L |> ignore  // ':'
+                    wp <- wp + 1L
+                    wp <- jsonWrite buf wp pval
+                i <- i + 1L
+            store16i (buf + 4L + wp * 2L) 125L |> ignore  // '}'
+            wp + 1L
+    @>
+    defineBuiltin "jsonWriteObj" quot.Raw
+
+/// Register all JSON marker functions (must be called before compilation)
+let registerJsonMarkers () =
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ jsonWrite @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ jsonWriteArr @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ jsonWriteObj @>)

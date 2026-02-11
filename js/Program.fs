@@ -2562,6 +2562,10 @@ _s""" "3"
     test "json true" "JSON.stringify(true)" "true"
     test "json false" "JSON.stringify(false)" "false"
     test "json null" "JSON.stringify(null)" "null"
+    test "json obj" """JSON.stringify({a: 1, b: 2})""" """{"a":1,"b":2}"""
+    test "json arr" "JSON.stringify([1,2,3])" "[1,2,3]"
+    test "json nested" """JSON.stringify({a: [1,2]})""" """{"a":[1,2]}"""
+    test "json arr obj" """JSON.stringify([{x: 1}])""" """[{"x":1}]"""
 
     // JSON.parse
     test "json parse num" "JSON.parse('42')" "42"

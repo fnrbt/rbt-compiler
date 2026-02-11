@@ -1,7 +1,7 @@
 /// CPS readoff: walk the dominator tree over an SSA CFG and emit CpsConvert.CpsExpr.
 /// Blocks → CpsLetCont, phis → params, edges → CpsAppCont.
 /// Children in the dom tree are nested inside their dominator's CpsLetCont.
-module Js.IR.CpsReadoff
+module Js.IR.CpsEmit
 
 open Js.IR.Types
 open Js.IR.CfgIR
@@ -340,12 +340,57 @@ let private fixupEscaping (e: CpsExpr) : CpsExpr =
     else rewriteEscaping mustEscape e
 
 // ============================================================================
+// Sort dom-tree children to respect CPS scoping
+// ============================================================================
+
+/// Sort dom-tree siblings so that if child A's subtree has CFG edges to sibling B,
+/// B comes before A in the list (making B outermost in the CpsLetCont chain,
+/// visible to A's contBody). Uses Kahn's topological sort.
+let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (children: BlockId list) : BlockId list =
+    if children.Length <= 1 then children
+    else
+        let childSet = Set.ofList children
+        // Collect all CFG successors from bid's dom subtree that are siblings
+        let rec subtreeTargets bid =
+            let succs = (Map.find bid ssa.Blocks).Succs
+            let direct = succs |> List.filter (fun s -> Set.contains s childSet)
+            let sub = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+            List.fold (fun acc c -> acc @ subtreeTargets c) direct sub
+        // Build edges: if A's subtree targets B (A≠B), B must come before A
+        let edges =
+            children |> List.collect (fun c ->
+                subtreeTargets c |> List.distinct
+                |> List.filter (fun t -> t <> c)
+                |> List.map (fun t -> (t, c)))
+        let fwd = edges |> List.fold (fun m (src, dst) ->
+            Map.add src (dst :: (Map.tryFind src m |> Option.defaultValue [])) m) Map.empty
+        let inDeg = edges |> List.fold (fun m (_, dst) ->
+            Map.add dst ((Map.tryFind dst m |> Option.defaultValue 0) + 1) m) Map.empty
+        // Kahn's algorithm (functional)
+        let ready = children |> List.filter (fun c ->
+            Map.tryFind c inDeg |> Option.defaultValue 0 = 0)
+        let rec kahn queue inDeg acc =
+            match queue with
+            | [] -> List.rev acc
+            | n :: rest ->
+                let neighbors = Map.tryFind n fwd |> Option.defaultValue []
+                let inDeg', newReady =
+                    neighbors |> List.fold (fun (deg, rdy) m ->
+                        let d = (Map.tryFind m deg |> Option.defaultValue 0) - 1
+                        (Map.add m d deg, if d = 0 then m :: rdy else rdy)) (inDeg, [])
+                kahn (rest @ newReady) inDeg' (n :: acc)
+        let sorted = kahn ready inDeg []
+        // Append any cycle members in original order (shouldn't happen with valid CFGs)
+        let sortedSet = Set.ofList sorted
+        sorted @ (children |> List.filter (fun c -> not (Set.contains c sortedSet)))
+
+// ============================================================================
 // Main readoff: walk dominator tree, emit CpsExpr
 // ============================================================================
 
 /// Read off CPS from an SSA CFG by walking the dominator tree.
 /// Each block becomes a CpsLetCont; children in the dom tree are nested.
-let readoffFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
+let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
     let loopHeaders = findLoopHeaders ssa dom
 
     /// Emit block B as a CpsLetCont, with its dom-tree children nested inside.
@@ -362,6 +407,7 @@ let readoffFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
         // body (after 'in') is a bare AppCont, which LowerToLowIR requires for Label/Goto.
         let termCps = emitTerm ssa bid block.Term
         let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+                       |> sortDomChildren ssa dom
         let childrenBody =
             List.foldBack (fun childId innerBody ->
                 emitBlock childId innerBody) children termCps
@@ -374,6 +420,7 @@ let readoffFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
     let entryBlock = Map.find ssa.Entry ssa.Blocks
     let entryTerm = emitTerm ssa ssa.Entry entryBlock.Term
     let entryChildren = Map.tryFind ssa.Entry dom.DomChildren |> Option.defaultValue []
+                        |> sortDomChildren ssa dom
     let childrenBody =
         List.foldBack (fun childId innerBody ->
             emitBlock childId innerBody) entryChildren entryTerm
@@ -384,7 +431,7 @@ let readoffFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
       Body = fixupEscaping body }
 
 /// Read off CPS for main code (no function wrapper)
-let readoffMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
+let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
     let loopHeaders = findLoopHeaders ssa dom
 
     let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =
@@ -395,6 +442,7 @@ let readoffMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
 
         let termCps = emitTerm ssa bid block.Term
         let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+                       |> sortDomChildren ssa dom
         let childrenBody =
             List.foldBack (fun childId innerBody ->
                 emitBlock childId innerBody) children termCps
@@ -405,6 +453,7 @@ let readoffMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
     let entryBlock = Map.find ssa.Entry ssa.Blocks
     let entryTerm = emitTerm ssa ssa.Entry entryBlock.Term
     let entryChildren = Map.tryFind ssa.Entry dom.DomChildren |> Option.defaultValue []
+                        |> sortDomChildren ssa dom
     let childrenBody =
         List.foldBack (fun childId innerBody ->
             emitBlock childId innerBody) entryChildren entryTerm
