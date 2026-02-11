@@ -2141,6 +2141,95 @@ let testLevel36() =
     printfn "  Level 36: %d/%d passed" passed total
     (passed, total)
 
+let testLevel37() =
+    printfn "\n=== Level 37: Prototype chain ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Basic constructor without prototype
+    test "ctor no proto" "function F(x) { this.x = x; } var f = new F(42); f.x" "42"
+
+    // Constructor after data-only prototype
+    test "ctor after data proto" "function B(x) { this.x = x; } B.prototype = { y: 10 }; var b = new B(42); b.x" "42"
+
+    // Constructor after fn prototype
+    test "ctor after fn proto" "function C(x) { this.x = x; } C.prototype = { m: function() { return this.x; } }; var c = new C(42); c.x" "42"
+
+    // Basic prototype method via object literal
+    test "proto method call" "function Greet(name) { this.name = name; } Greet.prototype = { hello: function() { return this.name; } }; var g = new Greet('world'); g.hello()" "world"
+
+    // Own property access still works with prototype
+    test "own prop with proto" "function Greet(name) { this.name = name; } Greet.prototype = { hello: function() { return this.name; } }; var g = new Greet('world'); g.name" "world"
+
+    // Incremental prototype (Foo.prototype.method = ...)
+    test "incremental proto method" "function Counter(n) { this.count = n; } Counter.prototype.inc = function() { this.count = this.count + 1; return this.count; }; var c = new Counter(0); c.inc()" "1"
+
+    // Multiple calls to prototype method
+    test "proto method multi call" "function Counter(n) { this.count = n; } Counter.prototype.inc = function() { this.count = this.count + 1; return this.count; }; var c = new Counter(0); c.inc(); c.inc()" "2"
+
+    // Prototype data property
+    test "proto data prop" "function Cfg() {} Cfg.prototype = { debug: false, version: 1 }; var cfg = new Cfg(); cfg.version" "1"
+
+    // Prototype data bool
+    test "proto data bool" "function Cfg() {} Cfg.prototype = { debug: false, version: 1 }; var cfg = new Cfg(); cfg.debug" "false"
+
+    // Own property shadows prototype
+    test "own shadows proto" "function A(x) { this.x = x; } A.prototype = { x: 99 }; var a = new A(5); a.x" "5"
+
+    // Inherited property from prototype
+    test "inherited prop" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(5); a.y" "10"
+
+    // Own + inherited sum
+    test "own + inherited" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(5); a.x + a.y" "15"
+
+    // Multiple instances share prototype
+    test "shared proto" "function P(v) { this.v = v; } P.prototype = { tag: 42 }; var a = new P(1); var b = new P(2); a.tag + b.tag" "84"
+
+    // Prototype method with this binding (incremental)
+    test "proto this binding" "function Obj(x) { this.x = x; } Obj.prototype.getX = function() { return this.x; }; var o = new Obj(7); o.getX()" "7"
+
+    // Constructor with no own props, proto-only
+    test "no own props proto" "function Empty() {} Empty.prototype = { val: 123 }; var e = new Empty(); e.val" "123"
+
+    // Missing property on object with proto → undefined
+    test "missing prop with proto" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(1); a.z" "undefined"
+
+    // hasOwnProperty: own prop returns true
+    test "hasOwn own prop" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(5); a.hasOwnProperty('x')" "true"
+
+    // hasOwnProperty: inherited prop returns false
+    test "hasOwn inherited" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(5); a.hasOwnProperty('y')" "false"
+
+    // Mutate existing proto property, read from instance (different IC sites)
+    test "mutate proto prop" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(1); var v1 = a.y; A.prototype.y = 99; a.y" "99"
+
+    // Add new proto property after instance creation
+    test "add proto prop after" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(1); A.prototype.z = 42; a.z" "42"
+
+    // Replace proto method, call new version
+    test "replace proto method" "function Dog(n) { this.name = n; } Dog.prototype.speak = function() { return 'woof'; }; var d = new Dog('Rex'); var v1 = d.speak(); Dog.prototype.speak = function() { return 'bark'; }; d.speak()" "bark"
+
+    // Set own property that shadows proto
+    test "set own overrides proto" "function A() {} A.prototype = { x: 10 }; var a = new A(); a.x = 5; a.x" "5"
+
+    // Read inherited then set own — both correct
+    test "proto before own set" "function A() {} A.prototype = { x: 10 }; var a = new A(); var v1 = a.x; a.x = 5; v1 + a.x" "15"
+
+    // Proto method called in for loop (same IC slot, exercises fast path with valid cell)
+    test "proto method loop" "function Counter(n) { this.n = n; } Counter.prototype.inc = function() { this.n = this.n + 1; return this.n; }; var c = new Counter(0); for (var i = 0; i < 5; i = i + 1) { c.inc(); } c.n" "5"
+
+    // Two constructors with different prototypes
+    test "two ctors diff protos" "function Cat() {} Cat.prototype.id = function() { return 1; }; function Dog() {} Dog.prototype.id = function() { return 2; }; var c = new Cat(); var d = new Dog(); c.id() + d.id()" "3"
+
+    // Multiple instances share proto, own props independent
+    test "instances independent" "function P(v) { this.v = v; } P.prototype = { tag: 1 }; var a = new P(10); var b = new P(20); a.v + b.v + a.tag + b.tag" "32"
+
+    printfn "  Level 37: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -2185,6 +2274,7 @@ let runAllTests() =
         testLevel34()
         testLevel35()
         testLevel36()
+        testLevel37()
         testLevel18()
     ]
 

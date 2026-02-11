@@ -76,7 +76,9 @@ let syncShapeTable () =
                             v
                     (nameHash, kv.Value, nameStr))
                 |> Seq.toList
-            Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash
+            let hasProto = shape.PropertyMap |> Seq.exists (fun kv -> kv.Key = "__proto__")
+            let flags = if hasProto then 1 else 0
+            Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags
     // Update ShapeTableBase and ShapeCount in context buffer
     writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
     writeCtx(int ContextOffsets.ShapeCount) (nativeint (List.length allShapes))
@@ -406,6 +408,9 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
+    // Initialize validity cells for proto IC caching
+    writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
+    writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.

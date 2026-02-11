@@ -87,7 +87,7 @@ let defineBuiltin (name: string) (quotation: Expr) : Builtin =
 /// Used during JS compilation to pre-register shapes for IC initialization
 /// ObjectSize uses 32-bit layout: 4 + propCount * 4 (rounded up to 8)
 /// Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
-let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64 * int * int32) list) =
+let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64 * int * int32) list) (flags: int32) =
     let tableIndex = shapeId >>> 8  // Extract counter from packed ID
     let descAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
     let propCount = List.length props
@@ -98,7 +98,8 @@ let writeShapeDescriptor (shapeTableBase: int64) (shapeId: int64) (props: (int64
     let rawSize = 8 + propCount * 4
     let objSize = (rawSize + 7) &&& ~~~7
     Marshal.WriteInt32(descAddr + 4n, objSize)
-    Marshal.WriteInt64(descAddr + 8n, 0L)  // padding
+    Marshal.WriteInt32(descAddr + 8n, flags)     // Flags (bit 0 = HAS_PROTO)
+    Marshal.WriteInt32(descAddr + 12n, 0)        // ValidityCellIdx (none initially)
 
     // Write property descriptors (hash, slotIndex, nameStr tagged value)
     props |> List.iteri (fun i (nameHash, slotIndex, nameStr) ->
@@ -138,15 +139,21 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     // Pre-compute field offsets for use in quotation
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let flagsOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     // ICDataAllocator uses PolyICData layout even for monomorphic IC
-    // Entry0.ShapeId is at offset 8, Entry0.ByteOffset is at offset 16
+    // Entry0.ShapeId is at offset 8, Entry0.ByteOffset is at offset 16, Entry0.ProtoValidity is at offset 20
     let icShapeIdOffset = 8L  // PolyICData.Entry0.ShapeId
     let icByteOffsetOffset = 16L  // PolyICData.Entry0.ByteOffset
+    let icProtoValidityOffset = 20L  // PolyICData.Entry0.ProtoValidity
     let shapeDescSize = int64 ShapeDescriptorSize
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
+    let nextValidityCellOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NextValidityCell"))
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -167,7 +174,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 let byteOff = 8L + slot0 * 4L
                 store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
                 store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
-                // Read 32-bit slot value (already an offset, zero-extended)
+                store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
                 int64 (load32i(ptr + byteOff))
             else
                 // Check descriptor 1
@@ -178,6 +185,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let byteOff = 8L + slot1 * 4L
                     store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
                     store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
+                    store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
                     int64 (load32i(ptr + byteOff))
                 else
                     // Check descriptor 2
@@ -188,6 +196,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         let byteOff = 8L + slot2 * 4L
                         store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
                         store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
+                        store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
                         int64 (load32i(ptr + byteOff))
                     else
                         // Check descriptor 3
@@ -198,10 +207,96 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             let byteOff = 8L + slot3 * 4L
                             store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
                             store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
+                            store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
                             int64 (load32i(ptr + byteOff))
                         else
-                            // Not found
-                            3L
+                            // Not found on own object — walk prototype chain
+                            let flags = int64 (load32i(shapeDescAddr + flagsOffset))
+                            if (flags &&& 1L) = 1L then
+                                // HAS_PROTO: slot 0 holds __proto__ (compressed value)
+                                let protoRaw = int64 (load32i(ptr + 8L))
+                                let protoSignBit = protoRaw &&& 0x80000000L
+                                let protoVal = if protoSignBit > 0L then protoRaw ||| 0xFFFFFFFF00000000L else protoRaw
+                                // Check tag=0 (heap pointer) and non-null
+                                if (protoVal &&& 7L) = 0L && protoVal <> 0L then
+                                    let heapBase = load64i(ctxAddr + heapBaseOffset)
+                                    let protoAbs = protoVal + heapBase
+                                    let protoShapeId = int64 (load32i(protoAbs + 4L))
+                                    let protoTableIdx = protoShapeId >>> 8
+                                    let protoDescAddr = shapeTableBase + protoTableIdx * shapeDescSize
+                                    let protoPropCount = int64 (load32i(protoDescAddr + propCountOffset))
+                                    // Scan proto's descriptors
+                                    let rec scanProto (pi: int64) : int64 =
+                                        if pi < protoPropCount then
+                                            let pd = protoDescAddr + shapeHeaderSize + pi * propDescSize
+                                            let ph = load64i(pd + descNameHashOffset)
+                                            if ph = propHash then
+                                                let si = int64 (load32i(pd + descSlotIndexOffset))
+                                                let byteOff = 8L + si * 4L
+                                                let cachedVal = load32i(protoAbs + byteOff)
+                                                // Get or allocate validity cell for proto shape
+                                                let existIdx = int64 (load32i(protoDescAddr + validityCellIdxFieldOffset))
+                                                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                                let cellVal = int64 (load32i(vcBase + existIdx))
+                                                let cellIdx =
+                                                    if cellVal > 0L then existIdx
+                                                    else
+                                                        let newOff = load64i(ctxAddr + nextValidityCellOffset)
+                                                        store64i(ctxAddr + nextValidityCellOffset) (newOff + 4L) |> ignore
+                                                        store32i(vcBase + newOff) 1 |> ignore
+                                                        store32i(protoDescAddr + validityCellIdxFieldOffset) (int32 newOff) |> ignore
+                                                        newOff
+                                                // Cache proto lookup: receiver shape + cached value + validity cell
+                                                store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
+                                                store32i(icDataAddr + icByteOffsetOffset) cachedVal |> ignore
+                                                store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx) |> ignore
+                                                int64 cachedVal
+                                            else scanProto (pi + 1L)
+                                        else
+                                            // Check proto's proto (depth 2)
+                                            let protoFlags = int64 (load32i(protoDescAddr + flagsOffset))
+                                            if (protoFlags &&& 1L) = 1L then
+                                                let proto2Raw = int64 (load32i(protoAbs + 8L))
+                                                let proto2SignBit = proto2Raw &&& 0x80000000L
+                                                let proto2Val = if proto2SignBit > 0L then proto2Raw ||| 0xFFFFFFFF00000000L else proto2Raw
+                                                if (proto2Val &&& 7L) = 0L && proto2Val <> 0L then
+                                                    let proto2Abs = proto2Val + heapBase
+                                                    let proto2ShapeId = int64 (load32i(proto2Abs + 4L))
+                                                    let proto2TableIdx = proto2ShapeId >>> 8
+                                                    let proto2DescAddr = shapeTableBase + proto2TableIdx * shapeDescSize
+                                                    let proto2PropCount = int64 (load32i(proto2DescAddr + propCountOffset))
+                                                    let rec scanProto2 (pi2: int64) : int64 =
+                                                        if pi2 < proto2PropCount then
+                                                            let pd2 = proto2DescAddr + shapeHeaderSize + pi2 * propDescSize
+                                                            let ph2 = load64i(pd2 + descNameHashOffset)
+                                                            if ph2 = propHash then
+                                                                let si2 = int64 (load32i(pd2 + descSlotIndexOffset))
+                                                                let byteOff2 = 8L + si2 * 4L
+                                                                let cachedVal2 = load32i(proto2Abs + byteOff2)
+                                                                // Get or allocate validity cell for proto2 shape
+                                                                let existIdx2 = int64 (load32i(proto2DescAddr + validityCellIdxFieldOffset))
+                                                                let vcBase2 = load64i(ctxAddr + validityCellBaseOffset)
+                                                                let cellVal2 = int64 (load32i(vcBase2 + existIdx2))
+                                                                let cellIdx2 =
+                                                                    if cellVal2 > 0L then existIdx2
+                                                                    else
+                                                                        let newOff2 = load64i(ctxAddr + nextValidityCellOffset)
+                                                                        store64i(ctxAddr + nextValidityCellOffset) (newOff2 + 4L) |> ignore
+                                                                        store32i(vcBase2 + newOff2) 1 |> ignore
+                                                                        store32i(proto2DescAddr + validityCellIdxFieldOffset) (int32 newOff2) |> ignore
+                                                                        newOff2
+                                                                store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
+                                                                store32i(icDataAddr + icByteOffsetOffset) cachedVal2 |> ignore
+                                                                store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx2) |> ignore
+                                                                int64 cachedVal2
+                                                            else scanProto2 (pi2 + 1L)
+                                                        else 3L
+                                                    scanProto2 0L
+                                                else 3L
+                                            else 3L
+                                    scanProto 0L
+                                else 3L  // proto is null/not a heap ptr
+                            else 3L  // no HAS_PROTO flag
     @>
     defineBuiltin "__ic_slow_get" quot.Raw
 
@@ -213,11 +308,16 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     // Pre-compute field offsets
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let flagsOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let shapeDescSize = int64 ShapeDescriptorSize
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
+    let nextValidityCellOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NextValidityCell"))
 
     // PolyICData offsets
     let entryCountOffset = int64 (Marshal.OffsetOf<PolyICData>("EntryCount"))
@@ -228,6 +328,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     // PolyICEntry offsets
     let entryShapeIdOffset = int64 (Marshal.OffsetOf<PolyICEntry>("ShapeId"))
     let entryByteOffsetOffset = int64 (Marshal.OffsetOf<PolyICEntry>("ByteOffset"))
+    let entryProtoOffsetOffset = int64 (Marshal.OffsetOf<PolyICEntry>("ProtoValidity"))
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -258,64 +359,124 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 else -1L
             let foundSlot = scanDescs 0L
 
-            if foundSlot >= 0L then
-                let byteOffset = 8L + foundSlot * 4L
+            // Helper: add IC entry (own or proto) at given position
+            let addEntry (entryAddr: int64) (shape: int64) (byteOff: int32) (validity: int32) =
+                store64i(entryAddr + entryShapeIdOffset) shape |> ignore
+                store32i(entryAddr + entryByteOffsetOffset) byteOff |> ignore
+                store32i(entryAddr + entryProtoOffsetOffset) validity |> ignore
 
-                // Read current entry count
+            // Helper: add IC cache entry with eviction handling
+            let cacheEntry (shape: int64) (byteOff: int32) (validity: int32) =
                 let entryCount = int64 (load32i(icDataAddr + entryCountOffset))
-
                 if entryCount < 4L then
-                    // Add new entry at entryCount position
-                    let newEntryAddr = icDataAddr + entry0Offset + entryCount * entrySize
-                    store64i(newEntryAddr + entryShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(newEntryAddr + entryByteOffsetOffset) (int32 byteOffset) |> ignore
-
-                    // Increment entry count
+                    addEntry (icDataAddr + entry0Offset + entryCount * entrySize) shape byteOff validity
                     store32i(icDataAddr + entryCountOffset) (int32 (entryCount + 1L)) |> ignore
-
-                    // Update state: 0->1 (mono), 1->2 (poly), 2->2, 3->3
                     let state = int64 (load32i(icDataAddr + stateOffset))
                     if state < 2L then
                         store32i(icDataAddr + stateOffset) (int32 (state + 1L)) |> ignore
                         ()
                 else
-                    // IC is full (megamorphic) - FIFO eviction
-                    // Shift entries 1,2,3 → 0,1,2, add new at position 3
-                    let entry1Addr = icDataAddr + entry0Offset + entrySize
-                    let entry2Addr = icDataAddr + entry0Offset + 2L * entrySize
-                    let entry3Addr = icDataAddr + entry0Offset + 3L * entrySize
-                    let entry0Addr = icDataAddr + entry0Offset
-
-                    // Copy entry1 -> entry0
-                    let e1Shape = load64i(entry1Addr + entryShapeIdOffset)
-                    let e1Offset = load32i(entry1Addr + entryByteOffsetOffset)
-                    store64i(entry0Addr + entryShapeIdOffset) e1Shape |> ignore
-                    store32i(entry0Addr + entryByteOffsetOffset) e1Offset |> ignore
-
-                    // Copy entry2 -> entry1
-                    let e2Shape = load64i(entry2Addr + entryShapeIdOffset)
-                    let e2Offset = load32i(entry2Addr + entryByteOffsetOffset)
-                    store64i(entry1Addr + entryShapeIdOffset) e2Shape |> ignore
-                    store32i(entry1Addr + entryByteOffsetOffset) e2Offset |> ignore
-
-                    // Copy entry3 -> entry2
-                    let e3Shape = load64i(entry3Addr + entryShapeIdOffset)
-                    let e3Offset = load32i(entry3Addr + entryByteOffsetOffset)
-                    store64i(entry2Addr + entryShapeIdOffset) e3Shape |> ignore
-                    store32i(entry2Addr + entryByteOffsetOffset) e3Offset |> ignore
-
-                    // Write new entry at position 3
-                    store64i(entry3Addr + entryShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(entry3Addr + entryByteOffsetOffset) (int32 byteOffset) |> ignore
-
-                    // Mark as megamorphic
+                    // FIFO eviction: shift 1,2,3 → 0,1,2, add new at 3
+                    let e0 = icDataAddr + entry0Offset
+                    let e1 = e0 + entrySize
+                    let e2 = e0 + 2L * entrySize
+                    let e3 = e0 + 3L * entrySize
+                    store64i(e0 + entryShapeIdOffset) (load64i(e1 + entryShapeIdOffset)) |> ignore
+                    store32i(e0 + entryByteOffsetOffset) (load32i(e1 + entryByteOffsetOffset)) |> ignore
+                    store32i(e0 + entryProtoOffsetOffset) (load32i(e1 + entryProtoOffsetOffset)) |> ignore
+                    store64i(e1 + entryShapeIdOffset) (load64i(e2 + entryShapeIdOffset)) |> ignore
+                    store32i(e1 + entryByteOffsetOffset) (load32i(e2 + entryByteOffsetOffset)) |> ignore
+                    store32i(e1 + entryProtoOffsetOffset) (load32i(e2 + entryProtoOffsetOffset)) |> ignore
+                    store64i(e2 + entryShapeIdOffset) (load64i(e3 + entryShapeIdOffset)) |> ignore
+                    store32i(e2 + entryByteOffsetOffset) (load32i(e3 + entryByteOffsetOffset)) |> ignore
+                    store32i(e2 + entryProtoOffsetOffset) (load32i(e3 + entryProtoOffsetOffset)) |> ignore
+                    addEntry e3 shape byteOff validity
                     store32i(icDataAddr + stateOffset) 3 |> ignore
                     ()
 
-                // Load and return property value (already an offset, no sign-extension)
+            if foundSlot >= 0L then
+                let byteOffset = 8L + foundSlot * 4L
+                cacheEntry shapeIdRaw (int32 byteOffset) 0  // own property (validity=0)
                 int64 (load32i(ptr + byteOffset))
             else
-                3L  // Property not found - return undefined (tag 011 = 3)
+                // Property not found on own object — walk prototype chain
+                let flags = int64 (load32i(shapeDescAddr + flagsOffset))
+                if (flags &&& 1L) = 1L then
+                    let protoRaw = int64 (load32i(ptr + 8L))
+                    let protoSignBit = protoRaw &&& 0x80000000L
+                    let protoVal = if protoSignBit > 0L then protoRaw ||| 0xFFFFFFFF00000000L else protoRaw
+                    if (protoVal &&& 7L) = 0L && protoVal <> 0L then
+                        let heapBase = load64i(ctxAddr + heapBaseOffset)
+                        let protoAbs = protoVal + heapBase
+                        let protoShapeId = int64 (load32i(protoAbs + 4L))
+                        let protoTableIdx = protoShapeId >>> 8
+                        let protoDescAddr = shapeTableBase + protoTableIdx * shapeDescSize
+                        let protoPropCount = int64 (load32i(protoDescAddr + propCountOffset))
+                        let rec scanProto (pi: int64) : int64 =
+                            if pi < protoPropCount then
+                                let pd = protoDescAddr + shapeHeaderSize + pi * propDescSize
+                                let ph = load64i(pd + descNameHashOffset)
+                                if ph = propHash then
+                                    let si = int64 (load32i(pd + descSlotIndexOffset))
+                                    let byteOff = 8L + si * 4L
+                                    let cachedVal = load32i(protoAbs + byteOff)
+                                    // Inline: get or allocate validity cell for proto shape
+                                    let existIdx1 = int64 (load32i(protoDescAddr + validityCellIdxFieldOffset))
+                                    let vcBase1 = load64i(ctxAddr + validityCellBaseOffset)
+                                    let cellVal1 = int64 (load32i(vcBase1 + existIdx1))
+                                    let cellIdx =
+                                        if cellVal1 > 0L then existIdx1
+                                        else
+                                            let newOff1 = load64i(ctxAddr + nextValidityCellOffset)
+                                            store64i(ctxAddr + nextValidityCellOffset) (newOff1 + 4L) |> ignore
+                                            store32i(vcBase1 + newOff1) 1 |> ignore
+                                            store32i(protoDescAddr + validityCellIdxFieldOffset) (int32 newOff1) |> ignore
+                                            newOff1
+                                    cacheEntry shapeIdRaw cachedVal (int32 cellIdx)
+                                    int64 cachedVal
+                                else scanProto (pi + 1L)
+                            else
+                                let protoFlags = int64 (load32i(protoDescAddr + flagsOffset))
+                                if (protoFlags &&& 1L) = 1L then
+                                    let proto2Raw = int64 (load32i(protoAbs + 8L))
+                                    let proto2SignBit = proto2Raw &&& 0x80000000L
+                                    let proto2Val = if proto2SignBit > 0L then proto2Raw ||| 0xFFFFFFFF00000000L else proto2Raw
+                                    if (proto2Val &&& 7L) = 0L && proto2Val <> 0L then
+                                        let proto2Abs = proto2Val + heapBase
+                                        let proto2ShapeId = int64 (load32i(proto2Abs + 4L))
+                                        let proto2TableIdx = proto2ShapeId >>> 8
+                                        let proto2DescAddr = shapeTableBase + proto2TableIdx * shapeDescSize
+                                        let proto2PropCount = int64 (load32i(proto2DescAddr + propCountOffset))
+                                        let rec scanProto2 (pi2: int64) : int64 =
+                                            if pi2 < proto2PropCount then
+                                                let pd2 = proto2DescAddr + shapeHeaderSize + pi2 * propDescSize
+                                                let ph2 = load64i(pd2 + descNameHashOffset)
+                                                if ph2 = propHash then
+                                                    let si2 = int64 (load32i(pd2 + descSlotIndexOffset))
+                                                    let byteOff2 = 8L + si2 * 4L
+                                                    let cachedVal2 = load32i(proto2Abs + byteOff2)
+                                                    // Inline: get or allocate validity cell for proto2 shape
+                                                    let existIdx2 = int64 (load32i(proto2DescAddr + validityCellIdxFieldOffset))
+                                                    let vcBase2 = load64i(ctxAddr + validityCellBaseOffset)
+                                                    let cellVal2 = int64 (load32i(vcBase2 + existIdx2))
+                                                    let cellIdx2 =
+                                                        if cellVal2 > 0L then existIdx2
+                                                        else
+                                                            let newOff2 = load64i(ctxAddr + nextValidityCellOffset)
+                                                            store64i(ctxAddr + nextValidityCellOffset) (newOff2 + 4L) |> ignore
+                                                            store32i(vcBase2 + newOff2) 1 |> ignore
+                                                            store32i(proto2DescAddr + validityCellIdxFieldOffset) (int32 newOff2) |> ignore
+                                                            newOff2
+                                                    cacheEntry shapeIdRaw cachedVal2 (int32 cellIdx2)
+                                                    int64 cachedVal2
+                                                else scanProto2 (pi2 + 1L)
+                                            else 3L
+                                        scanProto2 0L
+                                    else 3L
+                                else 3L
+                        scanProto 0L
+                    else 3L
+                else 3L
     @>
     defineBuiltin "__poly_ic_slow_get" quot.Raw
 
@@ -351,9 +512,9 @@ let createAllocateShapeBuiltin (ctxAddr: int64) : Builtin =
             // Initialize header: PropCount
             store32i(shapeDescAddr + propCountFieldOffset) (int32 propCount) |> ignore
 
-            // Initialize header: ObjectSize = 4 + propCount * 4 (32-bit slots)
+            // Initialize header: ObjectSize = 8 + propCount * 4 (4-byte header + 4-byte shapeId + 32-bit slots)
             // Round up to 8-byte alignment: (rawSize + 7) & ~7
-            let rawSize = 4L + propCount * 4L
+            let rawSize = 8L + propCount * 4L
             let objSize = (rawSize + 7L) &&& ~~~7L
             store32i(shapeDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
 
@@ -394,6 +555,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
     let shapeDescSize = int64 ShapeDescriptorSize
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
@@ -435,9 +599,23 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
             let newPropCount = curPropCount + 1L
             store32i(newDescAddr + propCountFieldOffset) (int32 newPropCount) |> ignore
-            let rawSize = 4L + newPropCount * 4L
+            let rawSize = 8L + newPropCount * 4L
             let objSize = (rawSize + 7L) &&& ~~~7L
             store32i(newDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
+
+            // Copy flags from old shape to new shape (preserves HAS_PROTO)
+            let oldFlags = load32i(curDescAddr + flagsFieldOffset)
+            store32i(newDescAddr + flagsFieldOffset) oldFlags |> ignore
+
+            // Invalidate old shape's validity cell (if it was a prototype)
+            let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
+            if oldCellIdx > 0L then
+                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                store32i(vcBase + oldCellIdx) 0 |> ignore  // set invalid
+                ()
+
+            // New shape starts with no validity cell
+            store32i(newDescAddr + validityCellIdxFieldOffset) 0 |> ignore
 
             // 5. Copy existing property descriptors from old shape (hash, slotIndex, nameStr)
             let rec copyDescs (j: int64) : int64 =
@@ -474,11 +652,13 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let shapeDescSize = int64 ShapeDescriptorSize
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -513,7 +693,32 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                 let slotIdx = int64 (load32i(pd + descSlotIndexOffset))
                                 int64 (load32i(absPtr + 8L + slotIdx * 4L))
                             else search (i + 1L)
-                        else 3L  // undefined
+                        else
+                            // Not found — walk prototype chain
+                            let flags = int64 (load32i(descAddr + flagsFieldOffset))
+                            if (flags &&& 1L) = 1L then
+                                let protoRaw = int64 (load32i(absPtr + 8L))
+                                let protoSignBit = protoRaw &&& 0x80000000L
+                                let protoVal = if protoSignBit > 0L then protoRaw ||| 0xFFFFFFFF00000000L else protoRaw
+                                if (protoVal &&& 7L) = 0L && protoVal <> 0L then
+                                    let heapBase = load64i(ctxAddr + heapBaseOffset)
+                                    let protoAbs = protoVal + heapBase
+                                    let protoShapeId = int64 (load32i(protoAbs + 4L))
+                                    let protoTableIdx = protoShapeId >>> 8
+                                    let protoDescAddr = shapeTableBase + protoTableIdx * shapeDescSize
+                                    let protoPropCount = int64 (load32i(protoDescAddr + propCountFieldOffset))
+                                    let rec searchProto (j: int64) : int64 =
+                                        if j < protoPropCount then
+                                            let pd2 = protoDescAddr + shapeHeaderSize + j * propDescSize
+                                            let h2 = load64i(pd2 + descNameHashOffset)
+                                            if h2 = hash then
+                                                let si2 = int64 (load32i(pd2 + descSlotIndexOffset))
+                                                int64 (load32i(protoAbs + 8L + si2 * 4L))
+                                            else searchProto (j + 1L)
+                                        else 3L
+                                    searchProto 0L
+                                else 3L
+                            else 3L
                     search 0L
                 else 3L  // undefined
             else 3L  // undefined

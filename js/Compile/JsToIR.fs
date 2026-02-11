@@ -680,6 +680,12 @@ type CompileCtx = {
     mutable ThisFunctions: Set<string>
     /// Constructor name -> final property layout (captured after compiling constructor body)
     mutable ConstructorLayouts: Map<string, Map<string, int>>
+    /// Constructor name -> IR variable holding the prototype object
+    mutable PrototypeValues: Map<string, string>
+    /// Variable name -> constructor name (tracks instances created via new)
+    mutable ConstructorInstances: Map<string, string>
+    /// Constructor name -> set of prototype method names that use 'this'
+    mutable ProtoThisMethods: Map<string, Set<string>>
     /// Function name -> parameter count (for padding missing args with undefined)
     mutable FunctionParamCounts: Map<string, int>
     /// Function name -> rest param start index (for packing trailing args into array)
@@ -742,6 +748,9 @@ let makeCtx (escaping: Set<string>) =
       RegExpVars = Set.empty
       ThisFunctions = Set.empty
       ConstructorLayouts = Map.empty
+      PrototypeValues = Map.empty
+      ConstructorInstances = Map.empty
+      ProtoThisMethods = Map.empty
       FunctionParamCounts = Map.empty
       RestParamFunctions = Map.empty
       LoopDepth = 0
@@ -3138,10 +3147,28 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [getMethodStmt] @
             funcPtrStmts
 
+        // Check if this is a prototype method call that needs 'this' binding
+        let passThis =
+            match obj with
+            | EVar objName ->
+                match Map.tryFind objName ctx.ConstructorInstances with
+                | Some ctorName ->
+                    match Map.tryFind ctorName ctx.ProtoThisMethods with
+                    | Some methods -> Set.contains methodName methods
+                    | None -> false
+                | None -> false
+            | _ -> false
         // Pad with undefined if no user args (ensures gen_next gets its __input param)
-        let paddedArgs = if List.isEmpty argExprs then [HL.Const(SpecialValues.undefinedValue())] else argExprs
-        // Call with closure as first argument (closure-based functions expect it)
-        (HL.CallIndirect(funcPtr, HL.Var methodTmp :: paddedArgs), allPre)
+        // Don't pad when passThis is true - __this already provides the needed arg
+        let paddedArgs =
+            if passThis then argExprs
+            else if List.isEmpty argExprs then [HL.Const(SpecialValues.undefinedValue())]
+            else argExprs
+        // Call with closure as first argument; pass 'this' for prototype methods
+        let callArgs =
+            if passThis then HL.Var methodTmp :: HL.Var objTmp :: paddedArgs
+            else HL.Var methodTmp :: paddedArgs
+        (HL.CallIndirect(funcPtr, callArgs), allPre)
 
     | ECall(EFunction(_, _, _) as funcExpr, args) ->
         // IIFE: immediately invoked function expression
@@ -3266,6 +3293,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (valE, valPre) = compileExpr ctx expr
         let tmp = fresh ctx "rtLen"
         (HL.Var tmp, valPre @ [HL.Set(tmp, HL.Builtin("__runtime_length", [valE]))])
+
+    | EProperty(EVar ctorName, "prototype")
+        when Map.containsKey ctorName ctx.PrototypeValues ->
+        // Read Foo.prototype: return the tracked proto variable
+        (HL.Var ctx.PrototypeValues.[ctorName], [])
+
+    | EProperty(EProperty(EVar ctorName, "prototype"), prop)
+        when Map.containsKey ctorName ctx.PrototypeValues ->
+        // Read Foo.prototype.prop: redirect to reading from proto variable
+        let protoVar = ctx.PrototypeValues.[ctorName]
+        compileExpr ctx (EProperty(EVar protoVar, prop))
 
     | EProperty(EVar objName, prop) ->
         // Property access on known variable: look up slot from layout
@@ -3406,6 +3444,60 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let tmp = fresh ctx "gs"
                 (v, pre @ namePre @ [HL.Set(tmp, HL.Builtin("__obj_set_prop",
                     [HL.Const globalThisOff; nameStr; v]))])
+
+    | EAssign(EProperty(EVar ctorName, "prototype"), value)
+        when Set.contains ctorName ctx.KnownFunctions
+              || Map.containsKey ctorName ctx.FunctionCaptures ->
+        let thisMethods =
+            match value with
+            | EObject props ->
+                props |> List.choose (fun (key, valExpr) ->
+                    match key, valExpr with
+                    | PropName name, EFunction(_, _, body) when usesThisStmts body -> Some name
+                    | _ -> None)
+                |> Set.ofList
+            | _ -> Set.empty
+        if not (Set.isEmpty thisMethods) then
+            ctx.ProtoThisMethods <- Map.add ctorName thisMethods ctx.ProtoThisMethods
+        let protoLayout =
+            match value with
+            | EObject props ->
+                props
+                |> List.mapi (fun i (k, _) ->
+                    match k with
+                    | PropName n -> (n, i)
+                    | _ -> ("", i))
+                |> Map.ofList
+            | _ -> Map.empty
+        let (protoExpr, protoPre) = compileExpr ctx value
+        let protoTmp = fresh ctx "proto"
+        ctx.PrototypeValues <- Map.add ctorName protoTmp ctx.PrototypeValues
+        ctx.ObjectLayouts <- Map.add protoTmp protoLayout ctx.ObjectLayouts
+        (protoExpr, protoPre @ [HL.Set(protoTmp, protoExpr)])
+
+    | EAssign(EProperty(EProperty(EVar ctorName, "prototype"), prop), value)
+        when Set.contains ctorName ctx.KnownFunctions
+              || Map.containsKey ctorName ctx.FunctionCaptures ->
+        // Foo.prototype.method = expr: redirect to setting on the proto variable
+        // Auto-create prototype object if not exists yet
+        let (protoVar, protoAllocStmts) =
+            match Map.tryFind ctorName ctx.PrototypeValues with
+            | Some pv -> (pv, [])
+            | None ->
+                let pv = fresh ctx "proto"
+                ctx.PrototypeValues <- Map.add ctorName pv ctx.PrototypeValues
+                ctx.ObjectLayouts <- Map.add pv Map.empty ctx.ObjectLayouts
+                let emptyShape = ctx.Shapes.GetOrCreate(Map.empty)
+                let (allocExpr, allocPre) = emitObjAlloc ctx 8 emptyShape.Id
+                (pv, allocPre @ [HL.Set(pv, allocExpr)])
+        // Track this-using methods for prototype method dispatch
+        match value with
+        | EFunction(_, _, body) when usesThisStmts body ->
+            let existing = defaultArg (Map.tryFind ctorName ctx.ProtoThisMethods) Set.empty
+            ctx.ProtoThisMethods <- Map.add ctorName (Set.add prop existing) ctx.ProtoThisMethods
+        | _ -> ()
+        let (assignExpr, assignPre) = compileExpr ctx (EAssign(EProperty(EVar protoVar, prop), value))
+        (assignExpr, protoAllocStmts @ assignPre)
 
     | EAssign(EProperty(EVar objName, prop), value) ->
         // Property assignment on known variable
@@ -4108,9 +4200,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 argExprs @ List.replicate (paramCount - argExprs.Length) undefinedVal
             | _ -> argExprs
 
-        // Allocate new object with empty shape (8 slots capacity)
-        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8 (Js.Object.Shape.registry.EmptyShape.Id)
+        // Allocate object with proto shape (__proto__ at slot 0)
+        let protoShape = ctx.Shapes.GetOrCreate(Map.ofList [("__proto__", 0)])
+        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8 protoShape.Id
         let newObjTmp = fresh ctx "newobj"
+
+        // Write prototype to slot 0 after allocation
+        let protoExpr =
+            match Map.tryFind ctorName ctx.PrototypeValues with
+            | Some protoVar -> HL.Var protoVar
+            | None -> HL.Const 0L  // null proto
+        let (_, protoSetStmts) = emitObjSet ctx (HL.Var newObjTmp) (HL.Const 0L) protoExpr
 
         // Add lambda-lifted capture args if any
         let capturedArgs =
@@ -4120,12 +4220,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Call constructor with this=newObj as first argument (regular Call)
         // Only prepend newObj if the constructor uses 'this' (has __this param)
+        // For escaping functions, also prepend the closure argument
         let callResultTmp = fresh ctx "ctorret"
+        let isThisFn = Set.contains ctorName ctx.ThisFunctions
+        let isEscaping = Set.contains ctorName ctx.EscapingFunctions
+        let closureArgs = if isEscaping then [HL.Var ctorName] else []
         let allArgs =
-            if Set.contains ctorName ctx.ThisFunctions then
-                HL.Var newObjTmp :: paddedArgs @ capturedArgs
+            if isThisFn then
+                closureArgs @ [HL.Var newObjTmp] @ paddedArgs @ capturedArgs
             else
-                paddedArgs @ capturedArgs
+                closureArgs @ paddedArgs @ capturedArgs
         let callExpr = HL.Call(ctorName, allArgs)
 
         // Store __ctor__ tag for instanceof support
@@ -4137,10 +4241,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let allPre =
             List.concat argPres @
             allocStmts @
-            [HL.Set(newObjTmp, newObjExpr)]
+            [HL.Set(newObjTmp, newObjExpr)] @
+            protoSetStmts @
+            ctorStrPre @
+            [HL.Set(ctorTagTmp, HL.Builtin("__obj_set_prop", [HL.Var newObjTmp; ctorStrExpr; HL.Const ctorSmi]))]
 
-        (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)] @
-            ctorStrPre @ [HL.Set(ctorTagTmp, HL.Builtin("__obj_set_prop", [HL.Var newObjTmp; ctorStrExpr; HL.Const ctorSmi]))])
+        (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
 
     | ENew(ctor, args) ->
         // new Ctor(args) for closure-based constructor:
@@ -4157,9 +4263,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Compile arguments
         let (argExprs, argPres) = args |> List.map (compileExpr ctx) |> List.unzip
 
-        // Allocate new object with empty shape (8 slots capacity)
-        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8 (Js.Object.Shape.registry.EmptyShape.Id)
+        // Allocate new object with proto shape (__proto__ at slot 0)
+        let protoShape = ctx.Shapes.GetOrCreate(Map.ofList [("__proto__", 0)])
+        let (newObjExpr, allocStmts) = emitObjAlloc ctx 8 protoShape.Id
         let newObjTmp = fresh ctx "newobj"
+
+        // Write null proto to slot 0 (closure-based new — proto unknown at compile time)
+        let (_, protoSetStmts) = emitObjSet ctx (HL.Var newObjTmp) (HL.Const 0L) (HL.Const 0L)
 
         // Extract function pointer from constructor closure
         let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var ctorTmp)
@@ -4176,6 +4286,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             List.concat argPres @
             allocStmts @
             [HL.Set(newObjTmp, newObjExpr)] @
+            protoSetStmts @
             funcPtrStmts
 
         (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
@@ -4207,9 +4318,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let bodyAssigned = assignedVarsStmts body
         let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned) |> Set.ofList
 
+        // Check if function body uses 'this'
+        let bodyUsesThis = usesThisStmts body
+
         // Function takes closure as first parameter (for accessing captures)
+        // If body uses 'this', add __this as second parameter
         let closureParam = "__closure"
-        let liftedParams = closureParam :: parameters
+        let liftedParams =
+            if bodyUsesThis then closureParam :: "__this" :: parameters
+            else closureParam :: parameters
 
         // Store closure layout for accessing captures
         let closureLayout =
@@ -4226,11 +4343,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> Map.ofList
 
         // Compile function body - captures are loaded from closure
+        // Save and restore __this__ layout to avoid polluting outer scope
+        let savedThisLayout = Map.tryFind "__this__" ctx.ObjectLayouts
+        ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
+        if bodyUsesThis then
+            ctx.ObjectLayouts <- Map.add "__this__" (Map.ofList [("__proto__", 0)]) ctx.ObjectLayouts
         let funcCtx = { ctx with
                           Params = Set.ofList liftedParams
                           Locals = Set.empty
                           KnownFunctions = Set.add funcName ctx.KnownFunctions
                           BoxedVars = innerBoxedVars
+                          InThisFunction = bodyUsesThis
                           DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading preamble
@@ -4247,6 +4370,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         let bodyStmts = body |> List.map (compileStmt funcCtx)
         let funcBody = HL.seqList (captureLoads @ bodyStmts)
+        // Restore __this__ layout
+        match savedThisLayout with
+        | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
+        | None -> ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
 
         // Merge any functions added by inner functions back to parent
         ctx.Functions <- funcCtx.Functions
@@ -5028,8 +5155,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some (ENew(EVar ctorName, _) as expr) ->
             // Constructor call: track the object layout from constructor
             match Map.tryFind ctorName ctx.ConstructorLayouts with
-            | Some layout -> ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
+            | Some layout ->
+                ctx.ObjectLayouts <- Map.add name layout ctx.ObjectLayouts
             | None -> ()
+            // Track constructor instance for prototype method dispatch
+            ctx.ConstructorInstances <- Map.add name ctorName ctx.ConstructorInstances
             let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
@@ -5515,6 +5645,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Reset __this__ layout so constructors don't pollute each other
             let savedThisLayout = Map.tryFind "__this__" ctx.ObjectLayouts
             ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
+            if bodyUsesThis then
+                ctx.ObjectLayouts <- Map.add "__this__" (Map.ofList [("__proto__", 0)]) ctx.ObjectLayouts
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
@@ -5624,6 +5756,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Reset __this__ layout so constructors don't pollute each other
             let savedThisLayout2 = Map.tryFind "__this__" ctx.ObjectLayouts
             ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
+            if bodyUsesThis then
+                ctx.ObjectLayouts <- Map.add "__this__" (Map.ofList [("__proto__", 0)]) ctx.ObjectLayouts
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = Set.empty
@@ -5643,7 +5777,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Save constructor layout before restoring (use funcCtx since that's what the body modifies)
             if bodyUsesThis then
                 match Map.tryFind "__this__" funcCtx.ObjectLayouts with
-                | Some layout -> ctx.ConstructorLayouts <- Map.add name layout ctx.ConstructorLayouts
+                | Some layout ->
+                    ctx.ConstructorLayouts <- Map.add name layout ctx.ConstructorLayouts
                 | None -> ()
             // Restore __this__ layout
             match savedThisLayout2 with

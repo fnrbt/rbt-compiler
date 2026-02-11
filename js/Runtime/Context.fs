@@ -39,9 +39,10 @@ type PropDescriptor =
 /// Fixed part: 16 bytes, followed by PropDescriptor array
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type ShapeHeader =
-    val mutable PropCount: int32   // Number of properties (4 bytes)
-    val mutable ObjectSize: int32  // Total object size in bytes (4 bytes)
-    val mutable Padding1: int64    // Alignment padding (8 bytes)
+    val mutable PropCount: int32       // Number of properties (4 bytes)
+    val mutable ObjectSize: int32      // Total object size in bytes (4 bytes)
+    val mutable Flags: int32           // [8:4] bit 0 = HAS_PROTO (slot 0 is __proto__)
+    val mutable ValidityCellIdx: int32 // [12:4] Byte offset into validity cell array (0 = none)
     // PropDescriptor[] follows immediately after
 
 /// Maximum properties per shape (for fixed-size allocation)
@@ -85,6 +86,9 @@ type RuntimeContext =
     // Global object
     val mutable GlobalThis: int32             // [136:4] globalThis heap offset (tagged Val)
     val mutable GlobalThisPad: int32          // [140:4] Padding for alignment
+    // Validity cells for proto IC caching
+    val mutable ValidityCellBase: int64       // [144:8] Base address of validity cell array
+    val mutable NextValidityCell: int64       // [152:8] Next byte offset to allocate (starts at 4)
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -110,6 +114,9 @@ module ContextOffsets =
     let MicrotaskQueueTail = 128L
     // Global object
     let GlobalThis = 136L
+    // Validity cells
+    let ValidityCellBase = 144L
+    let NextValidityCell = 152L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -123,9 +130,16 @@ module CatchFrameOffsets =
 // Single RuntimeContext buffer shared by JIT code and managed runtime
 // ============================================================================
 
-let private contextBuffer = Array.zeroCreate<byte> 144
+let private contextBuffer = Array.zeroCreate<byte> 160
 let private contextHandle = GCHandle.Alloc(contextBuffer, GCHandleType.Pinned)
 let contextPtr = contextHandle.AddrOfPinnedObject()
+
+// Validity cell array for proto IC caching (4096 cells * 4 bytes = 16KB)
+// Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")
+// Real cells start at byte offset 4
+let private validityCellBuffer = Array.zeroCreate<byte> (4096 * 4)
+let private validityCellHandle = GCHandle.Alloc(validityCellBuffer, GCHandleType.Pinned)
+let validityCellPtr = validityCellHandle.AddrOfPinnedObject()
 
 let readCtx (offset: int) : nativeint = Marshal.ReadIntPtr(contextPtr + nativeint offset)
 let writeCtx (offset: int) (value: nativeint) = Marshal.WriteIntPtr(contextPtr + nativeint offset, value)
@@ -149,8 +163,8 @@ type ICData =
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type PolyICEntry =
     val mutable ShapeId: int64         // [0:8] Shape ID (0 = empty)
-    val mutable ByteOffset: int32      // [8:4] Byte offset to slot
-    val mutable Padding: int32         // [12:4]
+    val mutable ByteOffset: int32      // [8:4] Own: byte offset to slot. Proto: cached 32-bit value
+    val mutable ProtoValidity: int32   // [12:4] 0 = own property. Non-zero = validity cell byte offset
 
 /// Polymorphic IC data layout (72 bytes for 4 entries)
 /// Supports monomorphic -> polymorphic -> megamorphic transitions

@@ -1214,7 +1214,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
 
                 // Monomorphic IC (but uses PolyICData format for compatibility)
-                // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)]
+                // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)][20:ProtoValidity(4B)]
+                let validityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
                 acc.Add(LabelBlock [
                     ("ic_start", seqList (
                         saveInstrs @ [
@@ -1229,15 +1230,36 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ]))
                     ("ic_hit", seqList (
                         [
-                            Instr(X64.pop Reg.RAX)
-                            // Convert offset→absolute for slot access
-                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
-                            // IC data layout: [0:EntryCount][4:State][8:ShapeId][16:ByteOffset]
-                            Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))  // R8 = &IC.Entry0.ByteOffset
-                            Instr(icLoadDwordR8())  // mov r8d, [r8] (byte offset into object)
-                            // Load 32-bit slot value (already an offset, no decompression needed)
-                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)  // mov eax, [rax + r8]
-                            // Result in RAX. Save to RCX, restore caller-saved regs, put result back
+                            // Don't pop obj yet — need it on stack for potential validity miss
+                            // IC data layout: [16:ByteOffset][20:ProtoValidity]
+                            Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))  // R8 = &ByteOffset
+                            Instr(icLoadR11FromR8Disp8 4y)  // r11d = [R8+4] = ProtoValidity
+                            Instr(icLoadDwordR8())  // r8d = [R8] = ByteOffset (or cached value for proto)
+                            Br(Cond.CNotZero Reg.R11, "ic_check_cell", "ic_hit_own")
+                        ]))
+                    ("ic_hit_own", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)  // pop obj
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)  // rax = obj absolute
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)  // eax = obj[ByteOffset]
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ restoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "ic_done"
+                        ]))
+                    ("ic_check_cell", seqList (
+                        [
+                            // R11 = ProtoValidity (byte offset into validity cell array)
+                            // R8 = cached value (32-bit tagged)
+                            loadContextField Reg.R9 validityCellBaseOff  // r9 = ValidityCellBase
+                            Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)  // r9d = cells[ProtoValidity]
+                            Br(Cond.CZero Reg.R9, "ic_miss", "ic_hit_cached")
+                        ]))
+                    ("ic_hit_cached", seqList (
+                        [
+                            Instr(X64.pop Reg.RAX)  // pop and discard obj
+                            Instr(X64.movRegReg Reg.RAX Reg.R8)  // RAX = cached value
                             Instr(X64.movRegReg Reg.RCX Reg.RAX)
                         ] @ restoreInstrs @ [
                             Instr(X64.movRegReg Reg.RAX Reg.RCX)
@@ -1270,6 +1292,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 ])
             else
                 // Polymorphic IC
+                let picValidityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
                 acc.Add(LabelBlock [
                     ("pic_start", seqList [
                         loadAtom ctx obj
@@ -1287,10 +1310,15 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit0", "pic_check1")
                     ])
                     ("pic_hit0", seqList [
+                            // obj still on stack
+                            Instr(icLoadR11FromR8Disp8 16y)  // r11 = ByteOffset entry 0
+                            Instr(icLoadEdxFromR8Disp8 20y)  // edx = ProtoValidity entry 0
+                            Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own0")
+                        ])
+                    ("pic_own0", seqList [
                             Instr(X64.pop Reg.RAX)
-                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)  // offset→absolute
-                            Instr(icLoadR11FromR8Disp8 16y)  // mov r11d, [r8+16] - offset 0
-                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)  // mov eax, [rax+r11]
+                            Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
                         ])
@@ -1305,9 +1333,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit1", "pic_check2")
                     ])
                     ("pic_hit1", seqList [
+                            Instr(icLoadR11FromR8Disp8 32y)  // r11 = ByteOffset entry 1
+                            Instr(icLoadEdxFromR8Disp8 36y)  // edx = ProtoValidity entry 1
+                            Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own1")
+                        ])
+                    ("pic_own1", seqList [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
-                            Instr(icLoadR11FromR8Disp8 32y)  // mov r11d, [r8+32] - offset 1
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
@@ -1323,9 +1355,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit2", "pic_check3")
                     ])
                     ("pic_hit2", seqList [
+                            Instr(icLoadR11FromR8Disp8 48y)  // r11 = ByteOffset entry 2
+                            Instr(icLoadEdxFromR8Disp8 52y)  // edx = ProtoValidity entry 2
+                            Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own2")
+                        ])
+                    ("pic_own2", seqList [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
-                            Instr(icLoadR11FromR8Disp8 48y)  // mov r11d, [r8+48] - offset 2
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
@@ -1341,10 +1377,27 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit3", "pic_miss")
                     ])
                     ("pic_hit3", seqList [
+                            Instr(icLoadR11FromR8Disp8 64y)  // r11 = ByteOffset entry 3
+                            Instr(icLoadEdxFromR8Disp8 68y)  // edx = ProtoValidity entry 3
+                            Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own3")
+                        ])
+                    ("pic_own3", seqList [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
-                            Instr(icLoadR11FromR8Disp8 64y)  // mov r11d, [r8+64] - offset 3
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
+                            storeTo ctx loc
+                            Js.Asm.StructuredAsm.Goto "pic_done"
+                        ])
+                    ("pic_check_cell", seqList [
+                            // RDX = ProtoValidity (byte offset into validity cell array)
+                            // R11 = cached value (32-bit tagged)
+                            loadContextField Reg.R9 picValidityCellBaseOff  // r9 = ValidityCellBase
+                            Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.RDX)  // r9d = cells[ProtoValidity]
+                            Br(Cond.CZero Reg.R9, "pic_miss", "pic_hit_cached")
+                        ])
+                    ("pic_hit_cached", seqList [
+                            Instr(X64.pop Reg.RAX)  // pop and discard obj
+                            Instr(X64.movRegReg Reg.RAX Reg.R11)  // RAX = cached value
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
                         ])
