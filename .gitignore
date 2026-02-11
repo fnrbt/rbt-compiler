@@ -19,3 +19,6 @@ engine/build/
 .DS_Store
 Thumbs.db
 jit_code_*.bin
+
+# Test renders
+renders/
