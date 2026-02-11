@@ -166,6 +166,9 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         jit.WriteCode(code)
     )
 
+/// Debug flag: when true, dump LowIR for the next compilation
+let mutable dumpLowIR = false
+
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
@@ -181,6 +184,15 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let t2 = sw.ElapsedMilliseconds
         let lowProg = LowerToLowIR.lowerProgram linearProg
         let t3 = sw.ElapsedMilliseconds
+        if dumpLowIR then
+            eprintfn "[DUMP] LowIR Main:"
+            let s = sprintf "%A" lowProg.Main
+            eprintfn "%s" s
+            for f in lowProg.Functions do
+                eprintfn "[DUMP] LowIR Function '%s':" f.Name
+                let s = sprintf "%A" f.Body
+                eprintfn "%s" s
+            dumpLowIR <- false
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg
         let t4 = sw.ElapsedMilliseconds
         compileCount <- compileCount + 1
@@ -196,7 +208,9 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
             | Some byteOffset ->
                 let absAddr = int64 codeBase + int64 byteOffset
                 Js.Runtime.FuncTable.patch ftIdx absAddr
-            | None -> ()
+            | None ->
+                eprintfn "WARNING: JsToIR funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
+                eprintfn "  Available labels: %A" (labelOffsets |> Map.toList |> List.map fst)
         // Linearity continuation funcTable entries
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
         let mutable patchCount = 0
@@ -388,6 +402,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
 
 // ============================================================================
 // Demo

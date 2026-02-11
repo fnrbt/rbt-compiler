@@ -2224,6 +2224,72 @@ let testLevel37() =
     // Two constructors with different prototypes
     test "two ctors diff protos" "function Cat() {} Cat.prototype.id = function() { return 1; }; function Dog() {} Dog.prototype.id = function() { return 2; }; var c = new Cat(); var d = new Dog(); c.id() + d.id()" "3"
 
+    // Proto mutation: two proto writes, no instance access between
+    test "proto double write" "function A() {} A.prototype.y = function() { return 1; }; A.prototype.y = function() { return 10; }; var a = new A(); a.y()" "10"
+
+    // Proto mutation: instance access between two proto writes
+    test "proto mutate between" "function A() {} A.prototype.y = function() { return 1; }; var a = new A(); var r1 = a.y(); A.prototype.y = function() { return 10; }; a.y()" "10"
+
+    // Proto mutation: sum of before and after
+    test "proto mutate sum" "function A() {} A.prototype.y = function() { return 1; }; var a = new A(); var r1 = a.y(); A.prototype.y = function() { return 10; }; var r2 = a.y(); r1 + r2" "11"
+
+    // Proto mutation: data property in loop (no closure)
+    test "proto data mutate loop" "function A() {} A.prototype.y = 1; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y; A.prototype.y = 10; } r" "21"
+
+    // Minimal: closure + proto set in loop, no proto access inside loop, just a counter
+    test "closure proto set loop" "function A() {} A.prototype.y = 1; var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + 1; A.prototype.y = function() { return 10; }; } r" "3"
+
+    // Diag: IC proto method call + unused closure alloc (no proto write)
+    test "ic + closure alloc" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y(); var f = function() { return 10; }; } r" "3"
+
+    // Diag: IC proto data read + __obj_set_prop data (no closure alloc in loop)
+    test "ic + data proto set" "function A() { this.x = 1; } A.prototype.y = 1; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y; A.prototype.y = 10; } r" "21"
+
+    // Diag: IC method call + __obj_set_prop to DIFFERENT property (no closure in loop)
+    test "ic call + setp diff" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y(); A.prototype.z = i; } r" "3"
+
+    // Diag: IC data read (no call) + closure write to same prop
+    test "ic read + fn setp" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { var tmp = a.y; r = r + 1; A.prototype.y = function() { return 10; }; } r" "3"
+
+    // Diag: same test but 1 iteration only — does first iteration crash?
+    test "1 iter call+set" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 1; i = i + 1) { r = r + a.y(); A.prototype.y = function() { return 10; }; } r" "1"
+
+    // Diag: straight-line (no loop), same sequence
+    test "linear call+set" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = a.y(); A.prototype.y = function() { return 10; }; r + a.y()" "11"
+
+    // Diag: IC already invalid when loop starts, just call in loop
+    test "stale ic loop" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); a.y(); A.prototype.y = function() { return 10; }; var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y(); } r" "30"
+
+    // Diag: IC get (no call) + closure write in loop — does IC re-resolve work?
+    test "2 iter get+set" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 2; i = i + 1) { var m = a.y; r = r + 1; A.prototype.y = function() { return 10; }; } r" "2"
+
+    // Diag: write pre-alloc'd function (no in-loop closure alloc)
+    test "2 iter prealloc fn" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var f10 = function() { return 10; }; var a = new A(); var r = 0; for (var i = 0; i < 2; i = i + 1) { r = r + a.y(); A.prototype.y = f10; } r" "11"
+
+    // Diag: write same function ref (invalidate + recache same value)
+    test "2 iter same fn" "function A() { this.x = 1; } var f = function() { return 1; }; A.prototype.y = f; var a = new A(); var r = 0; for (var i = 0; i < 2; i = i + 1) { r = r + a.y(); A.prototype.y = f; } r" "2"
+
+    // Diag: straight-line mimicking 2 iterations (no loop)
+    test "linear 2x set+call" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); A.prototype.y = function() { return 10; }; A.prototype.y = function() { return 10; }; a.y()" "10"
+
+    // Diag: call only on iter 0 (IC accessed once, proto modified twice)
+    test "2 iter call0 only" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 2; i = i + 1) { if (i === 0) { r = r + a.y(); } A.prototype.y = function() { return 10; }; } r" "1"
+
+    // Closure alloc+call in loop (regression: func table patching with loop context)
+    test "loop alloc+call" "var r = 0; for (var i = 0; i < 1; i = i + 1) { var f = function() { return 10; }; r = f(); } r" "10"
+    test "loop alloc call after" "var f = null; for (var i = 0; i < 1; i = i + 1) { f = function() { return 10; }; } var r = f(); r" "10"
+    test "loop 2i alloc+call" "var r = 0; for (var i = 0; i < 2; i = i + 1) { var f = function() { return 10; }; r = r + f(); } r" "20"
+    test "loop reassign+call" "var f = function() { return 20; }; for (var i = 0; i < 1; i = i + 1) { f = function() { return 10; }; } var r = f(); r" "10"
+
+    // IC proto + closure in loop
+    test "2 iter call+set" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 2; i = i + 1) { r = r + a.y(); A.prototype.y = function() { return 10; }; } r" "11"
+
+    // Closure in loop (with preceding stmt in loop body) — needs invalidation
+    test "closure in loop ok" "function A() { this.x = 1; } A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y(); A.prototype.y = function() { return 10; }; } r" "21"
+
+    // Proto mutation: closure + proto access in loop (closure NOT first stmt)
+    test "proto fn mutate in loop" "function A() {} A.prototype.y = function() { return 1; }; var a = new A(); var r = 0; for (var i = 0; i < 3; i = i + 1) { r = r + a.y(); A.prototype.y = function() { return 10; }; } r" "21"
+
     // Multiple instances share proto, own props independent
     test "instances independent" "function P(v) { this.v = v; } P.prototype = { tag: 1 }; var a = new P(10); var b = new P(20); a.v + b.v + a.tag + b.tag" "32"
 

@@ -579,70 +579,88 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 else h
             let hash = hashLoop 0L (~~~0x340d631b7bdddcdaL)
 
-            // 2. Get shape table and allocate a new shape
+            // 2. Read current shape
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
-            store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
-
-            // New shape ID: (counter << 8) | HeapTag.Object
-            let newShapeId = (newShapeCounter <<< 8) ||| heapTagObject
-
-            // 3. Read current shape to copy its descriptors
             let absPtr = obj + QMarkers.heapBase()
-            let curShapeId = int64 (load32i(absPtr + 4L))  // shapeId at offset 4 (after uniform header)
+            let curShapeId = int64 (load32i(absPtr + 4L))
             let curTableIdx = curShapeId >>> 8
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
             let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset))
 
-            // 4. Initialize new shape descriptor
-            // Slot index for new property = curPropCount (next available slot)
-            let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
-            let newPropCount = curPropCount + 1L
-            store32i(newDescAddr + propCountFieldOffset) (int32 newPropCount) |> ignore
-            let rawSize = 8L + newPropCount * 4L
-            let objSize = (rawSize + 7L) &&& ~~~7L
-            store32i(newDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
-
-            // Copy flags from old shape to new shape (preserves HAS_PROTO)
-            let oldFlags = load32i(curDescAddr + flagsFieldOffset)
-            store32i(newDescAddr + flagsFieldOffset) oldFlags |> ignore
-
-            // Invalidate old shape's validity cell (if it was a prototype)
-            let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
-            if oldCellIdx > 0L then
-                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                store32i(vcBase + oldCellIdx) 0 |> ignore  // set invalid
-                ()
-
-            // New shape starts with no validity cell
-            store32i(newDescAddr + validityCellIdxFieldOffset) 0 |> ignore
-
-            // 5. Copy existing property descriptors from old shape (hash, slotIndex, nameStr)
-            let rec copyDescs (j: int64) : int64 =
+            // 3. Check if property already exists (scan descriptors)
+            let rec scanExisting (j: int64) : int64 =
                 if j < curPropCount then
-                    let srcDesc = curDescAddr + shapeHeaderSize + j * propDescSize
-                    let dstDesc = newDescAddr + shapeHeaderSize + j * propDescSize
-                    store64i(dstDesc + descNameHashOffset) (load64i(srcDesc + descNameHashOffset)) |> ignore
-                    store32i(dstDesc + descSlotIndexOffset) (load32i(srcDesc + descSlotIndexOffset)) |> ignore
-                    store32i(dstDesc + descNameStrOffset) (load32i(srcDesc + descNameStrOffset)) |> ignore
-                    copyDescs (j + 1L)
-                else 0L
-            copyDescs 0L |> ignore
+                    let desc = curDescAddr + shapeHeaderSize + j * propDescSize
+                    let h = load64i(desc + descNameHashOffset)
+                    if h = hash then
+                        // Found: overwrite slot value, invalidate validity cell, return
+                        let si = int64 (load32i(desc + descSlotIndexOffset))
+                        let slotAddr = absPtr + 8L + si * 4L
+                        store32i slotAddr (int32 value) |> ignore
+                        // Invalidate validity cell for this shape
+                        let cellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
+                        if cellIdx > 0L then
+                            let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                            store32i(vcBase + cellIdx) 0 |> ignore
+                            ()
+                        value
+                    else scanExisting (j + 1L)
+                else -1L  // not found sentinel
+            let existing = scanExisting 0L
+            if existing >= 0L then existing
+            else
+                // 4. Property not found: create new shape (existing logic)
+                let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                let newShapeId = (newShapeCounter <<< 8) ||| heapTagObject
 
-            // 6. Add new property descriptor (slot = curPropCount, nameStr = string value)
-            let newPropDesc = newDescAddr + shapeHeaderSize + curPropCount * propDescSize
-            store64i(newPropDesc + descNameHashOffset) hash |> ignore
-            store32i(newPropDesc + descSlotIndexOffset) (int32 curPropCount) |> ignore
-            store32i(newPropDesc + descNameStrOffset) (int32 nameStr) |> ignore
+                let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
+                let newPropCount = curPropCount + 1L
+                store32i(newDescAddr + propCountFieldOffset) (int32 newPropCount) |> ignore
+                let rawSize = 8L + newPropCount * 4L
+                let objSize = (rawSize + 7L) &&& ~~~7L
+                store32i(newDescAddr + objectSizeFieldOffset) (int32 objSize) |> ignore
 
-            // 7. Update object's shape to new shape (32-bit at offset 4)
-            store32i(absPtr + 4L) (int32 newShapeId) |> ignore
+                // Copy flags from old shape
+                let oldFlags = load32i(curDescAddr + flagsFieldOffset)
+                store32i(newDescAddr + flagsFieldOffset) oldFlags |> ignore
 
-            // 8. Write value to slot (slot offset = 8 + curPropCount * 4)
-            let slotAddr = absPtr + 8L + curPropCount * 4L
-            store32i slotAddr (int32 value) |> ignore
+                // Invalidate old shape's validity cell
+                let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
+                if oldCellIdx > 0L then
+                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                    store32i(vcBase + oldCellIdx) 0 |> ignore
+                    ()
 
-            value
+                // New shape starts with no validity cell
+                store32i(newDescAddr + validityCellIdxFieldOffset) 0 |> ignore
+
+                // Copy existing property descriptors
+                let rec copyDescs (j: int64) : int64 =
+                    if j < curPropCount then
+                        let srcDesc = curDescAddr + shapeHeaderSize + j * propDescSize
+                        let dstDesc = newDescAddr + shapeHeaderSize + j * propDescSize
+                        store64i(dstDesc + descNameHashOffset) (load64i(srcDesc + descNameHashOffset)) |> ignore
+                        store32i(dstDesc + descSlotIndexOffset) (load32i(srcDesc + descSlotIndexOffset)) |> ignore
+                        store32i(dstDesc + descNameStrOffset) (load32i(srcDesc + descNameStrOffset)) |> ignore
+                        copyDescs (j + 1L)
+                    else 0L
+                copyDescs 0L |> ignore
+
+                // Add new property descriptor
+                let newPropDesc = newDescAddr + shapeHeaderSize + curPropCount * propDescSize
+                store64i(newPropDesc + descNameHashOffset) hash |> ignore
+                store32i(newPropDesc + descSlotIndexOffset) (int32 curPropCount) |> ignore
+                store32i(newPropDesc + descNameStrOffset) (int32 nameStr) |> ignore
+
+                // Update object's shape
+                store32i(absPtr + 4L) (int32 newShapeId) |> ignore
+
+                // Write value to new slot
+                let slotAddr = absPtr + 8L + curPropCount * 4L
+                store32i slotAddr (int32 value) |> ignore
+
+                value
     @>
     defineBuiltin "__obj_set_prop" quot.Raw
 
@@ -1554,3 +1572,30 @@ let createAllocWithGCBuiltin (ctxAddr: int64) (gcFunctionAddr: int64) : Builtin 
                 allocPtr ||| 1L
     @>
     defineBuiltin "__alloc_gc" quot.Raw
+
+/// Invalidate the validity cell for an object's current shape
+/// Called before writing to a prototype object so IC-cached proto values are invalidated
+/// Parameters: obj (compressed pointer)
+/// Returns: 0 (dummy)
+let createInvalidateValidityCellBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+
+    let quot = <@
+        fun (obj: int64) ->
+            let ptr = obj + QMarkers.heapBase()
+            let shapeIdRaw = int64 (load32i(ptr + 4L))
+            let tableIndex = shapeIdRaw >>> 8
+            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+            let descAddr = shapeTableBase + tableIndex * shapeDescSize
+            let cellIdx = int64 (load32i(descAddr + validityCellIdxFieldOffset))
+            if cellIdx > 0L then
+                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                store32i(vcBase + cellIdx) 0 |> ignore
+                0L
+            else
+                0L
+    @>
+    defineBuiltin "__invalidate_validity_cell" quot.Raw

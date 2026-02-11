@@ -864,8 +864,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     // Must save/restore caller-saved registers (R8-R11, RDX) since builtins clobber them
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
         let addr = BuiltinRegistry.getAddress builtins name
-        // Find allocated caller-saved registers to save
-        let allocatedCallerSaved = ctx.AllocatedCallerSaved |> Seq.toList
+        // Save ALL allocatable regs unconditionally. In loops, regs allocated
+        // after this call (later in the loop body) are live on re-entry.
+        let allocatedCallerSaved = allocatableRegs
         // Push args in reverse order (stack calling convention)
         // Use RCX for loading args to avoid clobbering saved registers
         let pushArgs = args |> List.rev |> List.map (fun arg ->
@@ -982,7 +983,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
-            let allocatedCallerSaved = ctx.AllocatedCallerSaved |> Seq.toList
+            let allocatedCallerSaved = allocatableRegs
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
@@ -994,7 +995,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | CallIndirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
-            let allocatedCallerSaved = ctx.AllocatedCallerSaved |> Seq.toList
+            let allocatedCallerSaved = allocatableRegs
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
@@ -1022,6 +1023,8 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
             let loc = allocate ctx vr
+            let allocatedCallerSaved = allocatableRegs
+            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             let argCount = List.length args
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RAX)
@@ -1033,10 +1036,13 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(CallLabel funcName)
             let stackUsed = (argCount + 2) * 8
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
+            for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             let loc = allocate ctx vr
+            let allocatedCallerSaved = allocatableRegs
+            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             let argCount = List.length args
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RAX)
@@ -1049,6 +1055,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(Instr(callReg Reg.RCX))
             let stackUsed = (argCount + 2) * 8
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
+            for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
         | _ ->
@@ -1207,9 +1214,10 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         | LetICGet(vr, obj, propHash, icDataAddr, body) ->
             let loc = allocate ctx vr
             if not usePolymorphicIC then
-                // Determine which allocatable regs are in use and need saving
-                // The slow path (and even the hit path) clobber R8-R11
-                let regsToSave = ctx.AllocatedCallerSaved |> Seq.toList
+                // Save ALL allocatable regs unconditionally. In loops, regs allocated
+                // after the IC block (later in the loop body) are live on re-entry.
+                // Only saving currently-allocated regs would miss those later allocations.
+                let regsToSave = allocatableRegs
                 let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
                 let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
 
@@ -1293,8 +1301,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             else
                 // Polymorphic IC
                 let picValidityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
+                // Save ALL allocatable regs unconditionally (same rationale as mono IC)
+                let picRegsToSave = allocatableRegs
+                let picSaveInstrs = picRegsToSave |> List.map (fun reg -> Instr(X64.push reg))
+                let picRestoreInstrs = picRegsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
                 acc.Add(LabelBlock [
-                    ("pic_start", seqList [
+                    ("pic_start", seqList (
+                        picSaveInstrs @ [
                         loadAtom ctx obj
                         Instr(X64.push Reg.RAX)
                         // Convert offset→absolute: lea rax, [r14 + rax]
@@ -1303,7 +1316,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
                         Instr(icLoadR9FromR8())  // mov r9d, [r8] - entry count
                         Js.Asm.StructuredAsm.Goto "pic_check0"
-                    ])
+                    ]))
                     ("pic_check0", seqList [
                         Instr(icLoadEdxFromR8Disp8 8y)  // mov edx, [r8+8] - shape 0
                         Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
@@ -1315,13 +1328,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(icLoadEdxFromR8Disp8 20y)  // edx = ProtoValidity entry 0
                             Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own0")
                         ])
-                    ("pic_own0", seqList [
+                    ("pic_own0", seqList (
+                        [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ picRestoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ])
+                        ]))
                     ("pic_check1", seqList [
                         Instr(X64.movImm64 Reg.RDX 2UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -1337,13 +1354,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(icLoadEdxFromR8Disp8 36y)  // edx = ProtoValidity entry 1
                             Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own1")
                         ])
-                    ("pic_own1", seqList [
+                    ("pic_own1", seqList (
+                        [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ picRestoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ])
+                        ]))
                     ("pic_check2", seqList [
                         Instr(X64.movImm64 Reg.RDX 3UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -1359,13 +1380,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(icLoadEdxFromR8Disp8 52y)  // edx = ProtoValidity entry 2
                             Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own2")
                         ])
-                    ("pic_own2", seqList [
+                    ("pic_own2", seqList (
+                        [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ picRestoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ])
+                        ]))
                     ("pic_check3", seqList [
                         Instr(X64.movImm64 Reg.RDX 4UL)
                         Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
@@ -1381,13 +1406,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(icLoadEdxFromR8Disp8 68y)  // edx = ProtoValidity entry 3
                             Br(Cond.CNotZero Reg.RDX, "pic_check_cell", "pic_own3")
                         ])
-                    ("pic_own3", seqList [
+                    ("pic_own3", seqList (
+                        [
                             Instr(X64.pop Reg.RAX)
                             Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
                             Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11)
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ picRestoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ])
+                        ]))
                     ("pic_check_cell", seqList [
                             // RDX = ProtoValidity (byte offset into validity cell array)
                             // R11 = cached value (32-bit tagged)
@@ -1395,13 +1424,18 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.RDX)  // r9d = cells[ProtoValidity]
                             Br(Cond.CZero Reg.R9, "pic_miss", "pic_hit_cached")
                         ])
-                    ("pic_hit_cached", seqList [
+                    ("pic_hit_cached", seqList (
+                        [
                             Instr(X64.pop Reg.RAX)  // pop and discard obj
                             Instr(X64.movRegReg Reg.RAX Reg.R11)  // RAX = cached value
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ picRestoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ])
-                    ("pic_miss", seqList [
+                        ]))
+                    ("pic_miss", seqList (
+                        [
                             // Stack-based calling convention: push args in reverse order
                             // At entry: [rsp] = obj (pushed at PIC start)
                             Instr(X64.pop Reg.RCX)  // RCX = obj, remove from stack
@@ -1415,10 +1449,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)  // clean up 3 args
-                            // Result already a 32-bit offset (no decompression needed)
+                            // Save result to RCX, restore caller-saved regs, put result back
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ picRestoreInstrs @ [
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Js.Asm.StructuredAsm.Goto "pic_done"
-                        ])
+                        ]))
                     ("pic_done", compile ctx builtins body)
                 ])
 

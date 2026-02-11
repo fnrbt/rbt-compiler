@@ -691,9 +691,9 @@ type CompileCtx = {
     /// Function name -> rest param start index (for packing trailing args into array)
     mutable RestParamFunctions: Map<string, int>
     /// Current loop nesting depth (for labeled break/continue)
-    LoopDepth: int
+    mutable LoopDepth: int
     /// Label -> (loop depth, optional increment expr for for-loop continue)
-    Labels: Map<string, int * HL.Expr option>
+    mutable Labels: Map<string, int * HL.Expr option>
     /// Function name -> FuncTable index (pre-allocated, patched after JIT)
     mutable FuncTableIndices: Map<string, int>
     /// Top-level var names that need globalThis assignment (script scope)
@@ -3496,8 +3496,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let existing = defaultArg (Map.tryFind ctorName ctx.ProtoThisMethods) Set.empty
             ctx.ProtoThisMethods <- Map.add ctorName (Set.add prop existing) ctx.ProtoThisMethods
         | _ -> ()
-        let (assignExpr, assignPre) = compileExpr ctx (EAssign(EProperty(EVar protoVar, prop), value))
-        (assignExpr, protoAllocStmts @ assignPre)
+        // Use __obj_set_prop for prototype writes (handles invalidation in runtime)
+        let (valExpr, valPre) = compileExpr ctx value
+        let (nameStr, namePre) = emitStringAlloc ctx prop
+        let setResult = fresh ctx "protoSet"
+        // Update compile-time layout for reads
+        let layout = match Map.tryFind protoVar ctx.ObjectLayouts with Some l -> l | None -> Map.empty
+        if not (Map.containsKey prop layout) then
+            let slotIdx = nextSlot layout
+            ctx.ObjectLayouts <- Map.add protoVar (Map.add prop slotIdx layout) ctx.ObjectLayouts
+        (HL.Var setResult, protoAllocStmts @ valPre @ namePre @ [HL.Set(setResult, HL.Builtin("__obj_set_prop", [HL.Var protoVar; nameStr; valExpr]))])
 
     | EAssign(EProperty(EVar objName, prop), value) ->
         // Property assignment on known variable
@@ -5439,29 +5447,35 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         HL.seqList(cPre @ [HL.If(c, thenStmt, elseStmt)])
 
     | SWhile(cond, body) ->
-        let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
-        let (c, cPre) = compileExpr loopCtx cond
-        let bodyStmt = compileStmt loopCtx body
+        let savedLoopDepth = ctx.LoopDepth
+        ctx.LoopDepth <- ctx.LoopDepth + 1
+        let (c, cPre) = compileExpr ctx cond
+        let bodyStmt = compileStmt ctx body
+        ctx.LoopDepth <- savedLoopDepth
         // For while, condition prefix needs to be inside loop
         HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])
 
     | SDoWhile(body, cond) ->
         // do { body } while (cond)  →  body; while(cond) { body }
-        let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
-        let (c, cPre) = compileExpr loopCtx cond
-        let bodyStmt = compileStmt loopCtx body
+        let savedLoopDepth = ctx.LoopDepth
+        ctx.LoopDepth <- ctx.LoopDepth + 1
+        let (c, cPre) = compileExpr ctx cond
+        let bodyStmt = compileStmt ctx body
+        ctx.LoopDepth <- savedLoopDepth
         // Execute body once, then loop
         HL.seqList [bodyStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])]
 
     | SFor(init, cond, incr, body) ->
         // Desugar: init; while(cond) { body; incr }
-        let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
-        let initStmt = match init with Some s -> compileStmt loopCtx s | None -> HL.seqList []
-        let (c, cPre) = match cond with Some e -> compileExpr loopCtx e | None -> (HL.Const 1L, [])
-        let bodyStmt = compileStmt loopCtx body
+        let savedLoopDepth = ctx.LoopDepth
+        ctx.LoopDepth <- ctx.LoopDepth + 1
+        let initStmt = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
+        let (c, cPre) = match cond with Some e -> compileExpr ctx e | None -> (HL.Const 1L, [])
+        let bodyStmt = compileStmt ctx body
         let incrStmt = match incr with
-                       | Some e -> let (_, pre) = compileExpr loopCtx e in HL.seqList pre
+                       | Some e -> let (_, pre) = compileExpr ctx e in HL.seqList pre
                        | None -> HL.seqList []
+        ctx.LoopDepth <- savedLoopDepth
         HL.seqList [initStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; incrStmt; HL.seqList cPre])]
 
     | SForIn(varDecl, obj, body) ->
@@ -5479,10 +5493,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ctx.ArrayVars <- Set.add keysTmp ctx.ArrayVars
             ctx.DeclaredVars <- Set.add lenTmp ctx.DeclaredVars
             ctx.DeclaredVars <- Set.add iTmp ctx.DeclaredVars
-            let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+            let savedLoopDepth = ctx.LoopDepth
+            ctx.LoopDepth <- ctx.LoopDepth + 1
             let isConst = match varDecl with ForConst _ -> true | _ -> false
-            let bodyCtx = { loopCtx with ConstVars = if isConst then Set.add varName loopCtx.ConstVars else loopCtx.ConstVars }
-            let bodyStmt = compileStmt bodyCtx body
+            let savedConstVars = ctx.ConstVars
+            if isConst then ctx.ConstVars <- Set.add varName ctx.ConstVars
+            let bodyStmt = compileStmt ctx body
+            ctx.ConstVars <- savedConstVars
+            ctx.LoopDepth <- savedLoopDepth
             let loopBody = HL.seqList [
                 HL.Set(varName, HL.Builtin("__arr_get", [HL.Var keysTmp; HL.Var iTmp]))
                 bodyStmt
@@ -5504,13 +5522,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 // Known layout - unroll loop with compile-time string keys
                 let propNames = layout |> Map.toList |> List.map fst
                 let isConst = match varDecl with ForConst _ -> true | _ -> false
+                let savedConstVars = ctx.ConstVars
+                if isConst then ctx.ConstVars <- Set.add varName ctx.ConstVars
                 let stmts =
                     propNames |> List.collect (fun propName ->
                         let (strVal, strPre) = emitStringAlloc ctx propName
-                        let bodyCtx = { ctx with ConstVars = if isConst then Set.add varName ctx.ConstVars else ctx.ConstVars }
-                        let bodyStmt = compileStmt bodyCtx body
+                        let bodyStmt = compileStmt ctx body
                         strPre @ [HL.Set(varName, strVal); bodyStmt]
                     )
+                ctx.ConstVars <- savedConstVars
                 HL.seqList stmts
             | None ->
                 // Unknown layout - use __obj_keys runtime loop
@@ -5987,12 +6007,17 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let incrExpr =
             match inner with
             | SFor(_, _, Some incr, _) ->
-                let loopCtx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
-                let (_, pre) = compileExpr loopCtx incr
+                let savedLoopDepth = ctx.LoopDepth
+                ctx.LoopDepth <- ctx.LoopDepth + 1
+                let (_, pre) = compileExpr ctx incr
+                ctx.LoopDepth <- savedLoopDepth
                 Some(HL.seqList pre)
             | _ -> None
-        let labelCtx = { ctx with Labels = Map.add label (ctx.LoopDepth, incrExpr) ctx.Labels }
-        compileStmt labelCtx inner
+        let savedLabels = ctx.Labels
+        ctx.Labels <- Map.add label (ctx.LoopDepth, incrExpr) ctx.Labels
+        let result = compileStmt ctx inner
+        ctx.Labels <- savedLabels
+        result
     | SEmpty -> HL.seqList []
 
 // ============================================================================
