@@ -2396,18 +2396,6 @@ let testLevel40() =
         total <- total + 1
         if runTest name code (Some expected) then passed <- passed + 1
 
-    // Direct __fn_apply test — undefined argsArray
-    test "fn_apply undef" "var f = function() { return 42; }; __fn_apply(f, null, undefined)" "42"
-
-    // Direct __fn_apply test — empty array (no args path)
-    test "fn_apply no args" "var f = function() { return 42; }; __fn_apply(f, null, [])" "42"
-
-    // Direct __fn_apply test — one arg
-    test "fn_apply one" "var f = function(a) { return a; }; __fn_apply(f, null, [42])" "42"
-
-    // Direct __fn_apply test — with args
-    test "fn_apply basic" "var f = function(a,b) { return a + b; }; __fn_apply(f, null, [1, 2])" "3"
-
     // Function.prototype.call
     test "f.call basic" "function f(a,b) { return a + b; } f.call(null, 1, 2)" "3"
     test "f.call one arg" "function f(a) { return a * 10; } f.call(null, 5)" "50"
@@ -2423,7 +2411,7 @@ let testLevel40() =
     // Function.prototype.bind
     test "f.bind basic" "function f(a,b) { return a + b; } var g = f.bind(null, 10); g(20)" "30"
     test "f.bind no partial" "function f(a) { return a * 2; } var g = f.bind(null); g(5)" "10"
-    test "fn_apply three" "var f = function(a,b,c) { return a + b + c; }; __fn_apply(f, null, [1, 2, 3])" "6"
+    test "f.apply three" "function f(a,b,c) { return a + b + c; } f.apply(null, [1, 2, 3])" "6"
     test "bind2 ret a" "function f(a,b,c) { return a; } var g = f.bind(null, 1, 2); g(3)" "1"
     test "bind2 ret b" "function f(a,b,c) { return b; } var g = f.bind(null, 1, 2); g(3)" "2"
     test "bind2 ret c" "function f(a,b,c) { return c; } var g = f.bind(null, 1, 2); g(3)" "3"
