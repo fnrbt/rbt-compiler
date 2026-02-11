@@ -1010,6 +1010,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else value  // heap string pass-through
         @>
 
+        // JS logical NOT with proper falsy semantics
+        // Falsy: false(4), null(2), undefined(3), Smi 0(1), empty string, NaN
+        define "js_not" <@ fun (value: Val) ->
+            if value < 5 then 5  // true: immediate falsy (Smi 0, null, undefined, false)
+            elif value &&& 7 = 0 && value <> 0 then
+                let heapTag = load8i (toAbsolute value)
+                if heapTag = 1L then
+                    // String: empty string is falsy
+                    if Str.length (toAbsolute value) = 0L then 5 else 4
+                else 4  // other heap objects are truthy
+            else 4  // truthy (true, non-zero Smi, symbol)
+        @>
+
+        // typeof: returns type name string for a value
+        define "typeof_to_str" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 1 then Str.literal "number"          // Smi
+            elif tag = 2 then Str.literal "object"         // null (JS quirk)
+            elif tag = 3 then Str.literal "undefined"      // undefined
+            elif tag = 4 then Str.literal "boolean"        // false
+            elif tag = 5 then Str.literal "boolean"        // true
+            elif tag = 6 then Str.literal "symbol"         // symbol
+            elif tag = 0 && value <> 0 then
+                let heapTag = load8i (toAbsolute value)
+                if heapTag = 0L then Str.literal "number"      // HeapNumber
+                elif heapTag = 1L then Str.literal "string"    // String
+                elif heapTag = 3L then Str.literal "function"  // Function
+                elif heapTag = 5L then Str.literal "symbol"    // Symbol
+                else Str.literal "object"                      // Object, Array, etc.
+            else Str.literal "undefined"
+        @>
+
         // Array.flat: flatten one level of nested arrays
         define "method_arr_flat" <@ fun (arr: Val) ->
             let a = Arr.open_ arr

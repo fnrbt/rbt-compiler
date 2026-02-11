@@ -2579,6 +2579,36 @@ _s""" "3"
     // String.fromCharCode (already exists in prelude)
     test "fromCharCode" "String.fromCharCode(65)" "A"
 
+    // Array.from with iterable
+    test "arr from arr" "var a = Array.from([1,2,3]); a.join(',')" "1,2,3"
+    test "arr from map" "var a = Array.from([1,2,3], function(x) { return x * 2; }); a.join(',')" "2,4,6"
+
+    // Boolean coercion
+    test "bool not 0" "!0" "true"
+    test "bool not str" "!''  " "true"
+    test "bool not null" "!null" "true"
+    test "bool dbl not" "!!1" "true"
+    test "bool dbl not 0" "!!0" "false"
+
+    // typeof basics
+    test "typeof num" "typeof 42" "number"
+    test "typeof str" "typeof 'hello'" "string"
+    test "typeof bool" "typeof true" "boolean"
+    test "typeof undef" "typeof undefined" "undefined"
+    test "typeof obj" "typeof {}" "object"
+    test "typeof fn" "typeof function(){}" "function"
+    test "typeof null" "typeof null" "object"
+    test "typeof arr" "typeof []" "object"
+
+    // Error constructor
+    test "new Error msg" "var e = new Error('boom'); e.message" "boom"
+    test "throw Error" "try { throw new Error('oops'); } catch(e) { e.message }" "oops"
+
+    // String conversion
+    // test "num toString" "(42).toString()" "42" // TODO: .toString() on number hangs
+    test "str concat num" "'x' + 42" "x42"
+    test "num concat str" "42 + 'x'" "42x"
+
     printfn "  Level 44: %d/%d passed" passed total
     (passed, total)
 

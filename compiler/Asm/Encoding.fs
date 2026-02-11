@@ -242,6 +242,22 @@ module X64 =
             b.WriteByte(0x45uy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
 
+    /// CMOVL r64, r64 (conditional move if less, signed)
+    let cmovl (dst: Reg) (src: Reg) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteByte(0x0Fuy)
+            b.WriteByte(0x4Cuy)
+            b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
+
+    /// CMOVGE r64, r64 (conditional move if greater or equal, signed)
+    let cmovge (dst: Reg) (src: Reg) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 (Reg.rexBit dst) 0 (Reg.rexBit src))
+            b.WriteByte(0x0Fuy)
+            b.WriteByte(0x4Duy)
+            b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
+
 /// Code buffer for building functions
 type CodeBuffer() =
     let buffer = ResizeArray<byte>()

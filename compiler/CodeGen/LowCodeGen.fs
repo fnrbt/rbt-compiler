@@ -812,30 +812,32 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
 
     | LowJsOp(JsNot), [a] ->
         // Logical not: returns true (5) if falsy, false (4) if truthy
+        // Falsy immediates: Smi 0 (1), null (2), undefined (3), false (4) = values 1-4
+        // value < 5 (signed) catches all four
         seqList [
             loadAtomTo ctx a Reg.RAX
-            Instr(X64.cmpImm32 Reg.RAX 4)
-            Instr(sete Reg.RAX)
+            Instr(X64.cmpImm32 Reg.RAX 5)
+            Instr(setl Reg.RAX)
             Instr(movzxRegByte Reg.RAX Reg.RAX)
             Instr(X64.addImm32 Reg.RAX 4)
         ]
 
     | LowJsOp(JsAnd), [a; b] ->
-        // Logical AND: returns a if falsy, else b
+        // Logical AND: returns a if falsy (value < 5), else b
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            Instr(X64.cmpImm32 Reg.RAX 4)
-            Instr(X64.cmovne Reg.RAX Reg.RCX)
+            Instr(X64.cmpImm32 Reg.RAX 5)
+            Instr(X64.cmovge Reg.RAX Reg.RCX)
         ]
 
     | LowJsOp(JsOr), [a; b] ->
-        // Logical OR: returns a if truthy, else b
+        // Logical OR: returns a if truthy (value >= 5), else b
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            Instr(X64.cmpImm32 Reg.RAX 4)
-            Instr(X64.cmove Reg.RAX Reg.RCX)
+            Instr(X64.cmpImm32 Reg.RAX 5)
+            Instr(X64.cmovl Reg.RAX Reg.RCX)
         ]
 
     | LowJsOp(JsNullCoalesce), [a; b] ->

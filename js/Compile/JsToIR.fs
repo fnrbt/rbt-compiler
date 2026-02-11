@@ -1348,7 +1348,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | "function"  -> 41L // (5 << 3) | 1
             | "symbol"    -> 49L // (6 << 3) | 1
             | _ -> -1L
-        let (e, pre) = compileExpr ctx (EUnary(UnaryOp.TypeOf, operand))
+        let (e, pre) = compileTypeofToCode ctx operand
         let cmpResult = HL.Op(ICmp(W64, Eq), [e; HL.Const typeCode])
         let toBool = HL.Op(IAdd W64, [cmpResult; HL.Const 4L])
         (toBool, pre)
@@ -1365,7 +1365,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | "function"  -> 41L
             | "symbol"    -> 49L
             | _ -> -1L
-        let (e, pre) = compileExpr ctx (EUnary(UnaryOp.TypeOf, operand))
+        let (e, pre) = compileTypeofToCode ctx operand
         let cmpResult = HL.Op(ICmp(W64, Ne), [e; HL.Const typeCode])
         let toBool = HL.Op(IAdd W64, [cmpResult; HL.Const 4L])
         (toBool, pre)
@@ -1608,97 +1608,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EUnary(UnaryOp.Not, operand) ->
         let (e, pre) = compileExpr ctx operand
-        // Logical not - codegen handles it (returns tagged true/false)
-        (HL.JsOp(JsNot, [e]), pre)
+        // Logical not via builtin for proper falsy semantics (empty string, etc.)
+        (HL.Builtin("js_not", [e]), pre)
 
     | EUnary(UnaryOp.TypeOf, operand) ->
-        // typeof returns a type indicator using new 3-bit tagging
-        // Type codes as Smis (shifted left by 3, tag = 001):
-        // "undefined" = (0 << 3) | 1 = 1
-        // "boolean"   = (1 << 3) | 1 = 9
-        // "number"    = (2 << 3) | 1 = 17
-        // "string"    = (3 << 3) | 1 = 25
-        // "object"    = (4 << 3) | 1 = 33
-        // "function"  = (5 << 3) | 1 = 41
-        // "symbol"    = (6 << 3) | 1 = 49
+        // typeof returns a type name string via builtin
         let (e, pre) = compileExpr ctx operand
-        let typeofResult = fresh ctx "typeofval"
-
-        // Extract 3-bit tag: tag = e & 7
-        let valueTag = HL.Op(IAnd W64, [e; HL.Const Js.Value.Tagged.Tag.Mask])
-
-        // With 3-bit tagging:
-        // 000 = Heap pointer
-        // 001 = Smi (number)
-        // 010 = null
-        // 011 = undefined
-        // 100 = false (boolean)
-        // 101 = true (boolean)
-        let stmts = [
-            // Default to "undefined"
-            HL.Set(typeofResult, HL.Const 1L)
-
-            // Check for Smi (tag = 001) -> "number"
-            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Smi]),
-                HL.Set(typeofResult, HL.Const 17L),
-                HL.Lit(HL.LInt 0L))
-
-            // Check for null (tag = 010) -> "object" (JS quirk)
-            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Null]),
-                HL.Set(typeofResult, HL.Const 33L),
-                HL.Lit(HL.LInt 0L))
-
-            // Check for undefined (tag = 011) -> "undefined"
-            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Undefined]),
-                HL.Set(typeofResult, HL.Const 1L),
-                HL.Lit(HL.LInt 0L))
-
-            // Check for boolean (tag = 10x) -> "boolean"
-            // (tag & 0b110) == 0b100 means tag is 100 or 101
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [valueTag; HL.Const 0b110L]); HL.Const 0b100L]),
-                HL.Set(typeofResult, HL.Const 9L),
-                HL.Lit(HL.LInt 0L))
-
-            // Check for symbol immediate (tag = 110) -> "symbol"
-            HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Symbol]),
-                HL.Set(typeofResult, HL.Const 49L),
-                HL.Lit(HL.LInt 0L))
-
-            // Check for heap (tag = 000 and value != 0) -> check heap tag
-            HL.If(HL.Op(IAnd W64, [
-                    HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Heap]);
-                    HL.Op(ICmp(W64, Ne), [e; HL.Const 0L])]),
-                HL.seqList [
-                    // Load heap object tag byte (convert offset to absolute address)
-                    let heapTag = HL.Load(W8, HL.Op(IAdd W64, [e; HL.HeapBase]))
-                    // HeapNumber(0) -> "number"
-                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 0L]),
-                        HL.Set(typeofResult, HL.Const 17L),
-                        HL.Lit(HL.LInt 0L))
-                    // String(1) -> "string"
-                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L]),
-                        HL.Set(typeofResult, HL.Const 25L),
-                        HL.Lit(HL.LInt 0L))
-                    // Object(2) -> "object"
-                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 2L]),
-                        HL.Set(typeofResult, HL.Const 33L),
-                        HL.Lit(HL.LInt 0L))
-                    // Function(3) -> "function"
-                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 3L]),
-                        HL.Set(typeofResult, HL.Const 41L),
-                        HL.Lit(HL.LInt 0L))
-                    // Array(4) -> "object"
-                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 4L]),
-                        HL.Set(typeofResult, HL.Const 33L),
-                        HL.Lit(HL.LInt 0L))
-                    // Symbol(5) -> "symbol"
-                    HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 5L]),
-                        HL.Set(typeofResult, HL.Const 49L),
-                        HL.Lit(HL.LInt 0L))
-                ],
-                HL.Lit(HL.LInt 0L))
-        ]
-        (HL.Var typeofResult, pre @ stmts)
+        (HL.Builtin("typeof_to_str", [e]), pre)
 
     | EUnary(UnaryOp.BitNot, operand) ->
         let (e, pre) = compileExpr ctx operand
@@ -2214,6 +2130,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | ECall(EProperty(EVar "Array", "of"), args) ->
         // Array.of(a, b, c) -> [a, b, c]
         compileExpr ctx (EArray args)
+
+    | ECall(EProperty(EVar "Array", "from"), [arrArg]) ->
+        // Array.from(arr) -> arr.slice() (shallow copy)
+        let (arrE, arrPre) = compileExpr ctx arrArg
+        let tmpName = fresh ctx "fromArr"
+        ctx.ArrayVars <- Set.add tmpName ctx.ArrayVars
+        let (resultE, resultPre) = compileExpr ctx (ECall(EProperty(EVar tmpName, "slice"), []))
+        (resultE, arrPre @ [HL.Set(tmpName, arrE)] @ resultPre)
 
     | ECall(EProperty(EVar "Array", "from"), [arrArg; mapFn]) ->
         // Array.from(arr, mapFn) -> arr.map(mapFn)
@@ -5339,6 +5263,56 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             else
                 lastExpr <- e
         (lastExpr, allPre)
+
+/// Compile typeof to a numeric type code (Smi). Used by typeof comparisons.
+and compileTypeofToCode (ctx: CompileCtx) (operand: Expr) : HL.Expr * HL.Expr list =
+    let (e, pre) = compileExpr ctx operand
+    let typeofResult = fresh ctx "typeofval"
+    let valueTag = HL.Op(IAnd W64, [e; HL.Const Js.Value.Tagged.Tag.Mask])
+    let stmts = [
+        HL.Set(typeofResult, HL.Const 1L)
+        HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Smi]),
+            HL.Set(typeofResult, HL.Const 17L),
+            HL.Lit(HL.LInt 0L))
+        HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Null]),
+            HL.Set(typeofResult, HL.Const 33L),
+            HL.Lit(HL.LInt 0L))
+        HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Undefined]),
+            HL.Set(typeofResult, HL.Const 1L),
+            HL.Lit(HL.LInt 0L))
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [valueTag; HL.Const 0b110L]); HL.Const 0b100L]),
+            HL.Set(typeofResult, HL.Const 9L),
+            HL.Lit(HL.LInt 0L))
+        HL.If(HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Symbol]),
+            HL.Set(typeofResult, HL.Const 49L),
+            HL.Lit(HL.LInt 0L))
+        HL.If(HL.Op(IAnd W64, [
+                HL.Op(ICmp(W64, Eq), [valueTag; HL.Const Js.Value.Tagged.Tag.Heap]);
+                HL.Op(ICmp(W64, Ne), [e; HL.Const 0L])]),
+            HL.seqList [
+                let heapTag = HL.Load(W8, HL.Op(IAdd W64, [e; HL.HeapBase]))
+                HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 0L]),
+                    HL.Set(typeofResult, HL.Const 17L),
+                    HL.Lit(HL.LInt 0L))
+                HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L]),
+                    HL.Set(typeofResult, HL.Const 25L),
+                    HL.Lit(HL.LInt 0L))
+                HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 2L]),
+                    HL.Set(typeofResult, HL.Const 33L),
+                    HL.Lit(HL.LInt 0L))
+                HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 3L]),
+                    HL.Set(typeofResult, HL.Const 41L),
+                    HL.Lit(HL.LInt 0L))
+                HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 4L]),
+                    HL.Set(typeofResult, HL.Const 33L),
+                    HL.Lit(HL.LInt 0L))
+                HL.If(HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 5L]),
+                    HL.Set(typeofResult, HL.Const 49L),
+                    HL.Lit(HL.LInt 0L))
+            ],
+            HL.Lit(HL.LInt 0L))
+    ]
+    (HL.Var typeofResult, pre @ stmts)
 
 /// Compile JS statement to HL.Expr
 /// Also collects function definitions into ctx.Functions

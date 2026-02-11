@@ -498,40 +498,34 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
 
     | PJsOp(JsNot), [a] ->
         // Logical not: returns true (5) if falsy, false (4) if truthy
-        // Falsy values: false(4), null(2), undefined(3), Smi 0 (1)
-        // For now, simple: compare to false (4), return inverse
-        // TODO: proper falsy check
+        // Falsy immediates: Smi 0 (1), null (2), undefined (3), false (4) = values 1-4
+        // value < 5 (signed) catches all four
         let result = seqList [
             loadToReg ctx a Reg.RAX
-            Instr(X64.cmpImm32 Reg.RAX 4)     // compare to false
-            Instr(sete Reg.RAX)               // 1 if equal to false
+            Instr(X64.cmpImm32 Reg.RAX 5)
+            Instr(setl Reg.RAX)
             Instr(movzxRegByte Reg.RAX Reg.RAX)
-            Instr(X64.addImm32 Reg.RAX 4)     // 0->4, 1->5
+            Instr(X64.addImm32 Reg.RAX 4)
         ]
         freeArgs args; result
 
     | PJsOp(JsAnd), [a; b] ->
-        // Logical AND: returns a if falsy, else b
-        // For now, simplified: if a is false (4), return a, else return b
-        // TODO: proper falsy check and short-circuit
+        // Logical AND: returns a if falsy (value < 5), else b
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            // If a is falsy (=4), keep a; else use b
-            Instr(X64.cmpImm32 Reg.RAX 4)
-            Instr(X64.cmovne Reg.RAX Reg.RCX) // if a != false, use b
+            Instr(X64.cmpImm32 Reg.RAX 5)
+            Instr(X64.cmovge Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
     | PJsOp(JsOr), [a; b] ->
-        // Logical OR: returns a if truthy, else b
-        // For now, simplified: if a is not false (4), return a, else return b
+        // Logical OR: returns a if truthy (value >= 5), else b
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            // If a is truthy (!= 4), keep a; else use b
-            Instr(X64.cmpImm32 Reg.RAX 4)
-            Instr(X64.cmove Reg.RAX Reg.RCX)  // if a == false, use b
+            Instr(X64.cmpImm32 Reg.RAX 5)
+            Instr(X64.cmovl Reg.RAX Reg.RCX)
         ]
         freeArgs args; result
 
