@@ -589,6 +589,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let value = Arr.get a i
                 let elemTag = value &&& 7
                 if elemTag = 1 then
+                    // SMI element: write decimal digits
                     let raw = int64 (decodeSmi value)
                     if raw = 0L then
                         Str.set strAddr writePos 48L  // '0'
@@ -611,6 +612,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pos <- pos - 1L
                             temp <- temp / 10L
                         writePos <- writePos + digitCount
+                elif elemTag = 0 && value <> 0 then
+                    // Heap pointer: check if string (heap tag = 1)
+                    let absElem = toAbsolute value
+                    let heapTag = load8i absElem
+                    if heapTag = 1L then
+                        // String element: copy its bytes
+                        let elemLen = Str.length absElem
+                        let mutable k = 0L
+                        while k < elemLen do
+                            Str.set strAddr writePos (Str.get absElem k)
+                            writePos <- writePos + 1L
+                            k <- k + 1L
+                // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
                 i <- i + 1L
             // Write uniform header with final length, then finalize
             store32i strAddr (int32 (1L ||| (writePos <<< 16))) |> ignore

@@ -2537,6 +2537,8 @@ let testLevel44() =
     // for-of with arrays
     test "for-of arr" "var s = 0; for (var x of [1,2,3]) { s = s + x; } s" "6"
     test "for-of arr str" "var r = []; for (var x of ['a','b']) { r.push(x); } r.join(',')" "a,b"
+    test "join str arr" "['a','b'].join(',')" "a,b"
+    test "join push str" "var r = []; r.push('x'); r.join(',')" "x"
 
     // for-of with generators (should still work)
     test "for-of gen isarr" "function* g() { yield 1; } Array.isArray(g())" "false"
