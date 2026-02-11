@@ -81,6 +81,8 @@ type LowerCtx = {
     /// and should be called via LClosureCall, not inlined
     /// Maps continuation name -> number of parameters (excluding env)
     ClosureConts: System.Collections.Generic.Dictionary<string, int>
+    /// When true, internal closure/continuation calls use JsCallIndirect convention
+    JsCallConvention: bool
 }
 
 /// Check if an expression contains AppCont to a specific continuation
@@ -446,6 +448,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
                 LiftedConts = ctx.LiftedConts  // Share lifted conts collection
                 ClosureConts = System.Collections.Generic.Dictionary<string, int>()  // Fresh for nested
+                JsCallConvention = ctx.JsCallConvention
             }
             // Bind parameters to VRegs (env is first if present)
             pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
@@ -508,8 +511,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
                                     Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
                                         // Pass heap-relative closure as env (first arg)
-                                        Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
-                                            Low.Return(Low.Vreg resultReg))))))))
+                                        (if ctx.JsCallConvention then
+                                            Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms,
+                                                Low.Return(Low.Vreg resultReg))
+                                         else
+                                            Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
+                                                Low.Return(Low.Vreg resultReg)))))))))
             | false, _ ->
                 // Check pending continuations for inlining
                 match ctx.PendingConts.TryGetValue(cont) with
@@ -568,7 +575,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             // Load 64-bit code address
                             Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
                                 // Call with heap-relative closure as env (first arg)
-                                Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, lower ctx body)))))))
+                                (if ctx.JsCallConvention then
+                                    Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms, lower ctx body)
+                                 else
+                                    Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, lower ctx body))))))))
+
 
     | LJsCall(var, func, thisArg, args, body) ->
         let vreg = bindVar ctx var
@@ -630,7 +641,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 // ============================================================================
 
 /// Lower a linear program to LowIR
-let lowerProgram (prog: LProgram) : Low.Program =
+let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
     // Reset Linearity funcTable tracking for fresh compilation
     linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
     // Shared collection for lifted continuations across all functions
@@ -644,6 +655,7 @@ let lowerProgram (prog: LProgram) : Low.Program =
             LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
             LiftedConts = liftedConts
             ClosureConts = System.Collections.Generic.Dictionary<string, int>()
+            JsCallConvention = jsCallConvention
         }
         f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
         ctx.NextVReg <- List.length f.Params
@@ -658,6 +670,7 @@ let lowerProgram (prog: LProgram) : Low.Program =
         LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
         LiftedConts = liftedConts
         ClosureConts = System.Collections.Generic.Dictionary<string, int>()
+        JsCallConvention = jsCallConvention
     }
 
     let loweredFunctions = prog.Functions |> List.map lowerFun

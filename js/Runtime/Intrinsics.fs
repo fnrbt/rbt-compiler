@@ -25,7 +25,7 @@ let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
     let hlModule: HL.Module = { Functions = []; Main = expr }
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
     lowModule.Main
 
 // ============================================================================
@@ -177,7 +177,7 @@ let compileQuotation (backend: IBackend) (bodyExpr: Microsoft.FSharp.Quotations.
     // Compile through pipeline
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
     // Get the compiled function
     let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = "compiled_quotation")
     Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun
@@ -228,7 +228,7 @@ let compileImpProgram (backend: IBackend) (paramNames: string list) (stmt: Expr)
     // Compile through pipeline
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
     // Get the compiled function
     let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = "compiled_imp")
     Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun
@@ -403,7 +403,7 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
 
     // NormalizeArgs: copy args and fill missing with undefined
     // Uses mutable variable for loop counter
-    let undefined = 0L  // TODO: get actual undefined value from Tagged module
+    let undefined = 3L  // undefined tag value (Tag.Undefined)
     let normalizeArgsAddr = compile <@ fun declaredCount argCount srcPtr destPtr ->
         let mutable i = 0L
         // Phase 1: Copy available args

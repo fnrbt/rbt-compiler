@@ -155,9 +155,9 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         let t1 = sw.ElapsedMilliseconds
         let linearProg = Linearity.linearizeProgram cpsProg
         let t2 = sw.ElapsedMilliseconds
-        let lowProg = LowerToLowIR.lowerProgram linearProg
+        let lowProg = LowerToLowIR.lowerProgram linearProg true
         let t3 = sw.ElapsedMilliseconds
-        let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg
+        let code = compileProgramToBytes backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
@@ -182,7 +182,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let t1 = sw.ElapsedMilliseconds
         let linearProg = Linearity.linearizeProgram cpsProg
         let t2 = sw.ElapsedMilliseconds
-        let lowProg = LowerToLowIR.lowerProgram linearProg
+        let lowProg = LowerToLowIR.lowerProgram linearProg true
         let t3 = sw.ElapsedMilliseconds
         if dumpLowIR then
             eprintfn "[DUMP] LowIR Main:"
@@ -193,7 +193,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 let s = sprintf "%A" f.Body
                 eprintfn "%s" s
             dumpLowIR <- false
-        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg
+        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
@@ -318,7 +318,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
-    let lowProg = LowerToLowIR.lowerProgram linearProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg false
 
     // Get the function definition from lowProg and compile it standalone
     match lowProg.Functions with
@@ -351,7 +351,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
-    let lowProg = LowerToLowIR.lowerProgram linearProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg false
     match lowProg.Functions with
     | [lowFunc] ->
         let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
@@ -379,7 +379,7 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
-    let lowProg = LowerToLowIR.lowerProgram linearProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg false
     match lowProg.Functions with
     | [lowFunc] ->
         let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc

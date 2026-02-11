@@ -54,14 +54,14 @@ let transformExprToLowIR (expr: HL.Expr) : Js.IR.LowIR.Expr =
     let hlModule: HL.Module = { Functions = []; Main = expr }
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
     lowModule.Main
 
 /// Transform a program through the full pipeline
 let transformProgramToLowIR (prog: HL.Module) : Js.IR.LowIR.Program =
     let cpsModule = Pipeline.compile prog
     let linearModule = Linearity.linearizeProgram cpsModule
-    LowerToLowIR.lowerProgram linearModule
+    LowerToLowIR.lowerProgram linearModule false
 
 /// Compile a function body with parameters to a CPS expression
 let transformWithParams (paramNames: string list) (stmt: HL.Expr) : LinearCps.Expr =
@@ -242,7 +242,7 @@ let runDemos() =
         helper 41
     @>
     let lowProg5 = transformProgramToLowIR prog5
-    let code5 = LowCodeGen.compileProgramToBytes backend Types.BuiltinRegistry.empty lowProg5
+    let code5 = LowCodeGen.compileProgramToBytes backend Types.BuiltinRegistry.empty lowProg5 false
     let addr5 = jit.WriteCode(code5)
     let func5 = Marshal.GetDelegateForFunctionPointer<TestFunc>(addr5)
     let result5 = func5.Invoke()
@@ -258,7 +258,7 @@ let runDemos() =
         add 32
     @>
     let lowProg6 = transformProgramToLowIR prog6
-    let code6 = LowCodeGen.compileProgramToBytes backend Types.BuiltinRegistry.empty lowProg6
+    let code6 = LowCodeGen.compileProgramToBytes backend Types.BuiltinRegistry.empty lowProg6 false
     let addr6 = jit.WriteCode(code6)
     let func6 = Marshal.GetDelegateForFunctionPointer<TestFunc>(addr6)
     let result6 = func6.Invoke()

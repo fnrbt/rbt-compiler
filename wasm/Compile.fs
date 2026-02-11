@@ -71,7 +71,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
     // HighLang -> CPS -> Linearity -> LowIR
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
 
     // LowIR -> machine code bytes
     let code = LowCodeGen.compileToBytes backend BuiltinRegistry.empty lowModule.Main
@@ -84,10 +84,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     // HighLang -> CPS -> Linearity -> LowIR
     let cpsModule = Pipeline.compile prog
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
 
     // LowIR Program -> machine code bytes
-    let code = LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule
+    let code = LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
 
     // Write to executable memory
     jit.WriteCode(code)

@@ -1598,7 +1598,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     Js.Asm.StructuredAsm.compile backend func.Name full
 
 /// Compile a program with function definitions
-let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) : byte[] =
+let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
     // Compile each function as a labeled block
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
@@ -1618,28 +1618,88 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             ]
 
             // Load parameters into vregs
-            // Stack-based convention: all params on stack at [rbp+16], [rbp+24], ...
             let loadParams =
-                [0 .. func.Params - 1] |> List.map (fun i ->
-                    // Parameter on stack at [rbp + 16 + i*8]
-                    let offset = 16 + i * 8
-                    let loc = allocate ctx i
-                    match loc with
-                    | InReg reg ->
-                        if offset <= 127 then
-                            Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
-                        else
-                            Instr(movRegMemDisp32 reg Reg.RBP offset)
-                    | Stack stackOffset ->
-                        // Load to RAX then store to local stack slot
-                        seqList [
+                if not jsCallConvention then
+                    // Old Call convention: params at [RBP+16+i*8]
+                    [0 .. func.Params - 1] |> List.map (fun i ->
+                        let offset = 16 + i * 8
+                        let loc = allocate ctx i
+                        match loc with
+                        | InReg reg ->
                             if offset <= 127 then
-                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                                Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
                             else
-                                Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
-                            storeTo ctx (Stack stackOffset)
-                        ]
-                ) |> seqList
+                                Instr(movRegMemDisp32 reg Reg.RBP offset)
+                        | Stack stackOffset ->
+                            seqList [
+                                if offset <= 127 then
+                                    Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                                else
+                                    Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                                storeTo ctx (Stack stackOffset)
+                            ]
+                    ) |> seqList
+                else
+                    // JsCall convention: [RBP+16]=thisArg, [RBP+24]=argCount, [RBP+32+i*8]=args
+                    let paramLocs = [0 .. func.Params - 1] |> List.map (fun i -> allocate ctx i)
+                    let loadParam i =
+                        let offset = 32 + i * 8
+                        match paramLocs.[i] with
+                        | InReg reg ->
+                            if offset <= 127 then Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                            else Instr(movRegMemDisp32 reg Reg.RBP offset)
+                        | Stack stackOff ->
+                            seqList [
+                                if offset <= 127 then Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                                else Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                                storeTo ctx (Stack stackOff)
+                            ]
+                    let setUndefined i =
+                        match paramLocs.[i] with
+                        | InReg reg -> Instr(X64.movImm64 reg 3UL)
+                        | Stack stackOff ->
+                            seqList [
+                                Instr(X64.movImm64 Reg.RAX 3UL)
+                                storeTo ctx (Stack stackOff)
+                            ]
+                    if func.Params = 0 then Nil
+                    else
+                        let pl s = func.Name + "_p" + s
+                        let slowBlocks =
+                            let initBlock =
+                                (pl "slow", seqList [
+                                    yield! [0 .. func.Params - 1] |> List.map setUndefined
+                                    Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+                                    Instr(X64.movImm64 Reg.RCX 1UL)
+                                    Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "done", pl "s1")
+                                ])
+                            let loadBlocks =
+                                [0 .. func.Params - 1] |> List.map (fun i ->
+                                    if i < func.Params - 1 then
+                                        (pl (sprintf "s%d" (i + 1)), seqList [
+                                            loadParam i
+                                            Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+                                            Instr(X64.movImm64 Reg.RCX (uint64 (i + 2)))
+                                            Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "done", pl (sprintf "s%d" (i + 2)))
+                                        ])
+                                    else
+                                        (pl (sprintf "s%d" (i + 1)), seqList [
+                                            loadParam i
+                                            Goto (pl "done")
+                                        ])
+                                )
+                            initBlock :: loadBlocks
+                        LabelBlock ([
+                            (pl "chk", seqList [
+                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+                                Instr(X64.movImm64 Reg.RCX (uint64 func.Params))
+                                Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "slow", pl "fast")
+                            ])
+                            (pl "fast", seqList [
+                                yield! [0 .. func.Params - 1] |> List.map loadParam
+                                Goto (pl "done")
+                            ])
+                        ] @ slowBlocks @ [(pl "done", Nil)])
 
             // Function body
             let body =
@@ -1685,7 +1745,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     result
 
 /// Compile a program to machine code bytes, also returning label→byte-offset map
-let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) : byte[] * Map<string, int> =
+let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Map<string, int> =
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
             let ctx = {
@@ -1700,25 +1760,89 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
                 Instr(X64.subImm32 Reg.RSP 2048)
             ]
+            // Load parameters
             let loadParams =
-                [0 .. func.Params - 1] |> List.map (fun i ->
-                    let offset = 16 + i * 8
-                    let loc = allocate ctx i
-                    match loc with
-                    | InReg reg ->
-                        if offset <= 127 then
-                            Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
-                        else
-                            Instr(movRegMemDisp32 reg Reg.RBP offset)
-                    | Stack stackOffset ->
-                        seqList [
+                if not jsCallConvention then
+                    // Old Call convention: params at [RBP+16+i*8]
+                    [0 .. func.Params - 1] |> List.map (fun i ->
+                        let offset = 16 + i * 8
+                        let loc = allocate ctx i
+                        match loc with
+                        | InReg reg ->
                             if offset <= 127 then
-                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                                Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
                             else
-                                Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
-                            storeTo ctx (Stack stackOffset)
-                        ]
-                ) |> seqList
+                                Instr(movRegMemDisp32 reg Reg.RBP offset)
+                        | Stack stackOffset ->
+                            seqList [
+                                if offset <= 127 then
+                                    Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                                else
+                                    Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                                storeTo ctx (Stack stackOffset)
+                            ]
+                    ) |> seqList
+                else
+                    // JsCall convention: [RBP+16]=thisArg, [RBP+24]=argCount, [RBP+32+i*8]=args
+                    let paramLocs = [0 .. func.Params - 1] |> List.map (fun i -> allocate ctx i)
+                    let loadParam i =
+                        let offset = 32 + i * 8
+                        match paramLocs.[i] with
+                        | InReg reg ->
+                            if offset <= 127 then Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                            else Instr(movRegMemDisp32 reg Reg.RBP offset)
+                        | Stack stackOff ->
+                            seqList [
+                                if offset <= 127 then Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                                else Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                                storeTo ctx (Stack stackOff)
+                            ]
+                    let setUndefined i =
+                        match paramLocs.[i] with
+                        | InReg reg -> Instr(X64.movImm64 reg 3UL)
+                        | Stack stackOff ->
+                            seqList [
+                                Instr(X64.movImm64 Reg.RAX 3UL)
+                                storeTo ctx (Stack stackOff)
+                            ]
+                    if func.Params = 0 then Nil
+                    else
+                        let pl s = func.Name + "_p" + s
+                        let slowBlocks =
+                            let initBlock =
+                                (pl "slow", seqList [
+                                    yield! [0 .. func.Params - 1] |> List.map setUndefined
+                                    Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+                                    Instr(X64.movImm64 Reg.RCX 1UL)
+                                    Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "done", pl "s1")
+                                ])
+                            let loadBlocks =
+                                [0 .. func.Params - 1] |> List.map (fun i ->
+                                    if i < func.Params - 1 then
+                                        (pl (sprintf "s%d" (i + 1)), seqList [
+                                            loadParam i
+                                            Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+                                            Instr(X64.movImm64 Reg.RCX (uint64 (i + 2)))
+                                            Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "done", pl (sprintf "s%d" (i + 2)))
+                                        ])
+                                    else
+                                        (pl (sprintf "s%d" (i + 1)), seqList [
+                                            loadParam i
+                                            Goto (pl "done")
+                                        ])
+                                )
+                            initBlock :: loadBlocks
+                        LabelBlock ([
+                            (pl "chk", seqList [
+                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+                                Instr(X64.movImm64 Reg.RCX (uint64 func.Params))
+                                Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "slow", pl "fast")
+                            ])
+                            (pl "fast", seqList [
+                                yield! [0 .. func.Params - 1] |> List.map loadParam
+                                Goto (pl "done")
+                            ])
+                        ] @ slowBlocks @ [(pl "done", Nil)])
             let body =
                 try compile ctx builtins func.Body
                 with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message

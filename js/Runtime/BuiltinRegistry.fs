@@ -133,9 +133,9 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     }
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule
+    let lowModule = LowerToLowIR.lowerProgram linearModule false
     let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
-    let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule
+    let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
     let codeBase = jitCompiler.WriteCode(code)
     for (name, pars, _, mi) in deduped do
         let offset = Map.tryFind name labelOffsets |> Option.defaultValue 0

@@ -266,7 +266,7 @@ and private parseObjectLiteral state =
                     // Method shorthand: { foo() { ... } } -> { foo: function() { ... } }
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
                     let body = parseBlock state
-                    (PropName name, EFunction(None, parameters, defaultStmts @ body))
+                    (PropName name, EFunction(None, parameters, injectArguments parameters (defaultStmts @ body)))
                 else
                     // Property shorthand: { x } means { x: x }
                     (PropName name, EVar name)
@@ -298,7 +298,7 @@ and private parseFunctionExpr state =
         )
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        EFunction(name, parameters, defaultStmts @ body)
+        EFunction(name, parameters, injectArguments parameters (defaultStmts @ body))
 
 and private parseAsyncFunctionExpr state =
     expect state TAsync
@@ -1039,6 +1039,15 @@ and private parseConstDecl state =
                 SConst(name, init)
         | _ -> failwith "Expected variable name"
 
+/// Inject `var arguments = [params...]` if the body uses `arguments` (non-arrow functions only)
+and private injectArguments (parameters: string list) (body: Stmt list) : Stmt list =
+    let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+    let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
+    let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
+    if usesArguments then
+        [SVar("arguments", Some (EArray (cleanParams |> List.map EVar)))] @ body
+    else body
+
 and private parseFunctionDecl state =
     expect state TFunction
     // Check for generator: function* name() { ... }
@@ -1054,15 +1063,7 @@ and private parseFunctionDecl state =
         | TIdent name ->
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
-            // Inject arguments object if used in body (non-arrow functions only)
-            let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-            let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
-            let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
-            let argumentsPreamble =
-                if usesArguments then
-                    [SVar("arguments", Some (EArray (cleanParams |> List.map EVar)))]
-                else []
-            SFunction(name, parameters, argumentsPreamble @ defaultStmts @ body)
+            SFunction(name, parameters, injectArguments parameters (defaultStmts @ body))
         | _ -> failwith "Expected function name"
 
 and private parseAsyncFunctionDecl state =

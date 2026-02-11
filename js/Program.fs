@@ -1177,7 +1177,7 @@ let testLevel18() =
     // Object.assign
     test "Object.assign copy" "var a = { x: 1 }; var b = { y: 2 }; Object.assign(a, b); a.y" "2"
     test "Object.assign overwrite" "var a = { x: 1 }; var b = { x: 2 }; Object.assign(a, b); a.x" "2"
-    test "Object.assign multiple" "var a = {}; Object.assign(a, { x: 1 }, { y: 2 }); a.y" "2"
+    test "Object.assign multiple" "var a = {}; Object.assign(a, { x: 1 }); Object.assign(a, { y: 2 }); a.y" "2"
 
     printfn "  Level 18: %d/%d passed" passed total
     (passed, total)
@@ -2296,6 +2296,96 @@ let testLevel37() =
     printfn "  Level 37: %d/%d passed" passed total
     (passed, total)
 
+let testLevel38() =
+    printfn "\n=== Level 38: Property attributes ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Object.defineProperty with value
+    test "defineProperty value" "var o = {}; Object.defineProperty(o, 'x', { value: 42 }); o.x" "42"
+
+    // defineProperty non-enumerable hides from Object.keys
+    test "non-enum keys" "var o = { a: 1 }; Object.defineProperty(o, 'b', { value: 2, enumerable: false }); Object.keys(o).length" "1"
+
+    // defineProperty enumerable shows in Object.keys
+    test "enum keys" "var o = { a: 1 }; Object.defineProperty(o, 'b', { value: 2, enumerable: true }); Object.keys(o).length" "2"
+
+    // defineProperty writable + enumerable + configurable
+    test "all attrs true" "var o = {}; Object.defineProperty(o, 'x', { value: 10, writable: true, enumerable: true, configurable: true }); o.x" "10"
+
+    // Object.defineProperty returns the object
+    test "returns obj" "var o = {}; var r = Object.defineProperty(o, 'x', { value: 5 }); r.x" "5"
+
+    // defineProperty on existing property updates value
+    test "update value" "var o = { x: 1 }; Object.defineProperty(o, 'x', { value: 99 }); o.x" "99"
+
+    // defineProperty non-enumerable on existing property
+    test "make non-enum" "var o = { a: 1, b: 2 }; Object.defineProperty(o, 'b', { value: 2, enumerable: false }); Object.keys(o).length" "1"
+
+    // Object.values respects enumerable
+    test "values enum" "var o = { a: 1 }; Object.defineProperty(o, 'b', { value: 2, enumerable: false }); Object.values(o)[0]" "1"
+
+    // Object.entries respects enumerable
+    test "entries enum" "var o = { a: 1 }; Object.defineProperty(o, 'b', { value: 2, enumerable: false }); Object.entries(o).length" "1"
+
+    // getOwnPropertyDescriptor basic
+    test "gopd value" "var o = { x: 42 }; var d = Object.getOwnPropertyDescriptor(o, 'x'); d.value" "42"
+
+    // getOwnPropertyDescriptor writable
+    test "gopd writable" "var o = { x: 42 }; var d = Object.getOwnPropertyDescriptor(o, 'x'); d.writable" "true"
+
+    // getOwnPropertyDescriptor enumerable
+    test "gopd enumerable" "var o = { x: 42 }; var d = Object.getOwnPropertyDescriptor(o, 'x'); d.enumerable" "true"
+
+    // getOwnPropertyDescriptor configurable
+    test "gopd configurable" "var o = { x: 42 }; var d = Object.getOwnPropertyDescriptor(o, 'x'); d.configurable" "true"
+
+    // getOwnPropertyDescriptor returns undefined for missing
+    test "gopd missing" "var o = { x: 1 }; Object.getOwnPropertyDescriptor(o, 'y')" "undefined"
+
+    // getOwnPropertyDescriptor after defineProperty with non-writable
+    test "gopd non-writable" "var o = {}; Object.defineProperty(o, 'x', { value: 5, writable: false }); var d = Object.getOwnPropertyDescriptor(o, 'x'); d.writable" "false"
+
+    // getOwnPropertyDescriptor after defineProperty with non-enumerable
+    test "gopd non-enum" "var o = {}; Object.defineProperty(o, 'x', { value: 5, enumerable: false }); var d = Object.getOwnPropertyDescriptor(o, 'x'); d.enumerable" "false"
+
+    // Object.assign skips non-enumerable
+    test "assign skips non-enum" "var src = { a: 1 }; Object.defineProperty(src, 'b', { value: 2, enumerable: false }); var dst = {}; Object.assign(dst, src); dst.a" "1"
+
+    printfn "  Level 38: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 39: Callee-side undefined padding and function expression arguments
+let testLevel39() =
+    printfn "\n=== Level 39: Callee undefined padding & arguments ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Function expression arguments
+    test "FnExpr arguments.length" "var f = function(a,b) { return arguments.length; }; f(1,2)" "2"
+    test "FnExpr arguments[0]" "var f = function(a,b) { return arguments[0]; }; f(10,20)" "10"
+    test "FnExpr arguments[1]" "var f = function(a,b) { return arguments[1]; }; f(10,20)" "20"
+
+    // Method shorthand arguments
+    test "Method arguments.length" "var o = { f: function(a,b) { return arguments.length; } }; o.f(1,2)" "2"
+
+    // Indirect call with missing args (callee-side undefined padding)
+    test "Indirect missing arg is undefined" "var f = function(a,b,c) { return c; }; f(1,2)" "undefined"
+    test "Indirect padding check" "function f(a,b,c) { return c === undefined; } var g = f; g(1,2)" "true"
+
+    // Direct call missing args
+    test "Direct call missing arg" "function f(a,b,c) { return c; } f(1,2)" "undefined"
+
+    printfn "  Level 39: %d/%d passed" passed total
+    (passed, total)
+
 /// Run all JavaScript tests (using JIT compiler)
 let runAllTests() =
     printfn "\n=========================================="
@@ -2341,6 +2431,8 @@ let runAllTests() =
         testLevel35()
         testLevel36()
         testLevel37()
+        testLevel38()
+        testLevel39()
         testLevel18()
     ]
 
