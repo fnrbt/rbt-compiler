@@ -244,6 +244,142 @@ and freeVarsStmts (stmts: Stmt list) : Set<string> =
     loop Set.empty stmts
 
 // ============================================================================
+// Transitive Capture Computation for Lambda Lifting
+// ============================================================================
+
+/// Extract the names of known (direct-call) functions called from statements.
+/// Only considers ECall(EVar name, args) patterns where name is in knownFunctions.
+let rec private calledKnownFuncsExpr (known: Set<string>) (expr: Expr) : Set<string> =
+    match expr with
+    | ECall(EVar name, args) ->
+        let callee = if Set.contains name known then Set.singleton name else Set.empty
+        let argCalls = args |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+        Set.union callee argCalls
+    | ENew(EVar name, args) ->
+        let callee = if Set.contains name known then Set.singleton name else Set.empty
+        let argCalls = args |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+        Set.union callee argCalls
+    | ECall(callee, args) ->
+        let cs = calledKnownFuncsExpr known callee
+        let acs = args |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+        Set.union cs acs
+    | ENew(ctor, args) ->
+        let cs = calledKnownFuncsExpr known ctor
+        let acs = args |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+        Set.union cs acs
+    | EBinary(_, l, r) -> Set.union (calledKnownFuncsExpr known l) (calledKnownFuncsExpr known r)
+    | EUnary(_, e) -> calledKnownFuncsExpr known e
+    | ETernary(c, t, e) -> Set.unionMany [calledKnownFuncsExpr known c; calledKnownFuncsExpr known t; calledKnownFuncsExpr known e]
+    | EProperty(obj, _) -> calledKnownFuncsExpr known obj
+    | EIndex(arr, idx) -> Set.union (calledKnownFuncsExpr known arr) (calledKnownFuncsExpr known idx)
+    | EAssign(t, v) | ECompoundAssign(_, t, v) -> Set.union (calledKnownFuncsExpr known t) (calledKnownFuncsExpr known v)
+    | EArray elems -> elems |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+    | EObject props -> props |> List.map (fun (_, v) -> calledKnownFuncsExpr known v) |> Set.unionMany
+    | EFunction(_, _, body) -> calledKnownFuncsStmts known body
+    | EComma exprs -> exprs |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+    | ESpread e -> calledKnownFuncsExpr known e
+    | ETemplateLiteral(_, exprs) -> exprs |> List.map (calledKnownFuncsExpr known) |> Set.unionMany
+    | _ -> Set.empty
+
+and private calledKnownFuncsStmt (known: Set<string>) (stmt: Stmt) : Set<string> =
+    match stmt with
+    | SExpr e | SThrow e -> calledKnownFuncsExpr known e
+    | SReturn(Some e) -> calledKnownFuncsExpr known e
+    | SVar(_, Some e) -> calledKnownFuncsExpr known e
+    | SLet(_, Some e) -> calledKnownFuncsExpr known e
+    | SConst(_, e) -> calledKnownFuncsExpr known e
+    | SBlock stmts -> calledKnownFuncsStmts known stmts
+    | SIf(cond, thenBr, elseBr) ->
+        let cs = calledKnownFuncsExpr known cond
+        let ts = calledKnownFuncsStmt known thenBr
+        let es = match elseBr with Some s -> calledKnownFuncsStmt known s | None -> Set.empty
+        Set.unionMany [cs; ts; es]
+    | SWhile(c, body) | SDoWhile(body, c) ->
+        Set.union (calledKnownFuncsExpr known c) (calledKnownFuncsStmt known body)
+    | SFor(init, cond, incr, body) ->
+        let is = match init with Some s -> calledKnownFuncsStmt known s | None -> Set.empty
+        let cs = match cond with Some e -> calledKnownFuncsExpr known e | None -> Set.empty
+        let ins = match incr with Some e -> calledKnownFuncsExpr known e | None -> Set.empty
+        Set.unionMany [is; cs; ins; calledKnownFuncsStmt known body]
+    | SForIn(_, obj, body) | SForOf(_, obj, body) ->
+        Set.union (calledKnownFuncsExpr known obj) (calledKnownFuncsStmt known body)
+    | STry(tryBody, _, catchBody, finallyBody) ->
+        let ts = calledKnownFuncsStmts known tryBody
+        let cs = calledKnownFuncsStmts known catchBody
+        let fs = match finallyBody with Some s -> calledKnownFuncsStmts known s | None -> Set.empty
+        Set.unionMany [ts; cs; fs]
+    | SSwitch(e, cases) ->
+        let es = calledKnownFuncsExpr known e
+        let cs = cases |> List.map (fun c -> calledKnownFuncsStmts known c.Body) |> Set.unionMany
+        Set.union es cs
+    | SLabel(_, body) -> calledKnownFuncsStmt known body
+    | _ -> Set.empty
+
+and private calledKnownFuncsStmts (known: Set<string>) (stmts: Stmt list) : Set<string> =
+    stmts |> List.map (calledKnownFuncsStmt known) |> Set.unionMany
+
+/// Compute transitive captures for a set of function declarations.
+/// When lambda-lifted function F calls lambda-lifted function G, F must
+/// capture everything G captures (since F expands calls to G with G's captures).
+/// Returns a map: originalFuncName → capture list (sorted, deduplicated).
+let computeTransitiveCaptures
+    (funcDecls: (string * string list * Stmt list) list)
+    (knownFunctions: Set<string>)
+    (escapingFunctions: Set<string>)
+    (declaredVars: Set<string>)
+    (boxedVars: Map<string, string>)
+    : Map<string, string list> =
+
+    let funcNames = funcDecls |> List.map (fun (n, _, _) -> n) |> Set.ofList
+    let nonEscapingKnown = Set.difference knownFunctions escapingFunctions
+
+    // Step 1: Compute direct captures for each function
+    let directCaptures =
+        funcDecls |> List.map (fun (origName, parameters, body) ->
+            let bodyFreeVars = freeVarsStmts body
+            let paramSet = Set.ofList parameters
+            let escapes = Set.contains origName escapingFunctions
+            let captured =
+                bodyFreeVars
+                |> fun s -> if escapes then s else Set.remove origName s
+                |> fun s -> Set.difference s paramSet
+                |> fun s -> Set.difference s nonEscapingKnown
+                |> Set.filter (fun name -> not (isPreludeGlobal name))
+                |> Set.filter (fun name -> Set.contains name declaredVars || Map.containsKey name boxedVars)
+            (origName, captured)
+        ) |> Map.ofList
+
+    // Step 2: Compute which known functions each function calls
+    let callGraph =
+        funcDecls |> List.map (fun (origName, _, body) ->
+            // Only track calls to sibling functions (same-level known funcs)
+            let called = calledKnownFuncsStmts funcNames body
+            (origName, Set.remove origName called)  // Don't track self-recursion
+        ) |> Map.ofList
+
+    // Step 3: Fixed-point iteration to propagate captures transitively
+    let mutable captures = directCaptures
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for KeyValue(funcName, called) in callGraph do
+            let currentCaps = Map.tryFind funcName captures |> Option.defaultValue Set.empty
+            let mutable newCaps = currentCaps
+            for calledFunc in called do
+                match Map.tryFind calledFunc captures with
+                | Some calledCaps ->
+                    // Add callee's captures to caller's captures
+                    // (except for params of the calling function — those are already bound)
+                    newCaps <- Set.union newCaps calledCaps
+                | None -> ()
+            if newCaps <> currentCaps then
+                captures <- Map.add funcName newCaps captures
+                changed <- true
+
+    // Convert to sorted lists
+    captures |> Map.map (fun _ caps -> caps |> Set.toList |> List.sort)
+
+// ============================================================================
 // 'this' Usage Detection
 // ============================================================================
 
@@ -475,9 +611,10 @@ and private escapeAnalysisStmt (ctx: EscapeCtx) (stmt: Stmt) : unit =
         | EFunction(Some name, _, _) ->
             ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
         | EVar name ->
-            // If returning a variable that is a function, it escapes
-            // We'd need to track variable types for this - for now, conservative
-            ()
+            // If returning a variable that is a function, it escapes.
+            // Conservatively mark any returned variable name as escaping
+            // (non-function names will simply not match any SFunction and be harmless).
+            ctx.EscapingFunctions <- Set.add name ctx.EscapingFunctions
         | _ -> ()
         escapeAnalysisExpr ctx expr
     | SReturn None -> ()
@@ -726,6 +863,10 @@ type CompileCtx = {
     /// Function declaration renames (original name → unique name) within function expression bodies
     /// Used to avoid name collisions when multiple function expressions contain same-named function declarations
     mutable FuncRenames: Map<string, string>
+    /// Pre-computed captures for function declarations (original name → capture list).
+    /// Populated by EFunction handler with transitive closure over call dependencies.
+    /// SFunction handler uses these instead of computing captures from scratch.
+    mutable PrecomputedCaptures: Map<string, string list>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -786,7 +927,8 @@ let makeCtx (escaping: Set<string>) =
       FuncTableIndices = Map.empty
       GlobalVars = Set.empty
       DeclaredVars = Set.empty
-      FuncRenames = Map.empty }
+      FuncRenames = Map.empty
+      PrecomputedCaptures = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -4734,6 +4876,21 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let bodyFuncNames =
             body |> List.choose (function SFunction(n, _, _) -> Some n | _ -> None) |> Set.ofList
 
+        // Compute transitive captures for all function declarations in this body.
+        // When lambda-lifted function F calls lambda-lifted function G, F must also
+        // capture everything G captures (the compiler expands F's call to G with G's captures).
+        let funcDeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body)
+        let funcDecls =
+            body |> List.choose (function
+                | SFunction(n, params, body) -> Some (n, params, body)
+                | _ -> None)
+        let allKnown = Set.add funcName ctx.KnownFunctions |> Set.union bodyFuncNames
+        let transitiveCaptures =
+            if funcDecls.Length > 1 then
+                computeTransitiveCaptures funcDecls allKnown ctx.EscapingFunctions funcDeclaredVars ctx.BoxedVars
+            else
+                Map.empty
+
         // Compile function body - captures are loaded from closure
         // Save and restore __this__ layout to avoid polluting outer scope
         let savedThisLayout = Map.tryFind "__this__" ctx.ObjectLayouts
@@ -4747,8 +4904,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           BoxedVars = innerBoxedVars
                           InThisFunction = bodyUsesThis
                           InEscapingFunction = true
-                          DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body)
-                          FuncRenames = Map.foldBack Map.add bodyFuncRenames ctx.FuncRenames }
+                          DeclaredVars = funcDeclaredVars
+                          FuncRenames = Map.foldBack Map.add bodyFuncRenames ctx.FuncRenames
+                          PrecomputedCaptures = transitiveCaptures }
 
         // Generate capture loading preamble
         let captureLoads =
@@ -6102,28 +6260,33 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         ctx.FunctionParamCounts <- Map.add name (List.length parameters) ctx.FunctionParamCounts
 
         // Compute free variables (captured from enclosing scope)
-        // Use freeVarsStmts to properly track local variable declarations
-        let bodyFreeVars = freeVarsStmts body
+        // Use pre-computed transitive captures if available (set by EFunction handler
+        // for function declarations inside function expression bodies).
+        // Otherwise compute from scratch using freeVarsStmts.
         let paramSet = Set.ofList parameters
 
         // Check if this function escapes (use origName since escape analysis uses original names)
         let escapes = Set.contains origName ctx.EscapingFunctions
 
-        // Free vars are those not bound by parameters and not the function itself.
-        // Only subtract non-escaping known functions (they're lambda-lifted, no closure needed).
-        // Escaping known functions are closures and must be captured.
-        // For non-escaping functions, remove self-reference (direct call, no capture needed).
-        // For escaping functions, KEEP self-reference so recursive closures work.
-        let nonEscapingKnown = Set.difference ctx.KnownFunctions ctx.EscapingFunctions
         let captured =
-            bodyFreeVars
-            |> fun s -> if escapes then s else Set.remove origName s
-            |> fun s -> Set.difference s paramSet
-            |> fun s -> Set.difference s nonEscapingKnown
-            |> Set.filter (fun name -> not (isPreludeGlobal name))
-            |> Set.filter (fun name -> Set.contains name ctx.DeclaredVars || Map.containsKey name ctx.BoxedVars)
-            |> Set.toList
-            |> List.sort  // Deterministic order
+            match Map.tryFind origName ctx.PrecomputedCaptures with
+            | Some precomputed ->
+                // Use pre-computed transitive captures (already filtered and sorted)
+                precomputed
+            | None ->
+                // Compute from scratch (no pre-computed data available)
+                let bodyFreeVars = freeVarsStmts body
+                // Free vars are those not bound by parameters and not the function itself.
+                // Only subtract non-escaping known functions (they're lambda-lifted, no closure needed).
+                let nonEscapingKnown = Set.difference ctx.KnownFunctions ctx.EscapingFunctions
+                bodyFreeVars
+                |> fun s -> if escapes then s else Set.remove origName s
+                |> fun s -> Set.difference s paramSet
+                |> fun s -> Set.difference s nonEscapingKnown
+                |> Set.filter (fun name -> not (isPreludeGlobal name))
+                |> Set.filter (fun name -> Set.contains name ctx.DeclaredVars || Map.containsKey name ctx.BoxedVars)
+                |> Set.toList
+                |> List.sort
 
         // Check if this function body uses 'this' (constructor pattern)
         let bodyUsesThis = usesThisStmts body
@@ -6169,7 +6332,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               BoxedVars = innerBoxedVars
                               InThisFunction = bodyUsesThis
                               InEscapingFunction = true
-                              DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) }
+                              // DeclaredVars for escaping function: lifted params + captured vars + body declarations.
+                              // NOT inheriting parent DeclaredVars - only closure captures are available from outer scope.
+                              DeclaredVars = Set.ofList liftedParams |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body)
+                              PrecomputedCaptures = Map.empty }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
@@ -6191,6 +6357,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                         loadStmts @ [HL.Set(capturedVar, loadExpr)]
                 ) |> List.concat
 
+            // Initialize all var/function-declared names to undefined (JS hoisting).
+            // Needed because escaping inner functions may capture these before assignment.
+            let allBodyDeclsEsc = collectAllDeclaredNames body
+            let varInitStmtsEsc =
+                allBodyDeclsEsc
+                |> Set.toList
+                |> List.choose (fun declName ->
+                    // Don't init params (already set) or captures (loaded above)
+                    if Set.contains declName (Set.ofList liftedParams) || List.contains declName captured then None
+                    else Some (HL.Set(declName, jsUndefined)))
             let bodyStmts = body |> List.map (compileStmt funcCtx)
             // Save constructor layout before restoring (use funcCtx since that's what the body modifies)
             if bodyUsesThis then
@@ -6201,7 +6377,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             match savedThisLayout with
             | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
             | None -> ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
-            let funcBody = HL.seqList (captureLoads @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
+            let funcBody = HL.seqList (captureLoads @ varInitStmtsEsc @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
 
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
@@ -6343,7 +6519,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               BoxedVars = innerBoxedVars
                               InThisFunction = bodyUsesThis
                               InEscapingFunction = false
-                              DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList liftedParams) |> Set.union (collectAllDeclaredNames body) }
+                              // DeclaredVars for lambda-lifted function: only lifted params + body declarations.
+                              // NOT inheriting parent DeclaredVars because only captured vars are available,
+                              // and those are already in liftedParams as extra parameters.
+                              DeclaredVars = Set.ofList liftedParams |> Set.union (collectAllDeclaredNames body)
+                              PrecomputedCaptures = Map.empty }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
@@ -6353,6 +6533,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 if p.StartsWith("__aparam_") then
                     funcCtx.ArrayVars <- Set.add p funcCtx.ArrayVars
 
+            // Initialize all var/function-declared names to undefined (JS hoisting).
+            // Needed because escaping inner functions may capture these variables before assignment.
+            let allBodyDeclsNE = collectAllDeclaredNames body
+            let varInitStmtsNE =
+                allBodyDeclsNE
+                |> Set.toList
+                |> List.choose (fun declName ->
+                    if Set.contains declName (Set.ofList liftedParams) then None
+                    else Some (HL.Set(declName, jsUndefined)))
             let bodyStmts = body |> List.map (compileStmt funcCtx)
             // Save constructor layout before restoring (use funcCtx since that's what the body modifies)
             if bodyUsesThis then
@@ -6364,7 +6553,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             match savedThisLayout2 with
             | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
             | None -> ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
-            let funcBody = HL.seqList (bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
+            let funcBody = HL.seqList (varInitStmtsNE @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
 
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
