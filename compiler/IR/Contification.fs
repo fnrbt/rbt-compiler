@@ -448,49 +448,91 @@ let private processLetRec (funs: CpsFunDef list) (body: CpsExpr) : CpsExpr =
 // Top-level: walk CpsExpr, process each CpsLetRec group
 // ============================================================================
 
-let rec contify (expr: CpsExpr) : CpsExpr =
-    match expr with
-    | CpsLetRec(funs, body) ->
-        // Recurse into function bodies and body first
-        let funs' = funs |> List.map (fun f -> { f with Body = contify f.Body })
-        let body' = contify body
-        processLetRec funs' body'
-    | CpsLetVal(v, value, body) -> CpsLetVal(v, value, contify body)
-    | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, contify body)
-    | CpsLetLoad(v, w, ptr, body) -> CpsLetLoad(v, w, ptr, contify body)
-    | CpsStore(w, ptr, value, body) -> CpsStore(w, ptr, value, contify body)
-    | CpsLetAllocBox(v, initial, body) -> CpsLetAllocBox(v, initial, contify body)
-    | CpsLetLoadBox(v, box, body) -> CpsLetLoadBox(v, box, contify body)
-    | CpsStoreBox(box, value, body) -> CpsStoreBox(box, value, contify body)
-    | CpsLetMakeClosure(v, fn, caps, body) -> CpsLetMakeClosure(v, fn, caps, contify body)
-    | CpsLetEnvGet(v, slot, body) -> CpsLetEnvGet(v, slot, contify body)
-    | CpsLetJsPropGet(v, obj, prop, body) -> CpsLetJsPropGet(v, obj, prop, contify body)
-    | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, contify body)
-    | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, contify body)
-    | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, contify body)
-    | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, contify body)
-    | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, contify body)
-    | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, contify body)
-    | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, contify body)
-    | CpsLetThis(v, body) -> CpsLetThis(v, contify body)
-    | CpsLetJsArgCount(v, body) -> CpsLetJsArgCount(v, contify body)
-    | CpsLetJsArgsBase(v, body) -> CpsLetJsArgsBase(v, contify body)
-    | CpsLetFuncAddr(v, fn, body) -> CpsLetFuncAddr(v, fn, contify body)
-    | CpsLetICGet(v, obj, ph, ic, body) -> CpsLetICGet(v, obj, ph, ic, contify body)
-    | CpsLetCont(name, pars, kind, contBody, body) ->
-        CpsLetCont(name, pars, kind, contify contBody, contify body)
-    | CpsAppCont _ -> expr
-    | CpsIf(cond, thn, els) -> CpsIf(cond, contify thn, contify els)
-    | CpsCall(v, f, args, body) -> CpsCall(v, f, args, contify body)
-    | CpsCallIndirect(v, addr, args, body) -> CpsCallIndirect(v, addr, args, contify body)
-    | CpsClosureCall(v, clo, args, body) -> CpsClosureCall(v, clo, args, contify body)
-    | CpsJsCall(v, f, thisArg, args, body) -> CpsJsCall(v, f, thisArg, args, contify body)
-    | CpsJsCallIndirect(v, addr, thisArg, args, body) ->
-        CpsJsCallIndirect(v, addr, thisArg, args, contify body)
-    | CpsTry(body', catches, catchAll) ->
-        CpsTry(contify body',
-               catches |> List.map (fun (tag, binds, h) -> (tag, binds, contify h)),
-               catchAll |> Option.map contify)
-    | CpsThrow _ -> expr
-    | CpsRethrow _ -> expr
-    | CpsHalt _ -> expr
+let contify (expr: CpsExpr) : CpsExpr =
+    let rec contifyBranch (expr: CpsExpr) : CpsExpr =
+        // For sub-trees (function bodies, cont bodies, branches) — bounded depth
+        contifyChain expr
+    and contifyChain (expr: CpsExpr) : CpsExpr =
+        // Iterate down the linear body chain, collecting wrapper frames
+        let frames = ResizeArray<CpsExpr -> CpsExpr>()
+        let mutable cur = expr
+        let mutable keepGoing = true
+        while keepGoing do
+            match cur with
+            | CpsLetVal(v, value, body) ->
+                frames.Add(fun b -> CpsLetVal(v, value, b)); cur <- body
+            | CpsLetPrim(v, prim, args, body) ->
+                frames.Add(fun b -> CpsLetPrim(v, prim, args, b)); cur <- body
+            | CpsLetLoad(v, w, ptr, body) ->
+                frames.Add(fun b -> CpsLetLoad(v, w, ptr, b)); cur <- body
+            | CpsStore(w, ptr, value, body) ->
+                frames.Add(fun b -> CpsStore(w, ptr, value, b)); cur <- body
+            | CpsLetAllocBox(v, initial, body) ->
+                frames.Add(fun b -> CpsLetAllocBox(v, initial, b)); cur <- body
+            | CpsLetLoadBox(v, box, body) ->
+                frames.Add(fun b -> CpsLetLoadBox(v, box, b)); cur <- body
+            | CpsStoreBox(box, value, body) ->
+                frames.Add(fun b -> CpsStoreBox(box, value, b)); cur <- body
+            | CpsLetMakeClosure(v, fn, caps, body) ->
+                frames.Add(fun b -> CpsLetMakeClosure(v, fn, caps, b)); cur <- body
+            | CpsLetEnvGet(v, slot, body) ->
+                frames.Add(fun b -> CpsLetEnvGet(v, slot, b)); cur <- body
+            | CpsLetJsPropGet(v, obj, prop, body) ->
+                frames.Add(fun b -> CpsLetJsPropGet(v, obj, prop, b)); cur <- body
+            | CpsJsPropSet(obj, prop, value, body) ->
+                frames.Add(fun b -> CpsJsPropSet(obj, prop, value, b)); cur <- body
+            | CpsLetJsPropGetDyn(v, obj, key, body) ->
+                frames.Add(fun b -> CpsLetJsPropGetDyn(v, obj, key, b)); cur <- body
+            | CpsJsPropSetDyn(obj, key, value, body) ->
+                frames.Add(fun b -> CpsJsPropSetDyn(obj, key, value, b)); cur <- body
+            | CpsLetJsArrayGet(v, arr, idx, body) ->
+                frames.Add(fun b -> CpsLetJsArrayGet(v, arr, idx, b)); cur <- body
+            | CpsJsArraySet(arr, idx, value, body) ->
+                frames.Add(fun b -> CpsJsArraySet(arr, idx, value, b)); cur <- body
+            | CpsLetJsNewArray(v, elems, body) ->
+                frames.Add(fun b -> CpsLetJsNewArray(v, elems, b)); cur <- body
+            | CpsLetJsNewObject(v, props, body) ->
+                frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
+            | CpsLetThis(v, body) ->
+                frames.Add(fun b -> CpsLetThis(v, b)); cur <- body
+            | CpsLetJsArgCount(v, body) ->
+                frames.Add(fun b -> CpsLetJsArgCount(v, b)); cur <- body
+            | CpsLetJsArgsBase(v, body) ->
+                frames.Add(fun b -> CpsLetJsArgsBase(v, b)); cur <- body
+            | CpsLetFuncAddr(v, fn, body) ->
+                frames.Add(fun b -> CpsLetFuncAddr(v, fn, b)); cur <- body
+            | CpsLetICGet(v, obj, ph, ic, body) ->
+                frames.Add(fun b -> CpsLetICGet(v, obj, ph, ic, b)); cur <- body
+            | CpsCall(v, f, args, body) ->
+                frames.Add(fun b -> CpsCall(v, f, args, b)); cur <- body
+            | CpsCallIndirect(v, addr, args, body) ->
+                frames.Add(fun b -> CpsCallIndirect(v, addr, args, b)); cur <- body
+            | CpsClosureCall(v, clo, args, body) ->
+                frames.Add(fun b -> CpsClosureCall(v, clo, args, b)); cur <- body
+            | CpsJsCall(v, f, thisArg, args, body) ->
+                frames.Add(fun b -> CpsJsCall(v, f, thisArg, args, b)); cur <- body
+            | CpsJsCallIndirect(v, addr, thisArg, args, body) ->
+                frames.Add(fun b -> CpsJsCallIndirect(v, addr, thisArg, args, b)); cur <- body
+            | CpsLetRec(funs, body) ->
+                let funs' = funs |> List.map (fun f -> { f with Body = contifyBranch f.Body })
+                frames.Add(fun b -> processLetRec funs' b); cur <- body
+            | CpsLetCont(name, pars, kind, contBody, body) ->
+                let contBody' = contifyBranch contBody
+                frames.Add(fun b -> CpsLetCont(name, pars, kind, contBody', b)); cur <- body
+            // Branching / terminal nodes — stop iteration
+            | CpsIf(cond, thn, els) ->
+                cur <- CpsIf(cond, contifyBranch thn, contifyBranch els)
+                keepGoing <- false
+            | CpsTry(body', catches, catchAll) ->
+                cur <- CpsTry(contifyBranch body',
+                              catches |> List.map (fun (tag, binds, h) -> (tag, binds, contifyBranch h)),
+                              catchAll |> Option.map contifyBranch)
+                keepGoing <- false
+            | CpsAppCont _ | CpsThrow _ | CpsRethrow _ | CpsHalt _ ->
+                keepGoing <- false
+        // Rebuild chain from bottom up
+        let mutable result = cur
+        for i = frames.Count - 1 downto 0 do
+            result <- frames.[i] result
+        result
+    contifyChain expr

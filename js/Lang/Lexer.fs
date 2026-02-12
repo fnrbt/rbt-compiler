@@ -482,6 +482,11 @@ let nextToken state : TokenInfo =
                 advance state |> ignore
                 if not (atEnd state) then advance state |> ignore
                 TIdent("\\")
+            | '#' | '@' ->
+                // Hash/at characters: may appear inside regex literals (re-lexed later by parser).
+                // Consume as dummy identifiers to avoid crashing the lexer pass.
+                advance state |> ignore
+                TIdent(string c)
             | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 
         { Token = token; Line = line; Column = column }
@@ -516,13 +521,39 @@ let readRegexBody (state: LexerState) : Token =
         flags.Append(advance state) |> ignore
     TRegex(pattern, flags.ToString())
 
+/// Check if previous token means '/' should be division (not regex).
+/// After expression-producing tokens, '/' is division. Otherwise, regex.
+let private isDivisionContext (prevToken: Token) =
+    match prevToken with
+    | TIdent _ | TNumber _ | TString _ | TTrue | TFalse | TNull | TUndefined | TThis
+    | TRParen | TRBracket | TPlusPlus | TMinusMinus
+    | TRegex _ | TTemplateNoSub _ | TTemplateTail _ -> true
+    | _ -> false
+
 /// Tokenize entire input
 let tokenize (input: string) : TokenInfo list =
     let state = create input
-    let rec loop acc =
+    let mutable prevToken = TEof  // Start with TEof (not after expression)
+    let acc = ResizeArray<TokenInfo>()
+    let mutable keepGoing = true
+    while keepGoing do
         let tok = nextToken state
         if tok.Token = TEof then
-            List.rev (tok :: acc)
+            acc.Add(tok)
+            keepGoing <- false
         else
-            loop (tok :: acc)
-    loop []
+            let tok =
+                // When '/' appears in regex position, re-lex as regex literal
+                if (tok.Token = TSlash || tok.Token = TSlashAssign) && not (isDivisionContext prevToken) then
+                    // Rewind lexer to just after the '/' character
+                    // For TSlashAssign, the '=' was also consumed, so we go back 1 for TSlash, 2 for TSlashAssign
+                    let offset = if tok.Token = TSlashAssign then 1 else 0
+                    state.Pos <- state.Pos - offset
+                    // Now read regex body (state.Pos points at first char after '/')
+                    let regexTok = readRegexBody state
+                    { tok with Token = regexTok }
+                else
+                    tok
+            prevToken <- tok.Token
+            acc.Add(tok)
+    Seq.toList acc

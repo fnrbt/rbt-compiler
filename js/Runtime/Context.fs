@@ -45,11 +45,17 @@ type ShapeHeader =
     val mutable ValidityCellIdx: int32 // [12:4] Byte offset into validity cell array (0 = none)
     // PropDescriptor[] follows immediately after
 
-/// Maximum properties per shape (for fixed-size allocation)
+/// Maximum properties per shape (for fixed-size allocation, legacy)
 let MaxPropsPerShape = 32
 
-/// Size of shape descriptor in bytes (header + max descriptors)
-let ShapeDescriptorSize = 16 + MaxPropsPerShape * 16  // 528 bytes
+/// Maximum usable property descriptors per 512-byte shape block (before link slot)
+let MaxPropsPerBlock = 30
+
+/// Size of each shape block in bytes: 16-byte header + 31 PropDescriptor slots (31 × 16 = 496)
+let ShapeBlockSize = 512
+
+/// Size of shape descriptor in bytes: one 512-byte block
+let ShapeDescriptorSize = ShapeBlockSize  // 512 bytes
 
 // ============================================================================
 // Runtime Context (native memory layout)
@@ -91,8 +97,11 @@ type RuntimeContext =
     val mutable NextValidityCell: int64       // [152:8] Next byte offset to allocate (starts at 4)
     // Function prototype for method dispatch on closures
     val mutable FunctionProtoAddr: int64      // [160:8] Compressed pointer to Function.prototype object (0 = not set)
-    // Property flags table (per-shape per-slot flags for defineProperty)
-    val mutable PropFlagsBase: int64          // [168:8] Base address of property flags array
+    // GC: entry point RBP (top of JIT stack for GC stack scanning)
+    val mutable EntryRBP: int64              // [168:8] RBP from main entry (top of JIT stack)
+    // Console output buffer (shared with host for stdout/browser console)
+    val mutable ConsoleOutputBase: int64      // [176:8] Base address of console output buffer
+    val mutable ConsoleOutputPos: int64       // [184:8] Current write position in buffer
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -123,8 +132,11 @@ module ContextOffsets =
     let NextValidityCell = 152L
     // Function prototype
     let FunctionProtoAddr = 160L
-    // Property flags
-    let PropFlagsBase = 168L
+    // GC: entry RBP
+    let EntryRBP = 168L
+    // Console output
+    let ConsoleOutputBase = 176L
+    let ConsoleOutputPos = 184L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -138,16 +150,86 @@ module CatchFrameOffsets =
 // Single RuntimeContext buffer shared by JIT code and managed runtime
 // ============================================================================
 
-let private contextBuffer = Array.zeroCreate<byte> 176
-let private contextHandle = GCHandle.Alloc(contextBuffer, GCHandleType.Pinned)
-let contextPtr = contextHandle.AddrOfPinnedObject()
+/// Size of RuntimeContext struct in bytes (24 fields × 8 bytes = 192)
+/// This must match the actual struct layout.
+[<Literal>]
+let ContextSize = 192
 
-// Validity cell array for proto IC caching (4096 cells * 4 bytes = 16KB)
+// Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
+// to avoid GC scanning these buffers as potential managed references.
+// These contain native pointers that could confuse the GC if pinned in managed heap.
+//
+// Initially allocated standalone. When heap is initialized, this gets re-pointed
+// to the heap's context prefix (immediately before heap memory) so that R14 (heap base)
+// can access context fields via negative offsets: [R14 - ContextSize + fieldOffset].
+let mutable contextPtr =
+    let p = Marshal.AllocHGlobal(ContextSize)
+    for i in 0..ContextSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    p
+
+/// Migrate context data to the heap's context prefix area.
+/// Called once after heap allocation. Copies current context to heapContextBase,
+/// frees the old standalone buffer, and updates contextPtr.
+let migrateContextToHeap (heapContextBase: nativeint) =
+    // Copy existing context data to the new location
+    for i in 0..ContextSize-1 do
+        Marshal.WriteByte(heapContextBase + nativeint i, Marshal.ReadByte(contextPtr + nativeint i))
+    let oldPtr = contextPtr
+    contextPtr <- heapContextBase
+    Marshal.FreeHGlobal(oldPtr)
+
+// Validity cell array for proto IC caching (growable)
 // Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")
 // Real cells start at byte offset 4
-let private validityCellBuffer = Array.zeroCreate<byte> (4096 * 4)
-let private validityCellHandle = GCHandle.Alloc(validityCellBuffer, GCHandleType.Pinned)
-let validityCellPtr = validityCellHandle.AddrOfPinnedObject()
+let mutable private validityCellCapacity = 16384  // 16K cells
+let mutable private validityCellSize = validityCellCapacity * 4
+let mutable validityCellPtr =
+    let p = Marshal.AllocHGlobal(validityCellSize)
+    for i in 0..validityCellSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    p
+
+/// Ensure validity cell array has capacity for at least neededBytes
+let ensureValidityCellCapacity (neededBytes: int) =
+    if neededBytes > validityCellSize then
+        let oldSize = validityCellSize
+        while neededBytes > validityCellCapacity * 4 do
+            validityCellCapacity <- validityCellCapacity * 2
+        validityCellSize <- validityCellCapacity * 4
+        let newPtr = Marshal.AllocHGlobal(validityCellSize)
+        for i in 0..validityCellSize-1 do Marshal.WriteByte(newPtr + nativeint i, 0uy)
+        // Copy old data
+        for i in 0..oldSize-1 do
+            Marshal.WriteByte(newPtr + nativeint i, Marshal.ReadByte(validityCellPtr + nativeint i))
+        let oldPtr = validityCellPtr
+        validityCellPtr <- newPtr
+        Marshal.FreeHGlobal(oldPtr)
+        // Update context pointer (ValidityCellBase offset = 144)
+        Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ValidityCellBase), int64 validityCellPtr)
+
+// Console output buffer (1MB native buffer for JIT to write into)
+let private consoleOutputSize = 1024 * 1024
+let consoleOutputPtr =
+    let p = Marshal.AllocHGlobal(consoleOutputSize)
+    for i in 0..consoleOutputSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    p
+
+/// Initialize console output buffer fields in context
+let initConsoleOutput () =
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputBase), int64 consoleOutputPtr)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
+
+/// Flush console output buffer: returns output string and resets position
+let flushConsoleOutput () : string option =
+    let pos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
+    if pos > 0L then
+        let len = int pos
+        let bytes = Array.zeroCreate<byte> len
+        Marshal.Copy(consoleOutputPtr, bytes, 0, len)
+        let output = System.Text.Encoding.UTF8.GetString(bytes, 0, len)
+        Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
+        Some output
+    else
+        None
 
 let readCtx (offset: int) : nativeint = Marshal.ReadIntPtr(contextPtr + nativeint offset)
 let writeCtx (offset: int) (value: nativeint) = Marshal.WriteIntPtr(contextPtr + nativeint offset, value)

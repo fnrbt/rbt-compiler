@@ -171,68 +171,76 @@ let private emitTerm (ssa: SSACFG) (bid: BlockId) (t: Term) : CpsExpr =
 /// Collect all continuation definitions: name -> (kind, contBody, params)
 let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * string list> =
     let mutable defs = Map.empty
-    let rec walk e =
-        match e with
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            defs <- Map.add name (kind, contBody, pars) defs
-            walk contBody
-            walk body
-        | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
-        | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
-        | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
-        | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
-        | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
-        | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
-        | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
-        | CpsClosureCall(_, _, _, body)
-        | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
-            walk body
-        | CpsIf(_, thn, els) -> walk thn; walk els
-        | CpsTry(body, catches, catchAll) ->
-            walk body
-            for (_, _, h) in catches do walk h
-            match catchAll with Some c -> walk c | None -> ()
-        | CpsLetRec(funs, body) ->
-            for f in funs do walk f.Body
-            walk body
-        | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> ()
-    walk e
+    let worklist = System.Collections.Generic.Stack<CpsExpr>()
+    worklist.Push(e)
+    while worklist.Count > 0 do
+        let mutable cur = worklist.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | CpsLetCont(name, pars, kind, contBody, body) ->
+                defs <- Map.add name (kind, contBody, pars) defs
+                worklist.Push(contBody)
+                cur <- body
+            | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
+            | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
+            | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
+            | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
+            | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
+            | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
+            | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
+            | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
+            | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
+            | CpsClosureCall(_, _, _, body)
+            | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
+                cur <- body
+            | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
+            | CpsTry(body, catches, catchAll) ->
+                for (_, _, h) in catches do worklist.Push(h)
+                match catchAll with Some c -> worklist.Push(c) | None -> ()
+                cur <- body
+            | CpsLetRec(funs, body) ->
+                for f in funs do worklist.Push(f.Body)
+                cur <- body
+            | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> linear <- false
     defs
 
 /// Collect AppCont targets in an expression
 let private collectAppContTargets (e: CpsExpr) : Set<string> =
     let mutable targets = Set.empty
-    let rec walk e =
-        match e with
-        | CpsAppCont(cont, _) -> targets <- Set.add cont targets
-        | CpsLetCont(_, _, _, contBody, body) ->
-            walk contBody; walk body
-        | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
-        | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
-        | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
-        | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
-        | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
-        | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
-        | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
-        | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
-        | CpsClosureCall(_, _, _, body)
-        | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
-            walk body
-        | CpsIf(_, thn, els) -> walk thn; walk els
-        | CpsTry(body, catches, catchAll) ->
-            walk body
-            for (_, _, h) in catches do walk h
-            match catchAll with Some c -> walk c | None -> ()
-        | CpsLetRec(funs, body) ->
-            for f in funs do walk f.Body
-            walk body
-        | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> ()
-    walk e
+    let worklist = System.Collections.Generic.Stack<CpsExpr>()
+    worklist.Push(e)
+    while worklist.Count > 0 do
+        let mutable cur = worklist.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | CpsAppCont(cont, _) -> targets <- Set.add cont targets; linear <- false
+            | CpsLetCont(_, _, _, contBody, body) ->
+                worklist.Push(contBody); cur <- body
+            | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
+            | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
+            | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
+            | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
+            | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
+            | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
+            | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
+            | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
+            | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
+            | CpsClosureCall(_, _, _, body)
+            | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
+                cur <- body
+            | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
+            | CpsTry(body, catches, catchAll) ->
+                for (_, _, h) in catches do worklist.Push(h)
+                match catchAll with Some c -> worklist.Push(c) | None -> ()
+                cur <- body
+            | CpsLetRec(funs, body) ->
+                for f in funs do worklist.Push(f.Body)
+                cur <- body
+            | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> linear <- false
     targets
 
 /// Compute the set of continuations that must become Escaping.
@@ -247,34 +255,38 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
             if kind = AwaitResume || kind = Escaping || Set.contains name mustEscape then
                 let localDefs =
                     let mutable local = Set.empty
-                    let rec collectLocal e =
-                        match e with
-                        | CpsLetCont(n, _, _, cb, b) ->
-                            local <- Set.add n local
-                            collectLocal cb; collectLocal b
-                        | CpsLetVal(_, _, b) | CpsLetPrim(_, _, _, b)
-                        | CpsLetLoad(_, _, _, b) | CpsStore(_, _, _, b)
-                        | CpsLetAllocBox(_, _, b) | CpsLetLoadBox(_, _, b) | CpsStoreBox(_, _, b)
-                        | CpsLetMakeClosure(_, _, _, b) | CpsLetEnvGet(_, _, b)
-                        | CpsLetJsPropGet(_, _, _, b) | CpsJsPropSet(_, _, _, b)
-                        | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
-                        | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
-                        | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
-                        | CpsLetThis(_, b) | CpsLetJsArgCount(_, b) | CpsLetJsArgsBase(_, b) | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
-                        | CpsCall(_, _, _, b) | CpsCallIndirect(_, _, _, b)
-                        | CpsClosureCall(_, _, _, b)
-                        | CpsJsCall(_, _, _, _, b) | CpsJsCallIndirect(_, _, _, _, b) ->
-                            collectLocal b
-                        | CpsIf(_, t, e) -> collectLocal t; collectLocal e
-                        | CpsTry(b, catches, catchAll) ->
-                            collectLocal b
-                            for (_, _, h) in catches do collectLocal h
-                            match catchAll with Some c -> collectLocal c | None -> ()
-                        | CpsLetRec(funs, body) ->
-                            for f in funs do collectLocal f.Body
-                            collectLocal body
-                        | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> ()
-                    collectLocal contBody
+                    let wl = System.Collections.Generic.Stack<CpsExpr>()
+                    wl.Push(contBody)
+                    while wl.Count > 0 do
+                        let mutable cur = wl.Pop()
+                        let mutable lin = true
+                        while lin do
+                            match cur with
+                            | CpsLetCont(n, _, _, cb, b) ->
+                                local <- Set.add n local
+                                wl.Push(cb); cur <- b
+                            | CpsLetVal(_, _, b) | CpsLetPrim(_, _, _, b)
+                            | CpsLetLoad(_, _, _, b) | CpsStore(_, _, _, b)
+                            | CpsLetAllocBox(_, _, b) | CpsLetLoadBox(_, _, b) | CpsStoreBox(_, _, b)
+                            | CpsLetMakeClosure(_, _, _, b) | CpsLetEnvGet(_, _, b)
+                            | CpsLetJsPropGet(_, _, _, b) | CpsJsPropSet(_, _, _, b)
+                            | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
+                            | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
+                            | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
+                            | CpsLetThis(_, b) | CpsLetJsArgCount(_, b) | CpsLetJsArgsBase(_, b) | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
+                            | CpsCall(_, _, _, b) | CpsCallIndirect(_, _, _, b)
+                            | CpsClosureCall(_, _, _, b)
+                            | CpsJsCall(_, _, _, _, b) | CpsJsCallIndirect(_, _, _, _, b) ->
+                                cur <- b
+                            | CpsIf(_, t, e) -> wl.Push(e); cur <- t
+                            | CpsTry(b, catches, catchAll) ->
+                                for (_, _, h) in catches do wl.Push(h)
+                                match catchAll with Some c -> wl.Push(c) | None -> ()
+                                cur <- b
+                            | CpsLetRec(funs, body) ->
+                                for f in funs do wl.Push(f.Body)
+                                cur <- body
+                            | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> lin <- false
                     local
                 let targets = collectAppContTargets contBody
                 for t in targets do
@@ -284,53 +296,67 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
     mustEscape
 
 /// Rewrite CPS tree: promote must-escape conts to Escaping, convert their AppCont to ClosureCall
+/// Uses iterative traversal for linear chains to avoid stack overflow.
 let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr =
-    match e with
-    | CpsLetCont(name, pars, kind, contBody, body) ->
-        let newKind = if Set.contains name mustEscape then Escaping else kind
-        CpsLetCont(name, pars, newKind,
-            rewriteEscaping mustEscape contBody,
-            rewriteEscaping mustEscape body)
-    | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
-        let retVar = sprintf "_esc_%s" cont
-        CpsClosureCall(retVar, CpsVar cont, args, CpsHalt(CpsVar retVar))
-    | CpsLetVal(v, value, body) -> CpsLetVal(v, value, rewriteEscaping mustEscape body)
-    | CpsLetPrim(v, p, args, body) -> CpsLetPrim(v, p, args, rewriteEscaping mustEscape body)
-    | CpsLetLoad(v, w, ptr, body) -> CpsLetLoad(v, w, ptr, rewriteEscaping mustEscape body)
-    | CpsStore(w, ptr, value, body) -> CpsStore(w, ptr, value, rewriteEscaping mustEscape body)
-    | CpsLetAllocBox(v, init, body) -> CpsLetAllocBox(v, init, rewriteEscaping mustEscape body)
-    | CpsLetLoadBox(v, b, body) -> CpsLetLoadBox(v, b, rewriteEscaping mustEscape body)
-    | CpsStoreBox(b, v, body) -> CpsStoreBox(b, v, rewriteEscaping mustEscape body)
-    | CpsLetMakeClosure(v, f, caps, body) -> CpsLetMakeClosure(v, f, caps, rewriteEscaping mustEscape body)
-    | CpsLetEnvGet(v, s, body) -> CpsLetEnvGet(v, s, rewriteEscaping mustEscape body)
-    | CpsLetJsPropGet(v, obj, p, body) -> CpsLetJsPropGet(v, obj, p, rewriteEscaping mustEscape body)
-    | CpsJsPropSet(obj, p, v, body) -> CpsJsPropSet(obj, p, v, rewriteEscaping mustEscape body)
-    | CpsLetJsPropGetDyn(v, obj, k, body) -> CpsLetJsPropGetDyn(v, obj, k, rewriteEscaping mustEscape body)
-    | CpsJsPropSetDyn(obj, k, v, body) -> CpsJsPropSetDyn(obj, k, v, rewriteEscaping mustEscape body)
-    | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, rewriteEscaping mustEscape body)
-    | CpsJsArraySet(arr, idx, v, body) -> CpsJsArraySet(arr, idx, v, rewriteEscaping mustEscape body)
-    | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, rewriteEscaping mustEscape body)
-    | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, rewriteEscaping mustEscape body)
-    | CpsLetThis(v, body) -> CpsLetThis(v, rewriteEscaping mustEscape body)
-    | CpsLetJsArgCount(v, body) -> CpsLetJsArgCount(v, rewriteEscaping mustEscape body)
-    | CpsLetJsArgsBase(v, body) -> CpsLetJsArgsBase(v, rewriteEscaping mustEscape body)
-    | CpsLetFuncAddr(v, f, body) -> CpsLetFuncAddr(v, f, rewriteEscaping mustEscape body)
-    | CpsLetICGet(v, obj, h, ic, body) -> CpsLetICGet(v, obj, h, ic, rewriteEscaping mustEscape body)
-    | CpsCall(v, f, args, body) -> CpsCall(v, f, args, rewriteEscaping mustEscape body)
-    | CpsCallIndirect(v, addr, args, body) -> CpsCallIndirect(v, addr, args, rewriteEscaping mustEscape body)
-    | CpsClosureCall(v, clo, args, body) -> CpsClosureCall(v, clo, args, rewriteEscaping mustEscape body)
-    | CpsJsCall(v, f, t, args, body) -> CpsJsCall(v, f, t, args, rewriteEscaping mustEscape body)
-    | CpsJsCallIndirect(v, addr, t, args, body) -> CpsJsCallIndirect(v, addr, t, args, rewriteEscaping mustEscape body)
-    | CpsIf(c, thn, els) -> CpsIf(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
-    | CpsTry(body, catches, catchAll) ->
-        CpsTry(rewriteEscaping mustEscape body,
-               catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping mustEscape h)),
-               catchAll |> Option.map (rewriteEscaping mustEscape))
-    | CpsLetRec(funs, body) ->
-        CpsLetRec(
-            funs |> List.map (fun f -> { f with Body = rewriteEscaping mustEscape f.Body }),
-            rewriteEscaping mustEscape body)
-    | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> e
+    // Collect linear chain of "wrap body" frames, then rebuild iteratively
+    let frames = ResizeArray<CpsExpr -> CpsExpr>()
+    let mutable cur = e
+    let mutable iterating = true
+    while iterating do
+        match cur with
+        | CpsLetCont(name, pars, kind, contBody, body) ->
+            let newKind = if Set.contains name mustEscape then Escaping else kind
+            let rewrittenContBody = rewriteEscaping mustEscape contBody
+            frames.Add(fun b -> CpsLetCont(name, pars, newKind, rewrittenContBody, b))
+            cur <- body
+        | CpsLetVal(v, value, body) -> frames.Add(fun b -> CpsLetVal(v, value, b)); cur <- body
+        | CpsLetPrim(v, p, args, body) -> frames.Add(fun b -> CpsLetPrim(v, p, args, b)); cur <- body
+        | CpsLetLoad(v, w, ptr, body) -> frames.Add(fun b -> CpsLetLoad(v, w, ptr, b)); cur <- body
+        | CpsStore(w, ptr, value, body) -> frames.Add(fun b -> CpsStore(w, ptr, value, b)); cur <- body
+        | CpsLetAllocBox(v, init, body) -> frames.Add(fun b -> CpsLetAllocBox(v, init, b)); cur <- body
+        | CpsLetLoadBox(v, bx, body) -> frames.Add(fun b -> CpsLetLoadBox(v, bx, b)); cur <- body
+        | CpsStoreBox(bx, v, body) -> frames.Add(fun b -> CpsStoreBox(bx, v, b)); cur <- body
+        | CpsLetMakeClosure(v, f, caps, body) -> frames.Add(fun b -> CpsLetMakeClosure(v, f, caps, b)); cur <- body
+        | CpsLetEnvGet(v, s, body) -> frames.Add(fun b -> CpsLetEnvGet(v, s, b)); cur <- body
+        | CpsLetJsPropGet(v, obj, p, body) -> frames.Add(fun b -> CpsLetJsPropGet(v, obj, p, b)); cur <- body
+        | CpsJsPropSet(obj, p, v, body) -> frames.Add(fun b -> CpsJsPropSet(obj, p, v, b)); cur <- body
+        | CpsLetJsPropGetDyn(v, obj, k, body) -> frames.Add(fun b -> CpsLetJsPropGetDyn(v, obj, k, b)); cur <- body
+        | CpsJsPropSetDyn(obj, k, v, body) -> frames.Add(fun b -> CpsJsPropSetDyn(obj, k, v, b)); cur <- body
+        | CpsLetJsArrayGet(v, arr, idx, body) -> frames.Add(fun b -> CpsLetJsArrayGet(v, arr, idx, b)); cur <- body
+        | CpsJsArraySet(arr, idx, v, body) -> frames.Add(fun b -> CpsJsArraySet(arr, idx, v, b)); cur <- body
+        | CpsLetJsNewArray(v, elems, body) -> frames.Add(fun b -> CpsLetJsNewArray(v, elems, b)); cur <- body
+        | CpsLetJsNewObject(v, props, body) -> frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
+        | CpsLetThis(v, body) -> frames.Add(fun b -> CpsLetThis(v, b)); cur <- body
+        | CpsLetJsArgCount(v, body) -> frames.Add(fun b -> CpsLetJsArgCount(v, b)); cur <- body
+        | CpsLetJsArgsBase(v, body) -> frames.Add(fun b -> CpsLetJsArgsBase(v, b)); cur <- body
+        | CpsLetFuncAddr(v, f, body) -> frames.Add(fun b -> CpsLetFuncAddr(v, f, b)); cur <- body
+        | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
+        | CpsCall(v, f, args, body) -> frames.Add(fun b -> CpsCall(v, f, args, b)); cur <- body
+        | CpsCallIndirect(v, addr, args, body) -> frames.Add(fun b -> CpsCallIndirect(v, addr, args, b)); cur <- body
+        | CpsClosureCall(v, clo, args, body) -> frames.Add(fun b -> CpsClosureCall(v, clo, args, b)); cur <- body
+        | CpsJsCall(v, f, t, args, body) -> frames.Add(fun b -> CpsJsCall(v, f, t, args, b)); cur <- body
+        | CpsJsCallIndirect(v, addr, t, args, body) -> frames.Add(fun b -> CpsJsCallIndirect(v, addr, t, args, b)); cur <- body
+        | _ -> iterating <- false
+    // Handle the tail (non-linear) node
+    let mutable result =
+        match cur with
+        | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
+            let retVar = sprintf "_esc_%s" cont
+            CpsClosureCall(retVar, CpsVar cont, args, CpsHalt(CpsVar retVar))
+        | CpsIf(c, thn, els) -> CpsIf(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
+        | CpsTry(body, catches, catchAll) ->
+            CpsTry(rewriteEscaping mustEscape body,
+                   catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping mustEscape h)),
+                   catchAll |> Option.map (rewriteEscaping mustEscape))
+        | CpsLetRec(funs, body) ->
+            CpsLetRec(
+                funs |> List.map (fun f -> { f with Body = rewriteEscaping mustEscape f.Body }),
+                rewriteEscaping mustEscape body)
+        | _ -> cur  // CpsAppCont, CpsHalt, CpsThrow, CpsRethrow — unchanged
+    // Rebuild chain from frames in reverse
+    for i = frames.Count - 1 downto 0 do
+        result <- frames.[i] result
+    result
 
 /// Run escape analysis and rewrite on a CPS expression
 let private fixupEscaping (e: CpsExpr) : CpsExpr =

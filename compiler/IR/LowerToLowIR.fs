@@ -200,188 +200,243 @@ let lowerPrim (p: LPrim) : Low.Primop =
 // ============================================================================
 
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
+    // Iterate down the linear body chain, collecting wrapper frames
+    let frames = ResizeArray<Low.Expr -> Low.Expr>()
+    let mutable cur = e
+    let mutable keepGoing = true
+    while keepGoing do
+        match cur with
+        | LLetVal(var, value, body) ->
+            let vreg = bindVar ctx var
+            let atom = lowerValue ctx value
+            frames.Add(fun b -> Low.LetAtom(vreg, atom, b)); cur <- body
+
+        | LLetPrim(var, prim, args, body) ->
+            let vreg = bindVar ctx var
+            let largs = lowerValues ctx args
+            frames.Add(fun b -> Low.LetPrim(vreg, lowerPrim prim, largs, b)); cur <- body
+
+        | LLetDup(var1, var2, src, body) ->
+            let srcAtom = lowerValue ctx src
+            let vreg1 = bindVar ctx var1
+            let vreg2 = bindVar ctx var2
+            frames.Add(fun b -> Low.LetAtom(vreg1, srcAtom, Low.LetAtom(vreg2, srcAtom, b))); cur <- body
+
+        | LDrop(var, body) ->
+            cur <- body
+
+        | LLetLoad(var, width, ptr, body) ->
+            let vreg = bindVar ctx var
+            let ptrAtom = lowerValue ctx ptr
+            frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
+
+        | LStore(width, ptr, value, body) ->
+            let ptrAtom = lowerValue ctx ptr
+            let valAtom = lowerValue ctx value
+            frames.Add(fun b -> Low.Store(width, ptrAtom, valAtom, b)); cur <- body
+
+        | LLetAllocBox(var, initial, body) ->
+            let vreg = bindVar ctx var
+            let initAtom = lowerValue ctx initial
+            let allocPtrReg = fresh ctx
+            let newAllocPtrReg = fresh ctx
+            frames.Add(fun b ->
+                Low.LetAllocPtr(allocPtrReg,
+                    Low.LetAtom(vreg, Low.Vreg allocPtrReg,
+                        Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
+                            Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                Low.Store(W64, Low.Vreg vreg, initAtom, b))))))
+            cur <- body
+
+        | LLetLoadBox(var, box, body) ->
+            let vreg = bindVar ctx var
+            let boxAtom = lowerValue ctx box
+            frames.Add(fun b -> Low.LetLoad(vreg, W64, boxAtom, b)); cur <- body
+
+        | LStoreBox(box, value, body) ->
+            let boxAtom = lowerValue ctx box
+            let valAtom = lowerValue ctx value
+            frames.Add(fun b -> Low.Store(W64, boxAtom, valAtom, b)); cur <- body
+
+        | LLetMakeClosure(var, funcName, captures, body) ->
+            let vreg = bindVar ctx var
+            let numCaptures = List.length captures
+            let closureSize = ClosureLayout.size numCaptures
+            let allocPtrReg = fresh ctx
+            let absClosureReg = fresh ctx
+            let newAllocPtrReg = fresh ctx
+            let smiIdx = reserveFuncTableSlot funcName
+            let rec storeCaptures absReg idx caps cont =
+                match caps with
+                | [] -> cont
+                | cap :: rest ->
+                    let capAtom = lowerValue ctx cap
+                    let offsetReg = fresh ctx
+                    Low.LetPtrAdd(offsetReg, Low.Vreg absReg, Low.Lit (ClosureLayout.captureOffset idx),
+                        Low.Store(W32, Low.Vreg offsetReg, capAtom,
+                            storeCaptures absReg (idx + 1) rest cont))
+            let headerVal = 3L ||| ((1L + int64 numCaptures) <<< 16)
+            let funcIdxOffReg = fresh ctx
+            // Pre-compute capture atoms
+            let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap, fresh ctx))
+            frames.Add(fun b ->
+                let rec storeCaps caps cont =
+                    match caps with
+                    | [] -> cont
+                    | (idx, capAtom, offsetReg) :: rest ->
+                        Low.LetPtrAdd(offsetReg, Low.Vreg absClosureReg, Low.Lit (ClosureLayout.captureOffset idx),
+                            Low.Store(W32, Low.Vreg offsetReg, capAtom,
+                                storeCaps rest cont))
+                Low.LetAllocPtr(allocPtrReg,
+                    Low.LetAtom(absClosureReg, Low.Vreg allocPtrReg,
+                        Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg absClosureReg; Low.Lit heapBaseAddr],
+                            Low.LetPtrAdd(newAllocPtrReg, Low.Vreg absClosureReg, Low.Lit closureSize,
+                                Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                    Low.Store(W32, Low.Vreg absClosureReg, Low.Lit headerVal,
+                                        Low.LetPtrAdd(funcIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
+                                            Low.Store(W32, Low.Vreg funcIdxOffReg, Low.Lit smiIdx,
+                                                storeCaps captureAtoms b)))))))))
+            cur <- body
+
+        | LLetEnvGet(var, slot, body) ->
+            let vreg = bindVar ctx var
+            let envReg = 0
+            let absEnvReg = fresh ctx
+            let offsetReg = fresh ctx
+            frames.Add(fun b ->
+                Low.LetPrim(absEnvReg, Low.LowOp(IAdd W64), [Low.Vreg envReg; Low.Lit heapBaseAddr],
+                    Low.LetPtrAdd(offsetReg, Low.Vreg absEnvReg, Low.Lit (ClosureLayout.captureOffset slot),
+                        Low.LetLoad(vreg, W32, Low.Vreg offsetReg, b))))
+            cur <- body
+
+        | LLetJsPropGet(var, obj, prop, body) ->
+            let vreg = bindVar ctx var
+            let objAtom = lowerValue ctx obj
+            frames.Add(fun b -> Low.LetJsPropGet(vreg, objAtom, prop, b)); cur <- body
+
+        | LJsPropSet(obj, prop, value, body) ->
+            let objAtom = lowerValue ctx obj
+            let valAtom = lowerValue ctx value
+            frames.Add(fun b -> Low.JsPropSet(objAtom, prop, valAtom, b)); cur <- body
+
+        | LLetJsPropGetDyn(var, obj, key, body) ->
+            let vreg = bindVar ctx var
+            let objAtom = lowerValue ctx obj
+            let keyAtom = lowerValue ctx key
+            frames.Add(fun b -> Low.LetJsPropGetDyn(vreg, objAtom, keyAtom, b)); cur <- body
+
+        | LJsPropSetDyn(obj, key, value, body) ->
+            let objAtom = lowerValue ctx obj
+            let keyAtom = lowerValue ctx key
+            let valAtom = lowerValue ctx value
+            frames.Add(fun b -> Low.JsPropSetDyn(objAtom, keyAtom, valAtom, b)); cur <- body
+
+        | LLetJsArrayGet(var, arr, idx, body) ->
+            let vreg = bindVar ctx var
+            let arrAtom = lowerValue ctx arr
+            let idxAtom = lowerValue ctx idx
+            frames.Add(fun b -> Low.LetJsArrayGet(vreg, arrAtom, idxAtom, b)); cur <- body
+
+        | LJsArraySet(arr, idx, value, body) ->
+            let arrAtom = lowerValue ctx arr
+            let idxAtom = lowerValue ctx idx
+            let valAtom = lowerValue ctx value
+            frames.Add(fun b -> Low.JsArraySet(arrAtom, idxAtom, valAtom, b)); cur <- body
+
+        | LLetJsNewArray(var, elems, body) ->
+            let vreg = bindVar ctx var
+            let elemAtoms = lowerValues ctx elems
+            frames.Add(fun b -> Low.LetJsNewArray(vreg, elemAtoms, b)); cur <- body
+
+        | LLetJsNewObject(var, props, body) ->
+            let vreg = bindVar ctx var
+            let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
+            frames.Add(fun b -> Low.LetJsNewObject(vreg, propAtoms, b)); cur <- body
+
+        | LLetThis(var, body) ->
+            let vreg = bindVar ctx var
+            frames.Add(fun b -> Low.LetThis(vreg, b)); cur <- body
+
+        | LLetJsArgCount(var, body) ->
+            let vreg = bindVar ctx var
+            frames.Add(fun b -> Low.LetJsArgCount(vreg, b)); cur <- body
+
+        | LLetJsArgsBase(var, body) ->
+            let vreg = bindVar ctx var
+            frames.Add(fun b -> Low.LetJsArgsBase(vreg, b)); cur <- body
+
+        | LLetFuncAddr(var, funcName, body) ->
+            let vreg = bindVar ctx var
+            frames.Add(fun b -> Low.LetFuncAddr(vreg, funcName, b)); cur <- body
+
+        | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+            let vreg = bindVar ctx var
+            let objAtom = lowerValue ctx obj
+            frames.Add(fun b -> Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b)); cur <- body
+
+        | LCall(var, func, args, body) ->
+            let vreg = bindVar ctx var
+            let argAtoms = lowerValues ctx args
+            frames.Add(fun b -> Low.Call(vreg, func, argAtoms, b)); cur <- body
+
+        | LCallIndirect(var, addr, args, body) ->
+            let vreg = bindVar ctx var
+            let addrAtom = lowerValue ctx addr
+            let argAtoms = lowerValues ctx args
+            frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b)); cur <- body
+
+        | LClosureCall(var, closure, args, body) ->
+            let vreg = bindVar ctx var
+            let closureAtom = lowerValue ctx closure
+            let argAtoms = lowerValues ctx args
+            let absClosureReg = fresh ctx
+            let fIdxOffReg = fresh ctx
+            let fIdxReg = fresh ctx
+            let idxReg = fresh ctx
+            let entryAddrReg = fresh ctx
+            let funcPtrReg = fresh ctx
+            let funcTableBase = funcTableBaseAddr
+            frames.Add(fun b ->
+                Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
+                    Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
+                        Low.LetLoad(fIdxReg, W32, Low.Vreg fIdxOffReg,
+                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                        (if ctx.JsCallConvention then
+                                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms, b)
+                                         else
+                                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)))))))))
+            cur <- body
+
+        | LJsCall(var, func, thisArg, args, body) ->
+            let vreg = bindVar ctx var
+            let thisAtom = lowerValue ctx thisArg
+            let argAtoms = lowerValues ctx args
+            frames.Add(fun b -> Low.JsCall(vreg, func, thisAtom, argAtoms, b)); cur <- body
+
+        | LJsCallIndirect(var, addr, thisArg, args, body) ->
+            let vreg = bindVar ctx var
+            let addrAtom = lowerValue ctx addr
+            let thisAtom = lowerValue ctx thisArg
+            let argAtoms = lowerValues ctx args
+            frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisAtom, argAtoms, b)); cur <- body
+
+        // Nodes with branches or terminals — stop iteration
+        | LLetCont _ | LAppCont _ | LIf _
+        | LTry _ | LThrow _ | LRethrow _ | LHalt _ ->
+            keepGoing <- false
+
+    // Process the terminal/branching node
+    let result = lowerNonLinear ctx cur
+    // Rebuild chain from bottom up
+    let mutable r = result
+    for i = frames.Count - 1 downto 0 do
+        r <- frames.[i] r
+    r
+
+and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     match e with
-    | LLetVal(var, value, body) ->
-        let vreg = bindVar ctx var
-        let atom = lowerValue ctx value
-        Low.LetAtom(vreg, atom, lower ctx body)
-
-    | LLetPrim(var, prim, args, body) ->
-        let vreg = bindVar ctx var
-        let largs = lowerValues ctx args
-        Low.LetPrim(vreg, lowerPrim prim, largs, lower ctx body)
-
-    | LLetDup(var1, var2, src, body) ->
-        // Dup becomes two LetAtoms pointing to the same value
-        let srcAtom = lowerValue ctx src
-        let vreg1 = bindVar ctx var1
-        let vreg2 = bindVar ctx var2
-        Low.LetAtom(vreg1, srcAtom,
-            Low.LetAtom(vreg2, srcAtom, lower ctx body))
-
-    | LDrop(var, body) ->
-        // Drop is a no-op in LowIR (variable just not used)
-        lower ctx body
-
-    | LLetLoad(var, width, ptr, body) ->
-        let vreg = bindVar ctx var
-        let ptrAtom = lowerValue ctx ptr
-        Low.LetLoad(vreg, width, ptrAtom, lower ctx body)
-
-    | LStore(width, ptr, value, body) ->
-        let ptrAtom = lowerValue ctx ptr
-        let valAtom = lowerValue ctx value
-        Low.Store(width, ptrAtom, valAtom, lower ctx body)
-
-    // Box operations - lower to heap allocation
-    | LLetAllocBox(var, initial, body) ->
-        // Allocate box: bump alloc ptr, store initial value
-        let vreg = bindVar ctx var
-        let initAtom = lowerValue ctx initial
-        let allocPtrReg = fresh ctx
-        let newAllocPtrReg = fresh ctx
-        Low.LetAllocPtr(allocPtrReg,
-            // box address = current alloc ptr
-            Low.LetAtom(vreg, Low.Vreg allocPtrReg,
-                // bump alloc ptr by box size
-                Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
-                    Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                        // store initial value at box
-                        Low.Store(W64, Low.Vreg vreg, initAtom,
-                            lower ctx body)))))
-
-    | LLetLoadBox(var, box, body) ->
-        let vreg = bindVar ctx var
-        let boxAtom = lowerValue ctx box
-        Low.LetLoad(vreg, W64, boxAtom, lower ctx body)
-
-    | LStoreBox(box, value, body) ->
-        let boxAtom = lowerValue ctx box
-        let valAtom = lowerValue ctx value
-        Low.Store(W64, boxAtom, valAtom, lower ctx body)
-
-    // Closure operations - lower to heap allocation
-    | LLetMakeClosure(var, funcName, captures, body) ->
-        let vreg = bindVar ctx var
-        let numCaptures = List.length captures
-        let closureSize = ClosureLayout.size numCaptures
-
-        // Allocate closure
-        let allocPtrReg = fresh ctx
-        let absClosureReg = fresh ctx  // Saved copy of absolute address (allocPtrReg aliases R12)
-        let newAllocPtrReg = fresh ctx
-
-        // Reserve funcTable slot and get Smi-encoded index
-        let smiIdx = reserveFuncTableSlot funcName
-
-        // Build the store chain for captures (W32) using saved absolute address
-        let rec storeCaptures absReg idx caps cont =
-            match caps with
-            | [] -> cont
-            | cap :: rest ->
-                let capAtom = lowerValue ctx cap
-                let offsetReg = fresh ctx
-                Low.LetPtrAdd(offsetReg, Low.Vreg absReg, Low.Lit (ClosureLayout.captureOffset idx),
-                    Low.Store(W32, Low.Vreg offsetReg, capAtom,
-                        storeCaptures absReg (idx + 1) rest cont))
-
-        // Header: tag=3 (Closure), slotCount=1+numCaptures
-        let headerVal = 3L ||| ((1L + int64 numCaptures) <<< 16)
-
-        Low.LetAllocPtr(allocPtrReg,
-            // Save absolute address before bumping alloc ptr (allocPtrReg aliases R12)
-            Low.LetAtom(absClosureReg, Low.Vreg allocPtrReg,
-                // vreg = heap-relative offset (absClosureReg - heapBase)
-                Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg absClosureReg; Low.Lit heapBaseAddr],
-                    // bump alloc ptr
-                    Low.LetPtrAdd(newAllocPtrReg, Low.Vreg absClosureReg, Low.Lit closureSize,
-                        Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                            // store header at offset 0 (W32) - use saved absolute address
-                            Low.Store(W32, Low.Vreg absClosureReg, Low.Lit headerVal,
-                                // store funcTable Smi at offset 4 (W32)
-                                let funcIdxOffReg = fresh ctx
-                                Low.LetPtrAdd(funcIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
-                                    Low.Store(W32, Low.Vreg funcIdxOffReg, Low.Lit smiIdx,
-                                        // store captures at offset 8+ (W32) using saved absolute address
-                                        storeCaptures absClosureReg 0 captures (lower ctx body)))))))))
-
-    | LLetEnvGet(var, slot, body) ->
-        // env (vreg 0) is a heap-relative offset; convert to absolute for memory access
-        let vreg = bindVar ctx var
-        let envReg = 0  // Convention: env is first param (heap-relative)
-        let absEnvReg = fresh ctx
-        let offsetReg = fresh ctx
-        Low.LetPrim(absEnvReg, Low.LowOp(IAdd W64), [Low.Vreg envReg; Low.Lit heapBaseAddr],
-            Low.LetPtrAdd(offsetReg, Low.Vreg absEnvReg, Low.Lit (ClosureLayout.captureOffset slot),
-                Low.LetLoad(vreg, W32, Low.Vreg offsetReg, lower ctx body)))
-
-    // JS structural operations
-    | LLetJsPropGet(var, obj, prop, body) ->
-        let vreg = bindVar ctx var
-        let objAtom = lowerValue ctx obj
-        Low.LetJsPropGet(vreg, objAtom, prop, lower ctx body)
-
-    | LJsPropSet(obj, prop, value, body) ->
-        let objAtom = lowerValue ctx obj
-        let valAtom = lowerValue ctx value
-        Low.JsPropSet(objAtom, prop, valAtom, lower ctx body)
-
-    | LLetJsPropGetDyn(var, obj, key, body) ->
-        let vreg = bindVar ctx var
-        let objAtom = lowerValue ctx obj
-        let keyAtom = lowerValue ctx key
-        Low.LetJsPropGetDyn(vreg, objAtom, keyAtom, lower ctx body)
-
-    | LJsPropSetDyn(obj, key, value, body) ->
-        let objAtom = lowerValue ctx obj
-        let keyAtom = lowerValue ctx key
-        let valAtom = lowerValue ctx value
-        Low.JsPropSetDyn(objAtom, keyAtom, valAtom, lower ctx body)
-
-    | LLetJsArrayGet(var, arr, idx, body) ->
-        let vreg = bindVar ctx var
-        let arrAtom = lowerValue ctx arr
-        let idxAtom = lowerValue ctx idx
-        Low.LetJsArrayGet(vreg, arrAtom, idxAtom, lower ctx body)
-
-    | LJsArraySet(arr, idx, value, body) ->
-        let arrAtom = lowerValue ctx arr
-        let idxAtom = lowerValue ctx idx
-        let valAtom = lowerValue ctx value
-        Low.JsArraySet(arrAtom, idxAtom, valAtom, lower ctx body)
-
-    | LLetJsNewArray(var, elems, body) ->
-        let vreg = bindVar ctx var
-        let elemAtoms = lowerValues ctx elems
-        Low.LetJsNewArray(vreg, elemAtoms, lower ctx body)
-
-    | LLetJsNewObject(var, props, body) ->
-        let vreg = bindVar ctx var
-        let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
-        Low.LetJsNewObject(vreg, propAtoms, lower ctx body)
-
-    | LLetThis(var, body) ->
-        let vreg = bindVar ctx var
-        Low.LetThis(vreg, lower ctx body)
-
-    | LLetJsArgCount(var, body) ->
-        let vreg = bindVar ctx var
-        Low.LetJsArgCount(vreg, lower ctx body)
-
-    | LLetJsArgsBase(var, body) ->
-        let vreg = bindVar ctx var
-        Low.LetJsArgsBase(vreg, lower ctx body)
-
-    | LLetFuncAddr(var, funcName, body) ->
-        let vreg = bindVar ctx var
-        Low.LetFuncAddr(vreg, funcName, lower ctx body)
-
-    | LLetICGet(var, obj, propHash, icDataAddr, body) ->
-        let vreg = bindVar ctx var
-        let objAtom = lowerValue ctx obj
-        Low.LetICGet(vreg, objAtom, propHash, icDataAddr, lower ctx body)
-
-    // Continuations
     | LLetCont(name, pars, kind, contBody, body) ->
         match kind with
         | Linearity.OneShot ->
@@ -547,62 +602,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         let condAtom = lowerValue ctx cond
         Low.Case(condAtom, lower ctx thn, lower ctx els)
 
-    // Calls
-    | LCall(var, func, args, body) ->
-        let vreg = bindVar ctx var
-        let argAtoms = lowerValues ctx args
-        Low.Call(vreg, func, argAtoms, lower ctx body)
-
-    | LCallIndirect(var, addr, args, body) ->
-        let vreg = bindVar ctx var
-        let addrAtom = lowerValue ctx addr
-        let argAtoms = lowerValues ctx args
-        Low.CallIndirect(vreg, addrAtom, argAtoms, lower ctx body)
-
-    | LClosureCall(var, closure, args, body) ->
-        // Closure call: closure is heap-relative offset; convert to absolute for funcIdx read
-        let vreg = bindVar ctx var
-        let closureAtom = lowerValue ctx closure
-        let argAtoms = lowerValues ctx args
-        let absClosureReg = fresh ctx
-        let fIdxOffReg = fresh ctx
-        let fIdxReg = fresh ctx
-        let idxReg = fresh ctx
-        let entryAddrReg = fresh ctx
-        let funcPtrReg = fresh ctx
-        let funcTableBase = funcTableBaseAddr
-        // Convert heap-relative closure to absolute for memory access
-        Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
-            // Load funcIdx Smi from absolute closure+4
-            Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
-                Low.LetLoad(fIdxReg, W32, Low.Vreg fIdxOffReg,
-                    // Untag+scale: (smi >> 3) * 8 = smi & ~7
-                    Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                        // funcTableBase + scaledIdx
-                        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                            // Load 64-bit code address
-                            Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                // Call with heap-relative closure as env (first arg)
-                                (if ctx.JsCallConvention then
-                                    Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms, lower ctx body)
-                                 else
-                                    Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, lower ctx body))))))))
-
-
-    | LJsCall(var, func, thisArg, args, body) ->
-        let vreg = bindVar ctx var
-        let thisAtom = lowerValue ctx thisArg
-        let argAtoms = lowerValues ctx args
-        Low.JsCall(vreg, func, thisAtom, argAtoms, lower ctx body)
-
-    | LJsCallIndirect(var, addr, thisArg, args, body) ->
-        let vreg = bindVar ctx var
-        let addrAtom = lowerValue ctx addr
-        let thisAtom = lowerValue ctx thisArg
-        let argAtoms = lowerValues ctx args
-        Low.JsCallIndirect(vreg, addrAtom, thisAtom, argAtoms, lower ctx body)
-
-    // Exception handling
     | LTry(body, catches, catchAll) ->
         // Lower to PushCatchFrame for real exception handling
         let handlerLabel = sprintf "catch_%d" (fresh ctx)
@@ -643,6 +642,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     | LHalt v ->
         let atom = lowerValue ctx v
         Low.Return(atom)
+
+    | other ->
+        // Linear nodes should be handled by the iterative loop in 'lower'
+        failwithf "Unexpected node in lowerNonLinear: %A" (other.GetType().Name)
 
 // ============================================================================
 // Entry points

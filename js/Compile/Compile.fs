@@ -45,52 +45,116 @@ let getHeapStateBase () = readCtx(int ContextOffsets.HeapBase)
 /// Get allocation pointer from context (JIT's current allocPtr)
 let getHeapStateAllocPtr () = readCtx(int ContextOffsets.AllocPtr)
 
-/// Shape table for IC slow path (pinned in memory)
-let private maxShapes = 1024
-let private shapeTableBuffer = Array.zeroCreate<byte> (maxShapes * ShapeDescriptorSize)
-let private shapeTableHandle = GCHandle.Alloc(shapeTableBuffer, GCHandleType.Pinned)
-let private shapeTableBase = int64 (shapeTableHandle.AddrOfPinnedObject())
+/// Shape table for IC slow path (native memory, growable)
+/// Each shape entry is ShapeBlockSize (512) bytes.
+/// Overflow blocks for shapes with >30 properties are allocated from the same table.
+let mutable private shapeCapacity = 256
+let mutable private shapeTableBase =
+    let size = shapeCapacity * ShapeDescriptorSize
+    let p = Marshal.AllocHGlobal(size)
+    for i in 0..size-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    int64 p
 
-/// Property flags table: 1 byte per (shapeId, slotIndex) pair
-/// Byte value: 0 = default (writable+enumerable+configurable all true)
-///             bit 0 = writable, bit 1 = enumerable, bit 2 = configurable, bit 7 = "flags set"
-let private propFlagsBuffer = Array.zeroCreate<byte> (maxShapes * MaxPropsPerShape)
-let private propFlagsHandle = GCHandle.Alloc(propFlagsBuffer, GCHandleType.Pinned)
-let private propFlagsBase = int64 (propFlagsHandle.AddrOfPinnedObject())
+/// Ensure shape table has capacity for at least `needed` entries
+let ensureShapeCapacity (needed: int) =
+    if needed > shapeCapacity then
+        let oldSize = shapeCapacity * ShapeDescriptorSize
+        while needed > shapeCapacity do
+            shapeCapacity <- shapeCapacity * 2
+        let newSize = shapeCapacity * ShapeDescriptorSize
+        let newBase = Marshal.AllocHGlobal(newSize)
+        for i in 0..newSize-1 do Marshal.WriteByte(newBase + nativeint i, 0uy)
+        // Copy old data
+        let oldBasePtr = nativeint shapeTableBase
+        for i in 0..oldSize-1 do
+            Marshal.WriteByte(newBase + nativeint i, Marshal.ReadByte(oldBasePtr + nativeint i))
+        Marshal.FreeHGlobal(oldBasePtr)
+        shapeTableBase <- int64 newBase
+        // Update context pointer so JIT code picks up new base
+        writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
 
 /// Cache of property name → heap string tagged value (avoids re-allocating)
+/// These are allocated early on the heap and treated as permanent (never collected).
 let private propNameStringCache = System.Collections.Generic.Dictionary<string, int32>()
 
 /// Sync all registered shapes to the shape table
 /// Must be called after compilation (when all shapes are known) and before JIT execution
+/// Handles linked blocks for shapes with >30 properties.
 let syncShapeTable () =
     let allShapes = Js.Object.Shape.registry.AllShapes()
-    // printfn "  syncShapeTable: %d shapes" (List.length allShapes)
     let heap = Js.Runtime.Heap.get()
+    // First pass: count total entries needed (shapes + overflow blocks)
+    let mutable totalEntries = List.length allShapes
     for shape in allShapes do
-        // Shape ID format: (counter << 8) | HeapTag, so table index is (shapeId >> 8)
+        let propCount = shape.PropertyMap |> Seq.length
+        if propCount > MaxPropsPerBlock then
+            // Need (propCount - 1) / MaxPropsPerBlock overflow blocks
+            totalEntries <- totalEntries + (propCount - 1) / MaxPropsPerBlock
+    ensureShapeCapacity totalEntries
+    // Track the next free overflow entry index (starts after all shape entries)
+    let mutable overflowIdx = List.length allShapes
+    for shape in allShapes do
         let tableIndex = shape.Id >>> 8
-        if tableIndex >= 0L && tableIndex < int64 maxShapes then
+        if tableIndex >= 0L then
             let propsWithHash =
                 shape.PropertyMap
                 |> Seq.map (fun kv ->
                     let nameHash = Js.Runtime.Builtins.hashPropertyName kv.Key
-                    // Allocate string on heap (cached to avoid duplicates)
                     let nameStr =
                         match propNameStringCache.TryGetValue(kv.Key) with
                         | true, cached -> cached
                         | false, _ ->
-                            let v = heap.AllocStringValue(kv.Key).Bits
+                            let v = heap.AllocPermanentStringValue(kv.Key).Bits
                             propNameStringCache.[kv.Key] <- v
                             v
                     (nameHash, kv.Value, nameStr))
                 |> Seq.toList
             let hasProto = shape.PropertyMap |> Seq.exists (fun kv -> kv.Key = "__proto__")
             let flags = if hasProto then 1 else 0
-            Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags
+            let propCount = List.length propsWithHash
+            if propCount <= MaxPropsPerBlock then
+                // Single block: write all descriptors
+                Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags
+            else
+                // Multi-block: write linked chain
+                let mainAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
+                // Write header on main block
+                Marshal.WriteInt32(mainAddr, propCount)
+                let rawSize = 8 + propCount * 4
+                let objSize = (rawSize + 7) &&& ~~~7
+                Marshal.WriteInt32(mainAddr + 4n, objSize)
+                Marshal.WriteInt32(mainAddr + 8n, flags)
+                Marshal.WriteInt32(mainAddr + 12n, 0) // ValidityCellIdx
+                // Write descriptors across blocks
+                let mutable curBlockAddr = mainAddr
+                let mutable slotInBlock = 0
+                for i in 0 .. propCount - 1 do
+                    if slotInBlock >= MaxPropsPerBlock then
+                        // Allocate overflow block and write link
+                        let ovAddr = nativeint (shapeTableBase + int64 overflowIdx * int64 ShapeDescriptorSize)
+                        overflowIdx <- overflowIdx + 1
+                        // Write link descriptor in slot 30 of current block
+                        let linkDescAddr = curBlockAddr + 16n + nativeint (MaxPropsPerBlock * 16)
+                        Marshal.WriteInt64(linkDescAddr, int64 ovAddr)          // NameHash = next block ptr
+                        Marshal.WriteInt32(linkDescAddr + 8n, 0xFFFF)           // SlotIndex = link sentinel
+                        Marshal.WriteInt32(linkDescAddr + 12n, 0)               // NameStr = unused
+                        // Zero overflow block header
+                        Marshal.WriteInt32(ovAddr, 0)
+                        Marshal.WriteInt32(ovAddr + 4n, 0)
+                        Marshal.WriteInt32(ovAddr + 8n, 0)
+                        Marshal.WriteInt32(ovAddr + 12n, 0)
+                        curBlockAddr <- ovAddr
+                        slotInBlock <- 0
+                    let (nameHash, slotIndex, nameStr) = propsWithHash.[i]
+                    let descAddr = curBlockAddr + 16n + nativeint (slotInBlock * 16)
+                    Marshal.WriteInt64(descAddr, nameHash)
+                    Marshal.WriteInt32(descAddr + 8n, slotIndex)  // SlotIndex in low 16 bits, flags=0 in upper
+                    Marshal.WriteInt32(descAddr + 12n, nameStr)
+                    slotInBlock <- slotInBlock + 1
     // Update ShapeTableBase and ShapeCount in context buffer
+    // ShapeCount includes overflow blocks so runtime can allocate new entries after them
     writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
-    writeCtx(int ContextOffsets.ShapeCount) (nativeint (List.length allShapes))
+    writeCtx(int ContextOffsets.ShapeCount) (nativeint totalEntries)
 
 // ============================================================================
 // Compiled Function
@@ -153,6 +217,8 @@ let dumpTimingStats () =
     if compileCount > 0 then
         eprintfn "[compile-stats] %d compilations: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms"
             compileCount timeCps timeLinearity timeLower timeCodegen timeTotal
+    if Js.IR.LowCodeGen.gcCheckCount > 0 then
+        eprintfn "[gc] %d allocation checks (trampoline=0x%X)" Js.IR.LowCodeGen.gcCheckCount Js.Runtime.Gc.gcEntryPointAddr
 
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
@@ -189,10 +255,13 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
+        eprintfn "    [compile] CPS=%dms (%d funs)" t1 (List.length cpsProg.Functions)
         let linearProg = Linearity.linearizeProgram cpsProg
         let t2 = sw.ElapsedMilliseconds
+        eprintfn "    [compile] Linearity=%dms" (t2-t1)
         let lowProg = LowerToLowIR.lowerProgram linearProg true
         let t3 = sw.ElapsedMilliseconds
+        eprintfn "    [compile] Lower=%dms (%d funs)" (t3-t2) (List.length lowProg.Functions)
         if dumpLowIR then
             eprintfn "[DUMP] LowIR Main:"
             let s = sprintf "%A" lowProg.Main
@@ -202,8 +271,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 let s = sprintf "%A" f.Body
                 eprintfn "%s" s
             dumpLowIR <- false
+        eprintfn "    [compile] Starting codegen..."
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
+        eprintfn "    [compile] Codegen=%dms (%d bytes)" (t4-t3) code.Length
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
@@ -238,6 +309,139 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         codeBase
     )
 
+// ============================================================================
+// Separate Compilation for Escaping Functions
+// ============================================================================
+
+/// All HL.FunDef definitions indexed by name (for DFS dependency collection)
+let private allFunDefs = System.Collections.Generic.Dictionary<string, HL.FunDef>()
+
+/// Maps function name -> FuncTable index (for escaping functions)
+let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>()
+
+/// Tracks which functions have already been compiled via compileMiniModule
+let private compiledFunctions = System.Collections.Generic.HashSet<string>()
+
+/// Walk an HL.Expr, collecting all functions reachable via HL.Call/HL.JsCall
+let private walkCallDeps (visited: System.Collections.Generic.HashSet<string>) (expr: HL.Expr) =
+    let rec collect name =
+        if visited.Add(name) then
+            match allFunDefs.TryGetValue(name) with
+            | true, def -> walkExpr def.Body
+            | _ -> ()
+    and walkExpr (expr: HL.Expr) =
+        match expr with
+        | HL.Call(n, args) ->
+            collect n; args |> List.iter walkExpr
+        | HL.JsCall(n, thisArg, args) ->
+            collect n; walkExpr thisArg; args |> List.iter walkExpr
+        | HL.Seq(a, b) -> walkExpr a; walkExpr b
+        | HL.If(c, t, e) -> walkExpr c; walkExpr t; walkExpr e
+        | HL.Set(_, e) -> walkExpr e
+        | HL.Let(_, v, b) -> walkExpr v; walkExpr b
+        | HL.LetRec(bindings, body) ->
+            bindings |> List.iter (fun (_, _, e) -> walkExpr e)
+            walkExpr body
+        | HL.Lambda(_, b) -> walkExpr b
+        | HL.Op(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args)
+        | HL.JsOp(_, args) -> args |> List.iter walkExpr
+        | HL.Return(vals) | HL.Break(_, vals) -> vals |> List.iter walkExpr
+        | HL.Block(b) | HL.Loop(b) -> walkExpr b
+        | HL.JsPropGet(o, _) -> walkExpr o
+        | HL.JsPropSet(o, _, v) -> walkExpr o; walkExpr v
+        | HL.JsPropGetDyn(o, k) -> walkExpr o; walkExpr k
+        | HL.JsPropSetDyn(o, k, v) -> walkExpr o; walkExpr k; walkExpr v
+        | HL.JsArrayGet(a, i) -> walkExpr a; walkExpr i
+        | HL.JsArraySet(a, i, v) -> walkExpr a; walkExpr i; walkExpr v
+        | HL.JsNewArray(elems) -> elems |> List.iter walkExpr
+        | HL.JsNewObject(props) -> props |> List.iter (fun (_, e) -> walkExpr e)
+        | HL.CallIndirect(addr, args) -> walkExpr addr; args |> List.iter walkExpr
+        | HL.JsCallIndirect(addr, thisArg, args) ->
+            walkExpr addr; walkExpr thisArg; args |> List.iter walkExpr
+        | HL.Throw(_, payload) -> payload |> List.iter walkExpr
+        | HL.Try(body, catches, catchAll) ->
+            walkExpr body
+            catches |> List.iter (fun (_, _, e) -> walkExpr e)
+            catchAll |> Option.iter walkExpr
+        | HL.Load(_, e) -> walkExpr e
+        | HL.Store(_, a, b) -> walkExpr a; walkExpr b
+        | HL.ICGet(o, _, _) -> walkExpr o
+        | HL.Await(e, _) -> walkExpr e
+        | HL.Yield(e, _) -> walkExpr e
+        | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.This
+        | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ | HL.Rethrow _ -> ()
+    walkExpr expr
+
+/// DFS-collect a function and all its HL.Call/HL.JsCall dependencies
+let private collectDeps (startName: string) : HL.FunDef list =
+    let visited = System.Collections.Generic.HashSet<string>()
+    visited.Add(startName) |> ignore
+    match allFunDefs.TryGetValue(startName) with
+    | true, def -> walkCallDeps visited def.Body
+    | _ -> ()
+    visited
+    |> Seq.choose (fun name -> match allFunDefs.TryGetValue(name) with true, def -> Some def | _ -> None)
+    |> Seq.toList
+
+/// Find all functions reachable from Main via direct calls (JsCall/Call)
+let private findEagerFunctions (mainBody: HL.Expr) : Set<string> =
+    let visited = System.Collections.Generic.HashSet<string>()
+    walkCallDeps visited mainBody
+    Set.ofSeq visited
+
+/// Compile a mini-module (subset of functions) through the full pipeline
+let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
+    runWithLargeStack (fun () ->
+        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        let backend = X64Backend() :> IBackend
+        let cpsProg = compileModuleToCps prog
+        let linearProg = Linearity.linearizeProgram cpsProg
+        let lowProg = LowerToLowIR.lowerProgram linearProg true
+        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let codeBase = jit.WriteCode(code)
+        let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
+        for KeyValue(funcName, ftIdx) in linearityFtIndices do
+            match Map.tryFind funcName labelOffsets with
+            | Some byteOffset ->
+                Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+            | None -> ()
+        (codeBase, labelOffsets, code.Length)
+    )
+
+/// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
+let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
+    runWithLargeStack (fun () ->
+        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let cpsProg = compileModuleToCps prog
+        let t1 = sw.ElapsedMilliseconds
+        let linearProg = Linearity.linearizeProgram cpsProg
+        let t2 = sw.ElapsedMilliseconds
+        let lowProg = LowerToLowIR.lowerProgram linearProg true
+        let t3 = sw.ElapsedMilliseconds
+        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let t4 = sw.ElapsedMilliseconds
+        compileCount <- compileCount + 1
+        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+        timeTotal <- timeTotal + t4
+        let codeBase = jit.WriteCode(code)
+        // Patch Linearity funcTable entries (escaping function entries handled separately)
+        let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
+        for KeyValue(funcName, ftIdx) in linearityFtIndices do
+            match Map.tryFind funcName labelOffsets with
+            | Some byteOffset ->
+                Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+            | None -> ()
+        codeBase
+    )
+
 /// Compile JS source to executable function (with heap state)
 let compileWithHeap (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
@@ -262,21 +466,58 @@ let compile (jit: JitCompiler) (source: string) : CompiledFunc =
     let addr = compileIRToMachineCode backend jit ir
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// Compile JS source with functions to executable
+/// Compile JS source with functions to executable (separate compilation for escaping functions)
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
-
-    // Parse JS → Js.Lang.Ast.Program (which is Stmt list)
     let ast = parse source
-
-    // JS AST → IR Program (with functions)
     let prog = compileProgramToIR ast
-    // Sync shapes to shape table for IC slow path
     syncShapeTable()
-    // Program → machine code
-    let addr = compileProgramToMachineCode backend jit prog
 
-    // Create callable delegate
+    // Store all FunDefs for DFS dependency collection
+    allFunDefs.Clear()
+    funcNameToFtIdx.Clear()
+    compiledFunctions.Clear()
+    for f in prog.Functions do allFunDefs.[f.Name] <- f
+
+    let ftIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
+    for KeyValue(name, idx) in ftIndices do
+        funcNameToFtIdx.[name] <- idx
+
+    // Find functions reachable from Main via direct calls (JsCall/Call).
+    // These MUST be in the main compilation unit (CallLabel resolution).
+    let eagerNames = findEagerFunctions prog.Main
+    let escapingNames = ftIndices |> Seq.map (fun kv -> kv.Key) |> Set.ofSeq
+
+    // Deferrable = has FuncTable entry AND not reachable via direct calls from Main
+    let deferrableNames = Set.difference escapingNames eagerNames
+    let eagerFunDefs = prog.Functions |> List.filter (fun f -> not (deferrableNames.Contains f.Name))
+
+    if deferrableNames.IsEmpty then
+        // Nothing to defer — compile everything in one unit
+        let addr = compileProgramToMachineCode backend jit prog
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    else
+
+    // Compile Main + all direct-call-reachable functions
+    let mainModule : HL.Module = { Functions = eagerFunDefs; Main = prog.Main }
+    let addr = compileMainOnlyModule backend jit mainModule
+
+    // Compile deferred functions separately (each with DFS-collected deps)
+    for name in deferrableNames do
+        if not (compiledFunctions.Contains name) then
+            let funDefs = collectDeps name
+            let miniModule : HL.Module = { Functions = funDefs; Main = HL.Return [HL.Const 0L] }
+            let (codeBase, labelOffsets, _) = compileMiniModule jit miniModule
+            for def in funDefs do
+                compiledFunctions.Add(def.Name) |> ignore
+                match funcNameToFtIdx.TryGetValue(def.Name) with
+                | true, fIdx ->
+                    match Map.tryFind def.Name labelOffsets with
+                    | Some byteOffset ->
+                        Js.Runtime.FuncTable.patch fIdx (int64 codeBase + int64 byteOffset)
+                    | None -> ()
+                | _ -> ()
+
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile prelude source: parse → rewrite $builtins → compile
@@ -530,7 +771,7 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
 let private compileFnApply (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
-    // R12=allocPtr, R13=ctxPtr, R14=heapBase (all callee-saved, pinned)
+    // R12=allocPtr, R14=heapBase+context (callee-saved, pinned)
 
     // Prologue
     buf.Emit(X64.push Reg.RBP)
@@ -670,6 +911,11 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     printfn "  compiled fn_apply (%d bytes) @ 0x%X" code.Length funcAddr
     funcAddr
 
+/// Initialize GC — must be called after heap is initialized, before any compilation
+let initializeGC () =
+    Js.Runtime.Gc.initGcTrampoline()
+    Js.IR.LowCodeGen.setGcTrampoline Js.Runtime.Gc.gcEntryPointAddr
+
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
@@ -702,24 +948,34 @@ let initializeIC (jit: JitCompiler) =
 // ============================================================================
 
 /// Initialize heap state with allocation pointer from JS heap
+/// Memory layout: [Context 192 bytes][Heap space 0][Heap space 1]
+/// R14 points to heap base (= contextPtr + 192). Context at negative offsets from R14.
 let initHeapState () =
     // Initialize the JS heap if not already done
     if Js.Runtime.Heap.globalHeap.IsNone then
         Js.Runtime.Heap.initDefault()
     let heap = Js.Runtime.Heap.get()
+    // Migrate context to heap's context prefix (immediately before heap memory)
+    // After this, contextPtr = heap.ContextBase = heapBase - 192
+    migrateContextToHeap heap.ContextBase
     let allocPtr = heap.FreePtr()
     let heapBase = heap.FromSpaceBase()
-    printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X" allocPtr heapBase
+    printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X, ContextBase = 0x%X" allocPtr heapBase heap.ContextBase
     writeCtx(int ContextOffsets.AllocPtr) allocPtr
+    writeCtx(int ContextOffsets.AllocEnd) (heap.FromSpaceBase() + nativeint heap.SpaceSize)
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
-    writeCtx64 (int ContextOffsets.PropFlagsBase) propFlagsBase
+    writeCtx64 (int ContextOffsets.EntryRBP) 0L  // set by main entry prologue
     writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
     // Initialize validity cells for proto IC caching
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
+    // Initialize GC semispace fields
+    Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
+    // Initialize console output buffer
+    Js.Runtime.Context.initConsoleOutput()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.
@@ -770,6 +1026,11 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             let callbackPtr = nativeint callback
             let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
             callbackDelegate.Invoke(contextPtr) |> ignore
+
+    // Flush console output buffer
+    match Js.Runtime.Context.flushConsoleOutput() with
+    | Some output -> printf "%s" output
+    | None -> ()
 
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers use int32 truncation for JsValue.FromBits, or jitValueToAbsolute for pointers

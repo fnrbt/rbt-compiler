@@ -18,7 +18,7 @@ type CompoundOp =
 
 /// Unary operators
 type UnaryOp =
-    | Neg | Not | TypeOf | BitNot | Void | Delete
+    | Neg | Pos | Not | TypeOf | BitNot | Void | Delete
     | PreInc | PreDec | PostInc | PostDec
 
 /// Property key for object literals

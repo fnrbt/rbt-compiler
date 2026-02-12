@@ -72,7 +72,7 @@ let tagPointer (x: int64) : int64 = failwith "marker"
 let mutable argumentsShapeId : int64 = 0L
 
 /// Create an arguments object from stack arguments
-/// ctxPtr: pointer to RuntimeContext (R13), allocPtr is at [ctxPtr+0]
+/// ctxPtr: pointer to RuntimeContext (at [R14-192]), allocPtr is at [ctxPtr+0]
 /// argCount: number of arguments
 /// argsStackPtr: pointer to first argument on stack
 /// Returns: tagged pointer to the arguments object

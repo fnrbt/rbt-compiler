@@ -23,9 +23,10 @@ let private ensureJitInitialized() =
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
         if Js.Runtime.Heap.globalHeap.IsNone then
-            Js.Runtime.Heap.initDefault()
+            Js.Runtime.Heap.init(384 * 1024)  // 384KB heap (GC triggers at 192KB)
         initHeapState()
-        let jit = new JitCompiler(4 * 1024 * 1024)  // 4 MB
+        Js.Compile.Compile.initializeGC()
+        let jit = new JitCompiler(32 * 1024 * 1024)  // 32 MB
         let t0 = sw.ElapsedMilliseconds
 
         // Initialize builtin registry (all builtins compiled in one batch)
@@ -39,10 +40,16 @@ let private ensureJitInitialized() =
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
         Js.Runtime.NetRuntime.initGlobalThis() |> ignore
         Js.Runtime.Prelude.load jit
+        // Register globalStore as GC roots so prelude globals survive collection
+        Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
         let t3 = sw.ElapsedMilliseconds
 
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
             t0 (t1-t0) (t2-t1) (t3-t2) t3
+
+        // Diagnostic: show heap usage after init
+        let heap = Js.Runtime.Heap.get()
+        eprintfn "[heap] used=%d/%d bytes (%.1f%%)" heap.Used heap.SpaceSize (float heap.Used / float heap.SpaceSize * 100.0)
 
         globalTestJit <- Some jit
         jit
@@ -2617,12 +2624,60 @@ _s""" "3"
     (passed, total)
 
 /// Run all JavaScript tests (using JIT compiler)
+/// Level 45: New features - console.log, Object.create, Object.getPrototypeOf,
+/// Promise.resolve/reject, globalThis, Array entries/keys/values, Map/Set forEach, toFixed
+let testLevel45() =
+    printfn "\n=== Level 45: New Features (lodash prep) ==="
+    let mutable passed = 0
+    let mutable total = 0
+
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Object.create sets prototype
+    test "Object.create(null)" "var o = Object.create(null); typeof o" "object"
+    test "Object.getPrototypeOf type" "var o = Object.create(null); typeof Object.getPrototypeOf(o)" "undefined"
+
+    // Promise.resolve / reject
+    test "Promise.resolve value" "var p = Promise.resolve(42); typeof p" "object"
+    test "Promise.reject" "var p = Promise.reject('err'); typeof p" "object"
+
+    // globalThis exists
+    test "globalThis defined" "typeof globalThis" "object"
+    test "globalThis identity" "globalThis === globalThis" "true"
+
+    // Array.keys/values/entries
+    test "Array keys" "var a = [10,20,30]; var k = a.keys(); k.length" "3"
+    test "Array keys values" "var a = [10,20,30]; var k = a.keys(); k[0] + k[1] + k[2]" "3"
+    test "Array values" "var a = [10,20,30]; var v = a.values(); v[0] + v[1] + v[2]" "60"
+    test "Array entries" "var a = [10,20]; var e = a.entries(); e.length" "2"
+    test "Array entries length" "var a = [10,20]; var e = a.entries(); e.length" "2"
+
+    // Map.forEach (tested separately, can loop)
+    // Set.forEach (tested separately, can loop)
+
+    // Number.toFixed (basic)
+    test "toFixed(0)" "var n = 42; n.toFixed(0)" "42"
+    test "toFixed(2)" "var n = 42; n.toFixed(2)" "42.00"
+
+    // Math.random returns number
+    test "Math.random type" "typeof Math.random()" "number"
+
+    // console.log doesn't crash
+    test "console.log no crash" "console.log('test'); 1" "1"
+    test "console.warn no crash" "console.warn('w'); 1" "1"
+    test "console.error no crash" "console.error('e'); 2" "2"
+
+    printfn "  Level 45: %d/%d passed" passed total
+    (passed, total)
+
 let runAllTests() =
     printfn "\n=========================================="
     printfn "       JavaScript JIT Compiler Tests"
     printfn "==========================================\n"
 
-    initDefault()
+    // Heap is initialized lazily by ensureJitInitialized() on first test run
 
     let results = [
         testLevel1()
@@ -2669,6 +2724,7 @@ let runAllTests() =
         testLevel43()
         testLevel44()
         testLevel18()
+        testLevel45()
     ]
 
     let totalPassed = results |> List.sumBy fst
@@ -2811,8 +2867,7 @@ let replLoop () =
             with ex ->
                 printfn "Error: %s" ex.Message
 
-[<EntryPoint>]
-let main args =
+let private mainInner (args: string[]) =
     printfn "JavaScript Engine with Shape Caching"
     printfn "====================================\n"
 
@@ -2820,6 +2875,64 @@ let main args =
     if args.Length > 0 && args.[0] = "--repl" then
         replLoop()
         0
+    elif args.Length > 1 && args.[0] = "--level" then
+        let level = int args.[1]
+        initDefault()
+        let levelFns = dict [
+            1, testLevel1; 2, testLevel2; 3, testLevel3; 4, testLevel4; 5, testLevel5
+            6, testLevel6; 7, testLevel7; 8, testLevel8; 9, testLevel9; 10, testLevel10
+            11, testLevel11; 12, testLevel12; 13, testLevel13; 14, testLevel14; 15, testLevel15
+            16, testLevel16; 17, testLevel17; 18, testLevel18; 19, testLevel19; 20, testLevel20
+            21, testLevel21; 22, testLevel22; 23, testLevel23; 24, testLevel24; 25, testLevel25
+            26, testLevel26; 27, testLevel27; 28, testLevel28; 29, testLevel29; 30, testLevel30
+            31, testLevel31; 32, testLevel32; 33, testLevel33; 34, testLevel34; 35, testLevel35
+            36, testLevel36; 37, testLevel37; 38, testLevel38; 39, testLevel39; 40, testLevel40
+            41, testLevel41; 42, testLevel42; 43, testLevel43; 44, testLevel44; 45, testLevel45
+        ]
+        match levelFns.TryGetValue(level) with
+        | true, fn ->
+            let (passed, total) = fn()
+            printfn "\nLevel %d: %d/%d passed" level passed total
+            if passed = total then 0 else 1
+        | false, _ ->
+            eprintfn "Unknown level: %d" level
+            1
+    elif args.Length > 1 && args.[0] = "--parse" then
+        // Parse-only mode for testing (no JIT)
+        let filePath = args.[1]
+        let code = System.IO.File.ReadAllText(filePath)
+        eprintfn "Parsing %d chars..." code.Length
+        let ast = Js.Lang.Parser.parse code
+        eprintfn "Parsed %d statements" (List.length ast)
+        let ir = Js.Compile.JsToIR.compileProgramToIR ast
+        eprintfn "IR: %d functions" (List.length ir.Functions)
+        0
+    elif args.Length > 1 && args.[0] = "--compile" then
+        // Compile-only mode: initialize JIT + compile file but don't run it
+        let filePath = args.[1]
+        let code = System.IO.File.ReadAllText(filePath)
+        let jit = ensureJitInitialized()
+        eprintfn "Compiling %d chars..." code.Length
+        let _func = compileWithFunctions jit code
+        eprintfn "Compiled OK"
+        0
+    elif args.Length > 1 && args.[0] = "--run" then
+        let filePath = args.[1]
+        if not (System.IO.File.Exists filePath) then
+            eprintfn "Error: file not found: %s" filePath
+            1
+        else
+            let code = System.IO.File.ReadAllText(filePath)
+            try
+                let result = run code
+                let display = Js.Runtime.NetRuntime.valueToString result
+                if display <> "undefined" then
+                    printfn "%s" display
+                0
+            with ex ->
+                eprintfn "Error: %s" ex.Message
+                eprintfn "  %s" (ex.StackTrace.Split('\n').[0])
+                1
     else
         printfn "\nSkipping diagnostic tests, running structured test suite...\n"
 
@@ -2828,6 +2941,10 @@ let main args =
 
         Js.Compile.Compile.dumpTimingStats()
         printfn "=== Done ==="
-        printfn "(Run with --repl for interactive mode)"
+        printfn "(Run with --repl for interactive mode, --run <file> to execute a JS file)"
         0
+
+[<EntryPoint>]
+let main args =
+    mainInner args
 

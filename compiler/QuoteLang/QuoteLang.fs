@@ -60,6 +60,10 @@ let allocPtrSet (value: int64) : int64 = 0L
 /// Read heap base (R14 register)
 let heapBase () : int64 = 0L
 
+/// Read context base address (R14 - contextSize)
+/// Context lives at negative offsets from heap base (R14)
+let contextBase () : int64 = 0L
+
 // ============================================================================
 // Int64-address versions (for JS runtime where pointers are int64)
 // ============================================================================

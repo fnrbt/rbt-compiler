@@ -303,6 +303,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when mi.Name = "heapBase" ->
         (HL.Builtin("HeapBase", []), TInt64, env)
 
+    // contextBase() - get context pointer register (R13)
+    | Call(None, mi, []) when mi.Name = "contextBase" ->
+        (HL.Builtin("CtxPtr", []), TInt64, env)
+
     // Static property/module value access (e.g., Sizes.TrieLeaf)
     | PropertyGet(None, propInfo, []) ->
         // Try to evaluate at compile time

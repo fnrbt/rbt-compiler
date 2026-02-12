@@ -31,6 +31,8 @@ type Context = {
     VarLoc: Dictionary<string, Location>
     /// Stack offset for spills
     mutable NextStackOffset: int
+    /// Counter for generating unique label names
+    mutable NextLabelId: int
 }
 
 /// Allocate register or stack slot for variable
@@ -155,11 +157,18 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         freeArgs args; result
 
     | POp(IDiv _), [a; b] ->
+        let did = ctx.NextLabelId
+        ctx.NextLabelId <- ctx.NextLabelId + 1
+        let dl s = sprintf "%s_%d" s did
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr(cqo())
-            Instr(idivReg Reg.RCX)
+            LabelBlock [
+                (dl "idiv_chk", Br(Cond.CZero(Reg.RCX), dl "idiv_zero", dl "idiv_ok"))
+                (dl "idiv_zero", seqList [Instr(X64.xorRegReg Reg.RAX Reg.RAX); Goto(dl "idiv_done")])
+                (dl "idiv_ok", seqList [Instr(cqo()); Instr(idivReg Reg.RCX)])
+                (dl "idiv_done", Nil)
+            ]
         ]
         freeArgs args; result
 
@@ -371,12 +380,22 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
             loadToReg ctx b Reg.RCX
             Instr(X64.shrImm Reg.RAX 3)      // untag a
             Instr(X64.shrImm Reg.RCX 3)      // untag b
-            Instr(cqo())                     // sign-extend RAX into RDX:RAX
-            Instr(idivReg Reg.RCX)           // RAX = RDX:RAX / RCX
-            Instr(X64.shlImm Reg.RAX 3)      // shift left
-            Instr(X64.orImm32 Reg.RAX 1)     // add tag
         ]
-        freeArgs args; result
+        let did = ctx.NextLabelId
+        ctx.NextLabelId <- ctx.NextLabelId + 1
+        let dl s = sprintf "%s_%d" s did
+        let result2 = LabelBlock [
+            (dl "jsdiv_chk", Br(Cond.CZero(Reg.RCX), dl "jsdiv_zero", dl "jsdiv_ok"))
+            (dl "jsdiv_zero", seqList [Instr(X64.movImm64 Reg.RAX 1UL); Goto(dl "jsdiv_done")])
+            (dl "jsdiv_ok", seqList [
+                Instr(cqo())
+                Instr(idivReg Reg.RCX)
+                Instr(X64.shlImm Reg.RAX 3)
+                Instr(X64.orImm32 Reg.RAX 1)
+            ])
+            (dl "jsdiv_done", Nil)
+        ]
+        freeArgs args; seqList [result; result2]
 
     | PJsOp(JsMod), [a; b] ->
         // Smi mod: untag both, divide, get remainder, retag
@@ -385,13 +404,23 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
             loadToReg ctx b Reg.RCX
             Instr(X64.shrImm Reg.RAX 3)      // untag a
             Instr(X64.shrImm Reg.RCX 3)      // untag b
-            Instr(cqo())                     // sign-extend RAX into RDX:RAX
-            Instr(idivReg Reg.RCX)           // RDX = remainder
-            Instr(X64.movRegReg Reg.RAX Reg.RDX)  // move remainder to RAX
-            Instr(X64.shlImm Reg.RAX 3)      // shift left
-            Instr(X64.orImm32 Reg.RAX 1)     // add tag
         ]
-        freeArgs args; result
+        let mid = ctx.NextLabelId
+        ctx.NextLabelId <- ctx.NextLabelId + 1
+        let ml s = sprintf "%s_%d" s mid
+        let result2 = LabelBlock [
+            (ml "jsmod_chk", Br(Cond.CZero(Reg.RCX), ml "jsmod_zero", ml "jsmod_ok"))
+            (ml "jsmod_zero", seqList [Instr(X64.movImm64 Reg.RAX 1UL); Goto(ml "jsmod_done")])
+            (ml "jsmod_ok", seqList [
+                Instr(cqo())
+                Instr(idivReg Reg.RCX)
+                Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                Instr(X64.shlImm Reg.RAX 3)
+                Instr(X64.orImm32 Reg.RAX 1)
+            ])
+            (ml "jsmod_done", Nil)
+        ]
+        freeArgs args; seqList [result; result2]
 
     | PJsOp(JsStrictEq), [a; b] ->
         // Strict equality: compare raw tagged values, return tagged bool
@@ -666,6 +695,7 @@ let compileToBytes (backend: IBackend) (expr: Expr) : byte[] =
         FreeRegs = [1; 2; 3; 4; 5; 6; 7]  // 7 allocatable registers!
         VarLoc = Dictionary()
         NextStackOffset = -8  // Start at -8 because [RBP+0] holds saved RBP
+        NextLabelId = 0
     }
 
     let body = compile ctx expr

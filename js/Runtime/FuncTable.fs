@@ -1,55 +1,68 @@
 /// Global function table: maps integer indices to code addresses.
 /// Closures store an SMI index into this table instead of raw code pointers.
 /// This keeps code addresses off the heap so GC never sees stale pointers.
+/// Uses native memory (AllocHGlobal) to prevent GC from scanning the table
+/// and misinterpreting native code addresses as managed object references.
 module Js.Runtime.FuncTable
 
-/// Backing store (pinned for stable address accessible from JIT code)
-let mutable private table: int64[] = Array.zeroCreate 65536
-let mutable private handle: System.Runtime.InteropServices.GCHandle =
-    System.Runtime.InteropServices.GCHandle.Alloc(table, System.Runtime.InteropServices.GCHandleType.Pinned)
+open System.Runtime.InteropServices
+
+let mutable private capacity = 65536
+let mutable private tablePtr: nativeint = Marshal.AllocHGlobal(capacity * 8)
 let mutable private count = 0
 
-/// Get the base address of the function table (stable, pinned)
-let baseAddress () : nativeint =
-    handle.AddrOfPinnedObject()
+// Zero-initialize
+do
+    for i in 0..capacity-1 do
+        Marshal.WriteInt64(tablePtr + nativeint (i * 8), 0L)
+
+/// Get the base address of the function table (stable native pointer)
+let baseAddress () : nativeint = tablePtr
 
 /// Get current count of allocated slots
 let getCount () : int = count
 
 /// Allocate a slot (placeholder), return its index. Address set later via patch.
 let allocSlot () : int =
-    if count >= table.Length then
+    if count >= capacity then
         eprintfn "CRITICAL: FuncTable reallocation at count=%d! Base address will change!" count
-        let oldBase = handle.AddrOfPinnedObject()
-        handle.Free()
-        let newTable = Array.zeroCreate (table.Length * 2)
-        System.Array.Copy(table, newTable, table.Length)
-        table <- newTable
-        handle <- System.Runtime.InteropServices.GCHandle.Alloc(table, System.Runtime.InteropServices.GCHandleType.Pinned)
-        let newBase = handle.AddrOfPinnedObject()
-        eprintfn "  Old base: 0x%X  New base: 0x%X" oldBase newBase
+        let oldBase = tablePtr
+        let newCapacity = capacity * 2
+        let newPtr = Marshal.AllocHGlobal(newCapacity * 8)
+        // Copy old data
+        for i in 0..capacity-1 do
+            Marshal.WriteInt64(newPtr + nativeint (i * 8), Marshal.ReadInt64(oldBase + nativeint (i * 8)))
+        // Zero-initialize new slots
+        for i in capacity..newCapacity-1 do
+            Marshal.WriteInt64(newPtr + nativeint (i * 8), 0L)
+        Marshal.FreeHGlobal(oldBase)
+        tablePtr <- newPtr
+        capacity <- newCapacity
+        eprintfn "  Old base: 0x%X  New base: 0x%X" oldBase newPtr
     let idx = count
-    table.[idx] <- 0L
+    Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
     count <- count + 1
     idx
 
 /// Register a code address, return its index
 let register (codeAddr: int64) : int =
     let idx = allocSlot ()
-    table.[idx] <- codeAddr
+    Marshal.WriteInt64(tablePtr + nativeint (idx * 8), codeAddr)
     idx
 
 /// Patch slot at index with a real address
 let patch (idx: int) (codeAddr: int64) =
-    table.[idx] <- codeAddr
+    Marshal.WriteInt64(tablePtr + nativeint (idx * 8), codeAddr)
 
 /// Look up a code address by index
 let lookup (idx: int) : int64 =
-    table.[idx]
+    Marshal.ReadInt64(tablePtr + nativeint (idx * 8))
 
 /// Reset (for testing)
 let reset () =
-    handle.Free()
-    table <- Array.zeroCreate 256
-    handle <- System.Runtime.InteropServices.GCHandle.Alloc(table, System.Runtime.InteropServices.GCHandleType.Pinned)
+    Marshal.FreeHGlobal(tablePtr)
+    capacity <- 256
+    tablePtr <- Marshal.AllocHGlobal(capacity * 8)
+    for i in 0..capacity-1 do
+        Marshal.WriteInt64(tablePtr + nativeint (i * 8), 0L)
     count <- 0

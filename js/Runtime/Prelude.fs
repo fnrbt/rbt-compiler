@@ -49,7 +49,7 @@ var Math = {
     min: function(a, b) { return a < b ? a : b; },
     trunc: function(x) { return x > 0 ? $math_floor(x) : $math_ceil(x); },
     sign: function(x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); },
-    random: function() { return 0; },
+    random: function() { return $math_random(0); },
     pow: function(x, y) { return $math_pow(x, y); },
     sqrt: function(x) { return $math_sqrt(x); },
     log: function(x) { return $math_log(x); },
@@ -101,7 +101,7 @@ var Object = {
         $obj_set_prop_flags(obj, key, flags);
         return obj;
     },
-    getPrototypeOf: function(obj) { return undefined; },
+    getPrototypeOf: function(obj) { return $obj_get_prototype(obj); },
     getOwnPropertyDescriptor: function(obj, key) {
         var flags = $obj_get_prop_flags(obj, key);
         if (flags === -1) return undefined;
@@ -114,7 +114,7 @@ var Object = {
         };
     },
     getOwnPropertyNames: function(obj) { return $obj_keys(obj); },
-    create: function(proto) { return {}; },
+    create: function(proto) { return $obj_create(proto); },
     freeze: function(obj) { return obj; },
     seal: function(obj) { return obj; },
     isFrozen: function(obj) { return false; },
@@ -168,13 +168,34 @@ var JSON = {
 };
 
 var console = {
-    log: function() {},
-    warn: function() {},
-    error: function() {}
+    log: function() {
+        var args = $build_arguments();
+        for (var i = 0; i < args.length; i++) {
+            if (i > 0) { $console_log_space(0); }
+            $console_log_val(args[i]);
+        }
+        $console_log_newline(0);
+    },
+    warn: function() {
+        var args = $build_arguments();
+        for (var i = 0; i < args.length; i++) {
+            if (i > 0) { $console_log_space(0); }
+            $console_log_val(args[i]);
+        }
+        $console_log_newline(0);
+    },
+    error: function() {
+        var args = $build_arguments();
+        for (var i = 0; i < args.length; i++) {
+            if (i > 0) { $console_log_space(0); }
+            $console_log_val(args[i]);
+        }
+        $console_log_newline(0);
+    }
 };
 
 var Date = {
-    now: function() { return 0; }
+    now: function() { return $date_now(0); }
 };
 
 var Symbol = {
@@ -189,6 +210,19 @@ var isFinite = function(x) { return $number_isFinite(x); };
 var parseInt = function(s) { return $parseInt(s); };
 var parseFloat = function(s) { return $to_number(s); };
 
+var Promise = {
+    resolve: function(value) {
+        var p = $promise_create(0);
+        $promise_resolve(p, value);
+        return p;
+    },
+    reject: function(reason) {
+        var p = $promise_create(0);
+        $promise_reject(p, reason);
+        return p;
+    }
+};
+
 var __globals = {
     Array: Array,
     Math: Math,
@@ -199,6 +233,7 @@ var __globals = {
     JSON: JSON,
     console: console,
     Date: Date,
+    Promise: Promise,
     isNaN: isNaN,
     isFinite: isFinite,
     parseInt: parseInt,
@@ -254,7 +289,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
 
         // Extract and register each global object
         let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
-                           "Symbol"; "JSON"; "console"; "Date";
+                           "Symbol"; "JSON"; "console"; "Date"; "Promise";
                            "isNaN"; "isFinite"; "parseInt"; "parseFloat"]
         let mutable registered = 0
         for name in globalNames do
@@ -293,6 +328,22 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr) fnProtoValue
             printfn "  Function.prototype stored at offset %d" fnProtoValue
 
+        // Populate globalThis with all registered globals
+        // globalThis is the object at ContextOffsets.GlobalThis
+        for name in globalNames do
+            match Js.Runtime.NetRuntime.tryGetGlobal name with
+            | Some value ->
+                Js.Runtime.NetRuntime.setGlobalProperty name value
+            | None -> ()
+        // Also set NaN, Infinity, undefined on globalThis
+        Js.Runtime.NetRuntime.setGlobalProperty "NaN" (int64 nanValue.Bits)
+        Js.Runtime.NetRuntime.setGlobalProperty "Infinity" (int64 infValue.Bits)
+        Js.Runtime.NetRuntime.setGlobalProperty "undefined" (int64 Js.Value.Tagged.jsUndefined)
+        // Set globalThis as its own property and register it as a global
+        let globalThisOff = Js.Runtime.NetRuntime.getGlobalThis()
+        Js.Runtime.NetRuntime.setGlobalProperty "globalThis" globalThisOff
+        Js.Runtime.NetRuntime.setGlobal "globalThis" globalThisOff
+
         printfn "  Prelude loaded (%d globals)" registered
     else
         printfn "  Prelude failed to return globals object (tag=%d)" tag
@@ -302,7 +353,7 @@ let isGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
     | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" -> true
-    | "JSON" | "Date" | "isNaN" | "isFinite" -> true
+    | "JSON" | "Date" | "isNaN" | "isFinite" | "Error" -> true
     | "NaN" | "Infinity" -> true
     | "undefined" | "null" | "true" | "false" -> true
     | "globalThis" -> true

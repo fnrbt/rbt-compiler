@@ -9,14 +9,38 @@ open Js.Object.JsObject
 
 module Tagged = Js.Value.Tagged
 
-/// Default heap size (4 MB total, 2MB per semispace)
+/// Default heap size (128 MB total, 64MB per semispace)
 [<Literal>]
-let DEFAULT_HEAP_SIZE = 4 * 1024 * 1024
+let DEFAULT_HEAP_SIZE = 128 * 1024 * 1024
+
+/// Size of RuntimeContext struct (must match Context.fs)
+/// Context is allocated immediately before heap memory so R14 can serve
+/// as both heap base and context base (via negative offsets).
+[<Literal>]
+let CONTEXT_SIZE = 192
+
+/// Context prefix: context is allocated at the start of the memory block,
+/// heap memory starts at offset CONTEXT_SIZE from the allocation base.
+/// This lets JIT code access context fields at [R14 - CONTEXT_SIZE + fieldOffset]
+/// while R14 points to heap base.
 
 /// Two-space heap allocator
+/// Memory layout: [Context (192 bytes)][Heap space 0][Heap space 1][Permanent]
 type Heap(size: int) =
-    let memory = Marshal.AllocHGlobal(nativeint size)
+    // Permanent space for property name strings (never collected)
+    let permSize = max 32768 (size / 10)
+    // Allocate extra space for context prefix + permanent space
+    let totalAlloc = CONTEXT_SIZE + size + permSize
+    let rawMemory = Marshal.AllocHGlobal(nativeint totalAlloc)
+    // Zero the context prefix
+    do for i in 0..CONTEXT_SIZE-1 do Marshal.WriteByte(rawMemory + nativeint i, 0uy)
+    // Heap memory starts after context
+    let memory = rawMemory + nativeint CONTEXT_SIZE
     let spaceSize = size / 2
+
+    // Permanent space starts after both semispaces
+    let permBase = memory + nativeint size
+    let mutable permFree = 0
 
     // Current semispace (0 or 1)
     let mutable currentSpace = 0
@@ -24,6 +48,12 @@ type Heap(size: int) =
     // With compressed pointers, offset 0 would compress to 0 which looks like null
     // Starting at 8 ensures all valid objects have non-zero compressed offsets
     let mutable nextFree = 8
+
+    /// Raw allocation base (context prefix + heap)
+    member _.MemoryBase = rawMemory
+
+    /// Context address (start of context prefix, immediately before heap)
+    member _.ContextBase = rawMemory
 
     /// Get base of current from-space
     member _.FromSpaceBase() =
@@ -56,13 +86,21 @@ type Heap(size: int) =
 
     /// Sync nextFree with JIT's allocation pointer
     /// jitAllocPtr is the absolute pointer; convert to offset from fromSpace
+    /// Handles GC semispace flips: if pointer is in the other space, flip first
     member this.SyncWithJitAllocPtr(jitAllocPtr: nativeint) =
         let fromBase = this.FromSpaceBase()
         let offset = int (jitAllocPtr - fromBase)
         if offset >= 8 && offset <= spaceSize then
             nextFree <- offset
         else
-            eprintfn "WARNING: Invalid JIT allocPtr 0x%X (fromBase=0x%X, offset=%d)" jitAllocPtr fromBase offset
+            // Check if GC flipped the semispaces
+            let otherBase = this.ToSpaceBase()
+            let otherOffset = int (jitAllocPtr - otherBase)
+            if otherOffset >= 8 && otherOffset <= spaceSize then
+                currentSpace <- 1 - currentSpace
+                nextFree <- otherOffset
+            else
+                eprintfn "WARNING: Invalid JIT allocPtr 0x%X (fromBase=0x%X, offset=%d)" jitAllocPtr fromBase offset
 
     /// Flip spaces (called after GC)
     member this.FlipSpaces(newFree: int) =
@@ -101,6 +139,31 @@ type Heap(size: int) =
         let ptr = this.AllocString(s)
         ofString ptr
 
+    /// Allocate raw bytes in permanent space (never collected by GC)
+    /// Returns absolute pointer. Compressed pointer = ptr - memory (heapBase).
+    member _.AllocPermanent(bytes: int) : nativeint =
+        let aligned = (bytes + 7) &&& ~~~7
+        if permFree + aligned > permSize then
+            failwith "Permanent space overflow"
+        let ptr = permBase + nativeint permFree
+        permFree <- permFree + aligned
+        ptr
+
+    /// Allocate a string in permanent space (never collected by GC)
+    member this.AllocPermanentString(s: string) : nativeint =
+        let numCodeUnits = s.Length
+        let ptr = this.AllocPermanent(4 + numCodeUnits * 2)
+        let header = 1 ||| (numCodeUnits <<< 16)
+        Marshal.WriteInt32(ptr, header)
+        for i = 0 to numCodeUnits - 1 do
+            Marshal.WriteInt16(ptr + nativeint (4 + i * 2), int16 s.[i])
+        ptr
+
+    /// Allocate a permanent string and return as JsValue
+    member this.AllocPermanentStringValue(s: string) : JsValue =
+        let ptr = this.AllocPermanentString(s)
+        ofString ptr
+
     /// Read a string from a string pointer
     /// Layout: [tag:4][cu0:2][cu1:2]...
     member _.ReadString(ptr: nativeint) : string =
@@ -126,7 +189,7 @@ type Heap(size: int) =
 
     interface IDisposable with
         member _.Dispose() =
-            Marshal.FreeHGlobal(memory)
+            Marshal.FreeHGlobal(rawMemory)
 
 /// Global heap instance
 let mutable globalHeap : Heap option = None

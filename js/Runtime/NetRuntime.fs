@@ -20,6 +20,9 @@ let initGlobalThis () : int64 =
         let numSlots = 256
         let size = objectSize numSlots  // 8 + 256*4 = 1032 bytes
         let objPtr = heap.AllocRaw(size)
+        // Write uniform header: tag=2 (Object), slotCount in upper bits
+        let header = 2 ||| (numSlots <<< 16)
+        Marshal.WriteInt32(objPtr, header)
         initObject objPtr
         initSlots objPtr numSlots
         // Convert absolute pointer to heap offset (Val)
@@ -71,6 +74,18 @@ let hasGlobal (name: string) : bool =
 /// Get all global names
 let getGlobalNames () : string list =
     globalStore |> Map.toList |> List.map fst
+
+/// Register globalStore as GC managed roots.
+/// Called once during init. The GC will read/update these entries during collection.
+let registerGlobalStoreAsGcRoots () =
+    let getter () =
+        globalStore |> Map.toArray
+    let setter (updated: (string * int64) array) =
+        let mutable newStore = Map.empty
+        for (name, value) in updated do
+            newStore <- Map.add name value newStore
+        globalStore <- newStore
+    Js.Runtime.Gc.registerManagedRoots getter setter
 
 // ============================================================================
 // Value Display (used by Program.fs for test output)

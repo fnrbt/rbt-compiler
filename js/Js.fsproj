@@ -26,6 +26,7 @@
     <Compile Include="Runtime\BuiltinRegistry.fs" />
     <Compile Include="Runtime\SpecBuiltins.fs" />
     <Compile Include="Runtime\Builtins.fs" />
+    <Compile Include="Runtime\Gc.fs" />
 
     <!-- .NET runtime helpers (globalThis, global store, display) -->
     <Compile Include="Runtime\NetRuntime.fs" />

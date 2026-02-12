@@ -440,12 +440,26 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
             let ss, valE = exprOf gen value
             wrapStmts (ss @ [C.SSet(name, valE)]) (C.THalt(C.EVar name))
 
-    | HL.Seq(e1, e2) ->
-        if hasControlFlow e1 then
-            // Use TSeqTerm to avoid duplicating e2 into every branch of e1
-            C.TSeqTerm(convertTerm gen e1, convertTerm gen e2)
-        else
-            wrapStmts (stmtsOf gen e1) (convertTerm gen e2)
+    | HL.Seq(_, _) ->
+        // Flatten non-control-flow prefix iteratively to avoid stack overflow
+        let stmts = ResizeArray<C.Stmt>()
+        let mutable cur = e
+        let mutable keepFlattening = true
+        while keepFlattening do
+            match cur with
+            | HL.Seq(e1, e2) when not (hasControlFlow e1) ->
+                stmts.AddRange(stmtsOf gen e1)
+                cur <- e2
+            | _ ->
+                keepFlattening <- false
+        // cur is either a control-flow Seq or a terminal — recurse (bounded depth)
+        let result =
+            match cur with
+            | HL.Seq(e1, e2) ->
+                C.TSeqTerm(convertTerm gen e1, convertTerm gen e2)
+            | _ ->
+                convertTerm gen cur
+        wrapStmts (List.ofSeq stmts) result
 
     | HL.If(cond, thn, els) ->
         let ss, condE = exprOf gen cond
@@ -555,11 +569,25 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
             let ss, valE = exprOf gen value
             wrapStmts (ss @ [C.SSet(name, valE)]) (C.TContinue(0, []))
 
-    | HL.Seq(e1, e2) ->
-        if hasControlFlow e1 then
-            C.TSeqTerm(convertTerm gen e1, convertTermLoop gen e2)
-        else
-            wrapStmts (stmtsOf gen e1) (convertTermLoop gen e2)
+    | HL.Seq(_, _) ->
+        // Flatten non-control-flow prefix iteratively to avoid stack overflow
+        let stmts = ResizeArray<C.Stmt>()
+        let mutable cur = e
+        let mutable keepFlattening = true
+        while keepFlattening do
+            match cur with
+            | HL.Seq(e1, e2) when not (hasControlFlow e1) ->
+                stmts.AddRange(stmtsOf gen e1)
+                cur <- e2
+            | _ ->
+                keepFlattening <- false
+        let result =
+            match cur with
+            | HL.Seq(e1, e2) ->
+                C.TSeqTerm(convertTerm gen e1, convertTermLoop gen e2)
+            | _ ->
+                convertTermLoop gen cur
+        wrapStmts (List.ofSeq stmts) result
 
     | HL.If(cond, thn, els) ->
         let ss, condE = exprOf gen cond

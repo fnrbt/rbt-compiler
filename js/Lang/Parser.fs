@@ -53,6 +53,8 @@ let private tryConsumeIdent state =
     | TIdent n -> advance state |> ignore; Some n
     | TFrom -> advance state |> ignore; Some "from"
     | TAs -> advance state |> ignore; Some "as"
+    // undefined/NaN/Infinity are not reserved words in JS, allow as identifiers
+    | TUndefined -> advance state |> ignore; Some "undefined"
     | _ -> None
 
 // ============================================================================
@@ -274,28 +276,33 @@ and private parseObjectLiteral state =
     ) |> EObject
 
 and private parseArrayLiteral state =
-    bracketed state TLBracket TRBracket (fun state ->
-        sepByUntil state TRBracket TComma (fun state ->
-            if matchTok state TDotDotDot then
-                ESpread(parseAssignment state)
-            else
-                parseAssignment state)
-    ) |> EArray
+    expect state TLBracket
+    let mutable items = []
+    while not (check state TRBracket) && not (atEnd state) do
+        if check state TComma then
+            // Elision: [,x] or [x,,y] — insert undefined for elided element
+            items <- EUndefined :: items
+            advance state |> ignore
+        else
+            let item =
+                if matchTok state TDotDotDot then ESpread(parseAssignment state)
+                else parseAssignment state
+            items <- item :: items
+            if not (check state TRBracket) then
+                expect state TComma
+    expect state TRBracket
+    EArray(List.rev items)
 
 and private parseFunctionExpr state =
     expect state TFunction
     // Check for generator: function* ...
     if matchTok state TStar then
-        let name = optional state (TIdent "_") (fun () ->
-            match advance state with TIdent n -> n | _ -> failwith "unreachable"
-        )
+        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
         EGeneratorFunction(name, parameters, defaultStmts @ body)
     else
-        let name = optional state (TIdent "_") (fun () ->
-            match advance state with TIdent n -> n | _ -> failwith "unreachable"
-        )
+        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
         EFunction(name, parameters, injectArguments parameters (defaultStmts @ body))
@@ -303,9 +310,7 @@ and private parseFunctionExpr state =
 and private parseAsyncFunctionExpr state =
     expect state TAsync
     expect state TFunction
-    let name = optional state (TIdent "_") (fun () ->
-        match advance state with TIdent n -> n | _ -> failwith "unreachable"
-    )
+    let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
     let (parameters, defaultStmts) = parseParametersWithDefaults state
     let body = parseBlock state
     EAsyncFunction(name, parameters, defaultStmts @ body)
@@ -471,6 +476,7 @@ and private parseCall state =
 
 and private parseUnary state =
     match peek state with
+    | TPlus -> advance state |> ignore; EUnary(Pos, parseUnary state)
     | TMinus -> advance state |> ignore; EUnary(Neg, parseUnary state)
     | TNot -> advance state |> ignore; EUnary(Not, parseUnary state)
     | TTypeOf -> advance state |> ignore; EUnary(TypeOf, parseUnary state)
@@ -1102,32 +1108,38 @@ and private parseSwitch state =
     expect state TSwitch
     let expr = bracketed state TLParen TRParen parseExpr
     expect state TLBrace
-    let cases = parseSwitchCases state []
+    let cases = parseSwitchCases state
     expect state TRBrace
-    SSwitch(expr, List.rev cases)
+    SSwitch(expr, cases)
 
-and private parseSwitchCases state acc =
-    match peek state with
-    | TRBrace -> acc
-    | TCase ->
-        advance state |> ignore
-        let test = parseExpr state
-        expect state TColon
-        let body = parseCaseBody state []
-        parseSwitchCases state ({ Test = Some test; Body = List.rev body } :: acc)
-    | TDefault ->
-        advance state |> ignore
-        expect state TColon
-        let body = parseCaseBody state []
-        parseSwitchCases state ({ Test = None; Body = List.rev body } :: acc)
-    | _ -> failwith "Expected case or default in switch"
+and private parseSwitchCases state =
+    let cases = ResizeArray<SwitchCase>()
+    let mutable keepGoing = true
+    while keepGoing do
+        match peek state with
+        | TRBrace -> keepGoing <- false
+        | TCase ->
+            advance state |> ignore
+            let test = parseExpr state
+            expect state TColon
+            let body = parseCaseBody state
+            cases.Add({ Test = Some test; Body = body })
+        | TDefault ->
+            advance state |> ignore
+            expect state TColon
+            let body = parseCaseBody state
+            cases.Add({ Test = None; Body = body })
+        | _ -> failwith "Expected case or default in switch"
+    Seq.toList cases
 
-and private parseCaseBody state acc =
-    match peek state with
-    | TCase | TDefault | TRBrace -> acc
-    | _ ->
-        let stmt = parseStmt state
-        parseCaseBody state (stmt :: acc)
+and private parseCaseBody state =
+    let stmts = ResizeArray<Stmt>()
+    let mutable keepGoing = true
+    while keepGoing do
+        match peek state with
+        | TCase | TDefault | TRBrace -> keepGoing <- false
+        | _ -> stmts.Add(parseStmt state)
+    Seq.toList stmts
 
 and private parseFor state =
     expect state TFor
@@ -1512,5 +1524,4 @@ and private parseClassDecl state =
 let parse (input: string) : Program =
     let tokens = Lexer.tokenize input
     let state = createWithInput tokens input
-    let stmts = manyUntil state TEof (fun state -> parseStmt state)
-    stmts
+    manyUntil state TEof (fun state -> parseStmt state)
