@@ -51,6 +51,7 @@ let mutable private linearityFuncTableIndices = System.Collections.Generic.Dicti
 let getLinearityFuncTableIndices() =
     linearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
 
+
 /// Reserve a funcTable slot for a Linearity function and return the Smi-encoded index
 let private reserveFuncTableSlot (funcName: string) : int64 =
     match linearityFuncTableIndices.TryGetValue(funcName) with
@@ -65,6 +66,8 @@ let private reserveFuncTableSlot (funcName: string) : int64 =
 // ============================================================================
 
 type LowerCtx = {
+    /// Name of current function (for diagnostics)
+    FuncName: string
     /// Map from string variable names to virtual registers
     Vars: System.Collections.Generic.Dictionary<string, Low.VReg>
     /// Next available virtual register
@@ -83,6 +86,8 @@ type LowerCtx = {
     ClosureConts: System.Collections.Generic.Dictionary<string, int>
     /// When true, internal closure/continuation calls use JsCallIndirect convention
     JsCallConvention: bool
+    /// VRegs allocated as fallback for undefined variables (need initialization)
+    UninitVRegs: ResizeArray<Low.VReg>
 }
 
 /// Check if an expression contains AppCont to a specific continuation
@@ -162,9 +167,10 @@ let getVar (ctx: LowerCtx) (name: string) : Low.VReg =
     | false, _ ->
         // Variable not found - this indicates a bug in linearization
         // (variable used before being defined)
-        printfn "WARNING: Variable '%s' used but not defined (allocating VReg %d)" name ctx.NextVReg
+        eprintfn "WARNING: Variable '%s' used but not defined in func '%s' (allocating VReg %d)" name ctx.FuncName ctx.NextVReg
         let v = fresh ctx
         ctx.Vars.[name] <- v
+        ctx.UninitVRegs.Add(v)
         v
 
 let bindVar (ctx: LowerCtx) (name: string) : Low.VReg =
@@ -198,6 +204,12 @@ let lowerPrim (p: LPrim) : Low.Primop =
 // ============================================================================
 // Main lowering
 // ============================================================================
+
+/// Wrap body with LetAtom initializations for undefined variables.
+/// Uses tagged undefined value (0b011 = 3) so unresolved vars are safely undefined.
+let prependUninitInits (ctx: LowerCtx) (body: Low.Expr) : Low.Expr =
+    ctx.UninitVRegs |> Seq.fold (fun acc vreg ->
+        Low.LetAtom(vreg, Low.Lit 3L, acc)) body
 
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     // Iterate down the linear body chain, collecting wrapper frames
@@ -505,6 +517,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             // Create a fresh context for the continuation function
             // First parameter is 'env' (the closure pointer), rest are the actual params
             let contCtx = {
+                FuncName = ctx.FuncName + "/" + name
                 Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
                 NextVReg = 0
                 PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
@@ -512,13 +525,14 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 LiftedConts = ctx.LiftedConts  // Share lifted conts collection
                 ClosureConts = System.Collections.Generic.Dictionary<string, int>()  // Fresh for nested
                 JsCallConvention = ctx.JsCallConvention
+                UninitVRegs = ResizeArray<Low.VReg>()
             }
             // Bind parameters to VRegs (env is first if present)
             pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
             contCtx.NextVReg <- List.length pars
 
             // Lower the continuation body
-            let lowContBody = lower contCtx contBody
+            let lowContBody = lower contCtx contBody |> prependUninitInits contCtx
 
             // Add to lifted functions
             let contFun: Low.FunDef = {
@@ -651,15 +665,23 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 // Entry points
 // ============================================================================
 
+/// FuncTable indices to pre-seed before lowering (set before calling lowerProgram)
+let mutable preseedIndices: (string * int) list = []
+
 /// Lower a linear program to LowIR
 let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
     // Reset Linearity funcTable tracking for fresh compilation
     linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
+    // Apply pre-seeded FuncTable indices (for lazy compilation — reuse JsToIR indices)
+    for (name, idx) in preseedIndices do
+        linearityFuncTableIndices.[name] <- idx
+    preseedIndices <- []
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 
     let lowerFun (f: LFunDef) : Low.FunDef =
         let ctx = {
+            FuncName = f.Name
             Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
             NextVReg = 0
             PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
@@ -667,14 +689,17 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
             LiftedConts = liftedConts
             ClosureConts = System.Collections.Generic.Dictionary<string, int>()
             JsCallConvention = jsCallConvention
+            UninitVRegs = ResizeArray<Low.VReg>()
         }
         f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
         ctx.NextVReg <- List.length f.Params
+        let body = lower ctx f.Body
         { Low.Name = f.Name
           Low.Params = List.length f.Params
-          Low.Body = lower ctx f.Body }
+          Low.Body = prependUninitInits ctx body }
 
     let mainCtx = {
+        FuncName = "<main>"
         Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
         NextVReg = 0
         PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
@@ -682,10 +707,13 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
         LiftedConts = liftedConts
         ClosureConts = System.Collections.Generic.Dictionary<string, int>()
         JsCallConvention = jsCallConvention
+        UninitVRegs = ResizeArray<Low.VReg>()
     }
 
-    let loweredFunctions = prog.Functions |> List.map lowerFun
-    let loweredMain = lower mainCtx prog.Main
+    let loweredFunctions = prog.Functions |> List.map (fun f ->
+        eprintfn "[lower] function '%s' params=[%s]" f.Name (String.concat ", " f.Params)
+        lowerFun f)
+    let loweredMain = lower mainCtx prog.Main |> prependUninitInits mainCtx
 
     // Combine original functions with lifted continuations
     { Low.Functions = loweredFunctions @ (liftedConts |> Seq.toList)

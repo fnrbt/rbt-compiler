@@ -120,9 +120,31 @@ var Object = {
     isFrozen: function(obj) { return false; },
     isSealed: function(obj) { return false; },
     prototype: {
+        hasOwnProperty: function(key) {
+            var self = $this_arg();
+            return $obj_get_prop_flags(self, key) !== -1;
+        },
         toString: function() {
             var self = $this_arg();
             return $obj_tostring_tag(self);
+        },
+        propertyIsEnumerable: function(key) {
+            var self = $this_arg();
+            var flags = $obj_get_prop_flags(self, key);
+            if (flags === -1) return false;
+            return (flags & 2) !== 0;
+        },
+        isPrototypeOf: function(obj) {
+            var self = $this_arg();
+            var proto = Object.getPrototypeOf(obj);
+            while (proto !== null && proto !== undefined) {
+                if (proto === self) return true;
+                proto = Object.getPrototypeOf(proto);
+            }
+            return false;
+        },
+        valueOf: function() {
+            return $this_arg();
         }
     }
 };
@@ -223,6 +245,8 @@ var Promise = {
     }
 };
 
+var __compiledCount = function() { return $lazy_compiled_count(); };
+
 var __globals = {
     Array: Array,
     Math: Math,
@@ -238,7 +262,8 @@ var __globals = {
     isFinite: isFinite,
     parseInt: parseInt,
     parseFloat: parseFloat,
-    __FunctionProto: __FunctionProto
+    __FunctionProto: __FunctionProto,
+    __compiledCount: __compiledCount
 };
 __globals
 """
@@ -290,7 +315,8 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         // Extract and register each global object
         let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
                            "Symbol"; "JSON"; "console"; "Date"; "Promise";
-                           "isNaN"; "isFinite"; "parseInt"; "parseFloat"]
+                           "isNaN"; "isFinite"; "parseInt"; "parseFloat";
+                           "__compiledCount"]
         let mutable registered = 0
         for name in globalNames do
             let value = getGlobalProp name
@@ -343,6 +369,11 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         let globalThisOff = Js.Runtime.NetRuntime.getGlobalThis()
         Js.Runtime.NetRuntime.setGlobalProperty "globalThis" globalThisOff
         Js.Runtime.NetRuntime.setGlobal "globalThis" globalThisOff
+        // Set self and global as aliases for globalThis (needed by lodash/UMD modules)
+        Js.Runtime.NetRuntime.setGlobalProperty "self" globalThisOff
+        Js.Runtime.NetRuntime.setGlobal "self" globalThisOff
+        Js.Runtime.NetRuntime.setGlobalProperty "global" globalThisOff
+        Js.Runtime.NetRuntime.setGlobal "global" globalThisOff
 
         printfn "  Prelude loaded (%d globals)" registered
     else
@@ -356,5 +387,6 @@ let isGlobal (name: string) : bool =
     | "JSON" | "Date" | "isNaN" | "isFinite" | "Error" -> true
     | "NaN" | "Infinity" -> true
     | "undefined" | "null" | "true" | "false" -> true
-    | "globalThis" -> true
+    | "globalThis" | "self" | "global" -> true
+    | "__compiledCount" -> true
     | _ -> false

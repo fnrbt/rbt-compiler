@@ -346,6 +346,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         AVar resultVar
 
     | C.TBreak(depth, values) ->
+        if depth >= ctx.CtrlStack.Length then
+            failwithf "TBreak depth %d exceeds CtrlStack length %d" depth ctx.CtrlStack.Length
         let frame = ctx.CtrlStack.[depth]
         let (target, resultVar) =
             match frame with
@@ -358,6 +360,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         AUndefined
 
     | C.TContinue(depth, _) ->
+        if depth >= ctx.CtrlStack.Length then
+            failwithf "TContinue depth %d exceeds CtrlStack length %d" depth ctx.CtrlStack.Length
         let frame = ctx.CtrlStack.[depth]
         let loopHead = match frame with
                        | LoopFrame(lh, _, _) -> lh
@@ -507,7 +511,11 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
 let convert (m: C.Module) : CoreModule =
     let gen = FreshGen()
     let extras = ResizeArray<CoreFunDef>()
-    let functions = m.Functions |> List.map (convertFunction gen extras)
+    let functions = m.Functions |> List.map (fun f ->
+        try convertFunction gen extras f
+        with ex ->
+            eprintfn "[CoreToCFG] CRASH in function '%s': %s" f.Name ex.Message
+            reraise())
 
     let mainGen = FreshGen()
     let mainBb = BlockBuilder(mainGen)

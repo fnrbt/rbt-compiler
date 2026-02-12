@@ -53,6 +53,8 @@ let private tryConsumeIdent state =
     | TIdent n -> advance state |> ignore; Some n
     | TFrom -> advance state |> ignore; Some "from"
     | TAs -> advance state |> ignore; Some "as"
+    | TOf -> advance state |> ignore; Some "of"
+    | TStatic -> advance state |> ignore; Some "static"
     // undefined/NaN/Infinity are not reserved words in JS, allow as identifiers
     | TUndefined -> advance state |> ignore; Some "undefined"
     | _ -> None
@@ -132,6 +134,8 @@ let rec private parsePrimary state =
         // Contextual keywords usable as identifiers
         | TFrom -> advance state |> ignore; EVar "from"
         | TAs -> advance state |> ignore; EVar "as"
+        | TOf -> advance state |> ignore; EVar "of"
+        | TStatic -> advance state |> ignore; EVar "static"
         | TTemplateNoSub s -> advance state |> ignore; EString s
         | TTemplateHead _ -> parseTemplateLiteral state
         | TLParen -> bracketed state TLParen TRParen parseExpr
@@ -1059,29 +1063,31 @@ and private parseFunctionDecl state =
     expect state TFunction
     // Check for generator: function* name() { ... }
     if matchTok state TStar then
-        match advance state with
-        | TIdent name ->
+        match tryConsumeIdent state with
+        | Some name ->
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
             SGeneratorFunction(name, parameters, defaultStmts @ body)
-        | _ -> failwith "Expected generator function name"
+        | None -> failwith "Expected generator function name"
     else
-        match advance state with
-        | TIdent name ->
+        match tryConsumeIdent state with
+        | Some name ->
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
             SFunction(name, parameters, injectArguments parameters (defaultStmts @ body))
-        | _ -> failwith "Expected function name"
+        | None ->
+            let info = state.Tokens.[state.Pos]
+            failwithf "Expected function name but got %A at line %d col %d" info.Token info.Line info.Column
 
 and private parseAsyncFunctionDecl state =
     expect state TAsync
     expect state TFunction
-    match advance state with
-    | TIdent name ->
+    match tryConsumeIdent state with
+    | Some name ->
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
         SAsyncFunction(name, parameters, defaultStmts @ body)
-    | _ -> failwith "Expected function name"
+    | None -> failwith "Expected function name"
 
 and private parseIf state =
     expect state TIf

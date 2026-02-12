@@ -198,7 +198,9 @@ let private runWithLargeStack (f: unit -> 'T) : 'T =
         with e -> exn <- e
     workerWork.Release() |> ignore
     workerDone.Wait()
-    if exn <> null then raise exn
+    if exn <> null then
+        eprintfn "Inner stack trace: %s" exn.StackTrace
+        raise exn
     result
 
 /// Compile HL.Module through pipeline to CpsProgram
@@ -219,6 +221,23 @@ let dumpTimingStats () =
             compileCount timeCps timeLinearity timeLower timeCodegen timeTotal
     if Js.IR.LowCodeGen.gcCheckCount > 0 then
         eprintfn "[gc] %d allocation checks (trampoline=0x%X)" Js.IR.LowCodeGen.gcCheckCount Js.Runtime.Gc.gcEntryPointAddr
+
+/// Accumulated lazy compilation metrics
+let mutable private lazyTotalIRFunctions = 0
+let mutable private lazyEagerCount = 0
+let mutable private lazyDeferrableCount = 0
+let mutable private lazyEagerBytes = 0
+let mutable private lazyDeferredBytes = 0
+let mutable private lazyDeferredModules = 0
+let mutable private lazyCompilations = 0
+let mutable private lastMainModuleCodeSize = 0
+
+let dumpLazyCompileStats () =
+    if lazyCompilations > 0 then
+        eprintfn "[lazy-compile] %d compilation(s): %d total IR functions, %d eager, %d deferrable"
+            lazyCompilations lazyTotalIRFunctions lazyEagerCount lazyDeferrableCount
+        eprintfn "[lazy-compile] eager=%d bytes, deferred=%d bytes (%d mini-modules), total=%d bytes"
+            lazyEagerBytes lazyDeferredBytes lazyDeferredModules (lazyEagerBytes + lazyDeferredBytes)
 
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
@@ -319,8 +338,31 @@ let private allFunDefs = System.Collections.Generic.Dictionary<string, HL.FunDef
 /// Maps function name -> FuncTable index (for escaping functions)
 let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>()
 
+/// Reverse mapping: FuncTable index -> function name (for lazy compilation callback)
+let private ftIdxToName = System.Collections.Generic.Dictionary<int, string>()
+
 /// Tracks which functions have already been compiled via compileMiniModule
 let private compiledFunctions = System.Collections.Generic.HashSet<string>()
+
+// ============================================================================
+// Lazy Compilation Infrastructure
+// ============================================================================
+
+/// Delegate type for the lazy compile callback from JIT stubs
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type LazyCompileDelegate = delegate of int32 -> unit
+
+/// JIT reference for lazy compilation callback
+let mutable private lazyJit: JitCompiler option = None
+
+/// Native int64 counter of lazily compiled functions (read by __compiledCount builtin)
+let mutable private lazyCompileCounterAddr: nativeint = 0n
+
+/// Prevent GC from collecting the delegate
+let mutable private lazyCallbackDelegate: LazyCompileDelegate = null
+
+/// Whether lazy trampoline has been initialized
+let mutable private lazyTrampolineInitialized = false
 
 /// Walk an HL.Expr, collecting all functions reachable via HL.Call/HL.JsCall
 let private walkCallDeps (visited: System.Collections.Generic.HashSet<string>) (expr: HL.Expr) =
@@ -411,6 +453,166 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
         (codeBase, labelOffsets, code.Length)
     )
 
+/// Lazy compilation callback — called from JIT stub when a deferred function is first invoked
+let mutable private lazyCallCount = 0
+let private compileLazyFunction (ftIdx: int32) =
+    lazyCallCount <- lazyCallCount + 1
+    eprintfn "[lazy] callback #%d enter FT#%d" lazyCallCount ftIdx
+    try
+        let idx = int ftIdx
+        // On first callback, compile ALL deferred functions at once (avoids repeated JIT→managed transitions)
+        let toCompile =
+            if lazyCallCount = 1 then
+                // Compile everything that hasn't been compiled yet
+                ftIdxToName
+                |> Seq.filter (fun kv -> not (compiledFunctions.Contains(kv.Value)))
+                |> Seq.map (fun kv -> (kv.Key, kv.Value))
+                |> Seq.toList
+            else
+                match ftIdxToName.TryGetValue(idx) with
+                | true, name when not (compiledFunctions.Contains(name)) -> [(idx, name)]
+                | _ -> []
+        match lazyJit with
+        | None -> eprintfn "[lazy] ERROR: no JIT available"
+        | Some jit ->
+            for (fIdx, name) in toCompile do
+                if not (compiledFunctions.Contains(name)) then
+                    let funDefs = collectDeps name
+                    let miniModule : HL.Module = { Functions = funDefs; Main = HL.Return [HL.Const 0L] }
+                    let (codeBase, labelOffsets, codeSize) = compileMiniModule jit miniModule
+                    for def in funDefs do
+                        compiledFunctions.Add(def.Name) |> ignore
+                        match funcNameToFtIdx.TryGetValue(def.Name) with
+                        | true, fI ->
+                            match Map.tryFind def.Name labelOffsets with
+                            | Some byteOffset ->
+                                Js.Runtime.FuncTable.patch fI (int64 codeBase + int64 byteOffset)
+                            | None -> ()
+                        | _ -> ()
+                    if lazyCompileCounterAddr <> 0n then
+                        let cur = Marshal.ReadInt64(lazyCompileCounterAddr)
+                        Marshal.WriteInt64(lazyCompileCounterAddr, cur + 1L)
+                    eprintfn "[lazy] compiled %s (FT#%d) + %d deps, %d bytes" name fIdx (List.length funDefs - 1) codeSize
+            eprintfn "[lazy] batch compiled %d functions" (List.length toCompile)
+    with ex ->
+        eprintfn "[lazy] EXCEPTION in callback: %s\n%s" ex.Message ex.StackTrace
+
+/// Assemble per-function lazy stubs + shared trampoline body
+/// Each deferrable function gets a 10-byte stub: mov edi, <ftIdx>; jmp shared_body
+/// The shared body calls the .NET callback to compile-on-demand, then tail-calls the real code.
+let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * int) list) =
+    let buf = CodeBuffer()
+
+    // --- Emit per-function stubs first ---
+    // Each stub is exactly 10 bytes: mov edi, imm32 (5B) + jmp rel32 (5B)
+    let stubCount = List.length deferrableIndices
+
+    let stubPositions = System.Collections.Generic.Dictionary<int, int>()  // ftIdx -> stub offset
+
+    for (_, ftIdx) in deferrableIndices do
+        let stubPos = buf.Position
+        stubPositions.[ftIdx] <- stubPos
+        // mov edi, <ftIdx> — 5 bytes (B8+7=BF for EDI, + imm32)
+        buf.Emit([| 0xBFuy |])
+        buf.Emit(System.BitConverter.GetBytes(int32 ftIdx))
+        // jmp rel32 — placeholder, patched after shared body is emitted
+        buf.Emit(X64.jmpRel32 0)
+
+    // --- Emit shared trampoline body ---
+    let sharedBodyPos = buf.Position
+
+    // Patch all stubs to jump to shared body
+    for (_, ftIdx) in deferrableIndices do
+        let stubJmpPos = stubPositions.[ftIdx] + 5  // offset of the jmp instruction
+        let rel = sharedBodyPos - (stubJmpPos + 5)  // rel32 from end of jmp
+        buf.PatchInt32(stubJmpPos + 1, int32 rel)
+
+    // Shared body:
+    // push rbx; push r15       — save callee-saved
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R15)
+    // mov rbx, rsp             — save stack pointer
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    // mov r15d, edi            — save FT index (callee-saved, 32-bit mov zero-extends)
+    // Encoding: MOV r32, r32 (no REX.W, but needs REX.B for R15)
+    buf.Emit([| 0x41uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.RDI) (Reg.low3 Reg.R15) |])
+    // sub rsp, 8               — align stack to 16 bytes (pushed 2 regs = 16, need +8 for alignment before call)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    // movabs rax, <callback_addr>
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(lazyCallbackDelegate)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    // call rax                 — compileLazyFunction(ftIdx in edi)
+    buf.Emit(X64.callReg Reg.RAX)
+    // mov rsp, rbx             — restore stack
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    // Extract ftIdx from R15 BEFORE restoring it
+    // mov eax, r15d            — FT index (must read before pop r15 clobbers it)
+    buf.Emit([| 0x44uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.R15) (Reg.low3 Reg.RAX) |])
+    // pop r15; pop rbx         — restore callee-saved
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    // shl rax, 3               — byte offset (idx * 8)
+    buf.Emit(X64.shlImm Reg.RAX 3)
+    // movabs rcx, <funcTableBase>
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    buf.Emit(X64.movImm64 Reg.RCX funcTableBase)
+    // add rax, rcx             — entry address
+    buf.Emit(X64.addRegReg Reg.RAX Reg.RCX)
+    // mov rax, [rax]           — load real code address
+    buf.Emit(movRegMem Reg.RAX Reg.RAX)
+    // jmp rax                  — tail call to real function
+    buf.Emit(jmpReg Reg.RAX)
+
+    let code = buf.ToArray()
+    let codeBase = jit.WriteCode(code)
+
+    // Patch FuncTable entries with stub addresses
+    for (_, ftIdx) in deferrableIndices do
+        let stubOffset = stubPositions.[ftIdx]
+        let stubAddr = int64 codeBase + int64 stubOffset
+        Js.Runtime.FuncTable.patch ftIdx stubAddr
+
+    eprintfn "[lazy] installed %d stubs + shared trampoline (%d bytes total) at base 0x%X" stubCount code.Length codeBase
+    for (name, ftIdx) in deferrableIndices do
+        let stubOffset = stubPositions.[ftIdx]
+        let stubAddr = int64 codeBase + int64 stubOffset
+        let ftEntry = Js.Runtime.FuncTable.lookup ftIdx
+        eprintfn "[lazy]   FT#%d (%s): stub=0x%X, FT entry=0x%X, match=%b" ftIdx name stubAddr ftEntry (stubAddr = ftEntry)
+    codeBase
+
+/// Initialize lazy compilation infrastructure
+/// Creates the callback delegate, allocates native counter, builds __compiledCount builtin
+let initLazyCompilation (jit: JitCompiler) =
+    if lazyTrampolineInitialized then () else
+    lazyTrampolineInitialized <- true
+
+    // Allocate native int64 counter for compiled count
+    lazyCompileCounterAddr <- Marshal.AllocHGlobal(8)
+    Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
+
+    // Create the callback delegate (prevent GC collection)
+    lazyCallbackDelegate <- LazyCompileDelegate(compileLazyFunction)
+
+    // Build __compiledCount builtin: hand-assembled 0-param function
+    // Returns the counter value as SMI: (value << 3) | 1
+    let buf = CodeBuffer()
+    // movabs rax, <counterAddr>   — 10 bytes
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 lazyCompileCounterAddr))
+    // mov rax, [rax]              — load counter value
+    buf.Emit(movRegMem Reg.RAX Reg.RAX)
+    // shl rax, 3                  — SMI shift
+    buf.Emit(X64.shlImm Reg.RAX 3)
+    // or rax, 1                   — SMI tag
+    buf.Emit(X64.orImm32 Reg.RAX 1)
+    // ret
+    buf.Emit(X64.ret ())
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "lazy_compiled_count" funcAddr 0
+    eprintfn "[lazy] initialized: counter at 0x%X, __compiledCount builtin at 0x%X (%d bytes)"
+        lazyCompileCounterAddr funcAddr code.Length
+
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
@@ -431,6 +633,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
+        lastMainModuleCodeSize <- code.Length
         let codeBase = jit.WriteCode(code)
         // Patch Linearity funcTable entries (escaping function entries handled separately)
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
@@ -476,12 +679,14 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     // Store all FunDefs for DFS dependency collection
     allFunDefs.Clear()
     funcNameToFtIdx.Clear()
+    ftIdxToName.Clear()
     compiledFunctions.Clear()
     for f in prog.Functions do allFunDefs.[f.Name] <- f
 
     let ftIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
     for KeyValue(name, idx) in ftIndices do
         funcNameToFtIdx.[name] <- idx
+        ftIdxToName.[idx] <- name
 
     // Find functions reachable from Main via direct calls (JsCall/Call).
     // These MUST be in the main compilation unit (CallLabel resolution).
@@ -492,40 +697,74 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     let deferrableNames = Set.difference escapingNames eagerNames
     let eagerFunDefs = prog.Functions |> List.filter (fun f -> not (deferrableNames.Contains f.Name))
 
-    if deferrableNames.IsEmpty then
-        // Nothing to defer — compile everything in one unit
+    let totalFunctions = List.length prog.Functions
+    let eagerCount = List.length eagerFunDefs
+    let deferrableCount = Set.count deferrableNames
+
+    if deferrableCount > 0 then
+        eprintfn "[lazy-compile] IR functions: %d total, %d eager, %d deferrable" totalFunctions eagerCount deferrableCount
+
+    lazyCompilations <- lazyCompilations + 1
+    lazyTotalIRFunctions <- lazyTotalIRFunctions + totalFunctions
+    lazyEagerCount <- lazyEagerCount + eagerCount
+    lazyDeferrableCount <- lazyDeferrableCount + deferrableCount
+
+    if deferrableNames.IsEmpty || System.Environment.GetEnvironmentVariable("JS_NO_LAZY") <> null then
+        // Nothing to defer (or lazy disabled) — compile everything in one unit
         let addr = compileProgramToMachineCode backend jit prog
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
 
+    // Pre-seed Linearity FuncTable indices with JsToIR indices so that
+    // MakeClosure in the main module uses the same FuncTable entries that
+    // get patched with lazy stubs (avoids duplicate/unpatched entries).
+    LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+
     // Compile Main + all direct-call-reachable functions
     let mainModule : HL.Module = { Functions = eagerFunDefs; Main = prog.Main }
     let addr = compileMainOnlyModule backend jit mainModule
+    let eagerBytes = lastMainModuleCodeSize
+    lazyEagerBytes <- lazyEagerBytes + eagerBytes
+    eprintfn "[lazy-compile] eager module: %d functions, %d bytes" eagerCount eagerBytes
 
-    // Compile deferred functions separately (each with DFS-collected deps)
-    for name in deferrableNames do
-        if not (compiledFunctions.Contains name) then
-            let funDefs = collectDeps name
-            let miniModule : HL.Module = { Functions = funDefs; Main = HL.Return [HL.Const 0L] }
-            let (codeBase, labelOffsets, _) = compileMiniModule jit miniModule
-            for def in funDefs do
-                compiledFunctions.Add(def.Name) |> ignore
-                match funcNameToFtIdx.TryGetValue(def.Name) with
-                | true, fIdx ->
-                    match Map.tryFind def.Name labelOffsets with
-                    | Some byteOffset ->
-                        Js.Runtime.FuncTable.patch fIdx (int64 codeBase + int64 byteOffset)
-                    | None -> ()
-                | _ -> ()
+    // Compile deferred functions as a single batch mini-module
+    // This avoids the trampoline callback bug while still benefiting from the
+    // eager/deferred split (main module compiles fast, deferred compiled separately)
+    let deferrableFunDefs =
+        deferrableNames
+        |> Seq.collect (fun name -> collectDeps name)
+        |> Seq.distinctBy (fun f -> f.Name)
+        |> Seq.filter (fun f -> not (compiledFunctions.Contains f.Name))
+        |> Seq.toList
+    if not (List.isEmpty deferrableFunDefs) then
+        let batchModule : HL.Module = { Functions = deferrableFunDefs; Main = HL.Return [HL.Const 0L] }
+        let (codeBase, labelOffsets, codeSize) = compileMiniModule jit batchModule
+        for def in deferrableFunDefs do
+            compiledFunctions.Add(def.Name) |> ignore
+            match funcNameToFtIdx.TryGetValue(def.Name) with
+            | true, fIdx ->
+                match Map.tryFind def.Name labelOffsets with
+                | Some byteOffset ->
+                    Js.Runtime.FuncTable.patch fIdx (int64 codeBase + int64 byteOffset)
+                | None -> ()
+            | _ -> ()
+        lazyDeferredBytes <- lazyDeferredBytes + codeSize
+        lazyDeferredModules <- lazyDeferredModules + 1
+        if lazyCompileCounterAddr <> 0n then
+            Marshal.WriteInt64(lazyCompileCounterAddr, int64 (List.length deferrableFunDefs))
+        eprintfn "[lazy-compile] deferred batch: %d functions, %d bytes" (List.length deferrableFunDefs) codeSize
 
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile prelude source: parse → rewrite $builtins → compile
+/// Suppresses globalThis var assignments so the F# Shape.registry stays in sync.
 let compilePrelude (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
     let ast = parse source
     let ast = Js.Lang.Ast.rewriteBuiltins ast
+    Js.Compile.JsToIR.suppressGlobalVarAssign <- true
     let prog = compileProgramToIR ast
+    Js.Compile.JsToIR.suppressGlobalVarAssign <- false
     syncShapeTable()
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
