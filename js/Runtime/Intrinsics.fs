@@ -22,7 +22,7 @@ module LowerToLowIR = Js.IR.LowerToLowIR
 
 /// Transform HighLang expression through full pipeline to LowIR
 let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
-    let hlModule: HL.Module = { Functions = []; Main = expr }
+    let hlModule: HL.Module = { Main = expr }
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false
@@ -72,7 +72,7 @@ let tagPointer (x: int64) : int64 = failwith "marker"
 let mutable argumentsShapeId : int64 = 0L
 
 /// Create an arguments object from stack arguments
-/// ctxPtr: pointer to RuntimeContext (at [R14-192]), allocPtr is at [ctxPtr+0]
+/// ctxPtr: pointer to RuntimeContext (at [R14-200]), allocPtr is at [ctxPtr+0]
 /// argCount: number of arguments
 /// argsStackPtr: pointer to first argument on stack
 /// Returns: tagged pointer to the arguments object
@@ -163,16 +163,10 @@ let getPropertyWithProto (obj: int64) (propHash: int64) (lookupFunc: int64) : in
 /// Compile a quotation to machine code bytes
 let compileQuotation (backend: IBackend) (bodyExpr: Microsoft.FSharp.Quotations.Expr) : byte[] =
     let (paramNames, impStmt) = compileFunctionBody bodyExpr
-    // Wrap in a function definition
-    let func: HL.FunDef = {
-        Name = "compiled_quotation"
-        Params = paramNames
-        ResultCount = 1
-        Body = impStmt
-    }
+    // Wrap in a LetRec function definition
     let hlModule: HL.Module = {
-        Functions = [func]
-        Main = HL.Return [HL.Const 0L]  // Dummy main - we only extract the function
+        Main = HL.LetRec([("compiled_quotation", paramNames, None, impStmt)],
+                         HL.Return [HL.Const 0L])
     }
     // Compile through pipeline
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
@@ -214,16 +208,10 @@ type IntrinsicsTable = {
 
 /// Compile an Expr program to native code (for complex intrinsics with loops)
 let compileImpProgram (backend: IBackend) (paramNames: string list) (stmt: Expr) : byte[] =
-    // Wrap in a function definition
-    let func: HL.FunDef = {
-        Name = "compiled_imp"
-        Params = paramNames
-        ResultCount = 1
-        Body = stmt
-    }
+    // Wrap in a LetRec function definition
     let hlModule: HL.Module = {
-        Functions = [func]
-        Main = HL.Return [HL.Const 0L]  // Dummy main - we only extract the function
+        Main = HL.LetRec([("compiled_imp", paramNames, None, stmt)],
+                         HL.Return [HL.Const 0L])
     }
     // Compile through pipeline
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule

@@ -80,9 +80,6 @@ type Expr =
     // Uses LEA with RIP-relative addressing to get label address
     | LetFuncAddr of VReg * funcName:string * body:Expr
 
-    // Read 'this' from JavaScript stack frame
-    // 'this' is at RBP+16 in JS calling convention
-    | LetThis of VReg * body:Expr
     | LetJsArgCount of VReg * body:Expr
     | LetJsArgsBase of VReg * body:Expr
 
@@ -93,6 +90,11 @@ type Expr =
     // Stack-based exception frames (for cross-function throws)
     // PushCatchFrame: allocate frame, link to chain, run body
     | PushCatchFrame of ctxAddr:Atom * handlerLabel:string * body:Expr * afterBody:Expr
+    // Flat catch frame push/pop (handler is a separate MultiLabel block)
+    // PushCatch: push catch frame pointing at handlerGotoLabel (via stub), continue with body
+    | PushCatch of handlerGotoLabel:string * body:Expr
+    // PopCatch: pop catch frame, continue with body
+    | PopCatch of body:Expr
     // ThrowWithUnwind: unwind to handler in chain
     | ThrowWithUnwind of ctxAddr:Atom * value:Atom
 
@@ -109,7 +111,8 @@ type Expr =
 /// Function definition
 type FunDef = {
     Name: string
-    Params: int  // Number of parameters
+    Params: int  // Number of parameters (including __this if ThisParam=true)
+    ThisParam: bool  // If true, param 0 = this from JsCall [RBP+16]; params 1+ from [RBP+32+]
     Body: Expr
 }
 
@@ -363,11 +366,6 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
             let r = fresh()
             vars.[v] <- r
             LetFuncAddr(r, funcName, go body)
-
-        | LinearCps.LetThis(v, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetThis(r, go body)
 
         | LinearCps.LetJsArgCount(v, body) ->
             let r = fresh()
@@ -629,6 +627,7 @@ let lowerProgram (cpsProg: LinearCps.Program) : Program =
             // Lower body with parameters in scope
             { FunDef.Name = cpsFunc.Name
               Params = List.length cpsFunc.Params
+              ThisParam = false
               Body = lowerWithVars paramVars cpsFunc.Body })
 
     // Lower main
@@ -646,4 +645,5 @@ let lowerFunction (cpsFunc: LinearCps.FunDef) : FunDef =
     // Lower body with parameters in scope
     { FunDef.Name = cpsFunc.Name
       Params = List.length cpsFunc.Params
+      ThisParam = false
       Body = lowerWithVars paramVars cpsFunc.Body }

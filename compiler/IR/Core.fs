@@ -25,14 +25,8 @@ type Expr =
     | EJsNewArray of Expr list
     | EJsNewObject of (string * Expr) list
     | EFuncAddr of string
-    | EThis
-    | EJsArgCount
-    | EJsArgsBase
     | EICGet of Expr * int64 * int64
-    | ECall of string * Expr list
-    | ECallIndirect of Expr * Expr list
-    | EJsCall of string * Expr * Expr list
-    | EJsCallIndirect of Expr * Expr * Expr list
+    | ECall of Expr * Expr list
     | EClosureCall of Expr * Expr list
     | EBuiltin of string * Expr list
     | EIntrinsic of Intrinsic * Expr list
@@ -72,11 +66,11 @@ type Term =
 and FunDef = {
     Name: string
     Params: Var list
+    Rest: string option
     Body: Term
 }
 
 type Module = {
-    Functions: FunDef list
     Main: Term
 }
 
@@ -105,14 +99,8 @@ let rec prettyExpr (e: Expr) : string =
         let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyExpr v)) |> String.concat ", "
         sprintf "{ %s }" ps
     | EFuncAddr name -> sprintf "&%s" name
-    | EThis -> "this"
-    | EJsArgCount -> "js_arg_count"
-    | EJsArgsBase -> "js_args_base"
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyExpr obj) h ic
-    | ECall(f, args) -> sprintf "%s(%s)" f (exprs args)
-    | ECallIndirect(addr, args) -> sprintf "call_indirect(%s)(%s)" (prettyExpr addr) (exprs args)
-    | EJsCall(f, this', args) -> sprintf "js_call %s(%s)(%s)" f (prettyExpr this') (exprs args)
-    | EJsCallIndirect(addr, this', args) -> sprintf "js_call_indirect(%s)(%s)(%s)" (prettyExpr addr) (prettyExpr this') (exprs args)
+    | ECall(f, args) -> sprintf "(%s)(%s)" (prettyExpr f) (exprs args)
     | EClosureCall(clo, args) -> sprintf "closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
     | EBuiltin(name, args) -> sprintf "@%s(%s)" name (exprs args)
     | EIntrinsic(intr, args) -> sprintf "%%%A(%s)" intr (exprs args)
@@ -157,7 +145,8 @@ let rec prettyTerm (indent: string) (t: Term) : string =
     | TLetRec(funs, body) ->
         let fs =
             funs |> List.map (fun fd ->
-                sprintf "%s  %s(%s) =\n%s" indent fd.Name (String.concat ", " fd.Params) (prettyTerm (i + "  ") fd.Body))
+                let rest = match fd.Rest with Some r -> sprintf ", ...%s" r | None -> ""
+                sprintf "%s  %s(%s%s) =\n%s" indent fd.Name (String.concat ", " fd.Params) rest (prettyTerm (i + "  ") fd.Body))
             |> String.concat "\n"
         sprintf "%sletrec\n%s\n%sin\n%s" indent fs indent (prettyTerm indent body)
     | TTry(body, exn, handler) ->
@@ -172,10 +161,8 @@ let rec prettyTerm (indent: string) (t: Term) : string =
         sprintf "%s%s = yield %s (genState=%s)\n%s" indent r (prettyExpr e) gs (prettyTerm indent cont)
 
 let prettyFun (f: FunDef) : string =
-    sprintf "fun %s(%s) =\n%s" f.Name (String.concat ", " f.Params) (prettyTerm "  " f.Body)
+    let rest = match f.Rest with Some r -> sprintf ", ...%s" r | None -> ""
+    sprintf "fun %s(%s%s) =\n%s" f.Name (String.concat ", " f.Params) rest (prettyTerm "  " f.Body)
 
 let prettyModule (m: Module) : string =
-    let funs = m.Functions |> List.map prettyFun |> String.concat "\n\n"
-    let main = sprintf "main =\n%s" (prettyTerm "  " m.Main)
-    if funs = "" then main
-    else funs + "\n\n" + main
+    sprintf "main =\n%s" (prettyTerm "  " m.Main)

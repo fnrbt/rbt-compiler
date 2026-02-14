@@ -17,7 +17,7 @@ let DEFAULT_HEAP_SIZE = 128 * 1024 * 1024
 /// Context is allocated immediately before heap memory so R14 can serve
 /// as both heap base and context base (via negative offsets).
 [<Literal>]
-let CONTEXT_SIZE = 192
+let CONTEXT_SIZE = 200
 
 /// Context prefix: context is allocated at the start of the memory block,
 /// heap memory starts at offset CONTEXT_SIZE from the allocation base.
@@ -25,7 +25,7 @@ let CONTEXT_SIZE = 192
 /// while R14 points to heap base.
 
 /// Two-space heap allocator
-/// Memory layout: [Context (192 bytes)][Heap space 0][Heap space 1][Permanent]
+/// Memory layout: [Context (200 bytes)][Heap space 0][Heap space 1][Permanent]
 type Heap(size: int) =
     // Permanent space for property name strings (never collected)
     let permSize = max 32768 (size / 10)

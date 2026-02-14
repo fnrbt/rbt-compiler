@@ -88,6 +88,8 @@ type LowerCtx = {
     JsCallConvention: bool
     /// VRegs allocated as fallback for undefined variables (need initialization)
     UninitVRegs: ResizeArray<Low.VReg>
+    /// Continuation names that are catch handlers (force to MultiLabel)
+    CatchHandlerConts: System.Collections.Generic.HashSet<string>
 }
 
 /// Check if an expression contains AppCont to a specific continuation
@@ -113,7 +115,6 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
     | LJsArraySet(_, _, _, body) -> containsAppCont contName body
     | LLetJsNewArray(_, _, body) -> containsAppCont contName body
     | LLetJsNewObject(_, _, body) -> containsAppCont contName body
-    | LLetThis(_, body) | LLetJsArgCount(_, body) | LLetJsArgsBase(_, body) -> containsAppCont contName body
     | LLetFuncAddr(_, _, body) -> containsAppCont contName body
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
     | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
@@ -121,8 +122,6 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
     | LCall(_, _, _, body) -> containsAppCont contName body
     | LCallIndirect(_, _, _, body) -> containsAppCont contName body
     | LClosureCall(_, _, _, body) -> containsAppCont contName body
-    | LJsCall(_, _, _, _, body) -> containsAppCont contName body
-    | LJsCallIndirect(_, _, _, _, body) -> containsAppCont contName body
     | LTry(body, catches, catchAll) ->
         containsAppCont contName body ||
         catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
@@ -141,10 +140,9 @@ let rec countAppCont (contName: string) (e: LExpr) : int =
     | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
     | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
     | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
-    | LLetThis(_, body) | LLetJsArgCount(_, body) | LLetJsArgsBase(_, body) | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+    | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body)
-    | LJsCall(_, _, _, _, body) | LJsCallIndirect(_, _, _, _, body) ->
+    | LClosureCall(_, _, _, body) ->
         countAppCont contName body
     | LLetCont(_, _, _, contBody, body) ->
         countAppCont contName contBody + countAppCont contName body
@@ -155,6 +153,74 @@ let rec countAppCont (contName: string) (e: LExpr) : int =
         (catches |> List.sumBy (fun (_, _, h) -> countAppCont contName h)) +
         (catchAll |> Option.map (countAppCont contName) |> Option.defaultValue 0)
     | LThrow _ | LRethrow _ | LHalt _ -> 0
+
+/// Pre-scan LExpr to find handler continuation names from push_catch builtins
+let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
+    let handlers = System.Collections.Generic.HashSet<string>()
+    let rec scan (e: LExpr) =
+        match e with
+        | LLetPrim(_, LBuiltin name, _, body) when name.StartsWith("push_catch:") ->
+            handlers.Add(name.Substring(11)) |> ignore
+            scan body
+        | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+        | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, body)
+        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> scan body
+        | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
+        | LIf(_, thn, els) -> scan thn; scan els
+        | LTry(body, catches, catchAll) ->
+            scan body
+            for (_, _, h) in catches do scan h
+            catchAll |> Option.iter scan
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    scan e
+    handlers
+
+/// Pre-register handler continuation labels in LoopConts.
+/// Called before lower() to ensure push_catch can find the handler labels.
+/// Handler LetConts appear after push_catch in the CPS tree (stmts wrap children),
+/// so we must pre-allocate their VRegs and labels before lowering starts.
+let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
+    if ctx.CatchHandlerConts.Count = 0 then ()
+    else
+    let rec scan (e: LExpr) =
+        match e with
+        | LLetCont(name, pars, _, contBody, body) ->
+            if ctx.CatchHandlerConts.Contains(name) && not (ctx.LoopConts.ContainsKey(name)) then
+                let labelName = sprintf "join_%s" name
+                let paramVregs = pars |> List.map (fun p ->
+                    let v = ctx.NextVReg
+                    ctx.NextVReg <- ctx.NextVReg + 1
+                    ctx.Vars.[p] <- v
+                    v)
+                ctx.LoopConts.[name] <- (labelName, paramVregs)
+            scan contBody
+            scan body
+        | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+        | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, body)
+        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> scan body
+        | LIf(_, thn, els) -> scan thn; scan els
+        | LTry(body, catches, catchAll) ->
+            scan body
+            for (_, _, h) in catches do scan h
+            catchAll |> Option.iter scan
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    scan e
 
 let fresh (ctx: LowerCtx) : Low.VReg =
     let v = ctx.NextVReg
@@ -222,6 +288,29 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let vreg = bindVar ctx var
             let atom = lowerValue ctx value
             frames.Add(fun b -> Low.LetAtom(vreg, atom, b)); cur <- body
+
+        | LLetPrim(var, LBuiltin "js_arg_count", [], body) ->
+            let vreg = bindVar ctx var
+            frames.Add(fun b -> Low.LetJsArgCount(vreg, b)); cur <- body
+
+        | LLetPrim(var, LBuiltin "js_args_base", [], body) ->
+            let vreg = bindVar ctx var
+            frames.Add(fun b -> Low.LetJsArgsBase(vreg, b)); cur <- body
+
+        | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
+            let contName = name.Substring(11) // e.g. "K_B3"
+            let _ = bindVar ctx var
+            match ctx.LoopConts.TryGetValue(contName) with
+            | true, (handlerLabel, _) ->
+                frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
+            | false, _ ->
+                failwithf "push_catch references unknown handler continuation: %s" contName
+            cur <- body
+
+        | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
+            let _ = bindVar ctx var
+            frames.Add(fun b -> Low.PopCatch(b))
+            cur <- body
 
         | LLetPrim(var, prim, args, body) ->
             let vreg = bindVar ctx var
@@ -365,18 +454,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
             frames.Add(fun b -> Low.LetJsNewObject(vreg, propAtoms, b)); cur <- body
 
-        | LLetThis(var, body) ->
-            let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetThis(vreg, b)); cur <- body
-
-        | LLetJsArgCount(var, body) ->
-            let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetJsArgCount(vreg, b)); cur <- body
-
-        | LLetJsArgsBase(var, body) ->
-            let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetJsArgsBase(vreg, b)); cur <- body
-
         | LLetFuncAddr(var, funcName, body) ->
             let vreg = bindVar ctx var
             frames.Add(fun b -> Low.LetFuncAddr(vreg, funcName, b)); cur <- body
@@ -389,13 +466,27 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         | LCall(var, func, args, body) ->
             let vreg = bindVar ctx var
             let argAtoms = lowerValues ctx args
-            frames.Add(fun b -> Low.Call(vreg, func, argAtoms, b)); cur <- body
+            if ctx.JsCallConvention then
+                match argAtoms with
+                | thisAtom :: restArgAtoms ->
+                    frames.Add(fun b -> Low.JsCall(vreg, func, thisAtom, restArgAtoms, b)); cur <- body
+                | [] ->
+                    frames.Add(fun b -> Low.Call(vreg, func, argAtoms, b)); cur <- body
+            else
+                frames.Add(fun b -> Low.Call(vreg, func, argAtoms, b)); cur <- body
 
         | LCallIndirect(var, addr, args, body) ->
             let vreg = bindVar ctx var
             let addrAtom = lowerValue ctx addr
             let argAtoms = lowerValues ctx args
-            frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b)); cur <- body
+            if ctx.JsCallConvention then
+                match argAtoms with
+                | thisAtom :: restArgAtoms ->
+                    frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisAtom, restArgAtoms, b)); cur <- body
+                | [] ->
+                    frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b)); cur <- body
+            else
+                frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b)); cur <- body
 
         | LClosureCall(var, closure, args, body) ->
             let vreg = bindVar ctx var
@@ -421,19 +512,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                             Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)))))))))
             cur <- body
 
-        | LJsCall(var, func, thisArg, args, body) ->
-            let vreg = bindVar ctx var
-            let thisAtom = lowerValue ctx thisArg
-            let argAtoms = lowerValues ctx args
-            frames.Add(fun b -> Low.JsCall(vreg, func, thisAtom, argAtoms, b)); cur <- body
-
-        | LJsCallIndirect(var, addr, thisArg, args, body) ->
-            let vreg = bindVar ctx var
-            let addrAtom = lowerValue ctx addr
-            let thisAtom = lowerValue ctx thisArg
-            let argAtoms = lowerValues ctx args
-            frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisAtom, argAtoms, b)); cur <- body
-
         // Nodes with branches or terminals — stop iteration
         | LLetCont _ | LAppCont _ | LIf _
         | LTry _ | LThrow _ | LRethrow _ | LHalt _ ->
@@ -452,9 +530,24 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     | LLetCont(name, pars, kind, contBody, body) ->
         match kind with
         | Linearity.OneShot ->
+            // Force handler continuations to MultiLabel (implicit use from PushCatch)
+            if ctx.CatchHandlerConts.Contains(name) then
+                // LoopConts entry was pre-registered by preRegisterHandlerConts.
+                // If not (shouldn't happen), register now.
+                if not (ctx.LoopConts.ContainsKey(name)) then
+                    let labelName = sprintf "join_%s" name
+                    let paramVregs = pars |> List.map (bindVar ctx)
+                    ctx.LoopConts.[name] <- (labelName, paramVregs)
+                let (labelName, paramVregs) = ctx.LoopConts.[name]
+                let lowContBody = lower ctx contBody
+                let lowBody = lower ctx body
+                Low.MultiLabel([
+                    (sprintf "__body_%s" name, [], lowBody)
+                    (labelName, paramVregs, lowContBody)
+                ])
             // OneShot (administrative): inline or stack-allocate, no heap
             // Check if this is a loop continuation (contBody contains AppCont back to itself)
-            if containsAppCont name contBody then
+            elif containsAppCont name contBody then
                 // Loop continuation: use Label/Goto
                 // Structure for loop:
                 //   letcont k(params) = loopBody  (loopBody has AppCont(k) to continue)
@@ -526,6 +619,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 ClosureConts = System.Collections.Generic.Dictionary<string, int>()  // Fresh for nested
                 JsCallConvention = ctx.JsCallConvention
                 UninitVRegs = ResizeArray<Low.VReg>()
+                CatchHandlerConts = System.Collections.Generic.HashSet<string>()
             }
             // Bind parameters to VRegs (env is first if present)
             pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
@@ -538,6 +632,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let contFun: Low.FunDef = {
                 Name = name
                 Params = List.length pars
+                ThisParam = false
                 Body = lowContBody
             }
             ctx.LiftedConts.Add(contFun)
@@ -690,12 +785,25 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
             ClosureConts = System.Collections.Generic.Dictionary<string, int>()
             JsCallConvention = jsCallConvention
             UninitVRegs = ResizeArray<Low.VReg>()
+            CatchHandlerConts = scanCatchHandlers f.Body
         }
-        f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
-        ctx.NextVReg <- List.length f.Params
+        // When JsCallConvention and first param is __this:
+        // param 0 (__this) comes from [RBP+16], params 1+ from [RBP+32+]
+        let hasThisParam = jsCallConvention && not (List.isEmpty f.Params) && f.Params.Head = "__this"
+        if hasThisParam then
+            // __this gets vreg 0 (loaded from [RBP+16] by codegen prologue)
+            ctx.Vars.["__this"] <- 0
+            // Remaining params get vregs 1, 2, ... (loaded from [RBP+32+] by prologue)
+            f.Params.Tail |> List.iteri (fun i p -> ctx.Vars.[p] <- i + 1)
+            ctx.NextVReg <- List.length f.Params
+        else
+            f.Params |> List.iteri (fun i p -> ctx.Vars.[p] <- i)
+            ctx.NextVReg <- List.length f.Params
+        preRegisterHandlerConts ctx f.Body
         let body = lower ctx f.Body
         { Low.Name = f.Name
           Low.Params = List.length f.Params
+          Low.ThisParam = hasThisParam
           Low.Body = prependUninitInits ctx body }
 
     let mainCtx = {
@@ -708,11 +816,11 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
         ClosureConts = System.Collections.Generic.Dictionary<string, int>()
         JsCallConvention = jsCallConvention
         UninitVRegs = ResizeArray<Low.VReg>()
+        CatchHandlerConts = scanCatchHandlers prog.Main
     }
 
-    let loweredFunctions = prog.Functions |> List.map (fun f ->
-        eprintfn "[lower] function '%s' params=[%s]" f.Name (String.concat ", " f.Params)
-        lowerFun f)
+    let loweredFunctions = prog.Functions |> List.map lowerFun
+    preRegisterHandlerConts mainCtx prog.Main
     let loweredMain = lower mainCtx prog.Main |> prependUninitInits mainCtx
 
     // Combine original functions with lifted continuations

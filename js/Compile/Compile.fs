@@ -281,19 +281,9 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let lowProg = LowerToLowIR.lowerProgram linearProg true
         let t3 = sw.ElapsedMilliseconds
         eprintfn "    [compile] Lower=%dms (%d funs)" (t3-t2) (List.length lowProg.Functions)
-        if dumpLowIR then
-            eprintfn "[DUMP] LowIR Main:"
-            let s = sprintf "%A" lowProg.Main
-            eprintfn "%s" s
-            for f in lowProg.Functions do
-                eprintfn "[DUMP] LowIR Function '%s':" f.Name
-                let s = sprintf "%A" f.Body
-                eprintfn "%s" s
-            dumpLowIR <- false
-        eprintfn "    [compile] Starting codegen..."
+        dumpLowIR <- false
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
-        eprintfn "    [compile] Codegen=%dms (%d bytes)" (t4-t3) code.Length
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
@@ -708,8 +698,8 @@ let initDynCompile (jit: JitCompiler) =
     buf.Emit(X64.push Reg.RBX)
     // Save RSP for easy restore
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    // Store R12 (allocPtr) to context: mov [R14 - 192], R12
-    buf.Emit(movMemDisp32Reg Reg.R14 -192 Reg.R12)
+    // Store R12 (allocPtr) to context: mov [R14 - 200], R12
+    buf.Emit(movMemDisp32Reg Reg.R14 -200 Reg.R12)
     // Load arg from [RBX+16] (RBX=RSP after push; [RBX]=saved RBX, [RBX+8]=retaddr, [RBX+16]=arg1)
     // Note: can't use RSP directly as base register (x64 SIB encoding issue)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
@@ -719,8 +709,8 @@ let initDynCompile (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
     buf.Emit(X64.callReg Reg.RAX)
     // Result is in RAX
-    // Reload R12 from context: mov R12, [R14 - 192]
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 -192)
+    // Reload R12 from context: mov R12, [R14 - 200]
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 -200)
     // Restore RSP and RBX
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
@@ -731,6 +721,110 @@ let initDynCompile (jit: JitCompiler) =
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "dyn_compile" funcAddr 1
     eprintfn "  registered dyn_compile(1 params) @ 0x%X" funcAddr
+
+// ============================================================================
+// TypeError Throw (property access on null/undefined)
+// ============================================================================
+
+/// Delegate type for the createTypeError callback from JIT
+/// Args: (taggedVal: int64, handlerChain: int64) -> int64
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type CreateTypeErrorDelegate = delegate of int64 * int64 -> int64
+
+/// Prevent GC from collecting the delegate
+let mutable private createTypeErrorDelegate: CreateTypeErrorDelegate = null
+
+/// Callback: given a tagged value (null=2 or undefined=3), allocate a TypeError object
+/// Second arg is the handler chain pointer from [R14-80] for debugging
+let private createTypeErrorCallback (taggedVal: int64) (handlerChain: int64) : int64 =
+    try
+        let tag = int (taggedVal &&& 7L)
+        let typeName = if tag = 2 then "null" else "undefined"
+        let message = sprintf "Cannot read properties of %s" typeName
+
+        // Sync heap so F# allocations are safe
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+
+        // Allocate error object and set properties
+        let ptr = Js.Runtime.Heap.allocObject()
+        let nameVal = Js.Runtime.Heap.allocStringValue "TypeError"
+        Js.Object.JsObject.setProperty ptr "name" nameVal |> ignore
+        let msgVal = Js.Runtime.Heap.allocStringValue message
+        Js.Object.JsObject.setProperty ptr "message" msgVal |> ignore
+
+        // Write updated allocPtr back to context so JIT R12 reload picks it up
+        let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
+        writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
+
+        // Convert to tagged heap offset
+        let result = Js.Value.Tagged.ofPointer ptr
+        int64 result.Bits
+    with _ ->
+        int64 Js.Value.Tagged.jsUndefined
+
+/// Initialize TypeError throw infrastructure
+/// Creates a JIT stub that: calls managed callback to create error object,
+/// then performs ThrowWithUnwind (never returns to caller).
+let initTypeErrorThrow (jit: JitCompiler) =
+    createTypeErrorDelegate <- CreateTypeErrorDelegate(createTypeErrorCallback)
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(createTypeErrorDelegate)
+
+    // Assemble trampoline stub:
+    // Called with [RSP+8] = original tagged value (null/undefined)
+    // This stub NEVER RETURNS — it either unwinds to a catch handler or aborts.
+    let buf = CodeBuffer()
+
+    // Save callee-saved RBX, use it to remember original RSP
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+
+    // --- Phase 1: Create TypeError object via managed callback ---
+    // Store R12 (allocPtr) to context: [R14 - 200] = R12
+    buf.Emit(movMemDisp32Reg Reg.R14 -200 Reg.R12)
+    // Load arg from stack: [RBX+16] = pushed arg (past saved RBX and return addr)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    // Also pass [R14-88] as second arg (RDI is first, RSI is second) for debug
+    // ExceptionHandlerChain offset 112, contextSize 200: disp = 112-200 = -88
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R14 -88y)
+    // Align stack for managed call (System V ABI: RSP must be 16-aligned before call)
+    buf.Emit(andImm32 Reg.RSP -16)
+    // Call managed callback: createTypeErrorCallback(taggedVal) -> tagged error obj
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    // RAX = tagged TypeError object
+    // Reload R12 from context: R12 = [R14 - 200]
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 -200)
+
+    // --- Phase 2: ThrowWithUnwind (RAX = exception value) ---
+    // Read ExceptionHandlerChain from context: RDX = [R14 - 88]  (offset 112, contextSize 200)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R14 -88y)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    // JE abort (forward branch, will patch)
+    buf.Emit(X64.jeRel32 0)
+    let patchOffset = buf.Position - 4  // offset of the rel32 to patch
+    // Unwind path: RDX = handler frame pointer
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)    // R8 = handler address
+    buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)   // RBP = saved RBP
+    buf.Emit(movRegMem Reg.R9 Reg.RDX)              // R9 = prev handler
+    buf.Emit(movMemDisp8Reg Reg.R14 -88y Reg.R9)    // unlink handler: [R14-88] = R9
+    // Store exception value to context.ExceptionValue: [R14-8] = RAX
+    // ExceptionValue offset 192, contextSize 200: disp = 192-200 = -8
+    buf.Emit(movMemDisp8Reg Reg.R14 -8y Reg.RAX)
+    // RAX already has the error value
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)          // RSP = handler frame
+    buf.Emit(jmpReg Reg.R8)                           // jump to catch handler
+    // Abort path: no handler found
+    let abortPos = buf.Position
+    buf.PatchInt32(patchOffset, abortPos - (patchOffset + 4))
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.IR.LowCodeGen.setTypeErrorThrow funcAddr
+    eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
 /// Compile prelude source: parse → rewrite $builtins → compile
 /// Suppresses globalThis var assignments so the F# Shape.registry stays in sync.

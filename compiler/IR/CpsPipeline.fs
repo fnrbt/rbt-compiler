@@ -61,7 +61,7 @@ module EhRuntime =
             // Store prev_handler
             HL.Store(W64, HL.Op(IAdd W64, [HL.Var frame; HL.lit PrevHandlerOffset]), HL.Var prev)
             // Store handler_addr
-            HL.Store(W64, HL.Op(IAdd W64, [HL.Var frame; HL.lit HandlerAddrOffset]), HL.FuncAddr handlerAddr)
+            HL.Store(W64, HL.Op(IAdd W64, [HL.Var frame; HL.lit HandlerAddrOffset]), HL.Var handlerAddr)
             // Store frame_ptr (current RBP)
             HL.Store(W64, HL.Op(IAdd W64, [HL.Var frame; HL.lit FramePtrOffset]), HL.Builtin("GetFramePtr", []))
             // Store tag_mask
@@ -178,7 +178,7 @@ let compile (m: HL.Module) : CompileResult =
 
 /// Compile a single expression (for REPL/testing)
 let compileExpr (e: HL.Expr) : LOW.Expr =
-    let m = { HL.Functions = []; HL.Main = e }
+    let m = { HL.Main = e }
     let result = compile m
     result.LowIR.Main
 
@@ -206,8 +206,7 @@ let dumpPipeline (m: HL.Module) : unit =
 let mayThrow (op: HL.Expr) : bool =
     match op with
     // Calls may throw
-    | HL.Call _ | HL.CallIndirect _ -> true
-    | HL.JsCall _ | HL.JsCallIndirect _ -> true
+    | HL.Call _ -> true
     | HL.Builtin _ -> true
 
     // JS operations may throw (type coercion, property access)
@@ -241,8 +240,6 @@ let isPure (op: HL.Expr) : bool =
     | HL.JsOp(JsEq, _) | HL.JsOp(JsNe, _) | HL.JsOp(JsLt, _) -> true
     | HL.JsOp(JsLe, _) | HL.JsOp(JsGt, _) | HL.JsOp(JsGe, _) -> true
     | HL.JsOp(JsNot, _) | HL.JsOp(JsTypeOf, _) -> true
-    | HL.FuncAddr _ -> true
-    | HL.This -> true
     | _ -> false
 
 // ============================================================================
@@ -251,10 +248,10 @@ let isPure (op: HL.Expr) : bool =
 
 /// Example: try { f() } catch { g() }
 let exampleTryCatch () =
-    let body = HL.Call("f", [])
-    let catchHandler = HL.Call("g", [])
+    let body = HL.Call(HL.Var "f", [])
+    let catchHandler = HL.Call(HL.Var "g", [])
     let tryExpr = HL.Try(body, [(0, [], catchHandler)], None)
-    let m = { HL.Functions = []; HL.Main = tryExpr }
+    let m = { HL.Main = tryExpr }
     dumpPipeline m
 
 /// Example: loop with break
@@ -267,7 +264,7 @@ let exampleLoop () =
             ],
             HL.Break(0, [HL.Var "x"]))
     let loop = HL.Let(["x"], HL.lit 0L, HL.Loop(body))
-    let m = { HL.Functions = []; HL.Main = loop }
+    let m = { HL.Main = loop }
     dumpPipeline m
 
 /// Example: closure with captured mutable variable
@@ -282,11 +279,11 @@ let exampleClosure () =
         ]
     let expr =
         HL.Let(["counter"], HL.lit 0L,
-            HL.Let(["inc"], HL.Lambda([], incBody),
+            HL.Let(["inc"], HL.Lambda([], None, incBody),
                 HL.seqList [
-                    HL.CallIndirect(HL.Var "inc", [])
-                    HL.CallIndirect(HL.Var "inc", [])
-                    HL.CallIndirect(HL.Var "inc", [])
+                    HL.Call(HL.Var "inc", [])
+                    HL.Call(HL.Var "inc", [])
+                    HL.Call(HL.Var "inc", [])
                 ]))
-    let m = { HL.Functions = []; HL.Main = expr }
+    let m = { HL.Main = expr }
     dumpPipeline m

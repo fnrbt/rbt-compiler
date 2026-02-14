@@ -45,9 +45,6 @@ type Expr =
     | EJsNewArray of Atom list
     | EJsNewObject of (string * Atom) list
     | EFuncAddr of string
-    | EThis
-    | EJsArgCount
-    | EJsArgsBase
     | EICGet of Atom * int64 * int64
     | EAllocBox of Atom               // after boxing decision
     | ELoadBox of Atom                 // after boxing decision
@@ -68,13 +65,14 @@ type Stmt =
     | SStoreBox of Atom * Atom
     | SCall of Var * string * Atom list
     | SCallIndirect of Var * Atom * Atom list
-    | SJsCall of Var * string * Atom * Atom list
-    | SJsCallIndirect of Var * Atom * Atom * Atom list
     | SClosureCall of Var * Atom * Atom list
     | SBuiltin of Var * string * Atom list
     | SIntrinsic of Var * Intrinsic * Atom list
     | SAwait of Var * Atom * string
     | SYield of Var * Atom * string   // resultVar, yieldedValue, genStateVar
+    // Runtime catch frame push/pop (for cross-function throws like IC TypeError)
+    | SPushCatch of handlerBlock: BlockId
+    | SPopCatch
 
 // ============================================================================
 // Block terminators (control flow)
@@ -139,9 +137,6 @@ let prettyExpr (e: Expr) : string =
         let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyAtom v)) |> String.concat ", "
         sprintf "{ %s }" ps
     | EFuncAddr name -> sprintf "&%s" name
-    | EThis -> "this"
-    | EJsArgCount -> "js_arg_count"
-    | EJsArgsBase -> "js_args_base"
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyAtom obj) h ic
     | EAllocBox a -> sprintf "alloc_box(%s)" (prettyAtom a)
     | ELoadBox a -> sprintf "load_box(%s)" (prettyAtom a)
@@ -161,13 +156,13 @@ let prettyStmt (s: Stmt) : string =
     | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyAtom b) (prettyAtom v)
     | SCall(r, f, args) -> sprintf "let %s = call %s(%s)" r f (atoms args)
     | SCallIndirect(r, addr, args) -> sprintf "let %s = call_indirect(%s)(%s)" r (prettyAtom addr) (atoms args)
-    | SJsCall(r, f, this', args) -> sprintf "let %s = js_call %s(%s)(%s)" r f (prettyAtom this') (atoms args)
-    | SJsCallIndirect(r, addr, this', args) -> sprintf "let %s = js_call_indirect(%s)(%s)(%s)" r (prettyAtom addr) (prettyAtom this') (atoms args)
     | SClosureCall(r, clo, args) -> sprintf "let %s = closure_call(%s)(%s)" r (prettyAtom clo) (atoms args)
     | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" r name (atoms args)
     | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" r intr (atoms args)
     | SAwait(r, p, ap) -> sprintf "let %s = await(%s, %s)" r (prettyAtom p) ap
     | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" r (prettyAtom v) gs
+    | SPushCatch(hb) -> sprintf "push_catch(B%d)" hb
+    | SPopCatch -> "pop_catch"
 
 let prettyTerm (t: Term) : string =
     let atoms xs = xs |> List.map prettyAtom |> String.concat ", "

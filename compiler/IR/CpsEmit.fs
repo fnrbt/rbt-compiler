@@ -79,9 +79,6 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         | EJsNewObject props ->
             CpsLetJsNewObject(v, props |> List.map (fun (k, a) -> (k, atomToValue a)), body)
         | EFuncAddr name -> CpsLetFuncAddr(v, name, body)
-        | EThis -> CpsLetThis(v, body)
-        | EJsArgCount -> CpsLetJsArgCount(v, body)
-        | EJsArgsBase -> CpsLetJsArgsBase(v, body)
         | EICGet(obj, h, ic) -> CpsLetICGet(v, atomToValue obj, h, ic, body)
         | EAllocBox a -> CpsLetAllocBox(v, atomToValue a, body)
         | ELoadBox a -> CpsLetLoadBox(v, atomToValue a, body)
@@ -94,9 +91,6 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     | SStoreBox(b, v) -> CpsStoreBox(atomToValue b, atomToValue v, body)
     | SCall(r, f, args) -> CpsCall(r, f, atomsToValues args, body)
     | SCallIndirect(r, addr, args) -> CpsCallIndirect(r, atomToValue addr, atomsToValues args, body)
-    | SJsCall(r, f, this', args) -> CpsJsCall(r, f, atomToValue this', atomsToValues args, body)
-    | SJsCallIndirect(r, addr, this', args) ->
-        CpsJsCallIndirect(r, atomToValue addr, atomToValue this', atomsToValues args, body)
     | SClosureCall(r, clo, args) -> CpsClosureCall(r, atomToValue clo, atomsToValues args, body)
     | SBuiltin(r, name, args) -> CpsLetPrim(r, CpsBuiltin name, atomsToValues args, body)
     | SIntrinsic(r, intr, args) -> CpsLetPrim(r, CpsIntrinsic intr, atomsToValues args, body)
@@ -126,11 +120,16 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             CpsLetPrim("_ysc", CpsBuiltin "gen_save_cont",
                 [CpsVar genState; CpsVar kResume],
                 CpsHalt(atomToValue v)))
+    | SPushCatch(handlerBlock) ->
+        CpsLetPrim("_pc", CpsBuiltin (sprintf "push_catch:%s" (contName handlerBlock)), [], body)
+    | SPopCatch ->
+        CpsLetPrim("_popc", CpsBuiltin "pop_catch", [], body)
 
 // ============================================================================
 // Emit statements as a chain, followed by the terminator CPS
 // ============================================================================
 
+/// Simple statement chain emitter
 let private emitStmts (stmts: Stmt list) (termCps: CpsExpr) : CpsExpr =
     List.foldBack (fun s body -> emitStmt s body) stmts termCps
 
@@ -190,10 +189,9 @@ let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * st
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
-            | CpsClosureCall(_, _, _, body)
-            | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
+            | CpsClosureCall(_, _, _, body) ->
                 cur <- body
             | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
@@ -227,10 +225,9 @@ let private collectAppContTargets (e: CpsExpr) : Set<string> =
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
-            | CpsClosureCall(_, _, _, body)
-            | CpsJsCall(_, _, _, _, body) | CpsJsCallIndirect(_, _, _, _, body) ->
+            | CpsClosureCall(_, _, _, body) ->
                 cur <- body
             | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
@@ -273,10 +270,9 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
                             | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
                             | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
                             | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
-                            | CpsLetThis(_, b) | CpsLetJsArgCount(_, b) | CpsLetJsArgsBase(_, b) | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
+                            | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
                             | CpsCall(_, _, _, b) | CpsCallIndirect(_, _, _, b)
-                            | CpsClosureCall(_, _, _, b)
-                            | CpsJsCall(_, _, _, _, b) | CpsJsCallIndirect(_, _, _, _, b) ->
+                            | CpsClosureCall(_, _, _, b) ->
                                 cur <- b
                             | CpsIf(_, t, e) -> wl.Push(e); cur <- t
                             | CpsTry(b, catches, catchAll) ->
@@ -326,16 +322,11 @@ let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr
         | CpsJsArraySet(arr, idx, v, body) -> frames.Add(fun b -> CpsJsArraySet(arr, idx, v, b)); cur <- body
         | CpsLetJsNewArray(v, elems, body) -> frames.Add(fun b -> CpsLetJsNewArray(v, elems, b)); cur <- body
         | CpsLetJsNewObject(v, props, body) -> frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
-        | CpsLetThis(v, body) -> frames.Add(fun b -> CpsLetThis(v, b)); cur <- body
-        | CpsLetJsArgCount(v, body) -> frames.Add(fun b -> CpsLetJsArgCount(v, b)); cur <- body
-        | CpsLetJsArgsBase(v, body) -> frames.Add(fun b -> CpsLetJsArgsBase(v, b)); cur <- body
         | CpsLetFuncAddr(v, f, body) -> frames.Add(fun b -> CpsLetFuncAddr(v, f, b)); cur <- body
         | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
         | CpsCall(v, f, args, body) -> frames.Add(fun b -> CpsCall(v, f, args, b)); cur <- body
         | CpsCallIndirect(v, addr, args, body) -> frames.Add(fun b -> CpsCallIndirect(v, addr, args, b)); cur <- body
         | CpsClosureCall(v, clo, args, body) -> frames.Add(fun b -> CpsClosureCall(v, clo, args, b)); cur <- body
-        | CpsJsCall(v, f, t, args, body) -> frames.Add(fun b -> CpsJsCall(v, f, t, args, b)); cur <- body
-        | CpsJsCallIndirect(v, addr, t, args, body) -> frames.Add(fun b -> CpsJsCallIndirect(v, addr, t, args, b)); cur <- body
         | _ -> iterating <- false
     // Handle the tail (non-linear) node
     let mutable result =
@@ -420,20 +411,16 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
     let loopHeaders = findLoopHeaders ssa dom
 
     /// Emit block B as a CpsLetCont, with its dom-tree children nested inside.
-    /// Returns a function that wraps `inBody` (the code that should see K_B in scope).
     let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =
         let block = Map.find bid ssa.Blocks
         let kName = contName bid
         let phiParams = block.Phis |> List.map (fun p -> p.Result)
-
         let kind = if Set.contains bid loopHeaders then OneShot else OneShot
 
-        // Build the block body: statements wrap around (children wrap around terminator).
-        // This ordering ensures that when a child is a loop header, the letcont's
-        // body (after 'in') is a bare AppCont, which LowerToLowIR requires for Label/Goto.
         let termCps = emitTerm ssa bid block.Term
         let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
                        |> sortDomChildren ssa dom
+
         let childrenBody =
             List.foldBack (fun childId innerBody ->
                 emitBlock childId innerBody) children termCps
@@ -442,11 +429,11 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
         CpsLetCont(kName, phiParams, kind, blockBody, inBody)
 
     // The entry block is special: its body is the function body.
-    // Statements wrap around (children wrap around terminator).
     let entryBlock = Map.find ssa.Entry ssa.Blocks
     let entryTerm = emitTerm ssa ssa.Entry entryBlock.Term
     let entryChildren = Map.tryFind ssa.Entry dom.DomChildren |> Option.defaultValue []
                         |> sortDomChildren ssa dom
+
     let childrenBody =
         List.foldBack (fun childId innerBody ->
             emitBlock childId innerBody) entryChildren entryTerm
@@ -469,6 +456,7 @@ let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
         let termCps = emitTerm ssa bid block.Term
         let children = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
                        |> sortDomChildren ssa dom
+
         let childrenBody =
             List.foldBack (fun childId innerBody ->
                 emitBlock childId innerBody) children termCps
@@ -480,7 +468,9 @@ let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
     let entryTerm = emitTerm ssa ssa.Entry entryBlock.Term
     let entryChildren = Map.tryFind ssa.Entry dom.DomChildren |> Option.defaultValue []
                         |> sortDomChildren ssa dom
+
     let childrenBody =
         List.foldBack (fun childId innerBody ->
             emitBlock childId innerBody) entryChildren entryTerm
-    fixupEscaping (emitStmts entryBlock.Stmts childrenBody)
+    let body = emitStmts entryBlock.Stmts childrenBody
+    fixupEscaping body

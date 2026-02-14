@@ -38,7 +38,7 @@ type FunCFG = {
 /// Does a statement potentially throw an exception?
 let rec stmtMayThrow (s: Stmt) : bool =
     match s with
-    | SCall _ | SCallIndirect _ | SJsCall _ | SJsCallIndirect _
+    | SCall _ | SCallIndirect _
     | SClosureCall _ | SBuiltin _ -> true
     | SLet(_, expr) -> exprMayThrow expr
     | SAwait _ | SYield _ -> true
@@ -46,11 +46,12 @@ let rec stmtMayThrow (s: Stmt) : bool =
     | SSet _ | SStore _ | SStoreBox _ -> false
     | SJsPropSet _ | SJsPropSetDyn _ | SJsArraySet _ -> true
     | SIntrinsic _ -> false
+    | SPushCatch _ | SPopCatch -> false
 
 /// Does an expression potentially throw?
 and exprMayThrow (e: Expr) : bool =
     match e with
-    | EAtom _ | EOp _ | EFuncAddr _ | EThis | EJsArgCount | EJsArgsBase | EEnvGet _ -> false
+    | EAtom _ | EOp _ | EFuncAddr _ | EEnvGet _ -> false
     | EJsOp _ -> true  // type coercion may throw
     | ELoad _ -> false
     | EJsPropGet _ | EJsPropGetDyn _ -> true  // getters may throw
@@ -81,11 +82,11 @@ let blockDefs (b: CoreBlock) : Var list =
         | SLet(vars, _) -> vars
         | SSet(v, _) -> [v]
         | SCall(r, _, _) | SCallIndirect(r, _, _)
-        | SJsCall(r, _, _, _) | SJsCallIndirect(r, _, _, _)
         | SClosureCall(r, _, _) | SBuiltin(r, _, _)
         | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [r]
         | SStore _ | SJsPropSet _ | SJsPropSetDyn _
-        | SJsArraySet _ | SStoreBox _ -> [])
+        | SJsArraySet _ | SStoreBox _
+        | SPushCatch _ | SPopCatch -> [])
 
 // ============================================================================
 // Build CFG from Core blocks

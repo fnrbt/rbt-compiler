@@ -59,9 +59,6 @@ type CpsExpr =
     | CpsJsArraySet of arr: CpsValue * idx: CpsValue * value: CpsValue * body: CpsExpr
     | CpsLetJsNewArray of var: string * elems: CpsValue list * body: CpsExpr
     | CpsLetJsNewObject of var: string * props: (string * CpsValue) list * body: CpsExpr
-    | CpsLetThis of var: string * body: CpsExpr
-    | CpsLetJsArgCount of var: string * body: CpsExpr
-    | CpsLetJsArgsBase of var: string * body: CpsExpr
     | CpsLetFuncAddr of var: string * funcName: string * body: CpsExpr
     | CpsLetICGet of var: string * obj: CpsValue * propHash: int64 * icDataAddr: int64 * body: CpsExpr
 
@@ -76,8 +73,6 @@ type CpsExpr =
     | CpsCall of var: string * func: string * args: CpsValue list * body: CpsExpr
     | CpsCallIndirect of var: string * addr: CpsValue * args: CpsValue list * body: CpsExpr
     | CpsClosureCall of var: string * closure: CpsValue * args: CpsValue list * body: CpsExpr
-    | CpsJsCall of var: string * func: string * thisArg: CpsValue * args: CpsValue list * body: CpsExpr
-    | CpsJsCallIndirect of var: string * addr: CpsValue * thisArg: CpsValue * args: CpsValue list * body: CpsExpr
 
     // Exception handling (regions, not edges)
     | CpsTry of body: CpsExpr

@@ -66,7 +66,7 @@ let freeRuntime (rt: WasmRuntime) =
 /// Compile HighLang Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
     // Wrap in module
-    let hlModule: HL.Module = { Functions = []; Main = ir }
+    let hlModule: HL.Module = { Main = ir }
 
     // HighLang -> CPS -> Linearity -> LowIR
     let cpsModule = Pipeline.compile hlModule
@@ -183,11 +183,5 @@ let dumpModule (m: Wasm.Module) =
 /// Dump IR module
 let dumpIR (prog: HL.Module) =
     printfn "IR Module:"
-    printfn "  Functions: %d" prog.Functions.Length
-    for func in prog.Functions do
-        let paramsStr = func.Params |> String.concat ", "
-        printfn "  %s(%s):" func.Name paramsStr
-        printfn "    %s" (HL.prettyPrint func.Body)
-    printfn ""
     printfn "Main:"
     printfn "  %s" (HL.prettyPrint prog.Main)

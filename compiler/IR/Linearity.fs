@@ -64,9 +64,6 @@ type LExpr =
     | LJsArraySet of arr: LValue * idx: LValue * value: LValue * body: LExpr
     | LLetJsNewArray of var: string * elems: LValue list * body: LExpr
     | LLetJsNewObject of var: string * props: (string * LValue) list * body: LExpr
-    | LLetThis of var: string * body: LExpr
-    | LLetJsArgCount of var: string * body: LExpr
-    | LLetJsArgsBase of var: string * body: LExpr
     | LLetFuncAddr of var: string * funcName: string * body: LExpr
     | LLetICGet of var: string * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
 
@@ -81,8 +78,6 @@ type LExpr =
     | LCall of var: string * func: string * args: LValue list * body: LExpr
     | LCallIndirect of var: string * addr: LValue * args: LValue list * body: LExpr
     | LClosureCall of var: string * closure: LValue * args: LValue list * body: LExpr
-    | LJsCall of var: string * func: string * thisArg: LValue * args: LValue list * body: LExpr
-    | LJsCallIndirect of var: string * addr: LValue * thisArg: LValue * args: LValue list * body: LExpr
 
     // Exception handling
     | LTry of body: LExpr
@@ -182,9 +177,6 @@ let rec freeVarsL (e: LExpr) : Set<string> =
         let propFvs = props |> List.map (snd >> freeValue) |> Set.unionMany
         Set.union propFvs (Set.remove var (freeVarsL body))
 
-    | LLetThis(var, body) | LLetJsArgCount(var, body) | LLetJsArgsBase(var, body) ->
-        Set.remove var (freeVarsL body)
-
     | LLetFuncAddr(var, _, body) ->
         Set.remove var (freeVarsL body)
 
@@ -210,12 +202,6 @@ let rec freeVarsL (e: LExpr) : Set<string> =
 
     | LClosureCall(var, closure, args, body) ->
         Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
-
-    | LJsCall(var, _, thisArg, args, body) ->
-        Set.unionMany [freeValue thisArg; freeValues args; Set.remove var (freeVarsL body)]
-
-    | LJsCallIndirect(var, addr, thisArg, args, body) ->
-        Set.unionMany [freeValue addr; freeValue thisArg; freeValues args; Set.remove var (freeVarsL body)]
 
     | LTry(body, catches, catchAll) ->
         let bodyFv = freeVarsL body
@@ -267,14 +253,11 @@ let countUses (e: CpsExpr) : Map<string, int> =
         | CpsJsArraySet(arr, idx, value, body) -> countValue arr; countValue idx; countValue value; loop body
         | CpsLetJsNewArray(_, elems, body) -> countValues elems; loop body
         | CpsLetJsNewObject(_, props, body) -> List.iter (snd >> countValue) props; loop body
-        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) -> loop body
         | CpsLetFuncAddr(_, _, body) -> loop body
         | CpsLetICGet(_, obj, _, _, body) -> countValue obj; loop body
         | CpsCall(_, _, args, body) -> countValues args; loop body
         | CpsCallIndirect(_, addr, args, body) -> countValue addr; countValues args; loop body
         | CpsClosureCall(_, closure, args, body) -> countValue closure; countValues args; loop body
-        | CpsJsCall(_, _, thisArg, args, body) -> countValue thisArg; countValues args; loop body
-        | CpsJsCallIndirect(_, addr, thisArg, args, body) -> countValue addr; countValue thisArg; countValues args; loop body
         | CpsLetCont(_, _, _, contBody, body) -> loop contBody; loop body
         | CpsIf(cond, thn, els) -> countValue cond; loop thn; loop els
         | CpsLetRec(funs, body) -> funs |> List.iter (fun f -> loop f.Body); loop body
@@ -489,27 +472,6 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
             let frame = fun result -> LLetJsNewObject(var, lprops, wrapper result)
             loop ctx''' body ((ctx''', frame) :: stack)
 
-        | CpsLetThis(var, body) ->
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx', wrapper = createCopies ctx var uses
-            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-            let frame = fun result -> LLetThis(var, wrapper result)
-            loop ctx'' body ((ctx'', frame) :: stack)
-
-        | CpsLetJsArgCount(var, body) ->
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx', wrapper = createCopies ctx var uses
-            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-            let frame = fun result -> LLetJsArgCount(var, wrapper result)
-            loop ctx'' body ((ctx'', frame) :: stack)
-
-        | CpsLetJsArgsBase(var, body) ->
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx', wrapper = createCopies ctx var uses
-            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-            let frame = fun result -> LLetJsArgsBase(var, wrapper result)
-            loop ctx'' body ((ctx'', frame) :: stack)
-
         | CpsLetFuncAddr(var, funcName, body) ->
             let uses = Map.tryFind var useCounts |> Option.defaultValue 0
             let copies, ctx', wrapper = createCopies ctx var uses
@@ -550,25 +512,6 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
             let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
             let frame = fun result -> LClosureCall(var, lclosure, largs, wrapper result)
             loop ctx4 body ((ctx4, frame) :: stack)
-
-        | CpsJsCall(var, func, thisArg, args, body) ->
-            let lthis, ctx' = linearizeValue ctx thisArg
-            let largs, ctx'' = linearizeValues ctx' args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx''', wrapper = createCopies ctx'' var uses
-            let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-            let frame = fun result -> LJsCall(var, func, lthis, largs, wrapper result)
-            loop ctx4 body ((ctx4, frame) :: stack)
-
-        | CpsJsCallIndirect(var, addr, thisArg, args, body) ->
-            let laddr, ctx' = linearizeValue ctx addr
-            let lthis, ctx'' = linearizeValue ctx' thisArg
-            let largs, ctx''' = linearizeValues ctx'' args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx4, wrapper = createCopies ctx''' var uses
-            let ctx5 = { ctx4 with Copies = Map.add var copies ctx4.Copies }
-            let frame = fun result -> LJsCallIndirect(var, laddr, lthis, largs, wrapper result)
-            loop ctx5 body ((ctx5, frame) :: stack)
 
         // Branching/non-sequential cases - process recursively then apply stack
         | CpsLetCont(name, pars, kind, contBody, body) ->

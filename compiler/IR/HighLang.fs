@@ -29,8 +29,8 @@ type Expr =
     // Bindings
     | Let of names:string list * value:Expr * body:Expr   // multi-value binding
     | Set of name:string * value:Expr                      // mutation, returns assigned value
-    | LetRec of bindings:(string * string list * Expr) list * body:Expr  // mutual recursion
-    | Lambda of params:string list * body:Expr
+    | LetRec of bindings:(string * string list * string option * Expr) list * body:Expr  // mutual recursion (name, params, rest, body)
+    | Lambda of params:string list * rest:string option * body:Expr
 
     // Sequence (binary)
     | Seq of Expr * Expr
@@ -62,8 +62,7 @@ type Expr =
     | JsNewObject of props:(string * Expr) list
 
     // Calls
-    | Call of func:string * args:Expr list
-    | CallIndirect of addr:Expr * args:Expr list
+    | Call of func:Expr * args:Expr list
     | Builtin of name:string * args:Expr list           // extensible runtime
     | Intrinsic of Intrinsic * args:Expr list           // CPU-level (MemBarrier)
 
@@ -75,12 +74,6 @@ type Expr =
     | Rethrow of depth:int                              // depth into catch stack
 
     // JS-specific constructs (for JS compiler)
-    | JsCall of func:string * thisArg:Expr * args:Expr list    // JS call with 'this'
-    | JsCallIndirect of addr:Expr * thisArg:Expr * args:Expr list  // indirect JS call
-    | This                                              // JavaScript 'this' reference
-    | JsArgCount                                        // JsCall arg count from [RBP+24]
-    | JsArgsBase                                        // JsCall args base address (RBP+32)
-    | FuncAddr of name:string                           // get function address by name
     | ICGet of obj:Expr * propHash:int64 * icDataAddr:int64  // inline cache get
 
     // Async/await
@@ -93,15 +86,7 @@ type Expr =
 // Module structure
 // ============================================================================
 
-type FunDef = {
-    Name: string
-    Params: string list
-    ResultCount: int        // number of return values
-    Body: Expr
-}
-
 type Module = {
-    Functions: FunDef list
     Main: Expr
 }
 
@@ -185,11 +170,13 @@ let rec prettyPrint (expr: Expr) : string =
     | Set(name, value) ->
         sprintf "%s := %s" name (prettyPrint value)
     | LetRec(bindings, body) ->
-        let bindStr = bindings |> List.map (fun (n, ps, b) ->
-            sprintf "%s(%s) = %s" n (String.concat ", " ps) (prettyPrint b))
+        let bindStr = bindings |> List.map (fun (n, ps, rest, b) ->
+            let restStr = rest |> Option.map (sprintf ", ...%s") |> Option.defaultValue ""
+            sprintf "%s(%s%s) = %s" n (String.concat ", " ps) restStr (prettyPrint b))
         sprintf "letrec %s in\n%s" (String.concat " and " bindStr) (prettyPrint body)
-    | Lambda(params, body) ->
-        sprintf "fun(%s) -> %s" (String.concat ", " params) (prettyPrint body)
+    | Lambda(params, rest, body) ->
+        let restStr = rest |> Option.map (sprintf ", ...%s") |> Option.defaultValue ""
+        sprintf "fun(%s%s) -> %s" (String.concat ", " params) restStr (prettyPrint body)
     | Seq(a, b) ->
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
     | If(c, t, e) ->
@@ -229,9 +216,7 @@ let rec prettyPrint (expr: Expr) : string =
     | JsNewObject props ->
         sprintf "{ %s }" (props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyPrint v)) |> String.concat ", ")
     | Call(f, args) ->
-        sprintf "%s(%s)" f (args |> List.map prettyPrint |> String.concat ", ")
-    | CallIndirect(addr, args) ->
-        sprintf "call_indirect(%s)(%s)" (prettyPrint addr) (args |> List.map prettyPrint |> String.concat ", ")
+        sprintf "(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
     | Builtin(name, args) ->
         sprintf "@%s(%s)" name (args |> List.map prettyPrint |> String.concat ", ")
     | Intrinsic(intr, args) ->
@@ -245,14 +230,6 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "try {\n  %s\n} %s %s" (indent (prettyPrint body)) (String.concat " " catchStr) catchAllStr
     | Rethrow d ->
         sprintf "rethrow %d" d
-    | JsCall(f, thisArg, args) ->
-        sprintf "js_call %s(%s)(%s)" f (prettyPrint thisArg) (args |> List.map prettyPrint |> String.concat ", ")
-    | JsCallIndirect(addr, thisArg, args) ->
-        sprintf "js_call_indirect(%s)(%s)(%s)" (prettyPrint addr) (prettyPrint thisArg) (args |> List.map prettyPrint |> String.concat ", ")
-    | This -> "this"
-    | JsArgCount -> "js_arg_count"
-    | JsArgsBase -> "js_args_base"
-    | FuncAddr name -> sprintf "&%s" name
     | ICGet(obj, propHash, icDataAddr) ->
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
     | Await(promise, asyncPromise) ->
@@ -271,9 +248,9 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | Let(_, value, body) -> Set.union (modifiedVars value) (modifiedVars body)
     | Set(name, value) -> Set.add name (modifiedVars value)
     | LetRec(bindings, body) ->
-        let bindingMods = bindings |> List.map (fun (_, _, b) -> modifiedVars b) |> Set.unionMany
+        let bindingMods = bindings |> List.map (fun (_, _, _, b) -> modifiedVars b) |> Set.unionMany
         Set.union bindingMods (modifiedVars body)
-    | Lambda(_, body) -> modifiedVars body
+    | Lambda(_, _, body) -> modifiedVars body
     | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
     | If(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | Block body -> modifiedVars body
@@ -293,8 +270,7 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | JsArraySet(arr, idx, v) -> Set.unionMany [modifiedVars arr; modifiedVars idx; modifiedVars v]
     | JsNewArray elems -> elems |> List.map modifiedVars |> Set.unionMany
     | JsNewObject props -> props |> List.map (snd >> modifiedVars) |> Set.unionMany
-    | Call(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | CallIndirect(addr, args) -> Set.union (modifiedVars addr) (args |> List.map modifiedVars |> Set.unionMany)
+    | Call(f, args) -> Set.union (modifiedVars f) (args |> List.map modifiedVars |> Set.unionMany)
     | Builtin(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | Intrinsic(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | Throw(_, payload) -> payload |> List.map modifiedVars |> Set.unionMany
@@ -304,10 +280,6 @@ let rec modifiedVars (expr: Expr) : Set<string> =
         let catchAllMods = catchAll |> Option.map modifiedVars |> Option.defaultValue Set.empty
         Set.unionMany [bodyMods; catchMods; catchAllMods]
     | Rethrow _ -> Set.empty
-    | JsCall(_, thisArg, args) -> Set.union (modifiedVars thisArg) (args |> List.map modifiedVars |> Set.unionMany)
-    | JsCallIndirect(addr, thisArg, args) -> Set.unionMany [modifiedVars addr; modifiedVars thisArg; args |> List.map modifiedVars |> Set.unionMany]
-    | This | JsArgCount | JsArgsBase -> Set.empty
-    | FuncAddr _ -> Set.empty
     | ICGet(obj, _, _) -> modifiedVars obj
     | Await(promise, _) -> modifiedVars promise
     | Yield(value, _) -> modifiedVars value

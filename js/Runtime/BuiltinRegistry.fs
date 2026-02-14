@@ -72,13 +72,13 @@ let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * Metho
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
     let rec rw e =
         match e with
-        | HL.Builtin(name, args) when Set.contains name names -> HL.Call(name, List.map rw args)
+        | HL.Builtin(name, args) when Set.contains name names -> HL.Call(HL.Var name, List.map rw args)
         | HL.Builtin(name, args) -> HL.Builtin(name, List.map rw args)
-        | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ | HL.Continue _ | HL.Rethrow _ -> e
+        | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> e
         | HL.Let(ns, v, b) -> HL.Let(ns, rw v, rw b)
         | HL.Set(n, v) -> HL.Set(n, rw v)
-        | HL.LetRec(bs, b) -> HL.LetRec(bs |> List.map (fun (n, ps, b) -> (n, ps, rw b)), rw b)
-        | HL.Lambda(ps, b) -> HL.Lambda(ps, rw b)
+        | HL.LetRec(bs, b) -> HL.LetRec(bs |> List.map (fun (n, ps, rest, b) -> (n, ps, rest, rw b)), rw b)
+        | HL.Lambda(ps, rest, b) -> HL.Lambda(ps, rest, rw b)
         | HL.Seq(a, b) -> HL.Seq(rw a, rw b)
         | HL.If(c, t, el) -> HL.If(rw c, rw t, rw el)
         | HL.Block b -> HL.Block(rw b)
@@ -97,13 +97,10 @@ let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
         | HL.JsArraySet(a, i, v) -> HL.JsArraySet(rw a, rw i, rw v)
         | HL.JsNewArray es -> HL.JsNewArray(List.map rw es)
         | HL.JsNewObject ps -> HL.JsNewObject(ps |> List.map (fun (k, v) -> (k, rw v)))
-        | HL.Call(f, args) -> HL.Call(f, List.map rw args)
-        | HL.CallIndirect(a, args) -> HL.CallIndirect(rw a, List.map rw args)
+        | HL.Call(f, args) -> HL.Call(rw f, List.map rw args)
         | HL.Intrinsic(i, args) -> HL.Intrinsic(i, List.map rw args)
         | HL.Throw(t, ps) -> HL.Throw(t, List.map rw ps)
         | HL.Try(b, cs, ca) -> HL.Try(rw b, cs |> List.map (fun (t, bs, h) -> (t, bs, rw h)), ca |> Option.map rw)
-        | HL.JsCall(f, th, args) -> HL.JsCall(f, rw th, List.map rw args)
-        | HL.JsCallIndirect(a, th, args) -> HL.JsCallIndirect(rw a, rw th, List.map rw args)
         | HL.ICGet(o, h, a) -> HL.ICGet(rw o, h, a)
         | HL.Await(p, ap) -> HL.Await(rw p, ap)
         | HL.Yield(v, gs) -> HL.Yield(rw v, gs)
@@ -127,12 +124,10 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
                let (name, _, _, _) = pendingBuiltins.[i]
                if seen.[name] = i then yield pendingBuiltins.[i] |]
     let nameSet = deduped |> Array.map (fun (name, _, _, _) -> name) |> Set.ofArray
-    let funDefs = deduped |> Array.map (fun (name, pars, body, _) ->
-        { HL.FunDef.Name = name; HL.FunDef.Params = pars; HL.FunDef.ResultCount = 1;
-          HL.FunDef.Body = rewriteBuiltinCalls nameSet body }) |> Array.toList
+    let letrecBindings = deduped |> Array.map (fun (name, pars, body, _) ->
+        (name, pars, None, rewriteBuiltinCalls nameSet body)) |> Array.toList
     let hlModule: HL.Module = {
-        Functions = funDefs
-        Main = HL.Return [HL.Const 0L]
+        Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule

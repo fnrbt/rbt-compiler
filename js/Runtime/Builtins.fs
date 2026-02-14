@@ -162,6 +162,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
+            // Guard: if obj is not a heap pointer, return undefined
+            let objTag = obj &&& 7L
+            if objTag <> 0L then 3L  // undefined for null/undefined/smi/bool/symbol
+            else
+
             // Convert offset to absolute address for heap access
             let ptr = obj + QMarkers.heapBase()
 
@@ -376,6 +381,11 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
+            // Guard: if obj is not a heap pointer, return undefined
+            let objTag = obj &&& 7L
+            if objTag <> 0L then 3L  // undefined for null/undefined/smi/bool/symbol
+            else
+
             // Convert offset to absolute address for heap access
             let ptr = obj + QMarkers.heapBase()
 

@@ -523,7 +523,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let arity = funcType.Params.Length
 
             let args, ctx1 = popN arity ctx
-            let callExpr = HL.Call(funcName, ctx.MemBase :: args)
+            let callExpr = HL.Call(HL.Var funcName, ctx.MemBase :: args)
 
             if funcType.Results.Length > 0 then
                 id, push ctx1 callExpr
@@ -539,7 +539,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let arity = funcType.Params.Length
 
             let args, ctx1 = popN arity ctx
-            let callExpr = HL.Call(funcName, ctx.MemBase :: args)  // Include mem_base as first arg
+            let callExpr = HL.Call(HL.Var funcName, ctx.MemBase :: args)  // Include mem_base as first arg
 
             if funcType.Results.Length > 0 then
                 id, push ctx1 callExpr
@@ -562,7 +562,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let addr = HL.Load(W64, HL.PtrAdd(ctx.FuncTable, offset))
 
         // Indirect call with mem_base as first arg
-        let callExpr = HL.CallIndirect(addr, ctx.MemBase :: args)
+        let callExpr = HL.Call(addr, ctx.MemBase :: args)
 
         if funcType.Results.Length > 0 then
             id, push ctx2 callExpr
@@ -618,8 +618,8 @@ and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
 // Function Translation
 // ============================================================================
 
-/// Translate a WASM function to HighLang function definition
-let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : HL.FunDef =
+/// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
+let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : string * string list * string option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
     // Create local variable names
@@ -682,15 +682,13 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : HL.FunDef 
         else
             HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
-    {
-        Name = sprintf "__wasm_func_%d" funcIdx
-        Params = "mem_base" :: paramLocals  // Memory base + params
-        ResultCount = funcType.Results.Length  // Number of return values
-        Body = finalBody
-    }
+    (sprintf "__wasm_func_%d" funcIdx,
+     "mem_base" :: paramLocals,  // Memory base + params
+     None,
+     finalBody)
 
-/// Generate stub functions for imports (return 0)
-let generateImportStubs (m: Wasm.Module) : HL.FunDef list =
+/// Generate stub functions for imports (return 0) as LetRec-compatible tuples
+let generateImportStubs (m: Wasm.Module) : (string * string list * string option * HL.Expr) list =
     let mutable idx = 0
     m.Imports |> List.choose (fun imp ->
         match imp.Desc with
@@ -698,13 +696,11 @@ let generateImportStubs (m: Wasm.Module) : HL.FunDef list =
             let funcType = m.Types.[typeIdx]
             let paramNames =
                 "mem_base" :: (funcType.Params |> List.mapi (fun i _ -> sprintf "param_%d" i))
-            let stub = {
-                HL.Name = sprintf "__wasm_import_%d" idx
-                HL.Params = paramNames
-                HL.ResultCount = funcType.Results.Length
-                // Stub just returns 0 (or ignores call if void)
-                HL.Body = HL.Return [HL.Const 0L]
-            }
+            let stub =
+                (sprintf "__wasm_import_%d" idx,
+                 paramNames,
+                 None,
+                 HL.Return [HL.Const 0L])
             idx <- idx + 1
             Some stub
         | _ -> None)
@@ -728,7 +724,7 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
         | Some startIdx ->
             let funcType = m.Types.[m.Functions.[startIdx]]
             let args = HL.Const 0L :: (testArgs |> List.map HL.Const)
-            HL.Return [HL.Call(sprintf "__wasm_func_%d" startIdx, args)]
+            HL.Return [HL.Call(HL.Var(sprintf "__wasm_func_%d" startIdx), args)]
         | None ->
             // Find first exported function
             match m.Exports |> List.tryPick (fun e ->
@@ -743,10 +739,14 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
                         sprintf "__wasm_func_%d" actualIdx
                 // mem_base + test arguments
                 let args = HL.Const 0L :: (testArgs |> List.map HL.Const)
-                HL.Return [HL.Call(funcName, args)]
+                HL.Return [HL.Call(HL.Var funcName, args)]
             | None -> HL.Return [HL.Const 0L]
 
-    { Functions = importStubs @ funcs; Main = mainBody }
+    let allFuncs = importStubs @ funcs
+    if List.isEmpty allFuncs then
+        { Main = mainBody }
+    else
+        { Main = HL.LetRec(allFuncs, mainBody) }
 
 /// Translate entire WASM module to HighLang module (no test args)
 let translateModule (m: Wasm.Module) : HL.Module =

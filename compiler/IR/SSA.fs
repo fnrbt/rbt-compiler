@@ -65,7 +65,6 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                     | SLet(vars, _) -> vars |> List.map (fun v -> (v, [bid]))
                     | SSet(v, _) -> [(v, [bid])]
                     | SCall(r, _, _) | SCallIndirect(r, _, _)
-                    | SJsCall(r, _, _, _) | SJsCallIndirect(r, _, _, _)
                     | SClosureCall(r, _, _) | SBuiltin(r, _, _)
                     | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [(r, [bid])]
                     | _ -> []))
@@ -157,7 +156,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | EJsArrayGet(a, b) -> EJsArrayGet(renameAtom a, renameAtom b)
         | EJsNewArray args -> EJsNewArray(args |> List.map renameAtom)
         | EJsNewObject props -> EJsNewObject(props |> List.map (fun (k, v) -> (k, renameAtom v)))
-        | EFuncAddr _ | EThis | EJsArgCount | EJsArgsBase | EEnvGet _ -> e
+        | EFuncAddr _ | EEnvGet _ -> e
         | EICGet(a, h, ic) -> EICGet(renameAtom a, h, ic)
         | EAllocBox a -> EAllocBox(renameAtom a)
         | ELoadBox a -> ELoadBox(renameAtom a)
@@ -195,19 +194,6 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SCallIndirect(n, addr', args'), [n]
-        | SJsCall(r, f, this', args) ->
-            let this'' = renameAtom this'
-            let args' = args |> List.map renameAtom
-            let n = freshSSA r
-            pushVar r n
-            SJsCall(n, f, this'', args'), [n]
-        | SJsCallIndirect(r, addr, this', args) ->
-            let addr' = renameAtom addr
-            let this'' = renameAtom this'
-            let args' = args |> List.map renameAtom
-            let n = freshSSA r
-            pushVar r n
-            SJsCallIndirect(n, addr', this'', args'), [n]
         | SClosureCall(r, clo, args) ->
             let clo' = renameAtom clo
             let args' = args |> List.map renameAtom
@@ -236,6 +222,8 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SYield(n, v', gs'), [n]
+        | SPushCatch(hb) -> SPushCatch(hb), []
+        | SPopCatch -> SPopCatch, []
 
     // Rename terminator
     let renameTerm (t: Term) : Term =
@@ -278,7 +266,6 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             | SLet(vars, _) -> vars
             | SSet(v, _) -> [v]
             | SCall(r, _, _) | SCallIndirect(r, _, _)
-            | SJsCall(r, _, _, _) | SJsCallIndirect(r, _, _, _)
             | SClosureCall(r, _, _) | SBuiltin(r, _, _)
             | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [r]
             | _ -> [])

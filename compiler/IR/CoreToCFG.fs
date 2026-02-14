@@ -57,6 +57,113 @@ type BlockBuilder(gen: FreshGen) =
     member _.FreshVar(prefix) = gen.FreshVar(prefix)
 
 // ============================================================================
+// Free variable computation for Core terms
+// ============================================================================
+
+/// Collect all variable references in a Core.Expr
+let rec private freeVarsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+    match e with
+    | C.EVar v -> Set.add v acc
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> acc
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun a e -> freeVarsExpr e a) acc
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr acc
+    | C.EJsPropGet(obj, _) -> freeVarsExpr obj acc
+    | C.EJsPropGetDyn(obj, key) -> freeVarsExpr key (freeVarsExpr obj acc)
+    | C.EJsArrayGet(arr, idx) -> freeVarsExpr idx (freeVarsExpr arr acc)
+    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> freeVarsExpr v a) acc
+    | C.EFuncAddr _ | C.EEnvGet _ -> acc
+    | C.EICGet(obj, _, _) -> freeVarsExpr obj acc
+    | C.ECall(f, args) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr f acc)
+    | C.EClosureCall(clo, args) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr clo acc)
+    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a e -> freeVarsExpr e a) acc
+
+/// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
+let private freeVarsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> * Set<string> =
+    match s with
+    | C.SLet(v, e) -> (freeVarsExpr e acc, Set.singleton v)
+    | C.SSet(v, e) -> (freeVarsExpr e acc, Set.singleton v)
+    | C.SDo e -> (freeVarsExpr e acc, Set.empty)
+    | C.SStore(_, ptr, v) -> (freeVarsExpr v (freeVarsExpr ptr acc), Set.empty)
+    | C.SJsPropSet(obj, _, v) -> (freeVarsExpr v (freeVarsExpr obj acc), Set.empty)
+    | C.SJsPropSetDyn(obj, key, v) -> (freeVarsExpr v (freeVarsExpr key (freeVarsExpr obj acc)), Set.empty)
+    | C.SJsArraySet(arr, idx, v) -> (freeVarsExpr v (freeVarsExpr idx (freeVarsExpr arr acc)), Set.empty)
+    | C.SStoreBox(b, v) -> (freeVarsExpr v (freeVarsExpr b acc), Set.empty)
+
+/// Collect all variables defined (SLet/SSet targets) in a term (conservative over-approximation)
+let rec private definedVarsTerm (t: C.Term) : Set<string> =
+    match t with
+    | C.THalt _ -> Set.empty
+    | C.TSeq(stmts, term) ->
+        let mutable defs = Set.empty
+        for s in stmts do
+            match s with
+            | C.SLet(v, _) | C.SSet(v, _) -> defs <- Set.add v defs
+            | _ -> ()
+        Set.union defs (definedVarsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
+    | C.TIf(_, thn, els) -> Set.union (definedVarsTerm thn) (definedVarsTerm els)
+    | C.TBlock body | C.TLoop body -> definedVarsTerm body
+    | C.TLetRec(_, body) -> definedVarsTerm body
+    | C.TTry(body, _, handler) -> Set.union (definedVarsTerm body) (definedVarsTerm handler)
+    | _ -> Set.empty
+
+/// Collect free variables in a Core.Term (variables used but not bound locally)
+let rec private freeVarsTerm (t: C.Term) (bound: Set<string>) : Set<string> =
+    match t with
+    | C.THalt e -> freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
+    | C.TSeq(stmts, term) ->
+        let mutable b = bound
+        let mutable free = Set.empty
+        for s in stmts do
+            let (refs, defs) = freeVarsStmt s Set.empty
+            free <- Set.union free (refs |> Set.filter (fun v -> not (Set.contains v b)))
+            b <- Set.union b defs
+        Set.union free (freeVarsTerm term b)
+    | C.TSeqTerm(t1, t2) ->
+        // Variables defined in t1 (even inside branches) are visible in t2
+        let t1Defs = definedVarsTerm t1
+        let t1Free = freeVarsTerm t1 bound
+        let t2Free = freeVarsTerm t2 (Set.union bound t1Defs)
+        Set.union t1Free t2Free
+    | C.TIf(cond, thn, els) ->
+        let condFree = freeVarsExpr cond Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
+        Set.union condFree (Set.union (freeVarsTerm thn bound) (freeVarsTerm els bound))
+    | C.TBlock body | C.TLoop body -> freeVarsTerm body bound
+    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs ->
+        vs |> List.fold (fun a e -> Set.union a (freeVarsExpr e Set.empty)) Set.empty
+        |> Set.filter (fun v -> not (Set.contains v bound))
+    | C.TLetRec(funs, body) ->
+        // Function names are bound in the body and in each other's bodies
+        let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+        let b = Set.union bound funNames
+        let funFree =
+            funs |> List.fold (fun acc f ->
+                let paramBound = Set.union b (Set.ofList f.Params)
+                Set.union acc (freeVarsTerm f.Body paramBound)) Set.empty
+        Set.union funFree (freeVarsTerm body b)
+    | C.TTry(body, exnVar, handler) ->
+        Set.union (freeVarsTerm body bound) (freeVarsTerm handler (Set.add exnVar bound))
+    | C.TThrow(_, payload) ->
+        payload |> List.fold (fun a e -> Set.union a (freeVarsExpr e Set.empty)) Set.empty
+        |> Set.filter (fun v -> not (Set.contains v bound))
+    | C.TAwait(e, _, rv, cont) ->
+        let eFree = freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
+        Set.union eFree (freeVarsTerm cont (Set.add rv bound))
+    | C.TYield(e, _, rv, cont) ->
+        let eFree = freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
+        Set.union eFree (freeVarsTerm cont (Set.add rv bound))
+
+/// Compute free variables of a Core.FunDef (vars used in body but not in params)
+let private funDefFreeVars (funs: C.FunDef list) : Map<string, Set<string>> =
+    let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+    funs |> List.map (fun f ->
+        let bound = Set.union funNames (Set.ofList f.Params)
+        (f.Name, freeVarsTerm f.Body bound))
+    |> Map.ofList
+
+// ============================================================================
 // Control frame stack for Block/Loop
 // ============================================================================
 
@@ -70,7 +177,6 @@ type CtrlFrame =
 
 type TryInfo = {
     HandlerBlock: BlockId
-    PayloadVar: string
 }
 
 // ============================================================================
@@ -173,16 +279,10 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
         bb.Emit(SLet([r], EJsNewObject ps))
     | C.EFuncAddr name ->
         bb.Emit(SLet([r], EFuncAddr name))
-    | C.EThis ->
-        bb.Emit(SLet([r], EThis))
-    | C.EJsArgCount ->
-        bb.Emit(SLet([r], EJsArgCount))
-    | C.EJsArgsBase ->
-        bb.Emit(SLet([r], EJsArgsBase))
     | C.EICGet(obj, h, ic) ->
         let o = exprToAtom ctx obj
         bb.Emit(SLet([r], EICGet(o, h, ic)))
-    | C.ECall(func, args) ->
+    | C.ECall(C.EFuncAddr func, args) ->
         match Map.tryFind func ctx.LetRecBindings with
         | Some info ->
             let argAtoms = args |> List.map (exprToAtom ctx)
@@ -197,19 +297,10 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
         | None ->
             let argAtoms = args |> List.map (exprToAtom ctx)
             bb.Emit(SCall(r, func, argAtoms))
-    | C.ECallIndirect(addr, args) ->
+    | C.ECall(addr, args) ->
         let a = exprToAtom ctx addr
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SCallIndirect(r, a, argAtoms))
-    | C.EJsCall(func, thisArg, args) ->
-        let t = exprToAtom ctx thisArg
-        let argAtoms = args |> List.map (exprToAtom ctx)
-        bb.Emit(SJsCall(r, func, t, argAtoms))
-    | C.EJsCallIndirect(addr, thisArg, args) ->
-        let a = exprToAtom ctx addr
-        let t = exprToAtom ctx thisArg
-        let argAtoms = args |> List.map (exprToAtom ctx)
-        bb.Emit(SJsCallIndirect(r, a, t, argAtoms))
     | C.EClosureCall(clo, args) ->
         let c = exprToAtom ctx clo
         let argAtoms = args |> List.map (exprToAtom ctx)
@@ -287,7 +378,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         convertTerm ctx t1 |> ignore
         convertTerm ctx t2
 
-    | C.THalt(C.ECall(func, args)) when ctx.LetRecReturn.IsSome && Map.containsKey func ctx.LetRecBindings ->
+    | C.THalt(C.ECall(C.EFuncAddr func, args)) when ctx.LetRecReturn.IsSome && Map.containsKey func ctx.LetRecBindings ->
         // Tail call to LetRec binding from inside a LetRec body:
         // Set params and jump directly to entry (no return-address dispatch)
         let info = Map.find func ctx.LetRecBindings
@@ -383,82 +474,126 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
 
     | C.TLetRec(funs, body) ->
-        let bindingInfos =
-            funs |> List.map (fun f ->
-                let info = {
-                    EntryBlock = bb.NewBlock()
-                    DispatchBlock = bb.NewBlock()
-                    RetAddrVar = bb.FreshVar(f.Name + "_ra")
-                    RetValVar = bb.FreshVar(f.Name + "_rv")
-                    Params = f.Params
-                    CallSites = ResizeArray()
-                }
-                (f.Name, info))
-        let bindingMap = bindingInfos |> Map.ofList
-        let innerCtx = { ctx with LetRecBindings = Map.foldBack Map.add bindingMap ctx.LetRecBindings }
+        // Compute free variables for each binding
+        let freeVarsMap = funDefFreeVars funs
+        // Split: extractable (no free vars) → separate CoreFunDef
+        //        capturable (has free vars) → inline dispatch
+        let extractable, capturable =
+            funs |> List.partition (fun f ->
+                Set.isEmpty (Map.find f.Name freeVarsMap))
 
-        // Jump past binding bodies
-        let mainBlock = bb.NewBlock()
-        bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
+        // Extract functions with no free variables as separate CoreFunDef
+        for f in extractable do
+            let innerBb = BlockBuilder(ctx.Gen)
+            let entryId = innerBb.CurrentBlockId
+            let innerCtx = {
+                Gen = ctx.Gen
+                Builder = innerBb
+                CtrlStack = []
+                TryStack = []
+                ExtraFunctions = ctx.ExtraFunctions
+                LetRecBindings = Map.empty
+                LetRecReturn = None
+            }
+            let result = convertTerm innerCtx f.Body
+            let _ = innerBb.Finish(THalt result)
+            ctx.ExtraFunctions.Add({
+                Name = f.Name
+                Params = f.Params
+                Blocks = innerBb.GetBlocks()
+                Entry = entryId
+            })
 
-        // Emit each binding body — TReturn inside redirects to dispatch block
-        for f in funs do
-            let info = Map.find f.Name bindingMap
-            let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
-            bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
-            let result = convertTerm bodyCtx f.Body
-            bb.Emit(SSet(info.RetValVar, result))
-            bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
+        // Handle capturable functions with inline dispatch
+        if capturable.IsEmpty then
+            convertTerm ctx body
+        else
+            let bindingInfos =
+                capturable |> List.map (fun f ->
+                    let info = {
+                        EntryBlock = bb.NewBlock()
+                        DispatchBlock = bb.NewBlock()
+                        RetAddrVar = bb.FreshVar(f.Name + "_ra")
+                        RetValVar = bb.FreshVar(f.Name + "_rv")
+                        Params = f.Params
+                        CallSites = ResizeArray()
+                    }
+                    (f.Name, info))
+            let bindingMap = bindingInfos |> Map.ofList
+            let innerCtx = { ctx with LetRecBindings = Map.foldBack Map.add bindingMap ctx.LetRecBindings }
 
-        // Emit main body
-        bb.FinishAndStartBlock(TGoto mainBlock, mainBlock)
-        let mainResult = convertTerm innerCtx body
+            // Jump past binding bodies
+            let mainBlock = bb.NewBlock()
+            bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
 
-        // Build dispatch blocks
-        let afterBlock = bb.NewBlock()
-        bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
-        for (_, info) in bindingInfos do
-            let sites = Seq.toList info.CallSites
-            bb.FinishAndStartBlock(TGoto info.DispatchBlock, info.DispatchBlock)
-            match sites with
-            | [] ->
-                bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
-            | [(_, cont)] ->
-                bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
-            | _ ->
-                let rec emitChain = function
-                    | [(_, cont)] ->
-                        bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
-                    | (id, cont) :: rest ->
-                        let cmpVar = bb.FreshVar("_racmp")
-                        bb.Emit(SLet([cmpVar], EOp(ICmp(W64, Eq), [AVar info.RetAddrVar; AInt id])))
-                        let nextBlock = bb.NewBlock()
-                        bb.FinishAndStartBlock(TIf(AVar cmpVar, cont, nextBlock), nextBlock)
-                        emitChain rest
-                    | [] -> ()
-                emitChain sites
+            // Emit each binding body — TReturn inside redirects to dispatch block
+            for f in capturable do
+                let info = Map.find f.Name bindingMap
+                let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
+                bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
+                let result = convertTerm bodyCtx f.Body
+                bb.Emit(SSet(info.RetValVar, result))
+                bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
 
-        bb.FinishAndStartBlock(TGoto afterBlock, afterBlock)
-        mainResult
+            // Emit main body
+            bb.FinishAndStartBlock(TGoto mainBlock, mainBlock)
+            let mainResult = convertTerm innerCtx body
+
+            // Build dispatch blocks
+            let afterBlock = bb.NewBlock()
+            bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
+            for (_, info) in bindingInfos do
+                let sites = Seq.toList info.CallSites
+                bb.FinishAndStartBlock(TGoto info.DispatchBlock, info.DispatchBlock)
+                match sites with
+                | [] ->
+                    bb.FinishAndStartBlock(TGoto afterBlock, bb.NewBlock())
+                | [(_, cont)] ->
+                    bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
+                | _ ->
+                    let rec emitChain = function
+                        | [(_, cont)] ->
+                            bb.FinishAndStartBlock(TGoto cont, bb.NewBlock())
+                        | (id, cont) :: rest ->
+                            let cmpVar = bb.FreshVar("_racmp")
+                            bb.Emit(SLet([cmpVar], EOp(ICmp(W64, Eq), [AVar info.RetAddrVar; AInt id])))
+                            let nextBlock = bb.NewBlock()
+                            bb.FinishAndStartBlock(TIf(AVar cmpVar, cont, nextBlock), nextBlock)
+                            emitChain rest
+                        | [] -> ()
+                    emitChain sites
+
+            bb.FinishAndStartBlock(TGoto afterBlock, afterBlock)
+            mainResult
 
     | C.TTry(body, exnVar, handler) ->
         let joinBlock = bb.NewBlock()
         let resultVar = bb.FreshVar("try_r")
+        let resultBoxVar = resultVar + "_box"
         let handlerBlock = bb.NewBlock()
-        let exnPayloadVar = bb.FreshVar("_exnPayload")
 
-        let tryInfo = { HandlerBlock = handlerBlock; PayloadVar = exnPayloadVar }
+        // Allocate box for try result (needed because both try body and handler assign it,
+        // and the try block has an exception edge — manual boxing bypasses BoxingDecision)
+        bb.Emit(SLet([resultBoxVar], EAllocBox(AUndefined)))
+
+        let tryInfo = { HandlerBlock = handlerBlock }
         let bodyCtx = { ctx with TryStack = tryInfo :: ctx.TryStack }
+        // Emit SPushCatch before try body (for runtime throws like IC TypeError)
+        bb.Emit(SPushCatch(handlerBlock))
         let bodyVal = convertTerm bodyCtx body
-        bb.Emit(SSet(resultVar, bodyVal))
+        bb.Emit(SStoreBox(AVar resultBoxVar, bodyVal))
+        // Emit SPopCatch after try body (normal exit)
+        bb.Emit(SPopCatch)
         bb.FinishAndStartBlock(TGoto joinBlock, handlerBlock)
 
-        // Bind exception variable
-        bb.Emit(SSet(exnVar, AVar exnPayloadVar))
+        // Load exception from context field (written by ThrowWithUnwind or store_exn_value)
+        bb.Emit(SBuiltin(exnVar, "load_exn_value", []))
         let hVal = convertTerm ctx handler
-        bb.Emit(SSet(resultVar, hVal))
+        bb.Emit(SStoreBox(AVar resultBoxVar, hVal))
         bb.FinishAndStartBlock(TGoto joinBlock, joinBlock)
 
+        // In join block, load result from box
+        bb.Emit(SLet([resultVar], ELoadBox(AVar resultBoxVar)))
         AVar resultVar
 
     | C.TThrow(tag, payload) ->
@@ -467,7 +602,10 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let payloadVal =
                 if payload.IsEmpty then AInt 0L
                 else exprToAtom ctx (List.head payload)
-            bb.Emit(SSet(tryInfo.PayloadVar, payloadVal))
+            // Store exception value to context field for handler to read
+            bb.Emit(SBuiltin("_exn_store", "store_exn_value", [payloadVal]))
+            // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
+            bb.Emit(SPopCatch)
             bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())
             AUndefined
         | [] ->
@@ -511,27 +649,19 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
 let convert (m: C.Module) : CoreModule =
     let gen = FreshGen()
     let extras = ResizeArray<CoreFunDef>()
-    let functions = m.Functions |> List.map (fun f ->
-        try convertFunction gen extras f
-        with ex ->
-            eprintfn "[CoreToCFG] CRASH in function '%s': %s" f.Name ex.Message
-            reraise())
-
-    let mainGen = FreshGen()
-    let mainBb = BlockBuilder(mainGen)
-    let mainExtras = ResizeArray<CoreFunDef>()
-    let mainCtx = {
-        Gen = mainGen
-        Builder = mainBb
+    let bb = BlockBuilder(gen)
+    let ctx = {
+        Gen = gen
+        Builder = bb
         CtrlStack = []
         TryStack = []
-        ExtraFunctions = mainExtras
+        ExtraFunctions = extras
         LetRecBindings = Map.empty
         LetRecReturn = None
     }
-    let mainResult = convertTerm mainCtx m.Main
-    let _ = mainBb.Finish(THalt mainResult)
+    let mainResult = convertTerm ctx m.Main
+    let _ = bb.Finish(THalt mainResult)
 
-    { Functions = (functions @ Seq.toList extras @ Seq.toList mainExtras)
-      MainBlocks = mainBb.GetBlocks()
+    { Functions = Seq.toList extras
+      MainBlocks = bb.GetBlocks()
       MainEntry = 0 }

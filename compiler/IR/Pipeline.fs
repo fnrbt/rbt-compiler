@@ -8,6 +8,24 @@ open Js.IR.CpsConvert
 module HL = Js.IR.HighLang
 
 // ============================================================================
+// Exception edge helpers
+// ============================================================================
+
+/// Add exception edges for blocks containing SPushCatch.
+/// This ensures handler blocks are reachable and survive pruning.
+let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
+    let blocks' =
+        cfg.Blocks |> Map.map (fun _ block ->
+            block.Stmts |> List.tryPick (fun s ->
+                match s with
+                | SPushCatch(handlerBlock) -> Some handlerBlock
+                | _ -> None)
+            |> function
+            | Some handler -> { block with CFG.Block.ExnSucc = Some handler }
+            | None -> block)
+    { cfg with CFG.FunCFG.Blocks = blocks' }
+
+// ============================================================================
 // Per-function compilation
 // ============================================================================
 
@@ -16,6 +34,7 @@ let private compileFunctionBlocks (name: string) (params: Var list) (entry: Bloc
                                   (blocks: CoreBlock list) : CpsFunDef =
     // Build CFG
     let cfg = CFG.buildCFG name params entry blocks
+              |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
 
@@ -36,6 +55,7 @@ let private compileFunctionBlocks (name: string) (params: Var list) (entry: Bloc
 /// Compile main blocks (not wrapped in a function)
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
     let cfg = CFG.buildCFG "__main" [] entry blocks
+              |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
     let cfg = BoxingDecision.analyzeAndRewrite cfg
@@ -63,13 +83,8 @@ let private flattenToProgram (expr: CpsExpr) : CpsProgram =
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
-    let sw = System.Diagnostics.Stopwatch.StartNew()
     let core = HLToCore.convert m
-    let t1 = sw.ElapsedMilliseconds
     let cfg = CoreToCFG.convert core
-    let t2 = sw.ElapsedMilliseconds
-    if t2 > 100L then
-        eprintfn "    [pipeline] HLToCore=%dms CoreToCFG=%dms" t1 (t2-t1)
 
     // Compile each function (may be empty when functions come through Main via LetRec)
     let functions = cfg.Functions |> List.map (fun f ->
@@ -78,8 +93,7 @@ let compile (m: HL.Module) : CpsProgram =
     // Compile main (includes LetRec-bound functions as TLetRec dispatch blocks)
     let main = compileMainBlocks cfg.MainEntry cfg.MainBlocks
 
-    // Wrap any Module.Functions as CpsLetRec (for backward compat with non-LetRec paths),
-    // then run contification and flatten
+    // Wrap extracted functions as CpsLetRec, then run contification and flatten
     let expr =
         if functions.IsEmpty then main
         else CpsLetRec(functions, main)
@@ -109,6 +123,7 @@ let dumpPipeline (m: HL.Module) : unit =
     // Dump per-function CFG + SSA
     for f in cfg.Functions do
         let cfgF = CFG.buildCFG f.Name f.Params f.Entry f.Blocks
+                  |> addCatchExnEdges
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
         let cfgF = BoxingDecision.analyzeAndRewrite cfgF
@@ -126,6 +141,7 @@ let dumpPipeline (m: HL.Module) : unit =
 
     // Dump main
     let mainCfg = CFG.buildCFG "__main" [] cfg.MainEntry cfg.MainBlocks
+                  |> addCatchExnEdges
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
     let mainCfg = BoxingDecision.analyzeAndRewrite mainCfg

@@ -23,8 +23,12 @@ let inline private extOp op ext (r: Reg) =
     [| rex 1 0 0 (hi r); op; modrm 0b11 ext (lo r) |]
 
 /// REX.W + opcode + ModRM(mod, reg, rm) with displacement bytes
+/// When rm is RSP/R12 (low3=4), a SIB byte 0x24 is emitted (no index, base=rm)
 let inline private regMemOp op md (reg: Reg) (rm: Reg) =
-    [| rex 1 (hi reg) 0 (hi rm); op; modrm md (lo reg) (lo rm) |]
+    if lo rm = 4 then
+        [| rex 1 (hi reg) 0 (hi rm); op; modrm md (lo reg) 4; 0x24uy |]
+    else
+        [| rex 1 (hi reg) 0 (hi rm); op; modrm md (lo reg) (lo rm) |]
 
 /// SETcc helper: optional REX + 0F + cc + ModRM(11, 0, rm)
 let inline private setcc cc (dst: Reg) =

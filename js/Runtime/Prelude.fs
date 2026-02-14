@@ -240,6 +240,14 @@ var Function = function(a, b, c, d) {
     return $dyn_compile(args);
 };
 
+var Error = function(msg) { return {name: "Error", message: msg || ""}; };
+var TypeError = function(msg) { return {name: "TypeError", message: msg || ""}; };
+var RangeError = function(msg) { return {name: "RangeError", message: msg || ""}; };
+var SyntaxError = function(msg) { return {name: "SyntaxError", message: msg || ""}; };
+var ReferenceError = function(msg) { return {name: "ReferenceError", message: msg || ""}; };
+var URIError = function(msg) { return {name: "URIError", message: msg || ""}; };
+var EvalError = function(msg) { return {name: "EvalError", message: msg || ""}; };
+
 var __compiledCount = function() { return $lazy_compiled_count(); };
 
 var __globals = {
@@ -254,6 +262,13 @@ var __globals = {
     Date: Date,
     Promise: Promise,
     Function: Function,
+    Error: Error,
+    TypeError: TypeError,
+    RangeError: RangeError,
+    SyntaxError: SyntaxError,
+    ReferenceError: ReferenceError,
+    URIError: URIError,
+    EvalError: EvalError,
     isNaN: isNaN,
     isFinite: isFinite,
     parseInt: parseInt,
@@ -311,7 +326,9 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         // Extract and register each global object
         let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
                            "Symbol"; "JSON"; "console"; "Date"; "Promise";
-                           "Function"; "isNaN"; "isFinite"; "parseInt"; "parseFloat";
+                           "Function"; "Error"; "TypeError"; "RangeError";
+                           "SyntaxError"; "ReferenceError"; "URIError"; "EvalError";
+                           "isNaN"; "isFinite"; "parseInt"; "parseFloat";
                            "__compiledCount"]
         let mutable registered = 0
         for name in globalNames do
@@ -380,7 +397,9 @@ let isGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
     | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" -> true
-    | "JSON" | "Date" | "isNaN" | "isFinite" | "Error" -> true
+    | "JSON" | "Date" | "isNaN" | "isFinite" -> true
+    | "Error" | "TypeError" | "RangeError" | "SyntaxError" -> true
+    | "ReferenceError" | "URIError" | "EvalError" -> true
     | "NaN" | "Infinity" -> true
     | "undefined" | "null" | "true" | "false" -> true
     | "globalThis" | "self" | "global" -> true

@@ -268,20 +268,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
-        (HL.CallIndirect(funcPtrImp, [arg1Imp]), TInt64, env'')
+        (HL.Call(funcPtrImp, [arg1Imp]), TInt64, env'')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
-        (HL.CallIndirect(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
+        (HL.Call(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr]) when mi.Name = "callIndirect3" ->
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
-        (HL.CallIndirect(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
+        (HL.Call(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
 
     // sizeOf<T>
     | Call(None, mi, []) when mi.Name = "sizeOf" ->
@@ -550,7 +550,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             // Non-lambda function - compile arg and func, then use CallIndirect
             let (argImp, argType, env') = compileExpr env arg
             let (funcImp, _, env'') = compileExpr env' func
-            (HL.CallIndirect(funcImp, [argImp]), TInt64, env'')
+            (HL.Call(funcImp, [argImp]), TInt64, env'')
 
     // int64: 'T -> int64 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
@@ -1506,7 +1506,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let paramType = typeToTracked var.Type
         let env' = Map.add var.Name paramType env
         let (bodyImp, _, _) = compileExpr env' body
-        (HL.Lambda([var.Name], bodyImp), TInt64, env)
+        (HL.Lambda([var.Name], None, bodyImp), TInt64, env)
 
     // Application: f x (collect all args for nested applications)
     | Application(_, _) ->
@@ -1520,10 +1520,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let compiledArgs = args |> List.map (fun a -> let (imp, _, _) = compileExpr env a in imp)
         match func with
         | Var v ->
-            (HL.Call(v.Name, compiledArgs), TInt64, env)
+            (HL.Call(HL.Var v.Name, compiledArgs), TInt64, env)
         | _ ->
             let (funcImp, _, _) = compileExpr env func
-            (HL.CallIndirect(funcImp, compiledArgs), TInt64, env)
+            (HL.Call(funcImp, compiledArgs), TInt64, env)
 
     // ========================================================================
     // For loops: for i = start to end_ do body
@@ -1561,7 +1561,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let (paramNames, funcBody) = extractLambda [] expr
             let env' = paramNames |> List.fold (fun e p -> Map.add p TInt64 e) env
             let (bodyImp, _, _) = compileExpr env' funcBody
-            (var.Name, paramNames, bodyImp))
+            (var.Name, paramNames, None, bodyImp))
         let (mainImp, mainType, env') = compileExpr env body
         (HL.LetRec(hlBindings, mainImp), mainType, env')
 
@@ -1920,7 +1920,7 @@ let rec compileExprWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedTyp
                 |> Map.tryFind v.Name
                 |> Option.defaultValue []
                 |> List.map HL.Var
-            (HL.Call(v.Name, argImps @ extraArgs), TInt64, ctx')
+            (HL.Call(HL.Var v.Name, argImps @ extraArgs), TInt64, ctx')
         | _ ->
             failwithf "Unsupported application: %A" expr
 

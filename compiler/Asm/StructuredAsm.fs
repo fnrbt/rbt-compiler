@@ -107,7 +107,11 @@ let private resolveLabel (ctx: LowerCtx) (name: string) : int =
             | false, _ -> ()
     match result with
     | Some idx -> idx
-    | None -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
+    | None ->
+        // Fallback: check global labels (for cross-scope jumps like exception handlers)
+        match ctx.TopLevelLabels.TryFind(name) with
+        | Some idx -> idx
+        | None -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
 
 let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
     // Flatten right-nested Seq chains iteratively to avoid stack overflow

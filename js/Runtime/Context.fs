@@ -137,6 +137,8 @@ module ContextOffsets =
     // Console output
     let ConsoleOutputBase = 176L
     let ConsoleOutputPos = 184L
+    // Exception value (written by ThrowWithUnwind and lexical throw, read by handler)
+    let ExceptionValue = 192L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -150,10 +152,10 @@ module CatchFrameOffsets =
 // Single RuntimeContext buffer shared by JIT code and managed runtime
 // ============================================================================
 
-/// Size of RuntimeContext struct in bytes (24 fields × 8 bytes = 192)
+/// Size of RuntimeContext struct in bytes (25 fields × 8 bytes = 200)
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 192
+let ContextSize = 200
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

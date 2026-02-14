@@ -344,12 +344,12 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
                 ALet([], CStore(w, pv, vv), k [VInt 0L])))
 
     // Calls
-    | HL.Call(func, args) ->
+    | HL.Call(HL.Var name, args) ->
         anfValues fresh args (fun argVals ->
             let t = fresh.Fresh "r"
-            ALet([t], CCall(func, argVals), k [VVar t]))
+            ALet([t], CCall(name, argVals), k [VVar t]))
 
-    | HL.CallIndirect(addr, args) ->
+    | HL.Call(addr, args) ->
         anfValue fresh addr (fun av ->
             anfValues fresh args (fun argVals ->
                 let t = fresh.Fresh "r"
@@ -414,28 +414,6 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
             let t = fresh.Fresh "r"
             ALet([t], CJsNewObject(List.zip names propVals), k [VVar t]))
 
-    // JS calls
-    | HL.JsCall(func, thisArg, args) ->
-        anfValue fresh thisArg (fun tv ->
-            anfValues fresh args (fun avs ->
-                let t = fresh.Fresh "r"
-                ALet([t], CJsCall(func, tv, avs), k [VVar t])))
-
-    | HL.JsCallIndirect(addr, thisArg, args) ->
-        anfValue fresh addr (fun addrV ->
-            anfValue fresh thisArg (fun tv ->
-                anfValues fresh args (fun avs ->
-                    let t = fresh.Fresh "r"
-                    ALet([t], CJsCallIndirect(addrV, tv, avs), k [VVar t]))))
-
-    | HL.This ->
-        let t = fresh.Fresh "this"
-        ALet([t], CThis, k [VVar t])
-
-    | HL.FuncAddr(name) ->
-        let t = fresh.Fresh "addr"
-        ALet([t], CFuncAddr(name), k [VVar t])
-
     | HL.ICGet(obj, propHash, icDataAddr) ->
         anfValue fresh obj (fun ov ->
             let t = fresh.Fresh "r"
@@ -455,7 +433,7 @@ let rec anf (fresh: FreshGen) (e: HL.Expr) (k: Value list -> AExpr) : AExpr =
         ARethrow(d)
 
     // Lambda (kept as-is for closure conversion)
-    | HL.Lambda(params, body) ->
+    | HL.Lambda(params, _rest, body) ->
         let t = fresh.Fresh "fn"
         ALet([t], CLambda(params, anf fresh body (fun vs -> AVal(List.head vs))), k [VVar t])
 
@@ -497,9 +475,9 @@ and anfComplex (fresh: FreshGen) (e: HL.Expr) : AComplex =
     | HL.Op(op, args) ->
         let argVals = args |> List.map (fun a -> exprToValue a)
         COp(op, argVals)
-    | HL.Call(func, args) ->
+    | HL.Call(HL.Var name, args) ->
         let argVals = args |> List.map exprToValue
-        CCall(func, argVals)
+        CCall(name, argVals)
     | _ -> failwithf "Cannot convert to AComplex: %A" e
 
 /// Alternative: convert with continuation
@@ -516,11 +494,11 @@ and anfComplex2 (fresh: FreshGen) (e: HL.Expr) (k: AComplex -> AExpr) : AExpr =
     // Operations
     | HL.Op(op, args) ->
         anfValues fresh args (fun argVals -> k (COp(op, argVals)))
-    | HL.Call(func, args) ->
-        anfValues fresh args (fun argVals -> k (CCall(func, argVals)))
+    | HL.Call(HL.Var name, args) ->
+        anfValues fresh args (fun argVals -> k (CCall(name, argVals)))
     | HL.Builtin(name, args) ->
         anfValues fresh args (fun argVals -> k (CBuiltin(name, argVals)))
-    | HL.Lambda(params, body) ->
+    | HL.Lambda(params, _rest, body) ->
         k (CLambda(params, anf fresh body (fun vs -> AVal(List.head vs))))
     | _ ->
         // For other expressions, normalize and wrap in CVal

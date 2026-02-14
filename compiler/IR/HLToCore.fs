@@ -17,9 +17,13 @@ module C = Js.IR.Core
 
 type FreshGen() =
     let mutable counter = 0
+    let mutable knownFunctions = Set.empty<string>
     member _.Fresh(prefix: string) =
         counter <- counter + 1
         sprintf "%s_%d" prefix counter
+    member _.KnownFunctions = knownFunctions
+    member _.AddKnownFunction(name: string) =
+        knownFunctions <- Set.add name knownFunctions
 
 // ============================================================================
 // HL.Literal → Core.Expr
@@ -50,19 +54,17 @@ let rec wrapStmts (stmts: C.Stmt list) (term: C.Term) : C.Term =
 /// Check if an HL expression is "simple" (no control flow, directly translatable to Expr)
 let rec isSimple (e: HL.Expr) : bool =
     match e with
-    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ -> true
+    | HL.Lit _ | HL.Var _ -> true
     | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
-    | HL.Call(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
+    | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
         args |> List.forall isSimple
+    | HL.Call(func, args) -> isSimple func && args |> List.forall isSimple
     | HL.Load(_, ptr) -> isSimple ptr
     | HL.JsPropGet(obj, _) -> isSimple obj
     | HL.JsPropGetDyn(obj, key) -> isSimple obj && isSimple key
     | HL.JsArrayGet(arr, idx) -> isSimple arr && isSimple idx
     | HL.JsNewObject props -> props |> List.forall (snd >> isSimple)
     | HL.ICGet(obj, _, _) -> isSimple obj
-    | HL.CallIndirect(addr, args) -> isSimple addr && args |> List.forall isSimple
-    | HL.JsCall(_, thisArg, args) -> isSimple thisArg && args |> List.forall isSimple
-    | HL.JsCallIndirect(addr, thisArg, args) -> isSimple addr && isSimple thisArg && args |> List.forall isSimple
     | HL.Let _ | HL.Set _ | HL.Seq _ -> false
     | _ -> false
 
@@ -106,7 +108,7 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
 let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     match e with
     // Already terminal / leaf
-    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ -> e
+    | HL.Lit _ | HL.Var _ -> e
     // Compound expressions: lift CF from sub-expressions
     | HL.Op(op, args) ->
         let args', binds = liftArgs gen args
@@ -140,22 +142,10 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.ICGet(obj, h, ic) ->
         let obj', binds = liftArg gen obj
         wrapBinds binds (HL.ICGet(obj', h, ic))
-    | HL.Call(f, args) ->
-        let args', binds = liftArgs gen args
-        wrapBinds binds (HL.Call(f, args'))
-    | HL.CallIndirect(addr, args) ->
-        let addr', b1 = liftArg gen addr
-        let args', b2 = liftArgs gen args
-        wrapBinds (b1 @ b2) (HL.CallIndirect(addr', args'))
-    | HL.JsCall(f, thisArg, args) ->
-        let thisArg', b1 = liftArg gen thisArg
-        let args', b2 = liftArgs gen args
-        wrapBinds (b1 @ b2) (HL.JsCall(f, thisArg', args'))
-    | HL.JsCallIndirect(addr, thisArg, args) ->
-        let addr', b0 = liftArg gen addr
-        let thisArg', b1 = liftArg gen thisArg
-        let args', b2 = liftArgs gen args
-        wrapBinds (b0 @ b1 @ b2) (HL.JsCallIndirect(addr', thisArg', args'))
+    | HL.Call(func, args) ->
+        let func', b0 = liftArg gen func
+        let args', b1 = liftArgs gen args
+        wrapBinds (b0 @ b1) (HL.Call(func', args'))
     | HL.Builtin(name, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.Builtin(name, args'))
@@ -200,7 +190,7 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let vs', binds = liftArgs gen vs
         wrapBinds binds (HL.Return vs')
     | HL.LetRec(bindings, body) ->
-        let bindings' = bindings |> List.map (fun (n, ps, b) -> (n, ps, liftCF gen b))
+        let bindings' = bindings |> List.map (fun (n, ps, rest, b) -> (n, ps, rest, liftCF gen b))
         HL.LetRec(bindings', liftCF gen body)
     | HL.Throw(tag, payload) ->
         let payload', binds = liftArgs gen payload
@@ -245,11 +235,6 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     match e with
     | HL.Lit lit -> [], litToExpr lit
     | HL.Var x -> [], C.EVar x
-    | HL.This -> [], C.EThis
-    | HL.JsArgCount -> [], C.EJsArgCount
-    | HL.JsArgsBase -> [], C.EJsArgsBase
-    | HL.FuncAddr name -> [], C.EFuncAddr name
-
     | HL.Op(op, args) ->
         let ss, es = argsOf gen args
         ss, C.EPrim(op, es)
@@ -282,22 +267,13 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         let ss, o = exprOf gen obj
         ss, C.EICGet(o, h, ic)
 
-    | HL.Call(func, args) ->
+    | HL.Call(HL.Var name, args) when gen.KnownFunctions.Contains name ->
         let ss, es = argsOf gen args
-        ss, C.ECall(func, es)
-    | HL.CallIndirect(addr, args) ->
-        let s1, a = exprOf gen addr
+        ss, C.ECall(C.EFuncAddr name, es)
+    | HL.Call(func, args) ->
+        let s1, f = exprOf gen func
         let s2, es = argsOf gen args
-        s1 @ s2, C.ECallIndirect(a, es)
-    | HL.JsCall(func, thisArg, args) ->
-        let s1, t = exprOf gen thisArg
-        let s2, es = argsOf gen args
-        s1 @ s2, C.EJsCall(func, t, es)
-    | HL.JsCallIndirect(addr, thisArg, args) ->
-        let s1, a = exprOf gen addr
-        let s2, t = exprOf gen thisArg
-        let s3, es = argsOf gen args
-        s1 @ s2 @ s3, C.EJsCallIndirect(a, t, es)
+        s1 @ s2, C.ECall(f, es)
     | HL.Builtin(name, args) ->
         let ss, es = argsOf gen args
         ss, C.EBuiltin(name, es)
@@ -408,10 +384,10 @@ and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
 and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Values in tail position → THalt
-    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _
+    | HL.Lit _ | HL.Var _
     | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
-    | HL.Call _ | HL.CallIndirect _ | HL.JsCall _ | HL.JsCallIndirect _
+    | HL.Call _
     | HL.Builtin _ | HL.Intrinsic _ ->
         let ss, expr = exprOf gen e
         wrapStmts ss (C.THalt expr)
@@ -485,9 +461,12 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         wrapStmts ss (C.TReturn es)
 
     | HL.LetRec(bindings, body) ->
-        let funs = bindings |> List.map (fun (name, parms, fbody) ->
+        for (name, _, _, _) in bindings do
+            gen.AddKnownFunction(name)
+        let funs = bindings |> List.map (fun (name, parms, rest, fbody) ->
             { C.FunDef.Name = name
               C.FunDef.Params = parms
+              C.FunDef.Rest = rest
               C.FunDef.Body = convertTerm gen fbody })
         C.TLetRec(funs, convertTerm gen body)
 
@@ -539,10 +518,10 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Expressions that would normally fall through → TContinue(0) instead
-    | HL.Lit _ | HL.Var _ | HL.This | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _
+    | HL.Lit _ | HL.Var _
     | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
-    | HL.Call _ | HL.CallIndirect _ | HL.JsCall _ | HL.JsCallIndirect _
+    | HL.Call _
     | HL.Builtin _ | HL.Intrinsic _ ->
         let ss, _ = exprOf gen e
         wrapStmts ss (C.TContinue(0, []))
@@ -665,14 +644,7 @@ and convertCatchChain (gen: FreshGen) (catches: (int * string list * HL.Expr) li
 // Entry points
 // ============================================================================
 
-let convertFunction (gen: FreshGen) (f: HL.FunDef) : C.FunDef =
-    let body = liftCF gen f.Body
-    { C.FunDef.Name = f.Name
-      C.FunDef.Params = f.Params
-      C.FunDef.Body = convertTerm gen body }
-
 let convert (m: HL.Module) : C.Module =
     let gen = FreshGen()
-    let functions = m.Functions |> List.map (convertFunction gen)
     let mainTerm = convertTerm gen (liftCF gen m.Main)
-    { C.Module.Functions = functions; C.Module.Main = mainTerm }
+    { C.Module.Main = mainTerm }

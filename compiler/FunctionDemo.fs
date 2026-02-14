@@ -51,7 +51,7 @@ let rec methodInfoOf (expr: Expr) : MethodInfo =
 
 /// Transform a single expression through the full pipeline
 let transformExprToLowIR (expr: HL.Expr) : Js.IR.LowIR.Expr =
-    let hlModule: HL.Module = { Functions = []; Main = expr }
+    let hlModule: HL.Module = { Main = expr }
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false
@@ -120,14 +120,10 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
 /// Compile a quotation (lambda) to machine code bytes
 let compileQuotation (backend: IBackend) (bodyExpr: Expr) : byte[] =
     let (paramNames, impStmt) = compileFunctionBody bodyExpr
-    // Wrap in a function definition
-    let func: HL.FunDef = {
-        Name = "lambda"
-        Params = paramNames
-        ResultCount = 1
-        Body = impStmt
+    // Wrap in a LetRec function definition
+    let hlModule: HL.Module = {
+        Main = HL.LetRec([("lambda", paramNames, None, impStmt)], HL.Return [HL.Const 0L])
     }
-    let hlModule: HL.Module = { Functions = [func]; Main = HL.Return [HL.Const 0L] }
     let lowProg = transformProgramToLowIR hlModule
     // Get the function and compile it
     let lowFun = lowProg.Functions |> List.find (fun f -> f.Name = "lambda")
@@ -187,7 +183,7 @@ let runDemos() =
     printfn ""
     printfn "Test 1: double(21) = 42"
     let doubleAddr = addrOf <@ double @>
-    let test1Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 doubleAddr)), [HL.Lit(HL.LInt 21L)])]
+    let test1Stmt = HL.Return [HL.Call(HL.Lit(HL.LInt (int64 doubleAddr)), [HL.Lit(HL.LInt 21L)])]
     let test1Low = transformExprToLowIR test1Stmt
     let test1Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test1Low
     let test1Addr = jit.WriteCode(test1Code)
@@ -200,7 +196,7 @@ let runDemos() =
     printfn ""
     printfn "Test 2: addTwo(10, 32) = 42"
     let addTwoAddr = addrOf <@ addTwo @>
-    let test2Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 addTwoAddr)), [HL.Lit(HL.LInt 10L); HL.Lit(HL.LInt 32L)])]
+    let test2Stmt = HL.Return [HL.Call(HL.Lit(HL.LInt (int64 addTwoAddr)), [HL.Lit(HL.LInt 10L); HL.Lit(HL.LInt 32L)])]
     let test2Low = transformExprToLowIR test2Stmt
     let test2Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test2Low
     let test2Addr = jit.WriteCode(test2Code)
@@ -213,7 +209,7 @@ let runDemos() =
     printfn ""
     printfn "Test 3: sub(7, 3) = 4"
     let subAddr = addrOf <@ sub @>
-    let test3Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 subAddr)), [HL.Lit(HL.LInt 7L); HL.Lit(HL.LInt 3L)])]
+    let test3Stmt = HL.Return [HL.Call(HL.Lit(HL.LInt (int64 subAddr)), [HL.Lit(HL.LInt 7L); HL.Lit(HL.LInt 3L)])]
     let test3Low = transformExprToLowIR test3Stmt
     let test3Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test3Low
     let test3Addr = jit.WriteCode(test3Code)
@@ -226,7 +222,7 @@ let runDemos() =
     printfn ""
     printfn "Test 4: mul(6, 7) = 42"
     let mulAddr = addrOf <@ mul @>
-    let test4Stmt = HL.Return [HL.CallIndirect(HL.Lit(HL.LInt (int64 mulAddr)), [HL.Lit(HL.LInt 6L); HL.Lit(HL.LInt 7L)])]
+    let test4Stmt = HL.Return [HL.Call(HL.Lit(HL.LInt (int64 mulAddr)), [HL.Lit(HL.LInt 6L); HL.Lit(HL.LInt 7L)])]
     let test4Low = transformExprToLowIR test4Stmt
     let test4Code = LowCodeGen.compileToBytes backend Types.BuiltinRegistry.empty test4Low
     let test4Addr = jit.WriteCode(test4Code)

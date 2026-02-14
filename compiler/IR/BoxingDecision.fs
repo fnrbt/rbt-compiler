@@ -26,7 +26,7 @@ let exprReads (e: Expr) : Set<Var> =
     | EJsPropGet(a, _) -> atomReads a
     | EJsPropGetDyn(a, b) | EJsArrayGet(a, b) -> Set.union (atomReads a) (atomReads b)
     | EJsNewObject props -> props |> List.map (snd >> atomReads) |> Set.unionMany
-    | EFuncAddr _ | EThis | EJsArgCount | EJsArgsBase | EEnvGet _ -> Set.empty
+    | EFuncAddr _ | EEnvGet _ -> Set.empty
     | EICGet(a, _, _) -> atomReads a
     | EMakeClosure(_, caps) -> caps |> List.map atomReads |> Set.unionMany
 
@@ -42,13 +42,12 @@ let stmtReads (s: Stmt) : Set<Var> =
     | SStoreBox(b, v) -> Set.union (atomReads b) (atomReads v)
     | SCall(_, _, args) -> args |> List.map atomReads |> Set.unionMany
     | SCallIndirect(_, addr, args) -> Set.union (atomReads addr) (args |> List.map atomReads |> Set.unionMany)
-    | SJsCall(_, _, this', args) -> Set.union (atomReads this') (args |> List.map atomReads |> Set.unionMany)
-    | SJsCallIndirect(_, addr, this', args) -> Set.unionMany [atomReads addr; atomReads this'; args |> List.map atomReads |> Set.unionMany]
     | SClosureCall(_, clo, args) -> Set.union (atomReads clo) (args |> List.map atomReads |> Set.unionMany)
     | SBuiltin(_, _, args) -> args |> List.map atomReads |> Set.unionMany
     | SIntrinsic(_, _, args) -> args |> List.map atomReads |> Set.unionMany
     | SAwait(_, p, _) -> atomReads p
     | SYield(_, v, _) -> atomReads v
+    | SPushCatch _ | SPopCatch -> Set.empty
 
 /// Variables written (defined via SSet) in a block
 let blockSets (block: Block) : Set<Var> =

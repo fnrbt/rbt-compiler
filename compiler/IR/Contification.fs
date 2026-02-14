@@ -139,7 +139,6 @@ let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, Fu
         | CpsLetJsNewObject(_, props, body) ->
             for (_, v) in props do checkValue v
             walk enclosing body
-        | CpsLetThis(_, body) | CpsLetJsArgCount(_, body) | CpsLetJsArgsBase(_, body) -> walk enclosing body
         | CpsLetFuncAddr(_, funcName, body) ->
             if names.Contains(funcName) then escaped.Add(funcName) |> ignore
             walk enclosing body
@@ -153,10 +152,6 @@ let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, Fu
             checkValue addr; checkValues args; walk enclosing body
         | CpsClosureCall(_, closure, args, body) ->
             checkValue closure; checkValues args; walk enclosing body
-        | CpsJsCall(_, _, thisArg, args, body) ->
-            checkValue thisArg; checkValues args; walk enclosing body
-        | CpsJsCallIndirect(_, addr, thisArg, args, body) ->
-            checkValue addr; checkValue thisArg; checkValues args; walk enclosing body
         | CpsTry(body', catches, catchAll) ->
             walk enclosing body'
             for (_, _, h) in catches do walk enclosing h
@@ -255,12 +250,6 @@ let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsEx
             let props' = props |> List.map (fun (k, pv) -> (k, renameVal pv))
             let v' = bind v
             CpsLetJsNewObject(v', props', walk body)
-        | CpsLetThis(v, body) ->
-            let v' = bind v in CpsLetThis(v', walk body)
-        | CpsLetJsArgCount(v, body) ->
-            let v' = bind v in CpsLetJsArgCount(v', walk body)
-        | CpsLetJsArgsBase(v, body) ->
-            let v' = bind v in CpsLetJsArgsBase(v', walk body)
         | CpsLetFuncAddr(v, fn, body) ->
             let v' = bind v in CpsLetFuncAddr(v', fn, walk body)
         | CpsLetICGet(v, obj, ph, ic, body) ->
@@ -284,13 +273,6 @@ let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsEx
         | CpsClosureCall(v, clo, args, body) ->
             let clo' = renameVal clo in let args' = renameVals args in let v' = bind v
             CpsClosureCall(v', clo', args', walk body)
-        | CpsJsCall(v, f, thisArg, args, body) ->
-            let t' = renameVal thisArg in let args' = renameVals args in let v' = bind v
-            CpsJsCall(v', f, t', args', walk body)
-        | CpsJsCallIndirect(v, addr, thisArg, args, body) ->
-            let a' = renameVal addr in let t' = renameVal thisArg
-            let args' = renameVals args in let v' = bind v
-            CpsJsCallIndirect(v', a', t', args', walk body)
         | CpsTry(body', catches, catchAll) ->
             CpsTry(walk body',
                    catches |> List.map (fun (tag, binds, h) ->
@@ -338,9 +320,6 @@ let private rewriteCalls (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
         | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, walk body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, walk body)
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, walk body)
-        | CpsLetThis(v, body) -> CpsLetThis(v, walk body)
-        | CpsLetJsArgCount(v, body) -> CpsLetJsArgCount(v, walk body)
-        | CpsLetJsArgsBase(v, body) -> CpsLetJsArgsBase(v, walk body)
         | CpsLetFuncAddr(v, fn, body) -> CpsLetFuncAddr(v, fn, walk body)
         | CpsLetICGet(v, obj, ph, ic, body) -> CpsLetICGet(v, obj, ph, ic, walk body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
@@ -349,9 +328,6 @@ let private rewriteCalls (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
         | CpsIf(cond, thn, els) -> CpsIf(cond, walk thn, walk els)
         | CpsCallIndirect(v, addr, args, body) -> CpsCallIndirect(v, addr, args, walk body)
         | CpsClosureCall(v, clo, args, body) -> CpsClosureCall(v, clo, args, walk body)
-        | CpsJsCall(v, f, thisArg, args, body) -> CpsJsCall(v, f, thisArg, args, walk body)
-        | CpsJsCallIndirect(v, addr, thisArg, args, body) ->
-            CpsJsCallIndirect(v, addr, thisArg, args, walk body)
         | CpsTry(body', catches, catchAll) ->
             CpsTry(walk body',
                    catches |> List.map (fun (tag, binds, h) -> (tag, binds, walk h)),
@@ -493,12 +469,6 @@ let contify (expr: CpsExpr) : CpsExpr =
                 frames.Add(fun b -> CpsLetJsNewArray(v, elems, b)); cur <- body
             | CpsLetJsNewObject(v, props, body) ->
                 frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
-            | CpsLetThis(v, body) ->
-                frames.Add(fun b -> CpsLetThis(v, b)); cur <- body
-            | CpsLetJsArgCount(v, body) ->
-                frames.Add(fun b -> CpsLetJsArgCount(v, b)); cur <- body
-            | CpsLetJsArgsBase(v, body) ->
-                frames.Add(fun b -> CpsLetJsArgsBase(v, b)); cur <- body
             | CpsLetFuncAddr(v, fn, body) ->
                 frames.Add(fun b -> CpsLetFuncAddr(v, fn, b)); cur <- body
             | CpsLetICGet(v, obj, ph, ic, body) ->
@@ -509,10 +479,6 @@ let contify (expr: CpsExpr) : CpsExpr =
                 frames.Add(fun b -> CpsCallIndirect(v, addr, args, b)); cur <- body
             | CpsClosureCall(v, clo, args, body) ->
                 frames.Add(fun b -> CpsClosureCall(v, clo, args, b)); cur <- body
-            | CpsJsCall(v, f, thisArg, args, body) ->
-                frames.Add(fun b -> CpsJsCall(v, f, thisArg, args, b)); cur <- body
-            | CpsJsCallIndirect(v, addr, thisArg, args, body) ->
-                frames.Add(fun b -> CpsJsCallIndirect(v, addr, thisArg, args, b)); cur <- body
             | CpsLetRec(funs, body) ->
                 let funs' = funs |> List.map (fun f -> { f with Body = contifyBranch f.Body })
                 frames.Add(fun b -> processLetRec funs' b); cur <- body

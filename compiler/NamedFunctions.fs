@@ -169,19 +169,17 @@ let compileToProgram (expr: Expr) : HL.Module =
         // Use context-aware compilation for function bodies (they may call other local funcs)
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
         let (stmt, _) = compileStmtWithCtx ctx lf.Body
-        {
-            Name = lf.Name
-            Params = allParams |> List.map (fun p -> p.Name)
-            ResultCount = 1
-            Body = stmt
-        } : HL.FunDef
+        (lf.Name, allParams |> List.map (fun p -> p.Name), None, stmt)
     )
 
     // Compile main expression with local function context
     let mainCtx = { TypeEnv = Map.empty; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
     let (mainStmt, _) = compileStmtWithCtx mainCtx lifted.Main
 
-    { Functions = funDefs; Main = mainStmt }
+    if List.isEmpty funDefs then
+        { Main = mainStmt }
+    else
+        { Main = HL.LetRec(funDefs, mainStmt) }
 
 /// Compile a top-level lambda to a Module (for external named functions)
 let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
@@ -206,7 +204,7 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
             |> Map.ofList
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
         let (stmt, _) = compileStmtWithCtx ctx lf.Body
-        { Name = lf.Name; Params = allParams |> List.map (fun p -> p.Name); ResultCount = 1; Body = stmt } : HL.FunDef
+        (lf.Name, allParams |> List.map (fun p -> p.Name), None, stmt)
     )
 
     // Compile main function body
@@ -217,12 +215,8 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
     let mainCtx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
     let (mainBody, _) = compileStmtWithCtx mainCtx lifted.Main
 
-    // The named function itself
-    let mainFunDef : HL.FunDef = {
-        Name = name
-        Params = parameters |> List.map (fun p -> p.Name)
-        ResultCount = 1
-        Body = mainBody
-    }
+    // The named function itself as a LetRec binding
+    let mainFunBinding = (name, parameters |> List.map (fun p -> p.Name), None, mainBody)
+    let allBindings = mainFunBinding :: localFunDefs
 
-    { Functions = mainFunDef :: localFunDefs; Main = HL.Return [HL.Lit(HL.LInt 0L)] }
+    { Main = HL.LetRec(allBindings, HL.Return [HL.Lit(HL.LInt 0L)]) }
