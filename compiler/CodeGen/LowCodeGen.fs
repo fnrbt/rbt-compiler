@@ -1020,8 +1020,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             ])
         let argBytes = List.length args * 8
         seqList [
-            // Sync R12 to context before call — builtins read AllocPtr from context
-            storeContextField 0 allocPtrReg
             // Save caller-saved registers
             yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
             // Push arguments
@@ -1034,8 +1032,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 Instr(X64.addImm32 Reg.RSP argBytes)
             // Restore caller-saved registers (reverse order)
             yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-            // Reload R12 from context — builtins may have allocated
-            loadContextField allocPtrReg 0
+            // R12 (AllocPtr) is a pinned callee-shared register — builtins update it
+            // directly, so it already has the correct post-call value. Do NOT reload
+            // from context (which has the stale pre-call value).
         ]
 
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
