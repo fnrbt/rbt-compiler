@@ -1505,6 +1505,27 @@ let private resolveVarName (ctx: CompileCtx) (name: string) =
             | Some renamed -> renamed
             | None -> name
 
+/// Check if an AST expression produces a tagged boolean (4=false, 5=true)
+/// Used to determine if a condition needs !! wrapping for correct truthiness
+let private isBooleanExpr (expr: Expr) =
+    match expr with
+    | EBinary(op, _, _) ->
+        match op with
+        | BinOp.Lt | BinOp.Gt | BinOp.Le | BinOp.Ge
+        | BinOp.Eq | BinOp.Ne | BinOp.StrictEq | BinOp.StrictNe
+        | BinOp.In | BinOp.InstanceOf -> true
+        | _ -> false
+    | EUnary(UnaryOp.Not, _) -> true
+    | EBool _ -> true
+    | _ -> false
+
+/// Wrap a condition expression with !! (double-not) to ensure proper JS truthiness
+/// The codegen If check uses `or 4; cmp 4` which only catches false(4) and untagged-false(0).
+/// Raw values like Smi(0)=1, null=2, undefined=3 need conversion via !!.
+let private ensureBoolCond (condExpr: Expr) (c: HL.Expr) =
+    if isBooleanExpr condExpr then c
+    else HL.JsOp(JsNot, [HL.JsOp(JsNot, [c])])
+
 /// Compile JS expression to Expr
 /// Returns (expr, prefix_stmts) where prefix_stmts are statements that must execute before
 let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
@@ -3863,11 +3884,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (arrE, arrPre) = compileExpr ctx arrExpr
         (HL.Builtin("arr_len_smi", [HL.Var arrTmp]), arrPre @ [HL.Set(arrTmp, arrE)])
 
-    // General .length fallback: runtime type-checked (works for function return values etc.)
+    // General .length fallback: runtime type-checked (works for function params, return values, etc.)
     | EProperty(expr, "length")
         when (match expr with
               | ECall(EVar _, _) -> true     // fn().length
-              | ECall(EProperty _, _) -> true // obj.fn().length (not already caught above)
+              | ECall(EProperty _, _) -> true // obj.fn().length
+              | EVar _ -> true               // param.length, any var
               | _ -> false) ->
         let (valE, valPre) = compileExpr ctx expr
         let tmp = fresh ctx "rtLen"
@@ -6320,9 +6342,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (c, cPre) = compileExpr ctx cond
         let thenStmt = compileStmt ctx thenBr
         let elseStmt = match elseBr with Some s -> compileStmt ctx s | None -> HL.seqList []
-        // JsOp comparisons return tagged bool (4=false, 5=true)
-        // Codegen compares against 4 (false) to determine truthiness
-        HL.seqList(cPre @ [HL.If(c, thenStmt, elseStmt)])
+        let cBool = ensureBoolCond cond c
+        HL.seqList(cPre @ [HL.If(cBool, thenStmt, elseStmt)])
 
     | SWhile(cond, body) ->
         let savedLoopDepth = ctx.LoopDepth
@@ -6330,8 +6351,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (c, cPre) = compileExpr ctx cond
         let bodyStmt = compileStmt ctx body
         ctx.LoopDepth <- savedLoopDepth
-        // For while, condition prefix needs to be inside loop
-        HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])
+        let cBool = ensureBoolCond cond c
+        // Condition prefix runs before first check and at end of each iteration
+        HL.seqList [HL.seqList cPre; HL.While(cBool, HL.seqList [bodyStmt; HL.seqList cPre])]
 
     | SDoWhile(body, cond) ->
         // do { body } while (cond)  →  body; while(cond) { body }
@@ -6340,8 +6362,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (c, cPre) = compileExpr ctx cond
         let bodyStmt = compileStmt ctx body
         ctx.LoopDepth <- savedLoopDepth
+        let cBool = ensureBoolCond cond c
         // Execute body once, then loop
-        HL.seqList [bodyStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; HL.seqList cPre])]
+        HL.seqList [bodyStmt; HL.seqList cPre; HL.While(cBool, HL.seqList [bodyStmt; HL.seqList cPre])]
 
     | SFor(init, cond, incr, body) ->
         // Desugar: init; while(cond) { body; incr }
@@ -6354,7 +6377,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                        | Some e -> let (_, pre) = compileExpr ctx e in HL.seqList pre
                        | None -> HL.seqList []
         ctx.LoopDepth <- savedLoopDepth
-        HL.seqList [initStmt; HL.seqList cPre; HL.While(c, HL.seqList [bodyStmt; incrStmt; HL.seqList cPre])]
+        let cBool = match cond with Some condExpr -> ensureBoolCond condExpr c | None -> c
+        HL.seqList [initStmt; HL.seqList cPre; HL.While(cBool, HL.seqList [bodyStmt; incrStmt; HL.seqList cPre])]
 
     | SForIn(varDecl, obj, body) ->
         // for-in: iterate over property names

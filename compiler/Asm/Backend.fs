@@ -21,7 +21,7 @@ type X64Backend() =
                 bytes.Add(rexByte)
                 bytes.Add(0x85uy)
                 bytes.Add(modrm 0b11 (Reg.low3 r) (Reg.low3 r))
-            | CEqual(a, b) | CNotEqual(a, b) | CLess(a, b) | CGreater(a, b) ->
+            | CEqual(a, b) | CNotEqual(a, b) | CLess(a, b) | CGreater(a, b) | CBelow(a, b) ->
                 // cmp a, b
                 bytes.AddRange(X64.cmpRegReg a b)
             bytes.ToArray()
@@ -35,8 +35,9 @@ type X64Backend() =
                 | CNotZero _ -> 0x85uy   // jnz
                 | CEqual _ -> 0x84uy     // je
                 | CNotEqual _ -> 0x85uy  // jne
-                | CLess _ -> 0x8Cuy      // jl
-                | CGreater _ -> 0x8Fuy   // jg
+                | CLess _ -> 0x8Cuy      // jl (signed)
+                | CGreater _ -> 0x8Fuy   // jg (signed)
+                | CBelow _ -> 0x82uy     // jb (unsigned)
             bytes.Add(condOpcode)
             bytes.Add(byte offset)
             bytes.Add(byte (offset >>> 8))

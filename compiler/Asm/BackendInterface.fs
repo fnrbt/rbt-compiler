@@ -11,6 +11,7 @@ type Cond =
     | CNotEqual of Reg * Reg
     | CLess of Reg * Reg    // reg1 < reg2 (signed)
     | CGreater of Reg * Reg
+    | CBelow of Reg * Reg   // reg1 < reg2 (unsigned)
 
 /// Backend for a specific architecture
 /// Only handles control flow encoding - instruction bytes come from caller
