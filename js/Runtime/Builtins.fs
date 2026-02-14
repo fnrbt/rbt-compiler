@@ -157,49 +157,107 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let nextValidityCellOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NextValidityCell"))
 
     let functionProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
+    let stringProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
+    let numberProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
+    let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
+    let lengthHash = hashPropertyName "length"
 
     let maxPB = 30L  // max properties per block before link
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
-            // Guard: if obj is not a heap pointer, return undefined
             let objTag = obj &&& 7L
-            if objTag <> 0L then 3L  // undefined for null/undefined/smi/bool/symbol
+
+            // Phase 1: Determine prototype offset or early result
+            // protoOff >= 0 means scan the prototype at that context offset
+            // protoOff = -1 means use earlyResult directly
+            // protoOff = -2 means fall through to own-property scan below
+            let mutable protoOff = -2L
+            let mutable earlyResult = 3L
+
+            if objTag <> 0L then
+                // Non-heap value: dispatch to prototype by tag
+                if objTag = 1L then protoOff <- numberProtoOffset      // Smi → Number
+                elif objTag = 4L || objTag = 5L then protoOff <- booleanProtoOffset  // Bool
+                else protoOff <- -1L  // null/undefined/symbol → undefined
             else
+                // Convert offset to absolute address for heap access
+                let ptr = obj + QMarkers.heapBase()
+                let headerWord = int64 (load32i ptr)
+                let tag = headerWord &&& 0xFFL
+                if tag = 3L then
+                    // Function: check companion first, then Function.prototype
+                    let companionRaw = int64 (load32i(ptr + 8L))
+                    let companionResult =
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                            let heapBase0 = load64i(ctxAddr + heapBaseOffset)
+                            let compAbs = companionRaw + heapBase0
+                            let compShapeId = int64 (load32i(compAbs + 4L))
+                            let stBase0 = load64i(ctxAddr + shapeTableOffset)
+                            let compTableIdx = compShapeId >>> 8
+                            let compDescAddr = stBase0 + compTableIdx * shapeDescSize
+                            let compPropCount = int64 (load32i(compDescAddr + propCountOffset))
+                            let rec scanComp (blk: int64) (j: int64) (i: int64) : int64 =
+                                if i < compPropCount then
+                                    if j >= maxPB then
+                                        let nextBlk = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                        scanComp nextBlk 0L i
+                                    else
+                                        let d = blk + shapeHeaderSize + j * propDescSize
+                                        if load64i(d + descNameHashOffset) = propHash then
+                                            let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
+                                            int64 (load32i(compAbs + 8L + si * 4L))
+                                        else scanComp blk (j + 1L) (i + 1L)
+                                else -1L
+                            scanComp compDescAddr 0L 0L
+                        else -1L
+                    if companionResult >= 0L then
+                        earlyResult <- companionResult
+                        protoOff <- -1L
+                    else
+                        protoOff <- functionProtoOffset
+                elif tag = 1L then
+                    // String: check for .length intrinsic, then String.prototype
+                    if propHash = lengthHash then
+                        let strLen = headerWord >>> 16
+                        earlyResult <- (strLen <<< 3) ||| 1L
+                        protoOff <- -1L
+                    else
+                        protoOff <- stringProtoOffset
+                elif tag = 0L then
+                    protoOff <- numberProtoOffset  // HeapNumber
 
-            // Convert offset to absolute address for heap access
-            let ptr = obj + QMarkers.heapBase()
-
-            // Check if this is a function object (tag byte = 3)
-            let headerWord = int64 (load32i ptr)
-            let tag = headerWord &&& 0xFFL
-            if tag = 3L then
-                // Function object: look up property on Function.prototype
-                let fnProtoRaw = load64i(ctxAddr + functionProtoOffset)
-                if fnProtoRaw <> 0L then
-                    let heapBase = load64i(ctxAddr + heapBaseOffset)
-                    let fnProtoAbs = fnProtoRaw + heapBase
-                    let fpShapeId = int64 (load32i(fnProtoAbs + 4L))
-                    let shapeTableBase0 = load64i(ctxAddr + shapeTableOffset)
-                    let fpTableIdx = fpShapeId >>> 8
-                    let fpDescAddr = shapeTableBase0 + fpTableIdx * shapeDescSize
-                    let fpPropCount = int64 (load32i(fpDescAddr + propCountOffset))
-                    let rec scanFnProto (blk: int64) (j: int64) (i: int64) : int64 =
-                        if i < fpPropCount then
+            // Phase 2: Scan prototype if needed
+            if protoOff >= 0L then
+                let protoRaw = load64i(ctxAddr + protoOff)
+                if protoRaw <> 0L then
+                    let heapBaseP = load64i(ctxAddr + heapBaseOffset)
+                    let protoAbs = protoRaw + heapBaseP
+                    let protoShapeId = int64 (load32i(protoAbs + 4L))
+                    let stBaseP = load64i(ctxAddr + shapeTableOffset)
+                    let protoTableIdx = protoShapeId >>> 8
+                    let protoDescAddr = stBaseP + protoTableIdx * shapeDescSize
+                    let protoPropCount = int64 (load32i(protoDescAddr + propCountOffset))
+                    let rec scanProto (blk: int64) (j: int64) (i: int64) : int64 =
+                        if i < protoPropCount then
                             if j >= maxPB then
-                                let nextBlk = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                                scanFnProto nextBlk 0L i
+                                let nb = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                scanProto nb 0L i
                             else
                                 let d = blk + shapeHeaderSize + j * propDescSize
                                 if load64i(d + descNameHashOffset) = propHash then
                                     let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
-                                    int64 (load32i(fnProtoAbs + 8L + si * 4L))
-                                else scanFnProto blk (j + 1L) (i + 1L)
+                                    int64 (load32i(protoAbs + 8L + si * 4L))
+                                else scanProto blk (j + 1L) (i + 1L)
                         else 3L
-                    scanFnProto fpDescAddr 0L 0L
+                    scanProto protoDescAddr 0L 0L
                 else 3L
+            elif protoOff = -1L then
+                earlyResult
             else
 
+            // Fallthrough: regular object (tag=2 Object, tag=4 Array, etc.) — own property scan
+            let ptr = obj + QMarkers.heapBase()
             let shapeIdRaw = int64 (load32i(ptr + 4L))  // shapeId at offset 4 (after uniform header)
 
             // Shape table lookup
@@ -207,50 +265,28 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let tableIndex = shapeIdRaw >>> 8
             let shapeDescAddr = shapeTableBase + tableIndex * shapeDescSize
 
-            // Check descriptor 0
-            let desc0Addr = shapeDescAddr + shapeHeaderSize
-            let desc0Hash = load64i(desc0Addr + descNameHashOffset)
-            if desc0Hash = propHash then
-                let slot0 = (int64 (load32i(desc0Addr + descSlotIndexOffset))) &&& 0xFFFFL
-                let byteOff = 8L + slot0 * 4L
-                store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
-                store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                int64 (load32i(ptr + byteOff))
-            else
-                // Check descriptor 1
-                let desc1Addr = desc0Addr + propDescSize
-                let desc1Hash = load64i(desc1Addr + descNameHashOffset)
-                if desc1Hash = propHash then
-                    let slot1 = (int64 (load32i(desc1Addr + descSlotIndexOffset))) &&& 0xFFFFL
-                    let byteOff = 8L + slot1 * 4L
-                    store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
-                    store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                    int64 (load32i(ptr + byteOff))
-                else
-                    // Check descriptor 2
-                    let desc2Addr = desc1Addr + propDescSize
-                    let desc2Hash = load64i(desc2Addr + descNameHashOffset)
-                    if desc2Hash = propHash then
-                        let slot2 = (int64 (load32i(desc2Addr + descSlotIndexOffset))) &&& 0xFFFFL
-                        let byteOff = 8L + slot2 * 4L
-                        store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                        store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
-                        store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                        int64 (load32i(ptr + byteOff))
+            // Scan all own property descriptors (chain-aware for overflow blocks)
+            let ownPropCount = int64 (load32i(shapeDescAddr + propCountOffset))
+            let rec scanOwn (blk: int64) (bj: int64) (i: int64) : int64 =
+                if i < ownPropCount then
+                    if bj >= maxPB then
+                        let nextBlk = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                        scanOwn nextBlk 0L i
                     else
-                        // Check descriptor 3
-                        let desc3Addr = desc2Addr + propDescSize
-                        let desc3Hash = load64i(desc3Addr + descNameHashOffset)
-                        if desc3Hash = propHash then
-                            let slot3 = (int64 (load32i(desc3Addr + descSlotIndexOffset))) &&& 0xFFFFL
-                            let byteOff = 8L + slot3 * 4L
+                        let descAddr = blk + shapeHeaderSize + bj * propDescSize
+                        let descHash = load64i(descAddr + descNameHashOffset)
+                        if descHash = propHash then
+                            let slotIdx = (int64 (load32i(descAddr + descSlotIndexOffset))) &&& 0xFFFFL
+                            let byteOff = 8L + slotIdx * 4L
                             store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
                             store32i(icDataAddr + icByteOffsetOffset) (int32 byteOff) |> ignore
                             store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
                             int64 (load32i(ptr + byteOff))
-                        else
+                        else scanOwn blk (bj + 1L) (i + 1L)
+                else -1L  // not found sentinel
+            let ownResult = scanOwn shapeDescAddr 0L 0L
+            if ownResult >= 0L then ownResult
+            else
                             // Not found on own object — walk prototype chain
                             let flags = int64 (load32i(shapeDescAddr + flagsOffset))
                             if (flags &&& 1L) = 1L then
@@ -377,47 +413,71 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let entryProtoOffsetOffset = int64 (Marshal.OffsetOf<PolyICEntry>("ProtoValidity"))
 
     let functionProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
+    let stringProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
+    let numberProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
+    let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
+    let lengthHash = hashPropertyName "length"
     let maxPB = 30L
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
-            // Guard: if obj is not a heap pointer, return undefined
             let objTag = obj &&& 7L
-            if objTag <> 0L then 3L  // undefined for null/undefined/smi/bool/symbol
+
+            // Phase 1: Determine prototype offset or early result
+            let mutable protoOff2 = -2L
+            let mutable earlyResult2 = 3L
+
+            if objTag <> 0L then
+                if objTag = 1L then protoOff2 <- numberProtoOffset
+                elif objTag = 4L || objTag = 5L then protoOff2 <- booleanProtoOffset
+                else protoOff2 <- -1L
             else
+                let ptr = obj + QMarkers.heapBase()
+                let headerWord = int64 (load32i ptr)
+                let tag = headerWord &&& 0xFFL
+                if tag = 3L then
+                    protoOff2 <- functionProtoOffset
+                elif tag = 1L then
+                    if propHash = lengthHash then
+                        let strLen = headerWord >>> 16
+                        earlyResult2 <- (strLen <<< 3) ||| 1L
+                        protoOff2 <- -1L
+                    else
+                        protoOff2 <- stringProtoOffset
+                elif tag = 0L then
+                    protoOff2 <- numberProtoOffset
 
-            // Convert offset to absolute address for heap access
-            let ptr = obj + QMarkers.heapBase()
-
-            // Check if this is a function object (tag byte = 3)
-            let headerWord = int64 (load32i ptr)
-            let tag = headerWord &&& 0xFFL
-            if tag = 3L then
-                let fnProtoRaw = load64i(ctxAddr + functionProtoOffset)
-                if fnProtoRaw <> 0L then
-                    let heapBase = load64i(ctxAddr + heapBaseOffset)
-                    let fnProtoAbs = fnProtoRaw + heapBase
-                    let fpShapeId = int64 (load32i(fnProtoAbs + 4L))
-                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                    let fpTableIdx = fpShapeId >>> 8
-                    let fpDescAddr = shapeTableBase + fpTableIdx * shapeDescSize
-                    let fpPropCount = int64 (load32i(fpDescAddr + propCountOffset))
-                    let rec scanFnProto (blk: int64) (j: int64) (i: int64) : int64 =
-                        if i < fpPropCount then
+            // Phase 2: Scan prototype if needed
+            if protoOff2 >= 0L then
+                let protoRaw2 = load64i(ctxAddr + protoOff2)
+                if protoRaw2 <> 0L then
+                    let heapBaseP2 = load64i(ctxAddr + heapBaseOffset)
+                    let protoAbs2 = protoRaw2 + heapBaseP2
+                    let protoShapeId2 = int64 (load32i(protoAbs2 + 4L))
+                    let stBaseP2 = load64i(ctxAddr + shapeTableOffset)
+                    let protoTableIdx2 = protoShapeId2 >>> 8
+                    let protoDescAddr2 = stBaseP2 + protoTableIdx2 * shapeDescSize
+                    let protoPropCount2 = int64 (load32i(protoDescAddr2 + propCountOffset))
+                    let rec scanP2 (blk: int64) (j: int64) (i: int64) : int64 =
+                        if i < protoPropCount2 then
                             if j >= maxPB then
                                 let nb = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                                scanFnProto nb 0L i
+                                scanP2 nb 0L i
                             else
                                 let d = blk + shapeHeaderSize + j * propDescSize
                                 if load64i(d + descNameHashOffset) = propHash then
                                     let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
-                                    int64 (load32i(fnProtoAbs + 8L + si * 4L))
-                                else scanFnProto blk (j + 1L) (i + 1L)
+                                    int64 (load32i(protoAbs2 + 8L + si * 4L))
+                                else scanP2 blk (j + 1L) (i + 1L)
                         else 3L
-                    scanFnProto fpDescAddr 0L 0L
+                    scanP2 protoDescAddr2 0L 0L
                 else 3L
+            elif protoOff2 = -1L then
+                earlyResult2
             else
 
+            // Fallthrough: regular object — own property scan + IC cache update
+            let ptr = obj + QMarkers.heapBase()
             let shapeIdRaw = int64 (load32i(ptr + 4L))
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
             let tableIndex = shapeIdRaw >>> 8
@@ -651,8 +711,124 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let heapTagObject = 2L
     let maxPB = 30L
 
+    let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
+            // Check if target is a function (tag=3) — redirect to companion object
+            let rawAbsPtr = obj + QMarkers.heapBase()
+            let headerTag = int64 (load32i rawAbsPtr) &&& 0xFFL
+            if headerTag = 3L then
+                // Function: get or create companion object, then set property on it
+                let companionRaw = int64 (load32i(rawAbsPtr + 8L))
+                let companionOff =
+                    if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
+                    else
+                        // Allocate companion: 8-byte header + 32 slots = 136 bytes
+                        let allocPtr = load64i(ctxAddr + allocPtrOffset)
+                        let companionSize = 136L
+                        let newAllocPtr = allocPtr + companionSize
+                        store64i(ctxAddr + allocPtrOffset) newAllocPtr |> ignore
+                        let companionHeader = 2L ||| (32L <<< 16)
+                        store32i(allocPtr) (int32 companionHeader) |> ignore
+                        store32i(allocPtr + 4L) 0 |> ignore
+                        let heapBase = load64i(ctxAddr + heapBaseOffset)
+                        let cOff = allocPtr - heapBase
+                        store32i(rawAbsPtr + 8L) (int32 cOff) |> ignore
+                        cOff
+                // Hash property name
+                let s2 = Str.open_ (int32 nameStr)
+                let strLen2 = Str.length s2
+                let rec hashLoop2 (i2: int64) (h2: int64) : int64 =
+                    if i2 < strLen2 then hashLoop2 (i2 + 1L) ((h2 ^^^ (Str.get s2 i2)) * 0x100000001b3L)
+                    else h2
+                let hash2 = hashLoop2 0L (~~~0x340d631b7bdddcdaL)
+                // Set property on companion
+                let compAbs = companionOff + QMarkers.heapBase()
+                let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                let compShapeId = int64 (load32i(compAbs + 4L))
+                let compTableIdx = compShapeId >>> 8
+                let compDescAddr = shapeTableBase2 + compTableIdx * shapeDescSize
+                let compPropCount = int64 (load32i(compDescAddr + propCountFieldOffset))
+                // Check if property exists on companion
+                let rec scanComp (blk: int64) (bj: int64) (j: int64) : int64 =
+                    if j < compPropCount then
+                        if bj >= maxPB then
+                            let nextBlk = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                            scanComp nextBlk 0L j
+                        else
+                            let desc = blk + shapeHeaderSize + bj * propDescSize
+                            if load64i(desc + descNameHashOffset) = hash2 then
+                                let si = (int64 (load32i(desc + descSlotIndexOffset))) &&& 0xFFFFL
+                                store32i(compAbs + 8L + si * 4L) (int32 value) |> ignore
+                                value
+                            else scanComp blk (bj + 1L) (j + 1L)
+                    else -1L
+                let existingComp = scanComp compDescAddr 0L 0L
+                if existingComp >= 0L then existingComp
+                else
+                    // Add new property to companion
+                    let newShapeCounter2 = load64i(ctxAddr + shapeCountOffset)
+                    store64i(ctxAddr + shapeCountOffset) (newShapeCounter2 + 1L) |> ignore
+                    let newShapeId2 = (newShapeCounter2 <<< 8) ||| heapTagObject
+                    let newDescAddr2 = shapeTableBase2 + newShapeCounter2 * shapeDescSize
+                    let newPropCount2 = compPropCount + 1L
+                    store32i(newDescAddr2 + propCountFieldOffset) (int32 newPropCount2) |> ignore
+                    let rawSize2 = 8L + newPropCount2 * 4L
+                    store32i(newDescAddr2 + objectSizeFieldOffset) (int32 ((rawSize2 + 7L) &&& ~~~7L)) |> ignore
+                    store32i(newDescAddr2 + flagsFieldOffset) (load32i(compDescAddr + flagsFieldOffset)) |> ignore
+                    let oldCellIdx2 = int64 (load32i(compDescAddr + validityCellIdxFieldOffset))
+                    if oldCellIdx2 > 0L then
+                        store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdx2) 0 |> ignore
+                        ()
+                    store32i(newDescAddr2 + validityCellIdxFieldOffset) 0 |> ignore
+                    // Copy existing descriptors
+                    let mutable srcBlk2 = compDescAddr
+                    let mutable srcJ2 = 0L
+                    let mutable dstBlk2 = newDescAddr2
+                    let mutable dstJ2 = 0L
+                    let mutable ci2 = 0L
+                    while ci2 < compPropCount do
+                        if srcJ2 >= maxPB then
+                            srcBlk2 <- load64i(srcBlk2 + shapeHeaderSize + maxPB * propDescSize)
+                            srcJ2 <- 0L
+                        if dstJ2 >= maxPB then
+                            let ovIdx = load64i(ctxAddr + shapeCountOffset)
+                            store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
+                            let ovAddr = load64i(ctxAddr + shapeTableOffset) + ovIdx * shapeDescSize
+                            store64i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize) ovAddr |> ignore
+                            store32i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize + descSlotIndexOffset) 0xFFFF |> ignore
+                            dstBlk2 <- ovAddr
+                            dstJ2 <- 0L
+                        let srcDesc2 = srcBlk2 + shapeHeaderSize + srcJ2 * propDescSize
+                        let dstDesc2 = dstBlk2 + shapeHeaderSize + dstJ2 * propDescSize
+                        store64i(dstDesc2 + descNameHashOffset) (load64i(srcDesc2 + descNameHashOffset)) |> ignore
+                        store32i(dstDesc2 + descSlotIndexOffset) (load32i(srcDesc2 + descSlotIndexOffset)) |> ignore
+                        store32i(dstDesc2 + descNameStrOffset) (load32i(srcDesc2 + descNameStrOffset)) |> ignore
+                        srcJ2 <- srcJ2 + 1L
+                        dstJ2 <- dstJ2 + 1L
+                        ci2 <- ci2 + 1L
+                    // Add new property descriptor
+                    if dstJ2 >= maxPB then
+                        let ovIdx2 = load64i(ctxAddr + shapeCountOffset)
+                        store64i(ctxAddr + shapeCountOffset) (ovIdx2 + 1L) |> ignore
+                        let ovAddr2 = load64i(ctxAddr + shapeTableOffset) + ovIdx2 * shapeDescSize
+                        store64i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize) ovAddr2 |> ignore
+                        store32i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize + descSlotIndexOffset) 0xFFFF |> ignore
+                        dstBlk2 <- ovAddr2
+                        dstJ2 <- 0L
+                    let newPropDesc2 = dstBlk2 + shapeHeaderSize + dstJ2 * propDescSize
+                    store64i(newPropDesc2 + descNameHashOffset) hash2 |> ignore
+                    store32i(newPropDesc2 + descSlotIndexOffset) (int32 compPropCount) |> ignore
+                    store32i(newPropDesc2 + descNameStrOffset) (int32 nameStr) |> ignore
+                    // Update companion's shape
+                    store32i(compAbs + 4L) (int32 newShapeId2) |> ignore
+                    // Write value to new slot on companion
+                    store32i(compAbs + 8L + compPropCount * 4L) (int32 value) |> ignore
+                    value
+            else
+
             // 1. Hash the string property name (FNV-1a)
             let s = Str.open_ (int32 nameStr)
             let strLen = Str.length s
@@ -876,32 +1052,45 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let maxPB = 30L
 
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+
     let quot = <@
         fun (obj: int64) ->
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 let absPtr = obj + QMarkers.heapBase()
                 let heapTag = load8i absPtr
-                if heapTag = 2L then
-                    let shapeId = int64 (load32i(absPtr + 4L))
-                    let tableIndex = shapeId >>> 8
-                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
-                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
-                    let arr = Arr.create propCount
-                    let mutable blk = descAddr
-                    let mutable j = 0L
-                    let mutable i = 0L
-                    while i < propCount do
-                        if j >= maxPB then
-                            blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                            j <- 0L
-                        let pd = blk + shapeHeaderSize + j * propDescSize
-                        let nameStr = load32i(pd + descNameStrOffset)
-                        Arr.set arr i nameStr
-                        j <- j + 1L
-                        i <- i + 1L
-                    int64 (Arr.finish arr)
+                // For functions (tag=3), redirect to companion object
+                let actualObj =
+                    if heapTag = 3L then
+                        let companionRaw = int64 (load32i(absPtr + 8L))
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
+                        else 0L  // no companion, return empty
+                    else obj
+                if actualObj <> 0L then
+                    let actualAbsPtr = actualObj + QMarkers.heapBase()
+                    let actualHeapTag = load8i actualAbsPtr
+                    if actualHeapTag = 2L then
+                        let shapeId = int64 (load32i(actualAbsPtr + 4L))
+                        let tableIndex = shapeId >>> 8
+                        let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                        let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                        let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                        let arr = Arr.create propCount
+                        let mutable blk = descAddr
+                        let mutable j = 0L
+                        let mutable i = 0L
+                        while i < propCount do
+                            if j >= maxPB then
+                                blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                j <- 0L
+                            let pd = blk + shapeHeaderSize + j * propDescSize
+                            let nameStr = load32i(pd + descNameStrOffset)
+                            Arr.set arr i nameStr
+                            j <- j + 1L
+                            i <- i + 1L
+                        int64 (Arr.finish arr)
+                    else int64 (Arr.finish (Arr.create 0L))
                 else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
     @>

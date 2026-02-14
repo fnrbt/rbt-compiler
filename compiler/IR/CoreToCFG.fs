@@ -82,8 +82,10 @@ let rec private freeVarsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
 /// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
 let private freeVarsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> * Set<string> =
     match s with
-    | C.SLet(v, e) -> (freeVarsExpr e acc, Set.singleton v)
-    | C.SSet(v, e) -> (freeVarsExpr e acc, Set.singleton v)
+    | C.SLet(v, e) ->
+        (freeVarsExpr e acc, Set.singleton v)
+    | C.SSet(v, e) ->
+        (freeVarsExpr e acc, Set.singleton v)
     | C.SDo e -> (freeVarsExpr e acc, Set.empty)
     | C.SStore(_, ptr, v) -> (freeVarsExpr v (freeVarsExpr ptr acc), Set.empty)
     | C.SJsPropSet(obj, _, v) -> (freeVarsExpr v (freeVarsExpr obj acc), Set.empty)
@@ -141,7 +143,8 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<string>) : Set<string> =
         let funFree =
             funs |> List.fold (fun acc f ->
                 let paramBound = Set.union b (Set.ofList f.Params)
-                Set.union acc (freeVarsTerm f.Body paramBound)) Set.empty
+                let fFree = freeVarsTerm f.Body paramBound
+                Set.union acc fFree) Set.empty
         Set.union funFree (freeVarsTerm body b)
     | C.TTry(body, exnVar, handler) ->
         Set.union (freeVarsTerm body bound) (freeVarsTerm handler (Set.add exnVar bound))
@@ -160,8 +163,61 @@ let private funDefFreeVars (funs: C.FunDef list) : Map<string, Set<string>> =
     let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
     funs |> List.map (fun f ->
         let bound = Set.union funNames (Set.ofList f.Params)
-        (f.Name, freeVarsTerm f.Body bound))
+        let fv = freeVarsTerm f.Body bound
+        // Variables defined inside the body (by SLet/SSet) are not truly free —
+        // they may be used before def (forward reference) but are still internal.
+        // Subtract body-defined vars so forward refs don't prevent extraction.
+        let bodyDefined = definedVarsTerm f.Body
+        let fv = Set.difference fv bodyDefined
+        (f.Name, fv))
     |> Map.ofList
+
+/// Collect all EFuncAddr name references in a Core.Expr
+let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+    match e with
+    | C.EFuncAddr name -> Set.add name acc
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) (collectFuncAddrsExpr f acc)
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectFuncAddrsExpr obj acc
+    | C.EJsPropGetDyn(obj, key) -> collectFuncAddrsExpr key (collectFuncAddrsExpr obj acc)
+    | C.EJsArrayGet(arr, idx) -> collectFuncAddrsExpr idx (collectFuncAddrsExpr arr acc)
+    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectFuncAddrsExpr v a) acc
+    | C.EMakeClosure(name, caps) -> caps |> List.fold (fun a e -> collectFuncAddrsExpr e a) (Set.add name acc)
+    | _ -> acc
+
+/// Collect all EFuncAddr name references in a Core.Stmt
+let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectFuncAddrsExpr e acc
+    | C.SStore(_, p, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr p acc)
+    | C.SJsPropSet(o, _, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr o acc)
+    | C.SJsPropSetDyn(o, k, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr k (collectFuncAddrsExpr o acc))
+    | C.SJsArraySet(arr, i, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr i (collectFuncAddrsExpr arr acc))
+    | C.SStoreBox(b, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr b acc)
+
+/// Collect all EFuncAddr name references in a Core.Term
+let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+    match t with
+    | C.THalt e -> collectFuncAddrsExpr e acc
+    | C.TSeq(stmts, term) ->
+        let acc' = stmts |> List.fold (fun a s -> collectFuncAddrsStmt s a) acc
+        collectFuncAddrsTerm term acc'
+    | C.TSeqTerm(t1, t2) -> collectFuncAddrsTerm t2 (collectFuncAddrsTerm t1 acc)
+    | C.TIf(c, t, e) -> collectFuncAddrsTerm e (collectFuncAddrsTerm t (collectFuncAddrsExpr c acc))
+    | C.TBlock b | C.TLoop b -> collectFuncAddrsTerm b acc
+    | C.TLetRec(fs, b) ->
+        let acc' = fs |> List.fold (fun a f -> collectFuncAddrsTerm f.Body a) acc
+        collectFuncAddrsTerm b acc'
+    | C.TTry(b, _, h) -> collectFuncAddrsTerm h (collectFuncAddrsTerm b acc)
+    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
+        vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+    | C.TAwait(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
+    | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
 
 // ============================================================================
 // Control frame stack for Block/Loop
@@ -415,6 +471,9 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let resultVar = bb.FreshVar("block_r")
         let frame = BlockFrame(breakTarget, resultVar)
         let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
+        // Initialize result var before body (for SSA: ensures definition dominates use
+        // even when body always exits via Break without carrying a value)
+        bb.Emit(SLet([resultVar], EAtom AUndefined))
         let bodyVal = convertTerm ctx' body
         bb.Emit(SSet(resultVar, bodyVal))
         bb.FinishAndStartBlock(TGoto breakTarget, breakTarget)
@@ -478,10 +537,22 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let freeVarsMap = funDefFreeVars funs
         // Split: extractable (no free vars) → separate CoreFunDef
         //        capturable (has free vars) → inline dispatch
-        let extractable, capturable =
+        let initialExtractable, initialCapturable =
             funs |> List.partition (fun f ->
                 Set.isEmpty (Map.find f.Name freeVarsMap))
-
+        // Promote extractable → capturable if they call capturable siblings by label.
+        // EFuncAddr references aren't counted as free vars, but extracted functions
+        // can't do inline dispatch to capturable siblings (they lack LetRecBindings).
+        let capturableNames = initialCapturable |> List.map (fun f -> f.Name) |> Set.ofList
+        let extractable, capturable =
+            if capturableNames.IsEmpty then
+                initialExtractable, initialCapturable
+            else
+                let promoted, kept =
+                    initialExtractable |> List.partition (fun f ->
+                        let addrs = collectFuncAddrsTerm f.Body Set.empty
+                        not (Set.isEmpty (Set.intersect addrs capturableNames)))
+                kept, initialCapturable @ promoted
         // Extract functions with no free variables as separate CoreFunDef
         for f in extractable do
             let innerBb = BlockBuilder(ctx.Gen)

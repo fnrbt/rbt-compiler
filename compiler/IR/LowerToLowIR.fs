@@ -20,19 +20,23 @@ module BoxLayout =
     let Size = 8L
     let ValueOffset = 0L
 
-/// Closure layout: [funcPtr:8][numCaptures:8][capture0:8][capture1:8]...
-/// funcPtr points to the lifted function code
-/// numCaptures tells how many captured values follow
+/// Closure layout: [header:4][funcIdx:4][companion:4][capture0:4][capture1:4]...
+/// header = tag=3 | (slotCount << 16)
+/// funcIdx = Smi-encoded FuncTable index
+/// companion = heap-relative offset of companion object for properties (or 3=undefined)
+/// captures = captured variable values
 module ClosureLayout =
-    /// Uniform header at offset 0 (tag=3 Closure, slotCount=1+numCaptures)
+    /// Uniform header at offset 0 (tag=3 Closure, slotCount=2+numCaptures)
     let HeaderOffset = 0L
-    /// FuncTable Smi index at offset 4 (slot 0)
+    /// FuncTable Smi index at offset 4
     let FuncIdxOffset = 4L
-    /// Captures start at offset 8 (slot 1+)
-    let CapturesOffset = 8L
+    /// Companion object pointer at offset 8 (heap-relative, or 3=undefined)
+    let CompanionOffset = 8L
+    /// Captures start at offset 12
+    let CapturesOffset = 12L
     let captureOffset (i: int) = CapturesOffset + (int64 i * 4L)
     let size (numCaptures: int) =
-        let raw = 8L + (int64 numCaptures * 4L)
+        let raw = 12L + (int64 numCaptures * 4L)
         (raw + 7L) &&& ~~~7L  // align to 8
 
 /// FuncTable callbacks (set by js/Compile before lowering)
@@ -376,8 +380,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     Low.LetPtrAdd(offsetReg, Low.Vreg absReg, Low.Lit (ClosureLayout.captureOffset idx),
                         Low.Store(W32, Low.Vreg offsetReg, capAtom,
                             storeCaptures absReg (idx + 1) rest cont))
-            let headerVal = 3L ||| ((1L + int64 numCaptures) <<< 16)
+            let headerVal = 3L ||| ((2L + int64 numCaptures) <<< 16)
             let funcIdxOffReg = fresh ctx
+            let companionOffReg = fresh ctx
             // Pre-compute capture atoms
             let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap, fresh ctx))
             frames.Add(fun b ->
@@ -396,7 +401,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                     Low.Store(W32, Low.Vreg absClosureReg, Low.Lit headerVal,
                                         Low.LetPtrAdd(funcIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
                                             Low.Store(W32, Low.Vreg funcIdxOffReg, Low.Lit smiIdx,
-                                                storeCaps captureAtoms b)))))))))
+                                                Low.LetPtrAdd(companionOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.CompanionOffset,
+                                                    Low.Store(W32, Low.Vreg companionOffReg, Low.Lit 3L,
+                                                        storeCaps captureAtoms b)))))))))))
             cur <- body
 
         | LLetEnvGet(var, slot, body) ->

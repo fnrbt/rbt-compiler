@@ -76,7 +76,6 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         StackOffset = -8
         IsMainEntry = true  // For standalone function demo
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
-        NextLabelId = 0
     }
 
     // Allocate locations for parameter vregs

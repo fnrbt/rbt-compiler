@@ -102,6 +102,12 @@ type RuntimeContext =
     // Console output buffer (shared with host for stdout/browser console)
     val mutable ConsoleOutputBase: int64      // [176:8] Base address of console output buffer
     val mutable ConsoleOutputPos: int64       // [184:8] Current write position in buffer
+    // Exception value (written by ThrowWithUnwind and lexical throw, read by handler)
+    val mutable ExceptionValue: int64        // [192:8] Current exception value
+    // Primitive prototype addresses (for method dispatch on strings, numbers, booleans)
+    val mutable StringProtoAddr: int64       // [200:8] Compressed pointer to String.prototype object
+    val mutable NumberProtoAddr: int64       // [208:8] Compressed pointer to Number.prototype object
+    val mutable BooleanProtoAddr: int64      // [216:8] Compressed pointer to Boolean.prototype object
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -139,6 +145,10 @@ module ContextOffsets =
     let ConsoleOutputPos = 184L
     // Exception value (written by ThrowWithUnwind and lexical throw, read by handler)
     let ExceptionValue = 192L
+    // Primitive prototypes
+    let StringProtoAddr = 200L
+    let NumberProtoAddr = 208L
+    let BooleanProtoAddr = 216L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -152,10 +162,10 @@ module CatchFrameOffsets =
 // Single RuntimeContext buffer shared by JIT code and managed runtime
 // ============================================================================
 
-/// Size of RuntimeContext struct in bytes (25 fields × 8 bytes = 200)
+/// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 200
+let ContextSize = 224
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.
@@ -173,12 +183,14 @@ let mutable contextPtr =
 /// Called once after heap allocation. Copies current context to heapContextBase,
 /// frees the old standalone buffer, and updates contextPtr.
 let migrateContextToHeap (heapContextBase: nativeint) =
-    // Copy existing context data to the new location
-    for i in 0..ContextSize-1 do
-        Marshal.WriteByte(heapContextBase + nativeint i, Marshal.ReadByte(contextPtr + nativeint i))
-    let oldPtr = contextPtr
-    contextPtr <- heapContextBase
-    Marshal.FreeHGlobal(oldPtr)
+    if contextPtr = heapContextBase then () // Already migrated
+    else
+        // Copy existing context data to the new location
+        for i in 0..ContextSize-1 do
+            Marshal.WriteByte(heapContextBase + nativeint i, Marshal.ReadByte(contextPtr + nativeint i))
+        let oldPtr = contextPtr
+        contextPtr <- heapContextBase
+        Marshal.FreeHGlobal(oldPtr)
 
 // Validity cell array for proto IC caching (growable)
 // Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")

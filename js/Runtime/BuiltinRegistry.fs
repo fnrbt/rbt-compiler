@@ -1015,12 +1015,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.char (int64 (decodeSmi code))
         @>
 
-        // Convert non-Smi values to string representation
+        // Convert any value to string representation
         define "to_string" <@ fun (value: Val) ->
             if value = 5 then Str.literal "true"
             elif value = 4 then Str.literal "false"
             elif value = 2 then Str.literal "null"
             elif value = 3 then Str.literal "undefined"
+            elif value &&& 7 = 1 then
+                // Smi integer - convert to decimal string
+                let num = int64 (decodeSmi value)
+                let isNeg = num < 0L
+                let mutable n = if isNeg then -num else num
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                let strLen = if isNeg then digitCount + 1L else digitCount
+                let newStr = Str.create strLen
+                let mutable pos = strLen - 1L
+                if n = 0L then
+                    Str.set newStr 0L 48L  // '0'
+                else
+                    while n > 0L do
+                        Str.set newStr pos (n % 10L + 48L)
+                        n <- n / 10L
+                        pos <- pos - 1L
+                if isNeg then Str.set newStr 0L 45L  // '-'
+                Str.finish newStr
             else value  // heap string pass-through
         @>
 

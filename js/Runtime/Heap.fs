@@ -17,7 +17,7 @@ let DEFAULT_HEAP_SIZE = 128 * 1024 * 1024
 /// Context is allocated immediately before heap memory so R14 can serve
 /// as both heap base and context base (via negative offsets).
 [<Literal>]
-let CONTEXT_SIZE = 200
+let CONTEXT_SIZE = Js.Runtime.Context.ContextSize
 
 /// Context prefix: context is allocated at the start of the memory block,
 /// heap memory starts at offset CONTEXT_SIZE from the allocation base.

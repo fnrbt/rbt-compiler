@@ -283,3 +283,49 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | ICGet(obj, _, _) -> modifiedVars obj
     | Await(promise, _) -> modifiedVars promise
     | Yield(value, _) -> modifiedVars value
+
+/// Find all free variables in an expression (referenced but not locally bound)
+let rec freeVars (expr: Expr) : Set<string> =
+    match expr with
+    | Lit _ -> Set.empty
+    | Var v -> Set.singleton v
+    | Let(names, value, body) ->
+        Set.union (freeVars value) (Set.difference (freeVars body) (Set.ofList names))
+    | Set(name, value) -> Set.add name (freeVars value)
+    | LetRec(bindings, body) ->
+        let funcNames = bindings |> List.map (fun (n,_,_,_) -> n) |> Set.ofList
+        let bindingFree = bindings |> List.map (fun (_, parms, rest, b) ->
+            let parmSet = Set.ofList parms
+            let parmSet = match rest with Some r -> Set.add r parmSet | None -> parmSet
+            Set.difference (freeVars b) parmSet) |> Set.unionMany
+        Set.difference (Set.union bindingFree (freeVars body)) funcNames
+    | Lambda(parms, rest, body) ->
+        let parmSet = Set.ofList parms
+        let parmSet = match rest with Some r -> Set.add r parmSet | None -> parmSet
+        Set.difference (freeVars body) parmSet
+    | Seq(a, b) -> Set.union (freeVars a) (freeVars b)
+    | If(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
+    | Block body | Loop body -> freeVars body
+    | Break(_, vs) | Return vs -> vs |> List.map freeVars |> Set.unionMany
+    | Continue _ -> Set.empty
+    | Op(_, args) | JsOp(_, args) -> args |> List.map freeVars |> Set.unionMany
+    | Load(_, ptr) -> freeVars ptr
+    | Store(_, ptr, v) -> Set.union (freeVars ptr) (freeVars v)
+    | JsPropGet(obj, _) | ICGet(obj, _, _) -> freeVars obj
+    | JsPropSet(obj, _, v) -> Set.union (freeVars obj) (freeVars v)
+    | JsPropGetDyn(obj, key) | JsArrayGet(obj, key) -> Set.union (freeVars obj) (freeVars key)
+    | JsPropSetDyn(obj, key, v) | JsArraySet(obj, key, v) -> Set.unionMany [freeVars obj; freeVars key; freeVars v]
+    | JsNewArray elems -> elems |> List.map freeVars |> Set.unionMany
+    | JsNewObject props -> props |> List.map (snd >> freeVars) |> Set.unionMany
+    | Call(f, args) -> Set.union (freeVars f) (args |> List.map freeVars |> Set.unionMany)
+    | Builtin(_, args) | Intrinsic(_, args) -> args |> List.map freeVars |> Set.unionMany
+    | Throw(_, payload) -> payload |> List.map freeVars |> Set.unionMany
+    | Try(body, catches, catchAll) ->
+        let bodyFree = freeVars body
+        let catchFree = catches |> List.map (fun (_, bindings, h) ->
+            Set.difference (freeVars h) (Set.ofList bindings)) |> Set.unionMany
+        let catchAllFree = catchAll |> Option.map freeVars |> Option.defaultValue Set.empty
+        Set.unionMany [bodyFree; catchFree; catchAllFree]
+    | Rethrow _ -> Set.empty
+    | Await(promise, _) -> freeVars promise
+    | Yield(value, _) -> freeVars value

@@ -45,9 +45,9 @@ let rec seqList (stmts: S list) : S =
 type CInstr =
     | CRaw of byte[]
     | CCallSym of string
-    | CCallLabel of string  // Call internal function by label name
+    | CCallLabel of int     // Call internal function by block index (resolved during lowering)
     | CCallAddr of int64    // Direct call to absolute address
-    | CLeaLabel of Reg * string  // LEA reg, [rip + label]
+    | CLeaLabel of Reg * int  // LEA reg, [rip + block] (resolved during lowering)
 
 type CTerm =
     | CJmp of int               // Jump to block index
@@ -137,7 +137,8 @@ let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
             running <- false
 
         | CallLabel label ->
-            appendInstr ctx c (CCallLabel label)
+            let blockIdx = resolveLabel ctx label
+            appendInstr ctx c (CCallLabel blockIdx)
             running <- false
 
         | CallAddr addr ->
@@ -145,7 +146,8 @@ let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
             running <- false
 
         | LeaLabel(reg, label) ->
-            appendInstr ctx c (CLeaLabel(reg, label))
+            let blockIdx = resolveLabel ctx label
+            appendInstr ctx c (CLeaLabel(reg, blockIdx))
             running <- false
 
         | Ret ->
@@ -186,7 +188,7 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
             scope.[label] <- blockIdx
             created.Add(blockIdx)
 
-            // Record labels for call/LEA resolution (all scopes, not just top-level)
+            // Record all labels for cross-scope Goto/Br fallback resolution
             ctx.TopLevelLabels <- ctx.TopLevelLabels |> Map.add label blockIdx
 
         // Push scope
@@ -442,7 +444,7 @@ type private JumpPatch = {
 
 type private CallPatch = {
     Pos: int          // Position in code buffer (after E8 opcode)
-    TargetLabel: string  // Target function label name
+    TargetBlock: int  // Target block index (resolved during lowering)
 }
 
 type private AddrCallPatch = {
@@ -485,11 +487,11 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 // TODO: Resolve symbol and emit call rel32
                 // For now, just emit nop
                 code.AddRange(X64.nop())
-            | CCallLabel label ->
+            | CCallLabel blockIdx ->
                 // Emit call rel32 with placeholder - will patch later
                 code.Add(0xE8uy)  // call opcode
                 let patchPos = code.Count
-                callPatches.Add({ Pos = patchPos; TargetLabel = label })
+                callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
                 code.AddRange([| 0uy; 0uy; 0uy; 0uy |])  // Placeholder offset
             | CCallAddr addr ->
                 // Use indirect call to avoid patching: mov rax, imm64; call rax
@@ -500,7 +502,7 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 code.AddRange(addrBytes)
                 code.Add(0xFFuy)  // call r/m64
                 code.Add(0xD0uy)  // ModRM: call rax
-            | CLeaLabel(reg, label) ->
+            | CLeaLabel(reg, blockIdx) ->
                 // LEA reg, [RIP + disp32]
                 // Encoding: REX.W + 8D /r (ModRM with RIP-relative)
                 // REX.W = 0x48 (or 0x4C for R8-R15)
@@ -529,7 +531,7 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 code.Add(modRM)
                 // disp32 placeholder - add to call patches (same mechanism)
                 let patchPos = code.Count
-                callPatches.Add({ Pos = patchPos; TargetLabel = label })
+                callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
                 code.AddRange([| 0uy; 0uy; 0uy; 0uy |])  // Placeholder offset
 
         // Emit terminator
@@ -591,21 +593,15 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 failwith "Jump too far for rel8"
             code.[patch.Pos] <- byte offset
 
-    // Patch calls (and LEA labels)
+    // Patch calls and LEA labels (block indices resolved during lowering)
     for patch in callPatches do
-        // Resolve label to block index
-        match func.LabelMap.TryFind patch.TargetLabel with
-        | Some blockIdx ->
-            let targetOffset = blockOffsets.[blockIdx]
-            if targetOffset < 0 then failwithf "Call to unreachable label '%s' (block %d)" patch.TargetLabel blockIdx
-            // Compute relative offset: target - (current_pos + 4)
-            let offset = targetOffset - (patch.Pos + 4)
-            code.[patch.Pos] <- byte offset
-            code.[patch.Pos + 1] <- byte (offset >>> 8)
-            code.[patch.Pos + 2] <- byte (offset >>> 16)
-            code.[patch.Pos + 3] <- byte (offset >>> 24)
-        | None ->
-            failwithf "Undefined call target label '%s'" patch.TargetLabel
+        let targetOffset = blockOffsets.[patch.TargetBlock]
+        if targetOffset < 0 then failwithf "Call/LEA to unreachable block %d" patch.TargetBlock
+        let offset = targetOffset - (patch.Pos + 4)
+        code.[patch.Pos] <- byte offset
+        code.[patch.Pos + 1] <- byte (offset >>> 8)
+        code.[patch.Pos + 2] <- byte (offset >>> 16)
+        code.[patch.Pos + 3] <- byte (offset >>> 24)
 
     // Return code and address patches
     let t2 = sw.ElapsedMilliseconds

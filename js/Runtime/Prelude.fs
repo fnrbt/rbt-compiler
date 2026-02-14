@@ -13,7 +13,112 @@ open Js.Runtime.NetRuntime
 /// Defines global objects that user code can access
 /// Methods delegate to __ builtins compiled as native intrinsics
 let private preludeSource = """
+var __ArrayProto = {};
+__ArrayProto.push = function(...items) {
+    var self = $this_arg();
+    for (var pi = 0; pi < items.length; pi++) {
+        $arr_push(self, items[pi]);
+    }
+    return self.length;
+};
+__ArrayProto.pop = function() { return $method_arr_pop($this_arg()); };
+__ArrayProto.shift = function() { return $method_arr_shift($this_arg()); };
+__ArrayProto.unshift = function(value) { return $method_arr_unshift($this_arg(), value); };
+__ArrayProto.slice = function(start, end) {
+    var self = $this_arg();
+    if (start === undefined) start = 0;
+    if (end === undefined) end = self.length;
+    return $method_arr_slice(self, start, end);
+};
+__ArrayProto.splice = function(start, deleteCount) {
+    var self = $this_arg();
+    if (deleteCount === undefined) deleteCount = self.length - start;
+    return $method_arr_splice(self, start, deleteCount);
+};
+__ArrayProto.join = function(sep) {
+    var self = $this_arg();
+    if (sep === undefined) sep = ",";
+    return $method_arr_join(self, sep);
+};
+__ArrayProto.reverse = function() { return $method_arr_reverse($this_arg()); };
+__ArrayProto.sort = function(compareFn) {
+    var self = $this_arg();
+    if (compareFn) {
+        var len = self.length;
+        for (var si = 0; si < len; si++) {
+            for (var sj = si + 1; sj < len; sj++) {
+                if (compareFn(self[si], self[sj]) > 0) {
+                    var tmp = self[si];
+                    self[si] = self[sj];
+                    self[sj] = tmp;
+                }
+            }
+        }
+        return self;
+    }
+    return $method_arr_sort_numeric(self);
+};
+__ArrayProto.indexOf = function(elem) { return $method_arr_indexOf($this_arg(), elem); };
+__ArrayProto.includes = function(elem) { return $method_arr_includes($this_arg(), elem); };
+__ArrayProto.concat = function(other) { return $method_arr_concat($this_arg(), other); };
+__ArrayProto.forEach = function(fn) {
+    var self = $this_arg();
+    for (var fi = 0; fi < self.length; fi++) { fn(self[fi], fi, self); }
+};
+__ArrayProto.map = function(fn) {
+    var self = $this_arg();
+    var res = [];
+    for (var mi = 0; mi < self.length; mi++) { res.push(fn(self[mi], mi, self)); }
+    return res;
+};
+__ArrayProto.filter = function(fn) {
+    var self = $this_arg();
+    var res = [];
+    for (var fi2 = 0; fi2 < self.length; fi2++) {
+        if (fn(self[fi2], fi2, self)) { res.push(self[fi2]); }
+    }
+    return res;
+};
+__ArrayProto.reduce = function(fn, init) {
+    var self = $this_arg();
+    var acc = init;
+    var ri = 0;
+    if (acc === undefined) { acc = self[0]; ri = 1; }
+    while (ri < self.length) { acc = fn(acc, self[ri], ri, self); ri = ri + 1; }
+    return acc;
+};
+__ArrayProto.find = function(fn) {
+    var self = $this_arg();
+    for (var fi3 = 0; fi3 < self.length; fi3++) {
+        if (fn(self[fi3], fi3, self)) return self[fi3];
+    }
+    return undefined;
+};
+__ArrayProto.findIndex = function(fn) {
+    var self = $this_arg();
+    for (var fi4 = 0; fi4 < self.length; fi4++) {
+        if (fn(self[fi4], fi4, self)) return fi4;
+    }
+    return -1;
+};
+__ArrayProto.every = function(fn) {
+    var self = $this_arg();
+    for (var ei = 0; ei < self.length; ei++) {
+        if (!fn(self[ei], ei, self)) return false;
+    }
+    return true;
+};
+__ArrayProto.some = function(fn) {
+    var self = $this_arg();
+    for (var si2 = 0; si2 < self.length; si2++) {
+        if (fn(self[si2], si2, self)) return true;
+    }
+    return false;
+};
+__ArrayProto.fill = function(value) { return $method_arr_fill($this_arg(), value); };
+
 var Array = {
+    __call__: function(n) { var r = []; r.length = n; return r; },
     isArray: function(x) { return $arr_is_array(x); },
     from: function(arr, mapFn) {
         if (mapFn) {
@@ -29,7 +134,8 @@ var Array = {
         }
         return result2;
     },
-    of: function(...args) { return args; }
+    of: function(...args) { return args; },
+    prototype: __ArrayProto
 };
 
 var Math = {
@@ -64,6 +170,17 @@ var Math = {
     hypot: function(a, b) { return $math_hypot(a, b); }
 };
 
+var __NumberProto = {
+    toString: function() { return $to_string($this_arg()); },
+    valueOf: function() { return $this_arg(); },
+    toFixed: function(n) { if (n === undefined) n = 0; return $num_toFixed($this_arg(), n); }
+};
+
+var __BooleanProto = {
+    toString: function() { var self = $this_arg(); if (self) return "true"; return "false"; },
+    valueOf: function() { return $this_arg(); }
+};
+
 var Number = {
     isNaN: function(x) { return $number_isNaN(x); },
     isFinite: function(x) { return $number_isFinite(x); },
@@ -75,15 +192,63 @@ var Number = {
     EPSILON: 0,
     NaN: 0,
     POSITIVE_INFINITY: 0,
-    NEGATIVE_INFINITY: 0
+    NEGATIVE_INFINITY: 0,
+    prototype: __NumberProto
 };
+
+var Boolean = {
+    prototype: __BooleanProto
+};
+
+var __StringProto = {};
+__StringProto.replace = function(search, replacement) { return $method_str_replace($this_arg(), search, replacement); };
+__StringProto.split = function(sep) { return $method_str_split($this_arg(), sep); };
+__StringProto.charAt = function(idx) { return $method_str_charAt($this_arg(), idx); };
+__StringProto.charCodeAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
+__StringProto.substring = function(start, end) {
+    var self = $this_arg();
+    if (end === undefined) end = self.length;
+    return $method_str_substring(self, start, end);
+};
+__StringProto.slice = function(start, end) {
+    var self = $this_arg();
+    if (end === undefined) end = self.length;
+    return $method_str_slice(self, start, end);
+};
+__StringProto.indexOf = function(search, fromIdx) {
+    var self = $this_arg();
+    if (fromIdx === undefined) fromIdx = 0;
+    return $method_str_indexOf(self, search, fromIdx);
+};
+__StringProto.lastIndexOf = function(search) { return $method_str_lastIndexOf($this_arg(), search); };
+__StringProto.toUpperCase = function() { return $method_str_toUpperCase($this_arg()); };
+__StringProto.toLowerCase = function() { return $method_str_toLowerCase($this_arg()); };
+__StringProto.trim = function() { return $method_str_trim($this_arg()); };
+__StringProto.startsWith = function(prefix) { return $method_str_startsWith($this_arg(), prefix); };
+__StringProto.endsWith = function(suffix) { return $method_str_endsWith($this_arg(), suffix); };
+__StringProto.includes = function(search) { return $method_str_includes($this_arg(), search); };
+__StringProto.repeat = function(count) { return $method_str_repeat($this_arg(), count); };
+__StringProto.padStart = function(targetLen, fillStr) {
+    if (fillStr === undefined) fillStr = " ";
+    return $method_str_padStart($this_arg(), targetLen, fillStr);
+};
+__StringProto.padEnd = function(targetLen, fillStr) {
+    if (fillStr === undefined) fillStr = " ";
+    return $method_str_padEnd($this_arg(), targetLen, fillStr);
+};
+__StringProto.match = function(re) { return $str_match_re($this_arg(), re); };
+__StringProto.search = function(re) { return $str_search_re($this_arg(), re); };
+__StringProto.toString = function() { return $this_arg(); };
+__StringProto.valueOf = function() { return $this_arg(); };
 
 var String = {
     fromCharCode: function(code) { return $str_fromCharCode(code); },
-    fromCodePoint: function(code) { return $str_fromCharCode(code); }
+    fromCodePoint: function(code) { return $str_fromCharCode(code); },
+    prototype: __StringProto
 };
 
 var Object = {
+    __call__: function(x) { if (x === null || x === undefined) return {}; return x; },
     keys: function(obj) { return $obj_keys_enum(obj); },
     values: function(obj) { return $obj_values(obj); },
     entries: function(obj) { return $obj_entries(obj); },
@@ -274,6 +439,9 @@ var __globals = {
     parseInt: parseInt,
     parseFloat: parseFloat,
     __FunctionProto: __FunctionProto,
+    __StringProto: __StringProto,
+    __NumberProto: __NumberProto,
+    __BooleanProto: __BooleanProto,
     __compiledCount: __compiledCount
 };
 __globals
@@ -324,12 +492,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
             int64 value.Bits
 
         // Extract and register each global object
-        let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
-                           "Symbol"; "JSON"; "console"; "Date"; "Promise";
-                           "Function"; "Error"; "TypeError"; "RangeError";
-                           "SyntaxError"; "ReferenceError"; "URIError"; "EvalError";
-                           "isNaN"; "isFinite"; "parseInt"; "parseFloat";
-                           "__compiledCount"]
+        let globalNames = Js.Compile.JsToIR.getGlobalNames()
         let mutable registered = 0
         for name in globalNames do
             let value = getGlobalProp name
@@ -361,11 +524,23 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         let infValue = Js.Runtime.Heap.allocNumber System.Double.PositiveInfinity
         Js.Runtime.NetRuntime.setGlobal "Infinity" (int64 infValue.Bits)
 
-        // Store Function.prototype address in RuntimeContext for IC slow path
+        // Store prototype addresses in RuntimeContext for IC slow path primitive dispatch
         let fnProtoValue = getGlobalProp "__FunctionProto"
         if int32 fnProtoValue <> Js.Value.Tagged.jsUndefined && (fnProtoValue &&& 7L) = 0L then
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr) fnProtoValue
             printfn "  Function.prototype stored at offset %d" fnProtoValue
+
+        let strProtoValue = getGlobalProp "__StringProto"
+        if int32 strProtoValue <> Js.Value.Tagged.jsUndefined && (strProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.StringProtoAddr) strProtoValue
+
+        let numProtoValue = getGlobalProp "__NumberProto"
+        if int32 numProtoValue <> Js.Value.Tagged.jsUndefined && (numProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumberProtoAddr) numProtoValue
+
+        let boolProtoValue = getGlobalProp "__BooleanProto"
+        if int32 boolProtoValue <> Js.Value.Tagged.jsUndefined && (boolProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.BooleanProtoAddr) boolProtoValue
 
         // Populate globalThis with all registered globals
         // globalThis is the object at ContextOffsets.GlobalThis
@@ -393,15 +568,9 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         printfn "  Prelude failed to return globals object (tag=%d)" tag
 
 /// Check if a name is a global (defined by prelude)
-let isGlobal (name: string) : bool =
-    match name with
-    | "Array" | "Promise" | "Math" | "Object" | "console" -> true
-    | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" -> true
-    | "JSON" | "Date" | "isNaN" | "isFinite" -> true
-    | "Error" | "TypeError" | "RangeError" | "SyntaxError" -> true
-    | "ReferenceError" | "URIError" | "EvalError" -> true
-    | "NaN" | "Infinity" -> true
-    | "undefined" | "null" | "true" | "false" -> true
-    | "globalThis" | "self" | "global" -> true
-    | "__compiledCount" -> true
-    | _ -> false
+/// Delegates to JsToIR.isPreludeGlobal — single source of truth
+let isGlobal = Js.Compile.JsToIR.isPreludeGlobal
+
+/// Get the full list of global names defined by the prelude
+/// Delegates to JsToIR.getGlobalNames — single source of truth
+let getGlobalNames = Js.Compile.JsToIR.getGlobalNames

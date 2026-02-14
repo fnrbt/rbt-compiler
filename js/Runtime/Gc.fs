@@ -186,6 +186,14 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
             if newFP <> funcProto then
                 writeCtx64 (int ContextOffsets.FunctionProtoAddr) newFP
 
+    // Primitive prototype addresses (64-bit compressed pointers)
+    for protoOffset in [ContextOffsets.StringProtoAddr; ContextOffsets.NumberProtoAddr; ContextOffsets.BooleanProtoAddr] do
+        let protoVal = readCtx64 (int protoOffset)
+        if protoVal <> 0L && (protoVal &&& 7L) = 0L then
+            let newVal = copyOrForward protoVal
+            if newVal <> protoVal then
+                writeCtx64 (int protoOffset) newVal
+
     // --- Phase 2b: Scan managed roots (F# caches holding heap pointers) ---
     let mutable managedRootsCount = 0
     match getRootsCallback with
