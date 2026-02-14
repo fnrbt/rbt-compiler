@@ -244,7 +244,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
     runWithLargeStack (fun () ->
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let prog: HL.Module = { Functions = []; Main = ir }
+        let prog: HL.Module = { Main = ir }
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
         let linearProg = Linearity.linearizeProgram cpsProg
@@ -332,9 +332,6 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
 // Separate Compilation for Escaping Functions
 // ============================================================================
 
-/// All HL.FunDef definitions indexed by name (for DFS dependency collection)
-let private allFunDefs = System.Collections.Generic.Dictionary<string, HL.FunDef>()
-
 /// Maps function name -> FuncTable index (for escaping functions)
 let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>()
 
@@ -363,73 +360,6 @@ let mutable private lazyCallbackDelegate: LazyCompileDelegate = null
 
 /// Whether lazy trampoline has been initialized
 let mutable private lazyTrampolineInitialized = false
-
-/// Walk an HL.Expr, collecting all functions reachable via HL.Call/HL.JsCall
-let private walkCallDeps (visited: System.Collections.Generic.HashSet<string>) (expr: HL.Expr) =
-    let rec collect name =
-        if visited.Add(name) then
-            match allFunDefs.TryGetValue(name) with
-            | true, def -> walkExpr def.Body
-            | _ -> ()
-    and walkExpr (expr: HL.Expr) =
-        match expr with
-        | HL.Call(n, args) ->
-            collect n; args |> List.iter walkExpr
-        | HL.JsCall(n, thisArg, args) ->
-            collect n; walkExpr thisArg; args |> List.iter walkExpr
-        | HL.Seq(a, b) -> walkExpr a; walkExpr b
-        | HL.If(c, t, e) -> walkExpr c; walkExpr t; walkExpr e
-        | HL.Set(_, e) -> walkExpr e
-        | HL.Let(_, v, b) -> walkExpr v; walkExpr b
-        | HL.LetRec(bindings, body) ->
-            bindings |> List.iter (fun (_, _, e) -> walkExpr e)
-            walkExpr body
-        | HL.Lambda(_, b) -> walkExpr b
-        | HL.Op(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args)
-        | HL.JsOp(_, args) -> args |> List.iter walkExpr
-        | HL.Return(vals) | HL.Break(_, vals) -> vals |> List.iter walkExpr
-        | HL.Block(b) | HL.Loop(b) -> walkExpr b
-        | HL.JsPropGet(o, _) -> walkExpr o
-        | HL.JsPropSet(o, _, v) -> walkExpr o; walkExpr v
-        | HL.JsPropGetDyn(o, k) -> walkExpr o; walkExpr k
-        | HL.JsPropSetDyn(o, k, v) -> walkExpr o; walkExpr k; walkExpr v
-        | HL.JsArrayGet(a, i) -> walkExpr a; walkExpr i
-        | HL.JsArraySet(a, i, v) -> walkExpr a; walkExpr i; walkExpr v
-        | HL.JsNewArray(elems) -> elems |> List.iter walkExpr
-        | HL.JsNewObject(props) -> props |> List.iter (fun (_, e) -> walkExpr e)
-        | HL.CallIndirect(addr, args) -> walkExpr addr; args |> List.iter walkExpr
-        | HL.JsCallIndirect(addr, thisArg, args) ->
-            walkExpr addr; walkExpr thisArg; args |> List.iter walkExpr
-        | HL.Throw(_, payload) -> payload |> List.iter walkExpr
-        | HL.Try(body, catches, catchAll) ->
-            walkExpr body
-            catches |> List.iter (fun (_, _, e) -> walkExpr e)
-            catchAll |> Option.iter walkExpr
-        | HL.Load(_, e) -> walkExpr e
-        | HL.Store(_, a, b) -> walkExpr a; walkExpr b
-        | HL.ICGet(o, _, _) -> walkExpr o
-        | HL.Await(e, _) -> walkExpr e
-        | HL.Yield(e, _) -> walkExpr e
-        | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.This
-        | HL.JsArgCount | HL.JsArgsBase | HL.FuncAddr _ | HL.Rethrow _ -> ()
-    walkExpr expr
-
-/// DFS-collect a function and all its HL.Call/HL.JsCall dependencies
-let private collectDeps (startName: string) : HL.FunDef list =
-    let visited = System.Collections.Generic.HashSet<string>()
-    visited.Add(startName) |> ignore
-    match allFunDefs.TryGetValue(startName) with
-    | true, def -> walkCallDeps visited def.Body
-    | _ -> ()
-    visited
-    |> Seq.choose (fun name -> match allFunDefs.TryGetValue(name) with true, def -> Some def | _ -> None)
-    |> Seq.toList
-
-/// Find all functions reachable from Main via direct calls (JsCall/Call)
-let private findEagerFunctions (mainBody: HL.Expr) : Set<string> =
-    let visited = System.Collections.Generic.HashSet<string>()
-    walkCallDeps visited mainBody
-    Set.ofSeq visited
 
 /// Compile a mini-module (subset of functions) through the full pipeline
 let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
@@ -475,25 +405,9 @@ let private compileLazyFunction (ftIdx: int32) =
         match lazyJit with
         | None -> eprintfn "[lazy] ERROR: no JIT available"
         | Some jit ->
-            for (fIdx, name) in toCompile do
-                if not (compiledFunctions.Contains(name)) then
-                    let funDefs = collectDeps name
-                    let miniModule : HL.Module = { Functions = funDefs; Main = HL.Return [HL.Const 0L] }
-                    let (codeBase, labelOffsets, codeSize) = compileMiniModule jit miniModule
-                    for def in funDefs do
-                        compiledFunctions.Add(def.Name) |> ignore
-                        match funcNameToFtIdx.TryGetValue(def.Name) with
-                        | true, fI ->
-                            match Map.tryFind def.Name labelOffsets with
-                            | Some byteOffset ->
-                                Js.Runtime.FuncTable.patch fI (int64 codeBase + int64 byteOffset)
-                            | None -> ()
-                        | _ -> ()
-                    if lazyCompileCounterAddr <> 0n then
-                        let cur = Marshal.ReadInt64(lazyCompileCounterAddr)
-                        Marshal.WriteInt64(lazyCompileCounterAddr, cur + 1L)
-                    eprintfn "[lazy] compiled %s (FT#%d) + %d deps, %d bytes" name fIdx (List.length funDefs - 1) codeSize
-            eprintfn "[lazy] batch compiled %d functions" (List.length toCompile)
+            // With functions now in LetRec within Main, lazy compilation is a no-op
+            // (all functions are compiled eagerly as part of Main)
+            eprintfn "[lazy] batch: %d functions (no-op, functions in LetRec)" (List.length toCompile)
     with ex ->
         eprintfn "[lazy] EXCEPTION in callback: %s\n%s" ex.Message ex.StackTrace
 
@@ -613,6 +527,23 @@ let initLazyCompilation (jit: JitCompiler) =
     eprintfn "[lazy] initialized: counter at 0x%X, __compiledCount builtin at 0x%X (%d bytes)"
         lazyCompileCounterAddr funcAddr code.Length
 
+// ============================================================================
+// Dynamic Compilation (new Function("...") support)
+// ============================================================================
+
+/// Delegate type for the dyn_compile callback from JIT
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DynCompileDelegate = delegate of int64 -> int64
+
+/// JIT reference for dynamic compilation callback
+let mutable private dynCompileJit: JitCompiler option = None
+
+/// Prevent GC from collecting the delegate
+let mutable private dynCompileDelegate: DynCompileDelegate = null
+
+/// Mutable reference to the compilation function (set after compileWithFunctions is defined)
+let mutable private dynCompileFunc: (JitCompiler -> string -> CompiledFuncWithHeap) option = None
+
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
@@ -669,92 +600,137 @@ let compile (jit: JitCompiler) (source: string) : CompiledFunc =
     let addr = compileIRToMachineCode backend jit ir
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// Compile JS source with functions to executable (separate compilation for escaping functions)
+/// Compile JS source with functions to executable
+/// All functions are now in LetRec within Main, so we compile the whole module directly.
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
     let ast = parse source
     let prog = compileProgramToIR ast
     syncShapeTable()
 
-    // Store all FunDefs for DFS dependency collection
-    allFunDefs.Clear()
     funcNameToFtIdx.Clear()
     ftIdxToName.Clear()
     compiledFunctions.Clear()
-    for f in prog.Functions do allFunDefs.[f.Name] <- f
 
     let ftIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
     for KeyValue(name, idx) in ftIndices do
         funcNameToFtIdx.[name] <- idx
         ftIdxToName.[idx] <- name
 
-    // Find functions reachable from Main via direct calls (JsCall/Call).
-    // These MUST be in the main compilation unit (CallLabel resolution).
-    let eagerNames = findEagerFunctions prog.Main
-    let escapingNames = ftIndices |> Seq.map (fun kv -> kv.Key) |> Set.ofSeq
-
-    // Deferrable = has FuncTable entry AND not reachable via direct calls from Main
-    let deferrableNames = Set.difference escapingNames eagerNames
-    let eagerFunDefs = prog.Functions |> List.filter (fun f -> not (deferrableNames.Contains f.Name))
-
-    let totalFunctions = List.length prog.Functions
-    let eagerCount = List.length eagerFunDefs
-    let deferrableCount = Set.count deferrableNames
-
-    if deferrableCount > 0 then
-        eprintfn "[lazy-compile] IR functions: %d total, %d eager, %d deferrable" totalFunctions eagerCount deferrableCount
-
     lazyCompilations <- lazyCompilations + 1
-    lazyTotalIRFunctions <- lazyTotalIRFunctions + totalFunctions
-    lazyEagerCount <- lazyEagerCount + eagerCount
-    lazyDeferrableCount <- lazyDeferrableCount + deferrableCount
-
-    if deferrableNames.IsEmpty || System.Environment.GetEnvironmentVariable("JS_NO_LAZY") <> null then
-        // Nothing to defer (or lazy disabled) — compile everything in one unit
-        let addr = compileProgramToMachineCode backend jit prog
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
-    else
 
     // Pre-seed Linearity FuncTable indices with JsToIR indices so that
-    // MakeClosure in the main module uses the same FuncTable entries that
-    // get patched with lazy stubs (avoids duplicate/unpatched entries).
+    // MakeClosure uses the same FuncTable entries
     LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
 
-    // Compile Main + all direct-call-reachable functions
-    let mainModule : HL.Module = { Functions = eagerFunDefs; Main = prog.Main }
-    let addr = compileMainOnlyModule backend jit mainModule
-    let eagerBytes = lastMainModuleCodeSize
-    lazyEagerBytes <- lazyEagerBytes + eagerBytes
-    eprintfn "[lazy-compile] eager module: %d functions, %d bytes" eagerCount eagerBytes
-
-    // Compile deferred functions as a single batch mini-module
-    // This avoids the trampoline callback bug while still benefiting from the
-    // eager/deferred split (main module compiles fast, deferred compiled separately)
-    let deferrableFunDefs =
-        deferrableNames
-        |> Seq.collect (fun name -> collectDeps name)
-        |> Seq.distinctBy (fun f -> f.Name)
-        |> Seq.filter (fun f -> not (compiledFunctions.Contains f.Name))
-        |> Seq.toList
-    if not (List.isEmpty deferrableFunDefs) then
-        let batchModule : HL.Module = { Functions = deferrableFunDefs; Main = HL.Return [HL.Const 0L] }
-        let (codeBase, labelOffsets, codeSize) = compileMiniModule jit batchModule
-        for def in deferrableFunDefs do
-            compiledFunctions.Add(def.Name) |> ignore
-            match funcNameToFtIdx.TryGetValue(def.Name) with
-            | true, fIdx ->
-                match Map.tryFind def.Name labelOffsets with
-                | Some byteOffset ->
-                    Js.Runtime.FuncTable.patch fIdx (int64 codeBase + int64 byteOffset)
-                | None -> ()
-            | _ -> ()
-        lazyDeferredBytes <- lazyDeferredBytes + codeSize
-        lazyDeferredModules <- lazyDeferredModules + 1
-        if lazyCompileCounterAddr <> 0n then
-            Marshal.WriteInt64(lazyCompileCounterAddr, int64 (List.length deferrableFunDefs))
-        eprintfn "[lazy-compile] deferred batch: %d functions, %d bytes" (List.length deferrableFunDefs) codeSize
-
+    // Compile the whole module (functions are in LetRec within Main)
+    let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
+// Wire up the dynamic compilation function reference now that compileWithFunctions is defined
+do dynCompileFunc <- Some compileWithFunctions
+
+/// Read a .NET string from a tagged 32-bit JS string value
+let private readJsString (v: int32) : string =
+    let absPtr = Js.Value.Tagged.heapAbsolute v
+    Js.Runtime.Heap.readString (nativeint absPtr)
+
+/// Dynamic compilation callback — called from JIT stub
+/// argsVal is a 32-bit tagged heap offset (the args array) zero-extended to int64.
+/// Reads string elements, builds "(function(p1,...){body})", compiles+runs, returns closure.
+let private dynCompileCallback (argsVal: int64) : int64 =
+    try
+        let v = int32 argsVal
+        let tag = v &&& 7
+        if tag <> 0 || v = 0 then
+            int64 Js.Value.Tagged.jsUndefined
+        else
+        let absPtr = nativeint (Js.Value.Tagged.heapAbsolute v)
+        let heapTag = Marshal.ReadByte(absPtr)
+        if heapTag <> 4uy then // HeapTag.Array = 4
+            if heapTag = 1uy then // Single string → body only
+                let body = readJsString v
+                let source = sprintf "(function() { %s })" body
+                match dynCompileJit, dynCompileFunc with
+                | Some jit, Some compile ->
+                    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+                    let func = compile jit source
+                    let result = func.Invoke(contextPtr)
+                    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+                    result
+                | _ -> int64 Js.Value.Tagged.jsUndefined
+            else
+                int64 Js.Value.Tagged.jsUndefined
+        else
+        // Array: header is 4 bytes [heapTag:16|length:16], elements at offset 4
+        let header = Marshal.ReadInt32(absPtr)
+        let arrLen = (header >>> 16) &&& 0xFFFF
+        let strings = Array.zeroCreate arrLen
+        for i = 0 to arrLen - 1 do
+            let elemVal = Marshal.ReadInt32(absPtr + nativeint (4 + i * 4))
+            if elemVal &&& 7 = 0 && elemVal <> 0 then
+                let elemAbs = nativeint (Js.Value.Tagged.heapAbsolute elemVal)
+                let elemTag = Marshal.ReadByte(elemAbs)
+                if elemTag = 1uy then strings.[i] <- readJsString elemVal
+                else strings.[i] <- ""
+            else
+                strings.[i] <- ""
+        let paramNames =
+            if arrLen <= 1 then ""
+            else strings.[0..arrLen-2] |> String.concat ", "
+        let body = if arrLen > 0 then strings.[arrLen-1] else ""
+        let source = sprintf "(function(%s) { %s })" paramNames body
+        match dynCompileJit, dynCompileFunc with
+        | Some jit, Some compile ->
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            let func = compile jit source
+            let result = func.Invoke(contextPtr)
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            result
+        | _ -> int64 Js.Value.Tagged.jsUndefined
+    with ex ->
+        eprintfn "[dyn_compile] EXCEPTION: %s" ex.Message
+        int64 Js.Value.Tagged.jsUndefined
+
+/// Initialize dynamic compilation infrastructure
+/// Creates the callback delegate, assembles a thin trampoline, registers builtin
+let initDynCompile (jit: JitCompiler) =
+    dynCompileJit <- Some jit
+    dynCompileDelegate <- DynCompileDelegate(dynCompileCallback)
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(dynCompileDelegate)
+
+    // Assemble thin trampoline stub:
+    // Called as a 1-param builtin: [RSP+8] = argsArray (pushed by caller)
+    // Must sync R12 (allocPtr) to context before calling managed code,
+    // and reload R12 after (managed code may allocate).
+    let buf = CodeBuffer()
+    // Save callee-saved registers we use
+    buf.Emit(X64.push Reg.RBX)
+    // Save RSP for easy restore
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    // Store R12 (allocPtr) to context: mov [R14 - 192], R12
+    buf.Emit(movMemDisp32Reg Reg.R14 -192 Reg.R12)
+    // Load arg from [RBX+16] (RBX=RSP after push; [RBX]=saved RBX, [RBX+8]=retaddr, [RBX+16]=arg1)
+    // Note: can't use RSP directly as base register (x64 SIB encoding issue)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    // Align stack to 16 bytes before call
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    // Call managed callback
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    // Result is in RAX
+    // Reload R12 from context: mov R12, [R14 - 192]
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 -192)
+    // Restore RSP and RBX
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    // Return
+    buf.Emit(X64.ret ())
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "dyn_compile" funcAddr 1
+    eprintfn "  registered dyn_compile(1 params) @ 0x%X" funcAddr
 
 /// Compile prelude source: parse → rewrite $builtins → compile
 /// Suppresses globalThis var assignments so the F# Shape.registry stays in sync.
@@ -799,69 +775,56 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // Create the IC slow path intrinsic with baked context address
     let intrinsic = createICSlowPathBuiltin ctxAddr
 
-    // The intrinsic body is Expr - wrap in a function and compile
+    // The intrinsic body is Expr - wrap in a LetRec function and compile
     // Slow path signature: (obj, propHash, icDataAddr) -> value
-    // Create a function definition
-    let funDef : HL.FunDef = {
-        Name = "ic_slow_get"
-        Params = intrinsic.Parameters
-        ResultCount = 1
-        Body = intrinsic.Body
-    }
-
-    // Compile through pipeline: HL → CPS → Linearity → LowIR
-    // We create a minimal module with just this function to get LowIR FunDef
     let prog : HL.Module = {
-        Functions = [funDef]
-        Main = HL.Return [HL.Const 0L]
+        Main = HL.LetRec([("ic_slow_get", intrinsic.Parameters, None, intrinsic.Body)],
+                         HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg false
 
-    // Get the function definition from lowProg and compile it standalone
-    match lowProg.Functions with
-    | [lowFunc] ->
-        let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
-        let addr = jit.WriteCode(code)
-        let funcAddr = int64 addr
+    // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
+    let builtins = getBuiltinRegistry()
+    let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    let baseAddr = jit.WriteCode(code)
+
+    match labels |> Map.tryFind "ic_slow_get" with
+    | Some offset ->
+        let funcAddr = int64 baseAddr + int64 offset
 
         // Register the slow path address
         Js.IR.LowCodeGen.setICSlowPath funcAddr
 
-        printfn "IC slow path compiled at 0x%X (standalone function)" funcAddr
+        printfn "IC slow path compiled at 0x%X (program with %d functions)" funcAddr lowProg.Functions.Length
         funcAddr
-    | _ ->
-        failwith "Expected exactly one function in IC slow path program"
+    | None ->
+        failwith "ic_slow_get function not found in compiled program"
 
 /// Compile the obj_set_prop intrinsic (runtime property setting by string name)
 let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
     let intrinsic = createObjSetPropBuiltin ctxAddr
-    let funDef : HL.FunDef = {
-        Name = "obj_set_prop"
-        Params = intrinsic.Parameters
-        ResultCount = 1
-        Body = intrinsic.Body
-    }
     let prog : HL.Module = {
-        Functions = [funDef]
-        Main = HL.Return [HL.Const 0L]
+        Main = HL.LetRec([("obj_set_prop", intrinsic.Parameters, None, intrinsic.Body)],
+                         HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg false
-    match lowProg.Functions with
-    | [lowFunc] ->
-        let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
-        let addr = jit.WriteCode(code)
-        let funcAddr = int64 addr
+    let builtins = getBuiltinRegistry()
+    let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    let baseAddr = jit.WriteCode(code)
+    match labels |> Map.tryFind "obj_set_prop" with
+    | Some offset ->
+        let funcAddr = int64 baseAddr + int64 offset
         // Register as a builtin so HL.Builtin("obj_set_prop", ...) can call it
         Js.Runtime.BuiltinRegistry.registerByAddress "obj_set_prop" funcAddr 3
         printfn "obj_set_prop compiled at 0x%X" funcAddr
         funcAddr
-    | _ ->
-        failwith "Expected exactly one function in obj_set_prop program"
+    | None ->
+        failwith "obj_set_prop function not found in compiled program"
 
 /// Test LetRec pipeline: compile HL modules with LetRec and check for errors
 let testLetRecPipeline () =
@@ -882,23 +845,23 @@ let testLetRecPipeline () =
         HL.If(
             HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 1L),
-            HL.Op(IMul W64, [HL.Var "n"; HL.Call("fact", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])])])
+            HL.Op(IMul W64, [HL.Var "n"; HL.Call(HL.Var "fact", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])])])
         )
     testCase "simple-fact" {
-        Functions = [{ Name = "test1"; Params = ["x"]; ResultCount = 1
-                       Body = HL.LetRec([("fact", ["n"], factBody)], HL.Call("fact", [HL.Var "x"])) }]
-        Main = HL.Return [HL.Const 0L] }
+        Main = HL.LetRec([("test1", ["x"], None,
+                    HL.LetRec([("fact", ["n"], None, factBody)], HL.Call(HL.Var "fact", [HL.Var "x"])))],
+                  HL.Return [HL.Const 0L]) }
 
     // Test 2: Two mutually recursive functions (isEven/isOdd)
     let isEvenBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-                           HL.Call("isOdd", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+                           HL.Call(HL.Var "isOdd", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
     let isOddBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
-                          HL.Call("isEven", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+                          HL.Call(HL.Var "isEven", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
     testCase "mutual-rec" {
-        Functions = [{ Name = "test2"; Params = ["x"]; ResultCount = 1
-                       Body = HL.LetRec([("isEven", ["n"], isEvenBody); ("isOdd", ["n"], isOddBody)],
-                                        HL.Call("isEven", [HL.Var "x"])) }]
-        Main = HL.Return [HL.Const 0L] }
+        Main = HL.LetRec([("test2", ["x"], None,
+                    HL.LetRec([("isEven", ["n"], None, isEvenBody); ("isOdd", ["n"], None, isOddBody)],
+                              HL.Call(HL.Var "isEven", [HL.Var "x"])))],
+                  HL.Return [HL.Const 0L]) }
 
     // Test 3: Recursive function with while loop in body
     let sumBody =
@@ -910,88 +873,80 @@ let testLetRecPipeline () =
                            HL.Seq(HL.Set("i", HL.Op(IAdd W64, [HL.Var "i"; HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
                     HL.Break(0, []))), HL.Var "acc")))
     testCase "rec-with-loop" {
-        Functions = [{ Name = "test3"; Params = ["x"]; ResultCount = 1
-                       Body = HL.LetRec([("sum", ["n"], sumBody)], HL.Call("sum", [HL.Var "x"])) }]
-        Main = HL.Return [HL.Const 0L] }
+        Main = HL.LetRec([("test3", ["x"], None,
+                    HL.LetRec([("sum", ["n"], None, sumBody)], HL.Call(HL.Var "sum", [HL.Var "x"])))],
+                  HL.Return [HL.Const 0L]) }
 
     // Test 4: Multiple calls to same letrec function (multiple call sites)
     testCase "multi-callsite" {
-        Functions = [{ Name = "test4"; Params = ["x"]; ResultCount = 1
-                       Body = HL.LetRec([("fact", ["n"], factBody)],
-                                        HL.Op(IAdd W64, [HL.Call("fact", [HL.Var "x"]);
-                                                         HL.Call("fact", [HL.Op(IAdd W64, [HL.Var "x"; HL.Lit(HL.LInt 1L)])])])) }]
-        Main = HL.Return [HL.Const 0L] }
+        Main = HL.LetRec([("test4", ["x"], None,
+                    HL.LetRec([("fact", ["n"], None, factBody)],
+                              HL.Op(IAdd W64, [HL.Call(HL.Var "fact", [HL.Var "x"]);
+                                               HL.Call(HL.Var "fact", [HL.Op(IAdd W64, [HL.Var "x"; HL.Lit(HL.LInt 1L)])])])))],
+                  HL.Return [HL.Const 0L]) }
 
     // Test 5: Complex mutual recursion with loops + cross-calls (mimics JSON stringify)
     let writeValBody =
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "v"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
             HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "v"; HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
-                HL.Call("writeArr", [HL.Var "v"])))
+                HL.Call(HL.Var "writeArr", [HL.Var "v"])))
     let writeArrBody =
         HL.Let(["i"], HL.Lit(HL.LInt 0L),
             HL.Seq(HL.Loop(HL.If(
                 HL.Op(ICmp(W64, Lt), [HL.Var "i"; HL.Var "arr"]),
-                HL.Seq(HL.Call("writeVal", [HL.Var "i"]),
+                HL.Seq(HL.Call(HL.Var "writeVal", [HL.Var "i"]),
                        HL.Seq(HL.Set("i", HL.Op(IAdd W64, [HL.Var "i"; HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
                 HL.Break(0, []))), HL.Var "arr"))
     testCase "complex-mutual" {
-        Functions = [{ Name = "test5"; Params = ["x"]; ResultCount = 1
-                       Body = HL.LetRec([("writeVal", ["v"], writeValBody); ("writeArr", ["arr"], writeArrBody)],
-                                        HL.Call("writeVal", [HL.Var "x"])) }]
-        Main = HL.Return [HL.Const 0L] }
+        Main = HL.LetRec([("test5", ["x"], None,
+                    HL.LetRec([("writeVal", ["v"], None, writeValBody); ("writeArr", ["arr"], None, writeArrBody)],
+                              HL.Call(HL.Var "writeVal", [HL.Var "x"])))],
+                  HL.Return [HL.Const 0L]) }
 
     // Test 6: 4 mutually recursive functions
     let mkBody next retVal =
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
-              HL.Call(next, [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+              HL.Call(HL.Var next, [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
     testCase "4-way-mutual" {
-        Functions = [{ Name = "test6"; Params = ["x"]; ResultCount = 1
-                       Body = HL.LetRec([("fA", ["n"], mkBody "fB" 0L); ("fB", ["n"], mkBody "fC" 1L);
-                                         ("fC", ["n"], mkBody "fD" 2L); ("fD", ["n"], mkBody "fA" 3L)],
-                                        HL.Call("fA", [HL.Var "x"])) }]
-        Main = HL.Return [HL.Const 0L] }
+        Main = HL.LetRec([("test6", ["x"], None,
+                    HL.LetRec([("fA", ["n"], None, mkBody "fB" 0L); ("fB", ["n"], None, mkBody "fC" 1L);
+                               ("fC", ["n"], None, mkBody "fD" 2L); ("fD", ["n"], None, mkBody "fA" 3L)],
+                              HL.Call(HL.Var "fA", [HL.Var "x"])))],
+                  HL.Return [HL.Const 0L]) }
 
     printfn "  [letrec-test] %d/%d passed" passed (passed + failed)
 
 /// Helper: compile a Builtins.Builtin to native code and register it
 let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
     let backend = X64Backend() :> IBackend
-    let funDef : HL.FunDef = {
-        Name = builtin.Name
-        Params = builtin.Parameters
-        ResultCount = 1
-        Body = builtin.Body
-    }
     let prog : HL.Module = {
-        Functions = [funDef]
-        Main = HL.Return [HL.Const 0L]
+        Main = HL.LetRec([(builtin.Name, builtin.Parameters, None, builtin.Body)],
+                         HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg false
-    match lowProg.Functions with
-    | [lowFunc] ->
-        let code = compileFunctionToBytes backend (getBuiltinRegistry()) lowFunc
-        let addr = jit.WriteCode(code)
-        let funcAddr = int64 addr
+    let registry = getBuiltinRegistry()
+    let (code, labels) = compileProgramToBytesWithLabels backend registry lowProg false
+    let codeBase = jit.WriteCode(code)
+    match labels |> Map.tryFind builtin.Name with
+    | Some offset ->
+        let funcAddr = int64 codeBase + int64 offset
         Js.Runtime.BuiltinRegistry.registerByAddress builtin.Name funcAddr paramCount
         funcAddr
-    | _ ->
-        failwithf "Expected exactly one function compiling %s" builtin.Name
+    | None ->
+        failwithf "%s function not found in compiled program" builtin.Name
 
 /// Helper: compile multiple builtins as a single module (enables cross-calling via HL.Call)
 /// Builtins can call each other by emitting HL.Builtin("name", args) which gets
-/// rewritten to HL.Call("name", args) for builtins in the same batch.
+/// rewritten to HL.Call(HL.Var "name", args) for builtins in the same batch.
 let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Builtins.Builtin * int) list) =
     let backend = X64Backend() :> IBackend
     let nameSet = builtins |> List.map (fun (b, _) -> b.Name) |> Set.ofList
-    let funDefs = builtins |> List.map (fun (b, _) ->
-        { HL.FunDef.Name = b.Name; HL.FunDef.Params = b.Parameters;
-          HL.FunDef.ResultCount = 1;
-          HL.FunDef.Body = Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic nameSet b.Body })
+    let letrecBindings = builtins |> List.map (fun (b, _) ->
+        (b.Name, b.Parameters, None, Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic nameSet b.Body))
     let prog : HL.Module = {
-        Functions = funDefs
-        Main = HL.Return [HL.Const 0L]
+        Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
     let linearProg = Linearity.linearizeProgram cpsProg
@@ -1533,7 +1488,7 @@ let demo () =
         // Debug: trace through compilation
         let ast11 = parse source11
         let prog11 = Js.Compile.JsToIR.compileProgramToIR ast11
-        printfn "  Functions: %A" (prog11.Functions |> List.map (fun f -> f.Name))
+        printfn "  Module compiled (functions are in LetRec within Main)"
         printfn "  HL Main (first 1000 chars): %s"
             (HL.prettyPrint prog11.Main |> fun s -> if s.Length > 1000 then s.Substring(0, 1000) + "..." else s)
         let func11 = compileUserWithFunctions jit source11

@@ -272,7 +272,8 @@ and private parseObjectLiteral state =
                     // Method shorthand: { foo() { ... } } -> { foo: function() { ... } }
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
                     let body = parseBlock state
-                    (PropName name, EFunction(None, parameters, injectArguments parameters (defaultStmts @ body)))
+                    let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+                    (PropName name, EFunction(None, parameters', body'))
                 else
                     // Property shorthand: { x } means { x: x }
                     (PropName name, EVar name)
@@ -309,7 +310,8 @@ and private parseFunctionExpr state =
         let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        EFunction(name, parameters, injectArguments parameters (defaultStmts @ body))
+        let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+        EFunction(name, parameters', body')
 
 and private parseAsyncFunctionExpr state =
     expect state TAsync
@@ -386,10 +388,42 @@ and private parseArrowBody state =
 
 and private parseNewExpr state =
     expect state TNew
-    let ctor = parseCall state
-    match ctor with
-    | ECall(fn, args) -> ENew(fn, args)
-    | _ -> ENew(ctor, [])
+    // Parse constructor: primary + member access (.prop, [idx]) but NOT call chains
+    let mutable ctor =
+        if peek state = TNew then parseNewExpr state
+        else parsePrimary state
+    // Handle member access postfix (dot, bracket) on the constructor
+    let mutable keepGoing = true
+    while keepGoing do
+        match peek state with
+        | TDot ->
+            advance state |> ignore
+            let propName =
+                match advance state with
+                | TIdent p -> p
+                | tok -> failwithf "Expected property name after '.', got %A" tok
+            ctor <- EProperty(ctor, propName)
+        | TLBracket ->
+            advance state |> ignore
+            let idx = parseExpr state
+            expect state TRBracket
+            ctor <- EIndex(ctor, idx)
+        | _ -> keepGoing <- false
+    // Consume one argument list for the new expression
+    if check state TLParen then
+        expect state TLParen
+        let args =
+            if check state TRParen then []
+            else sepByUntil state TRParen TComma (fun state ->
+                if peek state = TDotDotDot then
+                    advance state |> ignore
+                    ESpread(parseAssignment state)
+                else
+                    parseAssignment state)
+        expect state TRParen
+        ENew(ctor, args)
+    else
+        ENew(ctor, [])
 
 and private parseCall state =
     postfix state parsePrimary [
@@ -1049,15 +1083,20 @@ and private parseConstDecl state =
                 SConst(name, init)
         | _ -> failwith "Expected variable name"
 
-/// Inject `var arguments = __build_arguments()` if the body uses `arguments` (non-arrow functions only)
-/// Builds a real arguments array from all JsCall frame args (strict mode: no aliasing with params)
-and private injectArguments (parameters: string list) (body: Stmt list) : Stmt list =
+/// Rewrite function when `arguments` is used: replace named params with rest param,
+/// alias named params from the rest array. Returns (newParams, newBody).
+and private injectArguments (parameters: string list) (body: Stmt list) : string list * Stmt list =
     let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
     let bodyFreeVars = body |> List.collect stmtFreeVars |> Set.ofList
     let usesArguments = Set.contains "arguments" bodyFreeVars && not (List.contains "arguments" cleanParams)
     if usesArguments then
-        [SVar("arguments", Some (EBuiltinCall("build_arguments", [])))] @ body
-    else body
+        // Replace all named params with a single rest param "...arguments"
+        // Alias named params: var a = arguments[0]; var b = arguments[1]; ...
+        let aliases =
+            cleanParams |> List.mapi (fun i p ->
+                SVar(p, Some (EIndex(EVar "arguments", ENumber(float i)))))
+        (["...arguments"], aliases @ body)
+    else (parameters, body)
 
 and private parseFunctionDecl state =
     expect state TFunction
@@ -1074,7 +1113,8 @@ and private parseFunctionDecl state =
         | Some name ->
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
-            SFunction(name, parameters, injectArguments parameters (defaultStmts @ body))
+            let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+            SFunction(name, parameters', body')
         | None ->
             let info = state.Tokens.[state.Pos]
             failwithf "Expected function name but got %A at line %d col %d" info.Token info.Line info.Column

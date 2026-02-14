@@ -29,7 +29,7 @@ var Array = {
         }
         return result2;
     },
-    of: function() { return $build_arguments(); }
+    of: function(...args) { return args; }
 };
 
 var Math = {
@@ -150,32 +150,21 @@ var Object = {
 };
 
 var __FunctionProto = {
-    call: function(thisArg) {
+    call: function(thisArg, ...callArgs) {
         var fn = $this_arg();
-        var allArgs = $build_arguments();
-        var callArgs = [];
-        for (var i = 1; i < allArgs.length; i++) {
-            callArgs.push(allArgs[i]);
-        }
         return $fn_apply(fn, thisArg, callArgs);
     },
     apply: function(thisArg, argsArray) {
         var fn = $this_arg();
         return $fn_apply(fn, thisArg, argsArray);
     },
-    bind: function(thisArg) {
+    bind: function(thisArg, ...boundArgs) {
         var fn = $this_arg();
-        var allArgs = $build_arguments();
-        var boundArgs = [];
-        for (var i = 1; i < allArgs.length; i++) {
-            boundArgs.push(allArgs[i]);
-        }
-        return function() {
+        return function(...innerArgs) {
             var callArgs = [];
             for (var j = 0; j < boundArgs.length; j++) {
                 callArgs.push(boundArgs[j]);
             }
-            var innerArgs = $build_arguments();
             for (var k = 0; k < innerArgs.length; k++) {
                 callArgs.push(innerArgs[k]);
             }
@@ -190,24 +179,21 @@ var JSON = {
 };
 
 var console = {
-    log: function() {
-        var args = $build_arguments();
+    log: function(...args) {
         for (var i = 0; i < args.length; i++) {
             if (i > 0) { $console_log_space(0); }
             $console_log_val(args[i]);
         }
         $console_log_newline(0);
     },
-    warn: function() {
-        var args = $build_arguments();
+    warn: function(...args) {
         for (var i = 0; i < args.length; i++) {
             if (i > 0) { $console_log_space(0); }
             $console_log_val(args[i]);
         }
         $console_log_newline(0);
     },
-    error: function() {
-        var args = $build_arguments();
+    error: function(...args) {
         for (var i = 0; i < args.length; i++) {
             if (i > 0) { $console_log_space(0); }
             $console_log_val(args[i]);
@@ -245,6 +231,15 @@ var Promise = {
     }
 };
 
+var Function = function(a, b, c, d) {
+    var args = [];
+    if (typeof a !== "undefined") args.push(a);
+    if (typeof b !== "undefined") args.push(b);
+    if (typeof c !== "undefined") args.push(c);
+    if (typeof d !== "undefined") args.push(d);
+    return $dyn_compile(args);
+};
+
 var __compiledCount = function() { return $lazy_compiled_count(); };
 
 var __globals = {
@@ -258,6 +253,7 @@ var __globals = {
     console: console,
     Date: Date,
     Promise: Promise,
+    Function: Function,
     isNaN: isNaN,
     isFinite: isFinite,
     parseInt: parseInt,
@@ -315,7 +311,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         // Extract and register each global object
         let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
                            "Symbol"; "JSON"; "console"; "Date"; "Promise";
-                           "isNaN"; "isFinite"; "parseInt"; "parseFloat";
+                           "Function"; "isNaN"; "isFinite"; "parseInt"; "parseFloat";
                            "__compiledCount"]
         let mutable registered = 0
         for name in globalNames do
@@ -383,7 +379,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
 let isGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
-    | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" -> true
+    | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" -> true
     | "JSON" | "Date" | "isNaN" | "isFinite" | "Error" -> true
     | "NaN" | "Infinity" -> true
     | "undefined" | "null" | "true" | "false" -> true

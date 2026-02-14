@@ -789,7 +789,7 @@ type CompileCtx = {
     /// Object property layouts: var name -> (prop name -> slot index)
     mutable ObjectLayouts: ObjectLayout
     /// Collected function definitions
-    mutable Functions: HL.FunDef list
+    mutable Functions: (string * string list * string option * HL.Expr) list
     /// Fresh variable counter
     mutable FreshCounter: int
     /// Shape registry for IC support
@@ -878,7 +878,7 @@ let fresh (ctx: CompileCtx) (prefix: string) =
 let private getPreludeGlobals () : Map<string, int64> =
     let globalNames = ["Math"; "Array"; "Object"; "Number"; "String";
                         "Symbol"; "JSON"; "console"; "Date"; "Promise";
-                        "isNaN"; "isFinite"; "parseInt"; "parseFloat";
+                        "Function"; "isNaN"; "isFinite"; "parseInt"; "parseFloat";
                         "NaN"; "Infinity"; "globalThis"; "self"; "global"]
     globalNames
     |> List.choose (fun name ->
@@ -1180,6 +1180,40 @@ let nextSlot (layout: Map<string, int>) =
 // ============================================================================
 
 /// Emit IR for closure allocation (bump pointer)
+/// Emit prologue code to build a rest array from frame args.
+/// skipCount: number of frame args to skip (non-rest params excluding __this).
+/// __this is NOT counted because it comes from the this slot, not from frame args.
+/// For escaping functions, __closure IS a frame arg and must be counted.
+/// Returns HL statements that initialize restVarName to the rest array.
+let emitRestParamPrologue (ctx: CompileCtx) (restVarName: string) (skipCount: int) : HL.Expr list =
+    let rawArgc = fresh ctx "rawArgc"
+    let argsBase = fresh ctx "argsBase"
+    let smiUserArgc = fresh ctx "smiUserArgc"
+    let byteOff = fresh ctx "byteOff"
+    let smiIdx = fresh ctx "smiIdx"
+    let argVal = fresh ctx "argVal"
+    let smiMaxOff = fresh ctx "smiMaxOff"
+    let smiSkipDelta = int64 (skipCount * 8)
+    let byteOffStart = int64 (skipCount * 8)
+    let prologue = [
+        HL.Set(rawArgc, HL.Builtin("js_arg_count", []))
+        HL.Set(argsBase, HL.Builtin("js_args_base", []))
+        HL.Set(smiMaxOff, HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var rawArgc; HL.Const 3L]); HL.Const 1L]))
+        HL.Set(smiUserArgc, if smiSkipDelta > 0L then HL.Op(ISub W64, [HL.Var smiMaxOff; HL.Const smiSkipDelta]) else HL.Var smiMaxOff)
+        HL.Set(restVarName, HL.Builtin("arr_alloc", [HL.Var smiUserArgc]))
+        HL.Set(byteOff, HL.Const byteOffStart)
+        HL.Set(smiIdx, HL.Const 1L)
+    ]
+    let loopBody = HL.seqList [
+        HL.Set(argVal, HL.Load(W64, HL.Op(IAdd W64, [HL.Var argsBase; HL.Var byteOff])))
+        HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var restVarName; HL.Var smiIdx; HL.Var argVal]))
+        HL.Set(byteOff, HL.Op(IAdd W64, [HL.Var byteOff; HL.Const 8L]))
+        HL.Set(smiIdx, HL.Op(IAdd W64, [HL.Var smiIdx; HL.Const 8L]))
+    ]
+    let loopCond = HL.JsOp(JsLt, [HL.Var smiIdx; HL.Var smiUserArgc])
+    ctx.ArrayVars <- Set.add restVarName ctx.ArrayVars
+    prologue @ [HL.While(loopCond, loopBody)]
+
 /// Closure layout: [header:4][funcIdx:4][cap0:4][cap1:4]...
 /// header: tag=3 (Function), slotCount = 1 + numCaptures
 /// funcIdx is an SMI function-table index (stored at offset 4)
@@ -1216,13 +1250,9 @@ let getFuncTableSmi (ctx: CompileCtx) (funcName: string) : int64 =
     (int64 idx <<< 3) ||| 1L
 
 /// Emit IR to set closure function index (SMI at offset 4, 32-bit)
-/// funcAddrExpr should be HL.FuncAddr — but we only use the name to allocate
-/// a FuncTable slot. The actual address is patched after JIT.
-let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcAddrExpr: HL.Expr) : HL.Expr list =
-    let funcName =
-        match funcAddrExpr with
-        | HL.FuncAddr name -> name
-        | _ -> failwith "emitClosureSetFunc requires HL.FuncAddr"
+/// funcName is the function label — used to allocate a FuncTable slot.
+/// The actual address is patched after JIT.
+let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcName: string) : HL.Expr list =
     let smiIdx = getFuncTableSmi ctx funcName
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "faddr"
@@ -1966,39 +1996,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (HL.Const 0L, [])
 
     | EBuiltinCall("this_arg", []) ->
-        (HL.This, [])
-
-    | EBuiltinCall("build_arguments", []) ->
-        // Build the 'arguments' array from the actual JsCall frame args
-        let rawArgc = fresh ctx "rawArgc"
-        let argsBase = fresh ctx "argsBase"
-        let smiUserArgc = fresh ctx "smiUserArgc"
-        let argArr = fresh ctx "argArr"
-        let byteOff = fresh ctx "byteOff"
-        let smiIdx = fresh ctx "smiIdx"
-        let argVal = fresh ctx "argVal"
-        let smiMaxOff = fresh ctx "smiMaxOff"
-        let skipCount = if ctx.InEscapingFunction then 1 else 0
-        let smiSkipDelta = int64 (skipCount * 8)
-        let byteOffStart = int64 (skipCount * 8)
-        let prologue = [
-            HL.Set(rawArgc, HL.JsArgCount)
-            HL.Set(argsBase, HL.JsArgsBase)
-            HL.Set(smiMaxOff, HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var rawArgc; HL.Const 3L]); HL.Const 1L]))
-            HL.Set(smiUserArgc, if smiSkipDelta > 0L then HL.Op(ISub W64, [HL.Var smiMaxOff; HL.Const smiSkipDelta]) else HL.Var smiMaxOff)
-            HL.Set(argArr, HL.Builtin("arr_alloc", [HL.Var smiUserArgc]))
-            HL.Set(byteOff, HL.Const byteOffStart)
-            HL.Set(smiIdx, HL.Const 1L)
-        ]
-        let loopBody = HL.seqList [
-            HL.Set(argVal, HL.Load(W64, HL.Op(IAdd W64, [HL.Var argsBase; HL.Var byteOff])))
-            HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var argArr; HL.Var smiIdx; HL.Var argVal]))
-            HL.Set(byteOff, HL.Op(IAdd W64, [HL.Var byteOff; HL.Const 8L]))
-            HL.Set(smiIdx, HL.Op(IAdd W64, [HL.Var smiIdx; HL.Const 8L]))
-        ]
-        let loopCond = HL.JsOp(JsLt, [HL.Var smiIdx; HL.Var smiUserArgc])
-        ctx.ArrayVars <- Set.add argArr ctx.ArrayVars
-        (HL.Var argArr, prologue @ [HL.While(loopCond, loopBody)])
+        (HL.Var "__this", [])
 
     | EBuiltinCall(name, args) ->
         // Registered builtin call — $name in prelude maps to builtin
@@ -2026,7 +2024,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let closureTmp = fresh ctx "gclosure"
             let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var closureTmp)
             let allStmts = List.concat argPres @ [HL.Set(closureTmp, HL.Const globalAddr)] @ funcPtrStmts
-            (HL.JsCallIndirect(funcPtr, jsUndefined, HL.Var closureTmp :: argExprs), allStmts)
+            (HL.Call(funcPtr, jsUndefined :: HL.Var closureTmp :: argExprs), allStmts)
         | None ->
         let name = funcName
         // Check if this is a known function (direct call) or a closure variable
@@ -2052,7 +2050,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // Use origCallName since the closure variable is stored under the original name
             let (calleeExpr, calleePre) = compileExpr ctx (EVar origCallName)
             let allStmts = List.concat argPres @ calleePre @ [HL.Set(closureTmp, calleeExpr)] @ funcPtrStmts
-            (HL.JsCallIndirect(funcPtr, jsUndefined, closureArg :: paddedArgs), allStmts)
+            (HL.Call(funcPtr, jsUndefined :: closureArg :: paddedArgs), allStmts)
         else
             // Pack rest arguments into array if callee has rest param
             let args =
@@ -2087,13 +2085,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     (exprs, stmts)
                 | None -> ([], [])
 
-            // If calling a ThisFunction (like a super() call), pass __this from current context
+            // ALL functions have __this as first param (JsCall this slot)
+            // For super calls, pass __this from current context in the JsCall this position
             let isSuperCall = Set.contains name ctx.ThisFunctions && ctx.InThisFunction
-            let finalArgs =
-                if isSuperCall then
-                    HL.Var "__this" :: paddedArgs @ capturedArgs
-                else
-                    paddedArgs @ capturedArgs
+            let finalArgs = paddedArgs @ capturedArgs
             // After super call, merge parent's constructor layout into __this__ layout
             // so child constructor assigns properties at correct slots
             if isSuperCall then
@@ -2107,7 +2102,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     let mergedLayout = Map.foldBack Map.add parentLayout currentLayout
                     ctx.ObjectLayouts <- Map.add thisKey mergedLayout ctx.ObjectLayouts
                 | None -> ()
-            (HL.JsCall(name, jsUndefined, finalArgs), List.concat argPres @ capturePreStmts)
+            let thisArg = if isSuperCall then HL.Var "__this" else jsUndefined
+            (HL.Call(HL.Var name, thisArg :: finalArgs), List.concat argPres @ capturePreStmts)
 
     // ========================================================================
     // Math methods: compile-time constant folding only
@@ -2398,7 +2394,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     funcPtrStmts
 
                 // Call with closure as first argument
-                (HL.JsCallIndirect(funcPtr, jsUndefined, HL.Var methodTmp :: argExprs), allPre)
+                (HL.Call(funcPtr, jsUndefined :: HL.Var methodTmp :: argExprs), allPre)
             | false, _ ->
                 // Method not found on global at compile time - fall back to IC
                 let propHash = Builtins.hashPropertyName methodName
@@ -2409,7 +2405,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let getMethodStmt = HL.Set(methodTmp, HL.ICGet(HL.Const globalAddr, propHash, int64 icAddr))
                 let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var methodTmp)
                 let allPre = List.concat argPres @ [getMethodStmt] @ funcPtrStmts
-                (HL.JsCallIndirect(funcPtr, jsUndefined, HL.Var methodTmp :: argExprs), allPre)
+                (HL.Call(funcPtr, jsUndefined :: HL.Var methodTmp :: argExprs), allPre)
         | None ->
             // Shape not in registry - use IC lookup
             let propHash = Builtins.hashPropertyName methodName
@@ -2420,7 +2416,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let getMethodStmt = HL.Set(methodTmp, HL.ICGet(HL.Const globalAddr, propHash, int64 icAddr))
             let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var methodTmp)
             let allPre = List.concat argPres @ [getMethodStmt] @ funcPtrStmts
-            (HL.JsCallIndirect(funcPtr, jsUndefined, HL.Var methodTmp :: argExprs), allPre)
+            (HL.Call(funcPtr, jsUndefined :: HL.Var methodTmp :: argExprs), allPre)
 
     | ECall(EProperty(EArray _ as arrExpr, methodName), args)
         when (match methodName with
@@ -2602,7 +2598,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             HL.Set(keyTmp, HL.Builtin("arr_get", [HL.Var keysTmp; HL.Var iTmp]))
             // Get value by key name via obj_get_by_name
             HL.Set(valTmp, HL.Builtin("obj_get_by_name", [HL.Var mapName; HL.Var keyTmp]))
-            HL.Set(callTmp, HL.JsCallIndirect(fnPtr, HL.Const(SpecialValues.undefinedValue()), [HL.Var valTmp; HL.Var keyTmp; HL.Var mapName]))
+            HL.Set(callTmp, HL.Call(fnPtr, HL.Const(SpecialValues.undefinedValue()) :: [HL.Var valTmp; HL.Var keyTmp; HL.Var mapName]))
             HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))  // Smi increment
         ]
         // Start at index 1 (Smi(1) = 9) to skip __size at index 0
@@ -2627,7 +2623,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
         let loopBody = HL.seqList [
             HL.Set(keyTmp, HL.Builtin("arr_get", [HL.Var keysTmp; HL.Var iTmp]))
-            HL.Set(callTmp, HL.JsCallIndirect(fnPtr, HL.Const(SpecialValues.undefinedValue()), [HL.Var keyTmp; HL.Var keyTmp; HL.Var setName]))
+            HL.Set(callTmp, HL.Call(fnPtr, HL.Const(SpecialValues.undefinedValue()) :: [HL.Var keyTmp; HL.Var keyTmp; HL.Var setName]))
             HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
         ]
         // Start at index 1 (Smi(1) = 9) to skip __size at index 0
@@ -2855,7 +2851,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ]
             let outerBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(subArrTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(subArrTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.Set(subLenTmp, HL.Builtin("arr_len_smi", [HL.Var subArrTmp]))
                 HL.Set(jTmp, HL.Const 1L)  // Smi(0)
                 HL.While(HL.JsOp(JsLt, [HL.Var jTmp; HL.Var subLenTmp]), innerBody)
@@ -2886,7 +2882,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let callRes = fresh ctx "feres"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(callRes, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(callRes, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
             let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
@@ -2909,7 +2905,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let mappedTmp = fresh ctx "mapped"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(mappedTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(mappedTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var resultArr; HL.Var iTmp; HL.Var mappedTmp]))
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
@@ -2936,7 +2932,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 // If test is truthy (not false=4, not undefined=3, not null=2, not 0=Smi(0)=1)
                 // Simple check: test != false(4) and test != Smi(0)=1
                 HL.If(HL.Var testTmp,
@@ -2968,7 +2964,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let elemTmp = fresh ctx "elem"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(accTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
+                HL.Set(accTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
             ]
             let cond = HL.JsOp(JsLt, [HL.Var iTmp; HL.Var lenTmp])
@@ -2994,7 +2990,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
                         HL.Set(resultTmp, HL.Var elemTmp)
@@ -3025,7 +3021,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let smiNeg1 = HL.Const ((-1L <<< 3) ||| 1L)  // Smi(-1)
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
                         // Convert loop index (Smi) to 0-based: idx = (i - 1) / 8 then Smi encode
@@ -3065,7 +3061,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
                         HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))
@@ -3095,7 +3091,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let testTmp = fresh ctx "test"
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [],  // truthy - continue
                     HL.seqList [
@@ -3145,7 +3141,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))  // decrement Smi
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(accTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
+                HL.Set(accTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var accTmp; HL.Var elemTmp]))
             ]
             // Loop while i > 0 (Smi 0 = 1), i.e. i >= Smi(1) = 9
             let cond = HL.JsOp(JsOp.JsGt, [HL.Var iTmp; HL.Const 1L])
@@ -3171,7 +3167,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
                         HL.Set(resultTmp, HL.Var elemTmp)
@@ -3202,7 +3198,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
-                HL.Set(testTmp, HL.JsCallIndirect(fnPtr, jsUndefined, [HL.Var fnTmp; HL.Var elemTmp]))
+                HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 HL.If(HL.Var testTmp,
                     HL.seqList [
                         HL.Set(resultTmp, HL.Var iTmp)  // i IS the Smi index
@@ -3537,17 +3533,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 | None -> false
             | _ -> false
         // Pad with undefined if no user args (ensures gen_next gets its __input param)
-        // Don't pad when passThis is true - __this already provides the needed arg
         let paddedArgs =
-            if passThis then argExprs
-            else if List.isEmpty argExprs then [HL.Const(SpecialValues.undefinedValue())]
+            if List.isEmpty argExprs then [HL.Const(SpecialValues.undefinedValue())]
             else argExprs
-        // Call with closure as first argument; pass 'this' for prototype methods
-        // Always pass receiver as thisArg in JsCall convention (accessible via `this` keyword at [RBP+16])
-        let callArgs =
-            if passThis then HL.Var methodTmp :: HL.Var objTmp :: paddedArgs
-            else HL.Var methodTmp :: paddedArgs
-        (HL.JsCallIndirect(funcPtr, HL.Var objTmp, callArgs), allPre)
+        // Call with closure as first argument; receiver goes in JsCall this slot (first arg of HL.Call)
+        // ALL functions have __this as first param, so objTmp in HL.Call first arg -> [RBP+16] -> __this
+        let callArgs = HL.Var methodTmp :: paddedArgs
+        (HL.Call(funcPtr, HL.Var objTmp :: callArgs), allPre)
 
     | ECall(EIndex(obj, idx), args) ->
         // Computed property method call: obj[expr](args)
@@ -3599,7 +3591,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Call with this=obj, closure as first arg
         let callArgs = HL.Var methodTmp :: argExprs
-        (HL.JsCallIndirect(funcPtr, HL.Var objTmp, callArgs), allPre)
+        (HL.Call(funcPtr, HL.Var objTmp :: callArgs), allPre)
 
     | ECall(EFunction(_, _, _) as funcExpr, args) ->
         // IIFE: immediately invoked function expression
@@ -3619,11 +3611,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Call with closure as first argument (closure-based functions expect it)
         let allStmts = closurePre @ argPre @ [HL.Set(closureTmp, closureExpr)] @ funcPtrStmts
-        (HL.JsCallIndirect(funcPtr, jsUndefined, HL.Var closureTmp :: argExprs), allStmts)
+        (HL.Call(funcPtr, jsUndefined :: HL.Var closureTmp :: argExprs), allStmts)
 
-    | ECall(_, _) ->
-        // Other complex calls not yet supported
-        (HL.Const 0L, [])  // TODO
+    | ECall(callee, args) ->
+        // Generic indirect call: compile callee to closure, extract func ptr, call
+        let (closureExpr, closurePre) = compileExpr ctx callee
+        let closureTmp = fresh ctx "callClos"
+        let (argExprs, argPre) =
+            args |> List.map (compileExpr ctx)
+            |> List.unzip
+            |> fun (exprs, pres) -> (exprs, List.concat pres)
+        let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var closureTmp)
+        let allStmts = closurePre @ argPre @ [HL.Set(closureTmp, closureExpr)] @ funcPtrStmts
+        (HL.Call(funcPtr, jsUndefined :: HL.Var closureTmp :: argExprs), allStmts)
 
     | EProperty(EThis, prop) ->
         // Property access on 'this' (inside constructor)
@@ -3750,7 +3750,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let getterTmp = fresh ctx "getter"
                 let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var getterTmp)
                 let resultTmp = fresh ctx "getterResult"
-                (HL.Var resultTmp, getterStmts @ [HL.Set(getterTmp, getterExpr)] @ funcPtrStmts @ [HL.Set(resultTmp, HL.JsCallIndirect(funcPtr, jsUndefined, [HL.Var getterTmp]))])
+                (HL.Var resultTmp, getterStmts @ [HL.Set(getterTmp, getterExpr)] @ funcPtrStmts @ [HL.Set(resultTmp, HL.Call(funcPtr, jsUndefined :: [HL.Var getterTmp]))])
             | None ->
             match Map.tryFind prop layout with
             | Some slotIdx ->
@@ -3973,7 +3973,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let setterTmp = fresh ctx "setter"
                 let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var setterTmp)
                 let resultTmp = fresh ctx "setterResult"
-                (HL.Var resultTmp, valPre @ setterStmts @ [HL.Set(setterTmp, setterExpr)] @ funcPtrStmts @ [HL.Set(resultTmp, HL.JsCallIndirect(funcPtr, jsUndefined, [HL.Var setterTmp; valExpr]))])
+                (HL.Var resultTmp, valPre @ setterStmts @ [HL.Set(setterTmp, setterExpr)] @ funcPtrStmts @ [HL.Set(resultTmp, HL.Call(funcPtr, jsUndefined :: [HL.Var setterTmp; valExpr]))])
             | None ->
             match Map.tryFind prop layout with
             | Some slotIdx ->
@@ -4732,20 +4732,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (results |> List.map fst, results |> List.collect snd)
             | None -> ([], [])
 
-        // Call constructor with this=newObj as first argument (regular Call)
-        // Only prepend newObj if the constructor uses 'this' (has __this param)
+        // Call constructor with this=newObj in the JsCall this slot (first arg of HL.Call)
+        // ALL functions have __this as first param, so newObj always goes in the this slot
         // For escaping functions, also prepend the closure argument
         let callResultTmp = fresh ctx "ctorret"
-        let isThisFn = Set.contains uniqueCtorName ctx.ThisFunctions
         // EscapingFunctions uses original names
         let isEscaping = Set.contains ctorName ctx.EscapingFunctions
         let closureArgs = if isEscaping then [HL.Var ctorName] else []
-        let allArgs =
-            if isThisFn then
-                closureArgs @ [HL.Var newObjTmp] @ paddedArgs @ capturedArgs
-            else
-                closureArgs @ paddedArgs @ capturedArgs
-        let callExpr = HL.JsCall(uniqueCtorName, jsUndefined, allArgs)
+        let allArgs = closureArgs @ paddedArgs @ capturedArgs
+        let callExpr = HL.Call(HL.Var uniqueCtorName, HL.Var newObjTmp :: allArgs)
 
         // Store __ctor__ tag for instanceof support
         let ctorHash = Builtins.hashPropertyName ctorName
@@ -4762,7 +4757,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ctorStrPre @
             [HL.Set(ctorTagTmp, HL.Builtin("obj_set_prop", [HL.Var newObjTmp; ctorStrExpr; HL.Const ctorSmi]))]
 
-        (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
+        // If constructor returns a heap object, use that; otherwise use newObj
+        let retTag = HL.Op(IAnd W64, [HL.Var callResultTmp; HL.Const 7L])
+        let isHeapTag = HL.Op(ICmp(W64, Eq), [retTag; HL.Const 0L])
+        let isNonNull = HL.Op(ICmp(W64, Ne), [HL.Var callResultTmp; HL.Const 0L])
+        let resultTmp = fresh ctx "newresult"
+
+        (HL.Var resultTmp, allPre @ [
+            HL.Set(callResultTmp, callExpr)
+            HL.If(isHeapTag,
+                HL.If(isNonNull,
+                    HL.Set(resultTmp, HL.Var callResultTmp),
+                    HL.Set(resultTmp, HL.Var newObjTmp)),
+                HL.Set(resultTmp, HL.Var newObjTmp))
+        ])
 
     | ENew(ctor, args) ->
         // new Ctor(args) for closure-based constructor:
@@ -4770,7 +4778,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // 2. Allocate new object
         // 3. Extract function pointer from closure
         // 4. Call Ctor with this=newObj via JsCallIndirect
-        // 5. Return newObj
+        // 5. If ctor returns a heap object, return that; otherwise return newObj
 
         // Compile constructor expression
         let (ctorExpr, ctorPre) = compileExpr ctx ctor
@@ -4790,11 +4798,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Extract function pointer from constructor closure
         let (funcPtr, funcPtrStmts) = emitClosureGetFunc ctx (HL.Var ctorTmp)
 
-        // Call constructor with closure + this + args via CallIndirect
-        // Closure-based constructors have params: [__closure, __this, ...]
+        // Call constructor with this=newObj in JsCall this slot, closure as first regular arg
+        // ALL functions have params: [__this, __closure, ...]
         let callResultTmp = fresh ctx "ctorret"
-        let allArgs = HL.Var ctorTmp :: HL.Var newObjTmp :: argExprs
-        let callExpr = HL.JsCallIndirect(funcPtr, jsUndefined, allArgs)
+        let allArgs = HL.Var ctorTmp :: argExprs
+        let callExpr = HL.Call(funcPtr, HL.Var newObjTmp :: allArgs)
 
         let allPre =
             ctorPre @
@@ -4805,7 +4813,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             protoSetStmts @
             funcPtrStmts
 
-        (HL.Var newObjTmp, allPre @ [HL.Set(callResultTmp, callExpr)])
+        // If constructor returns a heap object, use that; otherwise use newObj
+        let retTag = HL.Op(IAnd W64, [HL.Var callResultTmp; HL.Const 7L])
+        let isHeapTag = HL.Op(ICmp(W64, Eq), [retTag; HL.Const 0L])
+        let isNonNull = HL.Op(ICmp(W64, Ne), [HL.Var callResultTmp; HL.Const 0L])
+        let resultTmp = fresh ctx "newresult"
+
+        (HL.Var resultTmp, allPre @ [
+            HL.Set(callResultTmp, callExpr)
+            HL.If(isHeapTag,
+                HL.If(isNonNull,
+                    HL.Set(resultTmp, HL.Var callResultTmp),
+                    HL.Set(resultTmp, HL.Var newObjTmp)),
+                HL.Set(resultTmp, HL.Var newObjTmp))
+        ])
 
     | EFunction(maybeName, parameters, body) ->
         // Function expression: creates a closure object at runtime
@@ -4841,12 +4862,22 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Check if function body uses 'this'
         let bodyUsesThis = usesThisStmts body
 
-        // Function takes closure as first parameter (for accessing captures)
-        // If body uses 'this', add __this as second parameter
+        // Detect and strip rest parameter
+        let hasRest = parameters |> List.exists (fun p -> p.StartsWith("..."))
+        let (nonRestParams, restParamName) =
+            if hasRest then
+                let rest = parameters |> List.find (fun p -> p.StartsWith("..."))
+                let restName = rest.Substring(3)
+                let nonRest = parameters |> List.filter (fun p -> not (p.StartsWith("...")))
+                (nonRest, Some restName)
+            else
+                (parameters, None)
+
+        // Function takes __this as first parameter (JsCall this slot), closure as second
+        // ALL functions have __this as first param in the JsCall convention
+        // Rest param is NOT in the params list — it's built from the frame in the prologue
         let closureParam = "__closure"
-        let liftedParams =
-            if bodyUsesThis then closureParam :: "__this" :: parameters
-            else closureParam :: parameters
+        let liftedParams = "__this" :: closureParam :: nonRestParams
 
         // Store closure layout for accessing captures
         let closureLayout =
@@ -4908,6 +4939,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           FuncRenames = Map.foldBack Map.add bodyFuncRenames ctx.FuncRenames
                           PrecomputedCaptures = transitiveCaptures }
 
+        // Build rest param prologue if needed
+        // For escaping functions, frame args are: [__closure, param1, param2, ..., restArgs...]
+        // skipCount = 1 (__closure) + number of non-rest user params
+        let restPrologue =
+            match restParamName with
+            | Some rp ->
+                funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
+                emitRestParamPrologue funcCtx rp (1 + nonRestParams.Length)
+            | None -> []
+
         // Generate capture loading preamble
         let captureLoads =
             captured |> List.mapi (fun i capturedVar ->
@@ -4935,7 +4976,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Compile body statements in source order (no reordering)
         let bodyStmts = body |> List.map (compileStmt funcCtx)
-        let funcBody = HL.seqList (captureLoads @ varInitStmts @ bodyStmts)
+        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ bodyStmts)
         // Restore __this__ layout
         match savedThisLayout with
         | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
@@ -4945,18 +4986,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         ctx.Functions <- funcCtx.Functions
         ctx.FuncTableIndices <- funcCtx.FuncTableIndices
 
-        let funDef: HL.FunDef = {
-            Name = funcName
-            Params = liftedParams
-            ResultCount = 1  // JS functions return single value
-            Body = funcBody
-        }
-        ctx.Functions <- funDef :: ctx.Functions
+        ctx.Functions <- (funcName, liftedParams, restParamName, funcBody) :: ctx.Functions
 
         // At runtime, allocate closure and store function pointer + captures
         let closureTmp = fresh ctx "fnClos"
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
-        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr funcName)
+        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) funcName
 
         // For mutable captures: allocate box in enclosing scope
         let (boxAllocStmts, boxVarMap) =
@@ -5121,18 +5156,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [HL.Return [HL.Var promiseTmp]]
         )
 
-        let funDef: HL.FunDef = {
-            Name = funcName
-            Params = liftedParams
-            ResultCount = 1
-            Body = asyncBody
-        }
-        ctx.Functions <- funDef :: ctx.Functions
+        ctx.Functions <- (funcName, liftedParams, None, asyncBody) :: ctx.Functions
 
         // At runtime, allocate closure and store function pointer + captures
         let closureTmp = fresh ctx "asyncClos"
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
-        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr funcName)
+        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) funcName
         let captureStmts =
             captured |> List.mapi (fun i capturedVar ->
                 emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
@@ -5243,13 +5272,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
              HL.Return [HL.Const(SpecialValues.undefinedValue())]]
         )
 
-        let bodyFunDef: HL.FunDef = {
-            Name = bodyFuncName
-            Params = bodyLiftedParams
-            ResultCount = 1
-            Body = bodyExpr
-        }
-        ctx.Functions <- bodyFunDef :: ctx.Functions
+        ctx.Functions <- (bodyFuncName, bodyLiftedParams, None, bodyExpr) :: ctx.Functions
 
         // Forward-declare body closure variable (used by gen_next closure layout)
         let bodyClosureTmp = fresh ctx "bodyClos"
@@ -5342,7 +5365,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                                  HL.Set(contFuncTableAddr, HL.Op(IAdd W64, [HL.Const(int64 (Js.Runtime.FuncTable.baseAddress())); HL.Var contFuncIdxScaled]))
                                  HL.Set(funcPtrVar, HL.Load(W64, HL.Var contFuncTableAddr))
                                  // result = CallIndirect(funcPtr, [contOff, inputVal]) -- pass heap-relative as env
-                                 HL.Set(resultVar, HL.JsCallIndirect(HL.Var funcPtrVar, jsUndefined, [HL.Var contOffVar; HL.Var nextInputParam]))
+                                 HL.Set(resultVar, HL.Call(HL.Var funcPtrVar, jsUndefined :: [HL.Var contOffVar; HL.Var nextInputParam]))
                                  // Re-read status, wrap in {value, done}
                                  (let (doneStmts, doneBoolE) = emitDoneCheck nextCtx (HL.Var genPtrVar)
                                   let (irObj, irStmts) = emitIterResult nextCtx (HL.Var resultVar) doneBoolE
@@ -5353,7 +5376,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                               HL.seqList (
                                  bodyFuncPtrStmts @
                                  [// result = CallIndirect(funcPtr, [bodyClosOff, undefined]) -- first next() ignores input
-                                  HL.Set(resultVar2, HL.JsCallIndirect(bodyFuncPtr, jsUndefined, [HL.Var bodyClosVar; HL.Const(SpecialValues.undefinedValue())]))
+                                  HL.Set(resultVar2, HL.Call(bodyFuncPtr, jsUndefined :: [HL.Var bodyClosVar; HL.Const(SpecialValues.undefinedValue())]))
                                   // Re-read status, wrap in {value, done}
                                   (let (doneStmts, doneBoolE) = emitDoneCheck nextCtx (HL.Var genPtrVar)
                                    let (irObj, irStmts) = emitIterResult nextCtx (HL.Var resultVar2) doneBoolE
@@ -5368,13 +5391,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ]
         )
 
-        let nextFunDef: HL.FunDef = {
-            Name = nextFuncName
-            Params = nextLiftedParams
-            ResultCount = 1
-            Body = nextBody
-        }
-        ctx.Functions <- nextFunDef :: ctx.Functions
+        ctx.Functions <- (nextFuncName, nextLiftedParams, None, nextBody) :: ctx.Functions
 
         // gen_return function: marks generator done, returns {value: val, done: true}
         let returnFuncName = funcName + "_return"
@@ -5406,13 +5423,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [HL.Return [HL.Var retDoneObj]]
         )
 
-        let returnFunDef: HL.FunDef = {
-            Name = returnFuncName
-            Params = returnLiftedParams
-            ResultCount = 1
-            Body = returnBody
-        }
-        ctx.Functions <- returnFunDef :: ctx.Functions
+        ctx.Functions <- (returnFuncName, returnLiftedParams, None, returnBody) :: ctx.Functions
 
         // gen_throw function: stores error in throwPending, resumes continuation
         // Similar to gen_next but writes error to genState.throwPending (offset 16)
@@ -5465,7 +5476,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                                  HL.Set(throwContFuncIdxScaled, HL.Op(IAnd W64, [HL.Var throwContFuncIdxVar; HL.Const ~~~7L]))
                                  HL.Set(throwContFuncTableAddr, HL.Op(IAdd W64, [HL.Const(int64 (Js.Runtime.FuncTable.baseAddress())); HL.Var throwContFuncIdxScaled]))
                                  HL.Set(throwFuncPtrVar, HL.Load(W64, HL.Var throwContFuncTableAddr))
-                                 HL.Set(throwResultVar, HL.JsCallIndirect(HL.Var throwFuncPtrVar, jsUndefined, [HL.Var throwContOffVar; HL.Const(SpecialValues.undefinedValue())]))
+                                 HL.Set(throwResultVar, HL.Call(HL.Var throwFuncPtrVar, jsUndefined :: [HL.Var throwContOffVar; HL.Const(SpecialValues.undefinedValue())]))
                                  // Re-read status, wrap in {value, done}
                                  (let (doneStmts, doneBoolE) = emitDoneCheck throwCtx (HL.Var throwGenPtrVar)
                                   let (irObj, irStmts) = emitIterResult throwCtx (HL.Var throwResultVar) doneBoolE
@@ -5485,13 +5496,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ]
         )
 
-        let throwFunDef: HL.FunDef = {
-            Name = throwFuncName
-            Params = throwLiftedParams
-            ResultCount = 1
-            Body = throwBody
-        }
-        ctx.Functions <- throwFunDef :: ctx.Functions
+        ctx.Functions <- (throwFuncName, throwLiftedParams, None, throwBody) :: ctx.Functions
 
         // Outer function body: create genState, body closure, next/return/throw closures, return {next, return, throw}
         let outerCaptureLoads =
@@ -5505,7 +5510,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Create body closure (captures genState + params + outer captures)
         let (bodyClosureAlloc, bodyAllocStmts) = emitClosureAlloc ctx (List.length bodyCaptured)
-        let bodyFuncPtrStmts = emitClosureSetFunc ctx (HL.Var bodyClosureTmp) (HL.FuncAddr bodyFuncName)
+        let bodyFuncPtrStmts = emitClosureSetFunc ctx (HL.Var bodyClosureTmp) bodyFuncName
         let bodyCaptureStmts =
             bodyCaptured |> List.mapi (fun i capturedVar ->
                 emitClosureSetCapture ctx (HL.Var bodyClosureTmp) i (HL.Var capturedVar)
@@ -5514,7 +5519,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Create next closure (captures genState at slot 0, bodyClosureTmp at slot 1)
         let nextClosureTmp = fresh ctx "nextClos"
         let (nextClosureAlloc, nextAllocStmts) = emitClosureAlloc ctx 2
-        let nextFuncPtrStmts = emitClosureSetFunc ctx (HL.Var nextClosureTmp) (HL.FuncAddr nextFuncName)
+        let nextFuncPtrStmts = emitClosureSetFunc ctx (HL.Var nextClosureTmp) nextFuncName
         let nextCaptureStmts =
             emitClosureSetCapture ctx (HL.Var nextClosureTmp) 0 (HL.Var genStateTmp) @
             emitClosureSetCapture ctx (HL.Var nextClosureTmp) 1 (HL.Var bodyClosureTmp)
@@ -5522,14 +5527,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Create return closure (captures genState at slot 0)
         let returnClosureTmp = fresh ctx "retClos"
         let (returnClosureAlloc, returnAllocStmts) = emitClosureAlloc ctx 1
-        let returnFuncPtrStmts = emitClosureSetFunc ctx (HL.Var returnClosureTmp) (HL.FuncAddr returnFuncName)
+        let returnFuncPtrStmts = emitClosureSetFunc ctx (HL.Var returnClosureTmp) returnFuncName
         let returnCaptureStmts =
             emitClosureSetCapture ctx (HL.Var returnClosureTmp) 0 (HL.Var genStateTmp)
 
         // Create throw closure (captures genState at slot 0)
         let throwClosureTmp = fresh ctx "throwClos"
         let (throwClosureAlloc, throwAllocStmts) = emitClosureAlloc ctx 1
-        let throwFuncPtrStmts = emitClosureSetFunc ctx (HL.Var throwClosureTmp) (HL.FuncAddr throwFuncName)
+        let throwFuncPtrStmts = emitClosureSetFunc ctx (HL.Var throwClosureTmp) throwFuncName
         let throwCaptureStmts =
             emitClosureSetCapture ctx (HL.Var throwClosureTmp) 0 (HL.Var genStateTmp)
 
@@ -5559,18 +5564,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             [HL.Return [HL.Var objTmp]]
         )
 
-        let outerFunDef: HL.FunDef = {
-            Name = funcName
-            Params = liftedParams
-            ResultCount = 1
-            Body = outerBody
-        }
-        ctx.Functions <- outerFunDef :: ctx.Functions
+        ctx.Functions <- (funcName, liftedParams, None, outerBody) :: ctx.Functions
 
         // At call site: allocate closure for the outer function
         let closureTmp = fresh ctx "genClos"
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
-        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr funcName)
+        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) funcName
         let captureStmts =
             captured |> List.mapi (fun i capturedVar ->
                 emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
@@ -5755,12 +5754,6 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Array literal: track as JsArray-format variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx (EArray elems)
-            HL.seqList(pre @ [HL.Set(name, e)])
-
-        | Some (EBuiltinCall("build_arguments", []) as expr) ->
-            // $build_arguments() returns an array: track as array variable
-            ctx.ArrayVars <- Set.add name ctx.ArrayVars
-            let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | Some (ENew(EVar "Map", _) as expr) ->
@@ -6245,16 +6238,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             | None -> origName
         // Detect and strip rest parameter (marked with "..." prefix by parser)
         let hasRest = parameters |> List.exists (fun p -> p.StartsWith("..."))
-        let (cleanParams, restParamName) =
+        let (nonRestParams, restParamName) =
             if hasRest then
                 let rest = parameters |> List.find (fun p -> p.StartsWith("..."))
                 let restName = rest.Substring(3) // strip "..."
                 let nonRest = parameters |> List.filter (fun p -> not (p.StartsWith("...")))
                 ctx.RestParamFunctions <- Map.add name (List.length nonRest) ctx.RestParamFunctions
-                (nonRest @ [restName], Some restName)
+                (nonRest, Some restName)
             else
                 (parameters, None)
-        let parameters = cleanParams
+        // For non-escaping functions, rest param is in params list (caller packs).
+        // For escaping functions, rest param is built from frame in prologue.
+        // We decide which later; for now keep nonRestParams as base.
+        let parameters = nonRestParams
 
         // Record parameter count for missing-argument padding
         ctx.FunctionParamCounts <- Map.add name (List.length parameters) ctx.FunctionParamCounts
@@ -6295,11 +6291,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
         if escapes then
             // Escaping function: create closure object at runtime (even without captures)
-            // The function itself takes closure as first parameter
+            // The function takes __this as first parameter (JsCall this slot), closure as second
+            // ALL functions have __this as first param in the JsCall convention
             let closureParam = "__closure"
-            let liftedParams =
-                if bodyUsesThis then closureParam :: "__this" :: parameters
-                else closureParam :: parameters
+            let liftedParams = "__this" :: closureParam :: parameters
 
             // Detect mutable captures: vars that are both captured and assigned in body
             let bodyAssigned = assignedVarsStmts body
@@ -6377,24 +6372,26 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             match savedThisLayout with
             | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
             | None -> ctx.ObjectLayouts <- Map.remove "__this__" ctx.ObjectLayouts
-            let funcBody = HL.seqList (captureLoads @ varInitStmtsEsc @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
+            // Build rest param prologue if needed
+            // For escaping functions, frame args are: [__closure, param1, param2, ..., restArgs...]
+            // skipCount = 1 (__closure) + number of non-rest user params
+            let restPrologue =
+                match restParamName with
+                | Some rp ->
+                    emitRestParamPrologue funcCtx rp (1 + parameters.Length)
+                | None -> []
+            let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmtsEsc @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
 
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
             ctx.FuncTableIndices <- funcCtx.FuncTableIndices
 
-            let funDef: HL.FunDef = {
-                Name = name
-                Params = liftedParams
-                ResultCount = 1
-                Body = funcBody
-            }
-            ctx.Functions <- funDef :: ctx.Functions
+            ctx.Functions <- (name, liftedParams, restParamName, funcBody) :: ctx.Functions
 
             // At runtime, allocate closure and store function pointer + captures
             let closureTmp = fresh ctx "clos"
             let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
-            let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr name)
+            let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) name
 
             // For mutable captures: allocate box in enclosing scope, store initial value,
             // then put box pointer into closure slot
@@ -6492,10 +6489,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 )
 
             // Lambda lifting: add captured vars as extra parameters
-            // If body uses 'this', add __this as first parameter
-            let liftedParams =
-                if bodyUsesThis then "__this" :: parameters @ liftedCaptures
-                else parameters @ liftedCaptures
+            // ALL functions have __this as first param in the JsCall convention
+            // For non-escaping functions with rest params, include rest param in params list
+            // (caller packs rest args into an array at the call site)
+            let restInParams = match restParamName with Some rp -> [rp] | None -> []
+            let liftedParams = "__this" :: parameters @ restInParams @ liftedCaptures
 
             // Build BoxedVars for inner function context (don't inherit parent's BoxedVars)
             let innerBoxedVars =
@@ -6559,14 +6557,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ctx.Functions <- funcCtx.Functions
             ctx.FuncTableIndices <- funcCtx.FuncTableIndices
 
-            // Add to function list with lifted parameters
-            let funDef: HL.FunDef = {
-                Name = name
-                Params = liftedParams
-                ResultCount = 1
-                Body = funcBody
-            }
-            ctx.Functions <- funDef :: ctx.Functions
+            ctx.Functions <- (name, liftedParams, restParamName, funcBody) :: ctx.Functions
 
             // Return box allocation stmts (if any needed for mutable captures)
             HL.seqList boxAllocStmts
@@ -6626,13 +6617,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             [HL.Return [HL.Var promiseTmp]]
         )
 
-        let funDef: HL.FunDef = {
-            Name = name
-            Params = liftedParams
-            ResultCount = 1
-            Body = asyncBody
-        }
-        ctx.Functions <- funDef :: ctx.Functions
+        ctx.Functions <- (name, liftedParams, None, asyncBody) :: ctx.Functions
 
         // Mark the async function name as a closure variable so calls use closure calling convention
         ctx.ClosureVars <- Set.add name ctx.ClosureVars
@@ -6640,7 +6625,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // At runtime, allocate closure
         let closureTmp = fresh ctx "asyncClos"
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
-        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) (HL.FuncAddr name)
+        let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) name
         let captureStmts =
             captured |> List.mapi (fun i capturedVar ->
                 emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var capturedVar)
@@ -6682,7 +6667,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let finName = fresh ctx "_finally"
             let finallyStmt = HL.seqList(finBody |> List.map (compileStmt ctx))
             let hasCatch = not catchBody.IsEmpty
-            let finCall = HL.Call(finName, [])
+            let finCall = HL.Call(HL.Var finName, [])
             let tryStmt = HL.seqList((tryBody |> List.map (compileStmt ctx)) @ [finCall])
             let catchStmt =
                 if hasCatch then
@@ -6690,7 +6675,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 else
                     HL.seqList([finCall; HL.Throw(0, [HL.Var exnVar])])
             let tryCatch = HL.Try(tryStmt, [(0, [exnVar], catchStmt)], None)
-            HL.LetRec([(finName, [], finallyStmt)], tryCatch)
+            HL.LetRec([(finName, [], None, finallyStmt)], tryCatch)
         | None ->
             let tryStmt = compileStmtsAsExpr tryBody
             let catchStmt = compileStmtsAsExpr catchBody
@@ -7005,7 +6990,10 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     let funcs = List.rev ctx.Functions
     // Save FuncTable indices for post-JIT patching
     lastFuncTableIndices <- ctx.FuncTableIndices
-    { Functions = funcs; Main = mainBody }
+    let mainWithFuncs =
+        if List.isEmpty funcs then mainBody
+        else HL.LetRec(funcs, mainBody)
+    { HL.Main = mainWithFuncs }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
 let compileProgram (program: Js.Lang.Ast.Program) : HL.Expr =

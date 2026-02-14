@@ -37,6 +37,8 @@ let private ensureJitInitialized() =
         Js.Compile.Compile.initializeIC jit
         // Initialize lazy compilation (stubs + __compiledCount builtin)
         Js.Compile.Compile.initLazyCompilation jit
+        // Initialize dynamic compilation (new Function("...") support)
+        Js.Compile.Compile.initDynCompile jit
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
@@ -2907,7 +2909,7 @@ let private mainInner (args: string[]) =
         let ast = Js.Lang.Parser.parse code
         eprintfn "Parsed %d statements" (List.length ast)
         let ir = Js.Compile.JsToIR.compileProgramToIR ast
-        eprintfn "IR: %d functions" (List.length ir.Functions)
+        eprintfn "IR compiled (functions in LetRec within Main)"
         0
     elif args.Length > 1 && args.[0] = "--compile" then
         // Compile-only mode: initialize JIT + compile file but don't run it
