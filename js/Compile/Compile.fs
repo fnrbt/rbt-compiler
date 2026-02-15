@@ -287,8 +287,6 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         timeTotal <- timeTotal + t4
         let codeBase = jit.WriteCode(code)
         // Patch FuncTable entries with absolute function addresses
-        let ftBase = Js.Runtime.FuncTable.baseAddress()
-        eprintfn "[ft-debug] FuncTable base=0x%X count=%d" ftBase (Js.Runtime.FuncTable.getCount())
         // JsToIR closure funcTable entries
         let funcTableIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
         for KeyValue(funcName, ftIdx) in funcTableIndices do
@@ -299,28 +297,15 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
             | None ->
                 eprintfn "WARNING: JsToIR funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
                 eprintfn "  Available labels: %A" (labelOffsets |> Map.toList |> List.map fst)
-        eprintfn "[ft-debug] JsToIR: patched %d entries" funcTableIndices.Count
         // Linearity continuation funcTable entries
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
-        let mutable patchCount = 0
-        let mutable missCount = 0
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
             match Map.tryFind funcName labelOffsets with
             | Some byteOffset ->
                 let absAddr = int64 codeBase + int64 byteOffset
                 Js.Runtime.FuncTable.patch ftIdx absAddr
-                patchCount <- patchCount + 1
             | None ->
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
-                missCount <- missCount + 1
-        eprintfn "[ft-debug] Linearity: %d patched, %d missing (of %d)" patchCount missCount linearityFtIndices.Count
-        // Verify: dump entries that are still 0
-        let ftCount = Js.Runtime.FuncTable.getCount()
-        let mutable zeroCount = 0
-        for i in 0..ftCount-1 do
-            if Js.Runtime.FuncTable.lookup i = 0L then
-                zeroCount <- zeroCount + 1
-        eprintfn "[ft-debug] After patching: %d/%d entries still zero" zeroCount ftCount
         codeBase
     )
 
@@ -1075,7 +1060,6 @@ let testLetRecPipeline () =
             let _lowProg = LowerToLowIR.lowerProgram linearProg false
             passed <- passed + 1
         with ex ->
-            eprintfn "  [letrec-test] %s: FAILED: %s" name ex.Message
             failed <- failed + 1
 
     // Test 1: Simple recursive factorial

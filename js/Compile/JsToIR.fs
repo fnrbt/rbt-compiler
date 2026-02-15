@@ -52,7 +52,7 @@ let computeCaptures
     |> fun s -> match funcName with Some n -> Set.remove n s | None -> s
     |> fun s -> Set.difference s paramSet
     |> fun s -> Set.difference s nonEscapingKnown
-    |> Set.filter (fun name -> not (isPreludeGlobal name) && not (Map.containsKey name globals))
+    |> Set.filter (fun name -> not (Map.containsKey name globals))
     |> Set.filter (fun name -> Set.contains name declaredVars || Map.containsKey name boxedVars)
     |> Set.toList
     |> List.sort
@@ -315,18 +315,17 @@ let rec private varsCapturedByFuncsExpr (escaping: Set<string>) (expr: Expr) : S
     | EBuiltinCall(_, args) -> args |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany
 
 /// Collect variables captured by closure-creating nested function scopes in a statement.
-/// SFunction declarations only contribute if they escape (create closures).
+/// All SFunction declarations contribute their captures, because non-escaping functions
+/// may be called from escaping ones (transitive capture). If an escaping function `b`
+/// calls non-escaping `y` which captures `An`, the transitive capture propagation will
+/// add `An` to `b`'s closure. Since `b`'s closure is created before var assignments,
+/// `An` must be boxed so `b` gets a reference (not a stale undefined value).
 and private varsCapturedByFuncsStmt (escaping: Set<string>) (stmt: Stmt) : Set<string> =
     match stmt with
     | SFunction(name, params', body) | SAsyncFunction(name, params', body) | SGeneratorFunction(name, params', body) ->
-        // Only escaping SFunction declarations create closures and need boxing
-        // Non-escaping ones are lambda-lifted (captures passed as extra params by value)
-        if Set.contains name escaping then
-            let bodyVars = freeVarsStmts body
-            let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-            Set.difference bodyVars (Set.ofList (name :: cleanParams))
-        else
-            Set.empty
+        let bodyVars = freeVarsStmts body
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList (name :: cleanParams))
     | SExpr e -> varsCapturedByFuncsExpr escaping e
     | SVar(_, Some init) | SLet(_, Some init) | SConst(_, init) -> varsCapturedByFuncsExpr escaping init
     | SVar(_, None) | SLet(_, None) | SReturn None | SBreak _ | SContinue _ | SEmpty -> Set.empty
@@ -999,6 +998,11 @@ type CompileCtx = {
     /// Populated by EFunction handler with transitive closure over call dependencies.
     /// SFunction handler uses these instead of computing captures from scratch.
     mutable PrecomputedCaptures: Map<string, string list>
+    /// Pre-allocated closures for escaping function declarations.
+    /// Maps original function name -> closure IR variable name.
+    /// Set by EFunction handler's two-phase closure creation.
+    /// When present, SFunction handler skips allocation and only sets captures.
+    mutable PreAllocatedClosures: Map<string, string>
 }
 
 let fresh (ctx: CompileCtx) (prefix: string) =
@@ -1056,7 +1060,8 @@ let makeCtx (escaping: Set<string>) =
       GlobalVars = Set.empty
       DeclaredVars = Set.empty
       FuncRenames = Map.empty
-      PrecomputedCaptures = Map.empty }
+      PrecomputedCaptures = Map.empty
+      PreAllocatedClosures = Map.empty }
 
 // ============================================================================
 // Heap Object Tag Constants
@@ -5326,8 +5331,6 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // update the cell. Non-escaping (lambda-lifted) SFunctions don't need boxing
         // because captures are passed as extra parameters by value.
         let allCapturedByFuncs = varsCapturedByNestedFuncs ctx.EscapingFunctions body
-        if not (Set.isEmpty allCapturedByFuncs) then
-            eprintfn "[inner-box] EFunction %s: allCapturedByFuncs = %A" funcName (Set.toList allCapturedByFuncs)
         let varsCapturedByEscapingInBody =
             allCapturedByFuncs
             |> Set.filter (fun v ->
@@ -5335,8 +5338,6 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 Set.contains v bodyVarOnlyDecls &&
                 not (isPreludeGlobal v) &&
                 not (Map.containsKey v ctx.Globals))
-        if not (Set.isEmpty varsCapturedByEscapingInBody) then
-            eprintfn "[inner-box] EFunction %s: BOXING = %A" funcName (Set.toList varsCapturedByEscapingInBody)
 
         let (innerScopeBoxAlloc, innerScopeBoxMap) =
             varsCapturedByEscapingInBody |> Set.toList |> List.fold (fun (stmts, bmap) varName ->
@@ -5435,9 +5436,40 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                             | None -> name
                     Some (HL.Set(resolvedName, jsUndefined)))
 
+        // Two-phase closure creation for escaping function declarations.
+        // Phase 1: Allocate closures and assign names for ALL escaping functions.
+        // This ensures mutual references work: when U captures V and U is declared
+        // before V, V's closure already exists when U's captures are set.
+        let escapingFuncDecls =
+            body |> List.choose (function
+                | SFunction(origName, _, _) when Set.contains origName funcCtx.EscapingFunctions ->
+                    // Only pre-allocate when we have pre-computed captures (from transitive capture analysis).
+                    // Without pre-computed captures, the SFunction handler computes captures from scratch,
+                    // which might differ from an empty list. In that case, let SFunction handler do full allocation.
+                    match Map.tryFind origName funcCtx.PrecomputedCaptures with
+                    | Some captures ->
+                        let renamedName =
+                            match Map.tryFind origName funcCtx.FuncRenames with
+                            | Some n -> n
+                            | None -> origName
+                        Some (origName, renamedName, captures)
+                    | None -> None
+                | _ -> None)
+        let (funcPreAllocCode, preAllocMap) =
+            escapingFuncDecls |> List.fold (fun (stmts, pmap) (origName, renamedName, captures) ->
+                let closureTmp = fresh funcCtx ("preclos_" + origName)
+                let (closureAlloc, allocStmts) = emitClosureAlloc funcCtx (List.length captures)
+                let funcPtrStmts = emitClosureSetFunc funcCtx (HL.Var closureTmp) renamedName
+                let code = allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ [HL.Set(renamedName, HL.Var closureTmp)]
+                (stmts @ code, Map.add origName closureTmp pmap)
+            ) ([], Map.empty)
+        // Pass pre-allocated closure map to SFunction handler
+        funcCtx.PreAllocatedClosures <- preAllocMap
+
         // Compile body statements in source order (no reordering)
+        // SFunction handler will skip allocation for pre-allocated closures and only set captures.
         let bodyStmts = body |> List.map (compileStmt funcCtx)
-        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ innerScopeBoxAlloc @ bodyStmts)
+        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ funcPreAllocCode @ innerScopeBoxAlloc @ bodyStmts)
         // Restore __this__ layout
         match savedThisLayout with
         | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
@@ -6923,10 +6955,21 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
             ctx.Functions <- (name, liftedParams, restParamName, funcBody) :: ctx.Functions
 
-            // At runtime, allocate closure and store function pointer + captures
-            let closureTmp = fresh ctx "clos"
-            let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
-            let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) name
+            // Check if closure was pre-allocated by EFunction handler's two-phase init
+            let preAllocClosureTmp = Map.tryFind origName ctx.PreAllocatedClosures
+
+            // Closure variable: use pre-allocated or create new
+            let (closureTmp, closureAllocStmts) =
+                match preAllocClosureTmp with
+                | Some preTmp ->
+                    // Closure already allocated and name assigned; just use it
+                    (preTmp, [])
+                | None ->
+                    // Normal path: allocate closure + set func ptr + assign name
+                    let tmp = fresh ctx "clos"
+                    let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
+                    let funcPtrStmts = emitClosureSetFunc ctx (HL.Var tmp) name
+                    (tmp, allocStmts @ [HL.Set(tmp, closureAlloc)] @ funcPtrStmts)
 
             // For mutable captures: allocate box in enclosing scope, store initial value,
             // then put box pointer into closure slot.
@@ -6980,7 +7023,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                         valPre @ [HL.Set(valTmp, valExpr)] @ emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var valTmp)
                 ) |> List.concat
 
-            HL.seqList (boxAllocStmts @ allocStmts @ [HL.Set(closureTmp, closureAlloc)] @ funcPtrStmts @ captureStmts @ [HL.Set(name, HL.Var closureTmp)])
+            let nameAssign =
+                match preAllocClosureTmp with
+                | Some _ -> [] // Already assigned in pre-allocation phase
+                | None -> [HL.Set(name, HL.Var closureTmp)]
+            HL.seqList (boxAllocStmts @ closureAllocStmts @ captureStmts @ nameAssign)
         else
             // Non-escaping or no captures: use lambda lifting (more efficient)
 
@@ -7486,7 +7533,6 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
         |> Set.filter (fun v ->
             not (Set.contains v funcNames) &&
             Set.contains v mainDeclaredVarNames &&
-            not (isPreludeGlobal v) &&
             not (Map.containsKey v ctx.Globals))
     let outerBoxAllocCode =
         varsCapturedByEscaping |> Set.toList |> List.collect (fun varName ->
