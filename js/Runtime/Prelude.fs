@@ -442,6 +442,7 @@ var __globals = {
     __StringProto: __StringProto,
     __NumberProto: __NumberProto,
     __BooleanProto: __BooleanProto,
+    __ArrayProto: __ArrayProto,
     __compiledCount: __compiledCount
 };
 __globals
@@ -541,6 +542,10 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         let boolProtoValue = getGlobalProp "__BooleanProto"
         if int32 boolProtoValue <> Js.Value.Tagged.jsUndefined && (boolProtoValue &&& 7L) = 0L then
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.BooleanProtoAddr) boolProtoValue
+
+        let arrProtoValue = getGlobalProp "__ArrayProto"
+        if int32 arrProtoValue <> Js.Value.Tagged.jsUndefined && (arrProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ArrayProtoAddr) arrProtoValue
 
         // Populate globalThis with all registered globals
         // globalThis is the object at ContextOffsets.GlobalThis

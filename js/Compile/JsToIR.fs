@@ -4168,8 +4168,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     | Some renamed -> renamed
                     | None -> objName
         // Functions have a different memory layout (funcIdx at +4, companion at +8)
-        // so property assignment must go through obj_set_prop, not inlined slot writes
-        if Set.contains objName ctx.KnownFunctions || Map.containsKey objName ctx.FunctionCaptures then
+        // so property assignment must go through obj_set_prop, not inlined slot writes.
+        // Check KnownFunctions (function declarations), FunctionCaptures (captured funcs),
+        // and ClosureVars (function expressions like var f = function() {}).
+        if Set.contains objName ctx.KnownFunctions || Map.containsKey objName ctx.FunctionCaptures || Set.contains objName ctx.ClosureVars then
             let (valExpr, valPre) = compileExpr ctx value
             let (nameStr, namePre) = emitStringAlloc ctx prop
             let resultTmp = fresh ctx "setPropResult"

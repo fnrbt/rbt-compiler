@@ -160,6 +160,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let stringProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
     let numberProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
     let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
+    let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let lengthHash = hashPropertyName "length"
 
     let maxPB = 30L  // max properties per block before link
@@ -185,7 +186,15 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 let ptr = obj + QMarkers.heapBase()
                 let headerWord = int64 (load32i ptr)
                 let tag = headerWord &&& 0xFFL
-                if tag = 3L then
+                if tag = 4L || tag = 5L then
+                    // Array: check for .length intrinsic, then Array.prototype
+                    if propHash = lengthHash then
+                        let arrLen = int64 (load32i(ptr + 8L))  // array length at offset 8
+                        earlyResult <- (arrLen <<< 3) ||| 1L    // encode as Smi
+                        protoOff <- -1L
+                    else
+                        protoOff <- arrayProtoOffset
+                elif tag = 3L then
                     // Function: check companion first, then Function.prototype
                     let companionRaw = int64 (load32i(ptr + 8L))
                     let companionResult =
@@ -416,6 +425,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let stringProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
     let numberProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
     let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
+    let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let lengthHash = hashPropertyName "length"
     let maxPB = 30L
 
@@ -435,7 +445,15 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 let ptr = obj + QMarkers.heapBase()
                 let headerWord = int64 (load32i ptr)
                 let tag = headerWord &&& 0xFFL
-                if tag = 3L then
+                if tag = 4L || tag = 5L then
+                    // Array: .length intrinsic or Array.prototype
+                    if propHash = lengthHash then
+                        let arrLen = int64 (load32i(ptr + 8L))
+                        earlyResult2 <- (arrLen <<< 3) ||| 1L
+                        protoOff2 <- -1L
+                    else
+                        protoOff2 <- arrayProtoOffset
+                elif tag = 3L then
                     protoOff2 <- functionProtoOffset
                 elif tag = 1L then
                     if propHash = lengthHash then

@@ -108,6 +108,7 @@ type RuntimeContext =
     val mutable StringProtoAddr: int64       // [200:8] Compressed pointer to String.prototype object
     val mutable NumberProtoAddr: int64       // [208:8] Compressed pointer to Number.prototype object
     val mutable BooleanProtoAddr: int64      // [216:8] Compressed pointer to Boolean.prototype object
+    val mutable ArrayProtoAddr: int64        // [224:8] Compressed pointer to Array.prototype object
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -149,6 +150,7 @@ module ContextOffsets =
     let StringProtoAddr = 200L
     let NumberProtoAddr = 208L
     let BooleanProtoAddr = 216L
+    let ArrayProtoAddr = 224L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -165,7 +167,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 224
+let ContextSize = 232
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

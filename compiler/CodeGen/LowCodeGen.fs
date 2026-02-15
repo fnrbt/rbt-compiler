@@ -85,7 +85,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 224
+let contextSize = 232
 
 /// Load a field from RuntimeContext (via R14 negative offset) into a register
 /// Context is at [R14 - contextSize + offset], so displacement = offset - contextSize
@@ -713,6 +713,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         seqList [
             loadAtomTo ctx newValue Reg.RAX
             Instr(X64.movRegReg allocPtrReg Reg.RAX)
+            // Keep context memory in sync so post-builtin-call reload sees correct value
+            storeContextField 0 allocPtrReg
         ]
 
     // Heap base address (R14 register)
@@ -1020,6 +1022,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             ])
         let argBytes = List.length args * 8
         seqList [
+            // Sync R12 (AllocPtr) to context before call so builtins that read
+            // AllocPtr from context memory see the current value.
+            storeContextField 0 allocPtrReg
             // Save caller-saved registers
             yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
             // Push arguments
@@ -1032,9 +1037,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 Instr(X64.addImm32 Reg.RSP argBytes)
             // Restore caller-saved registers (reverse order)
             yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-            // R12 (AllocPtr) is a pinned callee-shared register — builtins update it
-            // directly, so it already has the correct post-call value. Do NOT reload
-            // from context (which has the stale pre-call value).
+            // Reload R12 from context after call. Builtins that allocate via context
+            // memory (obj_set_prop) bump context.AllocPtr; AllocPtrSet now also writes
+            // to context. Either way context has the authoritative post-call value.
+            loadContextField allocPtrReg 0
         ]
 
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)

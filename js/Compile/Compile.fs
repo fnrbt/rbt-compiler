@@ -274,13 +274,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
-        eprintfn "    [compile] CPS=%dms (%d funs)" t1 (List.length cpsProg.Functions)
         let linearProg = Linearity.linearizeProgram cpsProg
         let t2 = sw.ElapsedMilliseconds
-        eprintfn "    [compile] Linearity=%dms" (t2-t1)
         let lowProg = LowerToLowIR.lowerProgram linearProg true
         let t3 = sw.ElapsedMilliseconds
-        eprintfn "    [compile] Lower=%dms (%d funs)" (t3-t2) (List.length lowProg.Functions)
         dumpLowIR <- false
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds

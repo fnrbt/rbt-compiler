@@ -187,7 +187,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                 writeCtx64 (int ContextOffsets.FunctionProtoAddr) newFP
 
     // Primitive prototype addresses (64-bit compressed pointers)
-    for protoOffset in [ContextOffsets.StringProtoAddr; ContextOffsets.NumberProtoAddr; ContextOffsets.BooleanProtoAddr] do
+    for protoOffset in [ContextOffsets.StringProtoAddr; ContextOffsets.NumberProtoAddr; ContextOffsets.BooleanProtoAddr; ContextOffsets.ArrayProtoAddr] do
         let protoVal = readCtx64 (int protoOffset)
         if protoVal <> 0L && (protoVal &&& 7L) = 0L then
             let newVal = copyOrForward protoVal
