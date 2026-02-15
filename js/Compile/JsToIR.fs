@@ -52,7 +52,7 @@ let computeCaptures
     |> fun s -> match funcName with Some n -> Set.remove n s | None -> s
     |> fun s -> Set.difference s paramSet
     |> fun s -> Set.difference s nonEscapingKnown
-    |> Set.filter (fun name -> not (Map.containsKey name globals))
+    |> Set.filter (fun name -> not (isPreludeGlobal name) && not (Map.containsKey name globals))
     |> Set.filter (fun name -> Set.contains name declaredVars || Map.containsKey name boxedVars)
     |> Set.toList
     |> List.sort
@@ -1008,14 +1008,12 @@ let fresh (ctx: CompileCtx) (prefix: string) =
 /// Get current globals from prelude store
 /// Returns a map of global name -> int64 value
 let private getPreludeGlobals () : Map<string, int64> =
-    let result =
-        getGlobalNames()
-        |> List.choose (fun name ->
-            match Js.Runtime.NetRuntime.tryGetGlobal name with
-            | Some value -> Some (name, value)
-            | None -> None)
-        |> Map.ofList
-    result
+    getGlobalNames()
+    |> List.choose (fun name ->
+        match Js.Runtime.NetRuntime.tryGetGlobal name with
+        | Some value -> Some (name, value)
+        | None -> None)
+    |> Map.ofList
 
 let makeCtx (escaping: Set<string>) =
     { Locals = Set.empty
@@ -1489,6 +1487,8 @@ let rec private assignedVarsExpr (expr: Expr) : Set<string> =
     | ENumber _ | EBool _ | ENull | EUndefined | EString _ | EThis -> Set.empty
     | EVar _ -> Set.empty
     | EBinary(_, left, right) -> Set.union (assignedVarsExpr left) (assignedVarsExpr right)
+    | EUnary(op, EVar name) when (match op with PreInc | PostInc | PreDec | PostDec -> true | _ -> false) ->
+        Set.singleton name
     | EUnary(_, operand) -> assignedVarsExpr operand
     | ECall(callee, args) ->
         let calleeVars = assignedVarsExpr callee
@@ -2068,6 +2068,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar name ->
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
+            match Map.tryFind name ctx.BoxedVars with
+            | Some boxVar ->
+                let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+                let oldVal = fresh ctx "preinc_old"
+                let newVal = fresh ctx "preinc_new"
+                (HL.Var newVal, [HL.Set(oldVal, HL.Load(W64, boxAddr))
+                                 HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 8L]))
+                                 HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, HL.Var newVal))])
+            | None ->
             let rn = resolveVarName ctx name
             let incr = HL.Op(IAdd W64, [HL.Var rn; HL.Const 8L])
             // Return Var rn (which holds the new value after the Set), NOT incr
@@ -2119,6 +2128,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar name ->
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
+            match Map.tryFind name ctx.BoxedVars with
+            | Some boxVar ->
+                let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+                let oldVal = fresh ctx "predec_old"
+                let newVal = fresh ctx "predec_new"
+                (HL.Var newVal, [HL.Set(oldVal, HL.Load(W64, boxAddr))
+                                 HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 8L]))
+                                 HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, HL.Var newVal))])
+            | None ->
             let rn = resolveVarName ctx name
             let decr = HL.Op(ISub W64, [HL.Var rn; HL.Const 8L])
             // Return Var rn (which holds the new value after the Set), NOT decr
@@ -2164,6 +2182,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar name ->
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
+            match Map.tryFind name ctx.BoxedVars with
+            | Some boxVar ->
+                let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+                let oldVal = fresh ctx "postinc_old"
+                let newVal = fresh ctx "postinc_new"
+                (HL.Var oldVal, [HL.Set(oldVal, HL.Load(W64, boxAddr))
+                                 HL.Set(newVal, HL.Op(IAdd W64, [HL.Var oldVal; HL.Const 8L]))
+                                 HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, HL.Var newVal))])
+            | None ->
             let rn = resolveVarName ctx name
             let tmp = fresh ctx "postinc"
             let incr = HL.Op(IAdd W64, [HL.Var rn; HL.Const 8L])
@@ -2209,6 +2236,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | EVar name ->
             if Set.contains name ctx.ConstVars then
                 failwithf "Cannot assign to const variable '%s'" name
+            match Map.tryFind name ctx.BoxedVars with
+            | Some boxVar ->
+                let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+                let oldVal = fresh ctx "postdec_old"
+                let newVal = fresh ctx "postdec_new"
+                (HL.Var oldVal, [HL.Set(oldVal, HL.Load(W64, boxAddr))
+                                 HL.Set(newVal, HL.Op(ISub W64, [HL.Var oldVal; HL.Const 8L]))
+                                 HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, HL.Var newVal))])
+            | None ->
             let rn = resolveVarName ctx name
             let tmp = fresh ctx "postdec"
             let decr = HL.Op(ISub W64, [HL.Var rn; HL.Const 8L])
@@ -4493,8 +4529,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             | AndAssign | OrAssign | NullCoalesceAssign -> BinOp.Add  // unreachable
         // Compile as x = x op value
         let (result, resultPre) = compileExpr ctx (EBinary(binOp, EVar name, value))
-        // Return Var rn to avoid duplicating the binary op expression
-        (HL.Var rn, vPre @ resultPre @ [HL.Set(rn, result)])
+        // Write through box pointer if variable is boxed (mutable capture)
+        match Map.tryFind name ctx.BoxedVars with
+        | Some boxVar ->
+            let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+            (result, vPre @ resultPre @ [HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, result))])
+        | None ->
+            (HL.Var rn, vPre @ resultPre @ [HL.Set(rn, result)])
 
     | ECompoundAssign(op, EProperty(EVar objName, prop), value) when not (Map.containsKey objName ctx.BoxedVars) ->
         // obj.prop op= value with known layout
