@@ -236,15 +236,23 @@ let initConsoleOutput () =
 
 /// Flush console output buffer: returns output string and resets position
 let flushConsoleOutput () : string option =
+    eprintfn "[flush] entering, contextPtr=0x%X" (int64 contextPtr)
     let pos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
+    eprintfn "[flush] pos=%d" pos
     if pos > 0L then
         let len = int pos
+        eprintfn "[flush] allocating %d bytes" len
         let bytes = Array.zeroCreate<byte> len
+        eprintfn "[flush] copying from 0x%X" (int64 consoleOutputPtr)
         Marshal.Copy(consoleOutputPtr, bytes, 0, len)
+        eprintfn "[flush] decoding"
         let output = System.Text.Encoding.UTF8.GetString(bytes, 0, len)
+        eprintfn "[flush] resetting pos"
         Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
+        eprintfn "[flush] done, len=%d" output.Length
         Some output
     else
+        eprintfn "[flush] nothing to flush"
         None
 
 let readCtx (offset: int) : nativeint = Marshal.ReadIntPtr(contextPtr + nativeint offset)

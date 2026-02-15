@@ -280,6 +280,89 @@ and freeVarsStmts (stmts: Stmt list) : Set<string> =
     loop Set.empty stmts
 
 // ============================================================================
+// Variables Captured by Nested Functions
+// ============================================================================
+
+/// Collect variables captured by closure-creating nested function scopes within an
+/// expression. EFunction expressions always create closures, so their captures are
+/// always included. SFunction declarations are only included if they are in the
+/// escaping set (non-escaping SFunctions are lambda-lifted and don't need boxing).
+let rec private varsCapturedByFuncsExpr (escaping: Set<string>) (expr: Expr) : Set<string> =
+    match expr with
+    | EFunction(name, params', body) | EAsyncFunction(name, params', body) | EGeneratorFunction(name, params', body) ->
+        // EFunction expressions always create closures - include their captures
+        let bodyVars = freeVarsStmts body
+        let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        let boundVars = match name with Some n -> Set.add n (Set.ofList cleanParams) | None -> Set.ofList cleanParams
+        Set.difference bodyVars boundVars
+    | ENumber _ | EBool _ | ENull | EUndefined | EString _ | EThis | EVar _ | ERegex _ -> Set.empty
+    | EBinary(_, l, r) -> Set.union (varsCapturedByFuncsExpr escaping l) (varsCapturedByFuncsExpr escaping r)
+    | EUnary(_, e) | EAwait e | EYield e | EYieldStar e | ESpread e -> varsCapturedByFuncsExpr escaping e
+    | ECall(callee, args) ->
+        Set.union (varsCapturedByFuncsExpr escaping callee) (args |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany)
+    | EProperty(obj, _) -> varsCapturedByFuncsExpr escaping obj
+    | EAssign(t, v) | ECompoundAssign(_, t, v) -> Set.union (varsCapturedByFuncsExpr escaping t) (varsCapturedByFuncsExpr escaping v)
+    | ETernary(c, t, e) -> Set.unionMany [varsCapturedByFuncsExpr escaping c; varsCapturedByFuncsExpr escaping t; varsCapturedByFuncsExpr escaping e]
+    | EIndex(a, i) -> Set.union (varsCapturedByFuncsExpr escaping a) (varsCapturedByFuncsExpr escaping i)
+    | EObject props -> props |> List.map (fun (k, v) ->
+        let kv = match k with PropExpr e -> varsCapturedByFuncsExpr escaping e | _ -> Set.empty
+        Set.union kv (varsCapturedByFuncsExpr escaping v)) |> Set.unionMany
+    | EArray elems -> elems |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany
+    | ENew(ctor, args) ->
+        Set.union (varsCapturedByFuncsExpr escaping ctor) (args |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany)
+    | ETemplateLiteral(_, exprs) -> exprs |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany
+    | EComma exprs -> exprs |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany
+    | EBuiltinCall(_, args) -> args |> List.map (varsCapturedByFuncsExpr escaping) |> Set.unionMany
+
+/// Collect variables captured by closure-creating nested function scopes in a statement.
+/// SFunction declarations only contribute if they escape (create closures).
+and private varsCapturedByFuncsStmt (escaping: Set<string>) (stmt: Stmt) : Set<string> =
+    match stmt with
+    | SFunction(name, params', body) | SAsyncFunction(name, params', body) | SGeneratorFunction(name, params', body) ->
+        // Only escaping SFunction declarations create closures and need boxing
+        // Non-escaping ones are lambda-lifted (captures passed as extra params by value)
+        if Set.contains name escaping then
+            let bodyVars = freeVarsStmts body
+            let cleanParams = params' |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+            Set.difference bodyVars (Set.ofList (name :: cleanParams))
+        else
+            Set.empty
+    | SExpr e -> varsCapturedByFuncsExpr escaping e
+    | SVar(_, Some init) | SLet(_, Some init) | SConst(_, init) -> varsCapturedByFuncsExpr escaping init
+    | SVar(_, None) | SLet(_, None) | SReturn None | SBreak _ | SContinue _ | SEmpty -> Set.empty
+    | SReturn(Some e) | SThrow e -> varsCapturedByFuncsExpr escaping e
+    | SBlock stmts -> stmts |> List.map (varsCapturedByFuncsStmt escaping) |> Set.unionMany
+    | SIf(cond, thenBr, elseBr) ->
+        Set.unionMany [varsCapturedByFuncsExpr escaping cond; varsCapturedByFuncsStmt escaping thenBr;
+                       match elseBr with Some s -> varsCapturedByFuncsStmt escaping s | None -> Set.empty]
+    | SWhile(cond, body) | SDoWhile(body, cond) ->
+        Set.union (varsCapturedByFuncsExpr escaping cond) (varsCapturedByFuncsStmt escaping body)
+    | SFor(init, cond, incr, body) ->
+        Set.unionMany [match init with Some s -> varsCapturedByFuncsStmt escaping s | None -> Set.empty;
+                       match cond with Some e -> varsCapturedByFuncsExpr escaping e | None -> Set.empty;
+                       match incr with Some e -> varsCapturedByFuncsExpr escaping e | None -> Set.empty;
+                       varsCapturedByFuncsStmt escaping body]
+    | SForIn(_, obj, body) | SForOf(_, obj, body) ->
+        Set.union (varsCapturedByFuncsExpr escaping obj) (varsCapturedByFuncsStmt escaping body)
+    | STry(tryBody, _, catchBody, finallyBody) ->
+        Set.unionMany [tryBody |> List.map (varsCapturedByFuncsStmt escaping) |> Set.unionMany;
+                       catchBody |> List.map (varsCapturedByFuncsStmt escaping) |> Set.unionMany;
+                       match finallyBody with Some b -> b |> List.map (varsCapturedByFuncsStmt escaping) |> Set.unionMany | None -> Set.empty]
+    | SSwitch(e, cases) ->
+        Set.union (varsCapturedByFuncsExpr escaping e)
+                  (cases |> List.collect (fun c -> c.Body) |> List.map (varsCapturedByFuncsStmt escaping) |> Set.unionMany)
+    | SLabel(_, inner) -> varsCapturedByFuncsStmt escaping inner
+    | SDebugger -> Set.empty
+    | SExport(ExportDecl inner) -> varsCapturedByFuncsStmt escaping inner
+    | SExport _ -> Set.empty
+
+/// Collect all variables captured by closure-creating nested functions in a list of
+/// statements. Only includes captures from escaping SFunction declarations and all
+/// EFunction expressions (which always create closures).
+let private varsCapturedByNestedFuncs (escaping: Set<string>) (body: Stmt list) : Set<string> =
+    body |> List.map (varsCapturedByFuncsStmt escaping) |> Set.unionMany
+
+// ============================================================================
 // Transitive Capture Computation for Lambda Lifting
 // ============================================================================
 
@@ -1987,7 +2070,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 failwithf "Cannot assign to const variable '%s'" name
             let rn = resolveVarName ctx name
             let incr = HL.Op(IAdd W64, [HL.Var rn; HL.Const 8L])
-            (incr, [HL.Set(rn, incr)])
+            // Return Var rn (which holds the new value after the Set), NOT incr
+            // (incr would re-evaluate rn+8 after rn was already incremented → double increment)
+            (HL.Var rn, [HL.Set(rn, incr)])
         | EProperty(EVar objName, prop) ->
             // ++obj.prop with known layout
             let resolvedObj = resolveVarName ctx objName
@@ -2036,7 +2121,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 failwithf "Cannot assign to const variable '%s'" name
             let rn = resolveVarName ctx name
             let decr = HL.Op(ISub W64, [HL.Var rn; HL.Const 8L])
-            (decr, [HL.Set(rn, decr)])
+            // Return Var rn (which holds the new value after the Set), NOT decr
+            (HL.Var rn, [HL.Set(rn, decr)])
         | EProperty(EVar objName, prop) ->
             // --obj.prop with known layout
             let resolvedObj = resolveVarName ctx objName
@@ -2248,7 +2334,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (capturedArgs, capturePreStmts) =
                 match Map.tryFind name ctx.FunctionCaptures with
                 | Some captures ->
-                    let results = captures |> List.map (fun c -> compileExpr ctx (EVar c))
+                    let results = captures |> List.map (fun c ->
+                        match Map.tryFind c ctx.BoxedVars with
+                        | Some boxPtr ->
+                            // Pass box pointer directly (not the value inside the box)
+                            (HL.Var boxPtr, [])
+                        | None ->
+                            compileExpr ctx (EVar c))
                     let exprs = results |> List.map fst
                     let stmts = results |> List.collect snd
                     (exprs, stmts)
@@ -3906,9 +3998,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let protoVar = ctx.PrototypeValues.[ctorName]
         compileExpr ctx (EProperty(EVar protoVar, prop))
 
-    | EProperty(EVar objName, prop) ->
+    | EProperty(EVar objName, prop) when not (Map.containsKey objName ctx.BoxedVars) ->
         // Resolve objName through FuncRenames for code-gen (HL.Var uses resolved name)
         // Layout lookups still use original name (layouts are keyed by original names)
+        // NOTE: boxed vars excluded — HL.Var would read uninitialized variable instead of box cell
         let resolvedObjName =
             let isShadowed = Set.contains objName ctx.Params || Set.contains objName ctx.Locals
             if isShadowed then objName
@@ -4155,18 +4248,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             ctx.ObjectLayouts <- Map.add protoVar (Map.add prop slotIdx layout) ctx.ObjectLayouts
         (HL.Var setResult, protoAllocStmts @ valPre @ namePre @ [HL.Set(setResult, HL.Builtin("obj_set_prop", [HL.Var protoVar; nameStr; valExpr]))])
 
-    | EAssign(EProperty(EVar objName, prop), value) ->
+    | EAssign(EProperty(EVar objName, prop), value) when not (Map.containsKey objName ctx.BoxedVars) ->
         // Resolve objName through FuncRenames for code-gen
+        // NOTE: boxed vars excluded — HL.Var would read uninitialized variable instead of box cell
         let resolvedObjName =
             let isShadowed = Set.contains objName ctx.Params || Set.contains objName ctx.Locals
             if isShadowed then objName
             else
-                match Map.tryFind objName ctx.BoxedVars with
-                | Some _ -> objName
-                | None ->
-                    match Map.tryFind objName ctx.FuncRenames with
-                    | Some renamed -> renamed
-                    | None -> objName
+                match Map.tryFind objName ctx.FuncRenames with
+                | Some renamed -> renamed
+                | None -> objName
         // Functions have a different memory layout (funcIdx at +4, companion at +8)
         // so property assignment must go through obj_set_prop, not inlined slot writes.
         // Check KnownFunctions (function declarations), FunctionCaptures (captured funcs),
@@ -4405,8 +4496,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Return Var rn to avoid duplicating the binary op expression
         (HL.Var rn, vPre @ resultPre @ [HL.Set(rn, result)])
 
-    | ECompoundAssign(op, EProperty(EVar objName, prop), value) ->
+    | ECompoundAssign(op, EProperty(EVar objName, prop), value) when not (Map.containsKey objName ctx.BoxedVars) ->
         // obj.prop op= value with known layout
+        // NOTE: boxed vars excluded — HL.Var would read uninitialized variable instead of box cell
         let resolvedObj = resolveVarName ctx objName
         match Map.tryFind objName ctx.ObjectLayouts with
         | Some layout ->
@@ -4491,8 +4583,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | ETernary(cond, thenE, elseE) ->
         let (c, cPre) = compileExpr ctx cond
+        // Save ObjectLayouts before then-branch so else-branch doesn't see then's mutations
+        let savedLayouts = ctx.ObjectLayouts
         let (t, tPre) = compileExpr ctx thenE
+        ctx.ObjectLayouts <- savedLayouts
         let (e, ePre) = compileExpr ctx elseE
+        ctx.ObjectLayouts <- savedLayouts
         let tmp = fresh ctx "tern"
         // JsOp comparisons return tagged bool (4=false, 5=true)
         // Codegen compares against 4 (false) to determine truthiness
@@ -4949,7 +5045,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (capturedArgs, capturePreStmts) =
             match Map.tryFind uniqueCtorName ctx.FunctionCaptures with
             | Some captures ->
-                let results = captures |> List.map (fun c -> compileExpr ctx (EVar c))
+                let results = captures |> List.map (fun c ->
+                    match Map.tryFind c ctx.BoxedVars with
+                    | Some boxPtr -> (HL.Var boxPtr, [])
+                    | None -> compileExpr ctx (EVar c))
                 (results |> List.map fst, results |> List.collect snd)
             | None -> ([], [])
 
@@ -5095,9 +5194,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         let captured = computeCaptures bodyFreeVars (Some funcName) paramSet nonEscapingKnown ctx.DeclaredVars ctx.BoxedVars ctx.Globals
 
-        // Detect mutable captures: vars that are both captured and assigned in body
+        // Detect mutable captures: vars that are both captured and assigned in body,
+        // OR already boxed at the outer scope (must pass through box pointer, not value)
         let bodyAssigned = assignedVarsStmts body
-        let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned) |> Set.ofList
+        let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned || Map.containsKey v ctx.BoxedVars) |> Set.ofList
 
         // Check if function body uses 'this'
         let bodyUsesThis = usesThisStmts body
@@ -5176,14 +5276,54 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // preventing e.g. `var r = []` from being renamed to `r_fn4` when the parent
         // scope has `function r(...)` renamed via FuncRenames.
         let bodyVarOnlyDecls = Set.difference (collectAllDeclaredNames body) bodyFuncNames
+
+        // Pre-compute inner-scope boxing: local var declarations that are captured by
+        // closure-creating functions (escaping SFunctions or EFunction expressions) need
+        // boxing. Without boxing, closures capture the variable's VALUE at creation
+        // time (which may be undefined if var assignment hasn't executed yet). With
+        // boxing, closures capture a POINTER to a mutable cell, and later assignments
+        // update the cell. Non-escaping (lambda-lifted) SFunctions don't need boxing
+        // because captures are passed as extra parameters by value.
+        let allCapturedByFuncs = varsCapturedByNestedFuncs ctx.EscapingFunctions body
+        if not (Set.isEmpty allCapturedByFuncs) then
+            eprintfn "[inner-box] EFunction %s: allCapturedByFuncs = %A" funcName (Set.toList allCapturedByFuncs)
+        let varsCapturedByEscapingInBody =
+            allCapturedByFuncs
+            |> Set.filter (fun v ->
+                not (Set.contains v bodyFuncNames) &&
+                Set.contains v bodyVarOnlyDecls &&
+                not (isPreludeGlobal v) &&
+                not (Map.containsKey v ctx.Globals))
+        if not (Set.isEmpty varsCapturedByEscapingInBody) then
+            eprintfn "[inner-box] EFunction %s: BOXING = %A" funcName (Set.toList varsCapturedByEscapingInBody)
+
+        let (innerScopeBoxAlloc, innerScopeBoxMap) =
+            varsCapturedByEscapingInBody |> Set.toList |> List.fold (fun (stmts, bmap) varName ->
+                let boxPtrVar = fresh ctx ("__isbox_" + varName)
+                let boxAbsVar = fresh ctx ("__isboxabs_" + varName)
+                let newPtrVar = fresh ctx "__isboxnewptr"
+                let allocStmts = [
+                    HL.Set(boxAbsVar, HL.AllocPtr)
+                    HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxAbsVar, HL.Const(SpecialValues.undefinedValue())))
+                    HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxAbsVar; HL.Const 8L])))
+                    HL.Set(boxPtrVar, HL.Op(ISub W64, [HL.Var boxAbsVar; HL.HeapBase]))
+                ]
+                (stmts @ allocStmts, Map.add varName boxPtrVar bmap)
+            ) ([], Map.empty)
+
+        // Include box pointer variable names in DeclaredVars so they resolve correctly
+        // when used as capture arguments at lambda-lifted (non-escaping) call sites.
+        // Without this, `EVar "__isbox_Z"` falls to the globalThis IC path instead of
+        // resolving to the local IR variable.
+        let boxPtrVarNames = innerScopeBoxMap |> Map.toList |> List.map snd |> Set.ofList
         let funcCtx = { ctx with
                           Params = Set.ofList liftedParams
                           Locals = bodyVarOnlyDecls
                           KnownFunctions = Set.add funcName ctx.KnownFunctions |> Set.union bodyFuncNames |> fun s -> Set.difference s paramNameSet
-                          BoxedVars = innerBoxedVars
+                          BoxedVars = Map.foldBack Map.add innerScopeBoxMap innerBoxedVars
                           InThisFunction = bodyUsesThis
                           InEscapingFunction = true
-                          DeclaredVars = funcDeclaredVars
+                          DeclaredVars = Set.union funcDeclaredVars boxPtrVarNames
                           FuncRenames = Map.foldBack Map.add bodyFuncRenames ctx.FuncRenames
                           PrecomputedCaptures = transitiveCaptures }
 
@@ -5240,6 +5380,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             |> List.choose (fun name ->
                 // Only init vars that aren't params/captures (already set above)
                 if Set.contains name (Set.ofList liftedParams) || List.contains name captured then None
+                // Skip boxed vars: their box cells are initialized in innerScopeBoxAlloc
+                elif Map.containsKey name funcCtx.BoxedVars then None
                 else
                     // Only apply FuncRenames for function declarations in the body.
                     // Var declarations that shadow outer function names must use the
@@ -5254,7 +5396,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
         // Compile body statements in source order (no reordering)
         let bodyStmts = body |> List.map (compileStmt funcCtx)
-        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ bodyStmts)
+        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ innerScopeBoxAlloc @ bodyStmts)
         // Restore __this__ layout
         match savedThisLayout with
         | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
@@ -5271,11 +5413,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (closureAlloc, allocStmts) = emitClosureAlloc ctx (List.length captured)
         let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) funcName
 
-        // For mutable captures: allocate box in enclosing scope
+        // For mutable captures: allocate box in enclosing scope.
+        // Skip variables already boxed at outer scope (they share the existing box).
         let (boxAllocStmts, boxVarMap) =
             captured
             |> List.choose (fun v ->
-                if Set.contains v mutableCaptures then Some v else None)
+                if Set.contains v mutableCaptures && not (Map.containsKey v ctx.BoxedVars) then Some v else None)
             |> List.fold (fun (stmts, bmap) v ->
                 let boxPtrVar = fresh ctx ("box_" + v)
                 let boxAbsVar = fresh ctx ("boxabs_" + v)
@@ -5302,8 +5445,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let captureStmts =
             captured |> List.mapi (fun i capturedVar ->
                 if Set.contains capturedVar mutableCaptures then
-                    let boxPtrVar = Map.find capturedVar boxVarMap
-                    emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var boxPtrVar)
+                    // Store box pointer (not value) into closure.
+                    // Use newly allocated box if available, otherwise use existing outer box.
+                    match Map.tryFind capturedVar boxVarMap with
+                    | Some boxPtrVar ->
+                        emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var boxPtrVar)
+                    | None ->
+                        match Map.tryFind capturedVar ctx.BoxedVars with
+                        | Some outerBoxPtr ->
+                            emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var outerBoxPtr)
+                        | None -> failwithf "Mutable capture '%s' has no box" capturedVar
                 else
                     // Use proper variable reading (handles globals via ICGet)
                     let (valExpr, valPre) = compileExpr ctx (EVar capturedVar)
@@ -5997,6 +6148,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // var and let both compile to local variable assignment
         // Block scoping for let is handled at a higher level
         ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
+        // If this variable is boxed at outer scope (captured by hoisted function),
+        // store the init value through the box so closures see the update
+        match init, Map.tryFind name ctx.BoxedVars with
+        | Some expr, Some boxVar ->
+            let (e, pre) = compileExpr ctx expr
+            let boxAddr = HL.Op(IAdd W64, [HL.Var boxVar; HL.HeapBase])
+            HL.seqList(pre @ [HL.Set(fresh ctx "_", HL.Store(W64, boxAddr, e))])
+        | _, _ ->
         match init with
         | Some (EObject props) ->
             // Object literal: track the layout for property access
@@ -6342,8 +6501,13 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     | SIf(cond, thenBr, elseBr) ->
         let (c, cPre) = compileExpr ctx cond
+        // Save ObjectLayouts before then-branch so else-branch doesn't see then's mutations
+        let savedLayouts = ctx.ObjectLayouts
         let thenStmt = compileStmt ctx thenBr
+        ctx.ObjectLayouts <- savedLayouts
         let elseStmt = match elseBr with Some s -> compileStmt ctx s | None -> HL.seqList []
+        // Restore to pre-if state (conservative: branch-local layout changes don't persist)
+        ctx.ObjectLayouts <- savedLayouts
         let cBool = ensureBoolCond cond c
         HL.seqList(cPre @ [HL.If(cBool, thenStmt, elseStmt)])
 
@@ -6572,9 +6736,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let closureParam = "__closure"
             let liftedParams = "__this" :: closureParam :: parameters
 
-            // Detect mutable captures: vars that are both captured and assigned in body
+            // Detect mutable captures: vars that are both captured and assigned in body,
+            // OR already boxed at the outer scope (e.g., vars captured by hoisted functions
+            // that are assigned later in mainStmts)
             let bodyAssigned = assignedVarsStmts body
-            let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned) |> Set.ofList
+            let mutableCaptures = captured |> List.filter (fun v -> Set.contains v bodyAssigned || Map.containsKey v ctx.BoxedVars) |> Set.ofList
 
             // Store closure layout for accessing captures
             let closureLayout =
@@ -6603,16 +6769,43 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // scope has `function r(...)` renamed via FuncRenames.
             let bodyFuncDeclNames = body |> List.choose (function SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> Some n | _ -> None) |> Set.ofList
             let bodyVarOnlyDecls = Set.difference (collectAllDeclaredNames body) bodyFuncDeclNames
+
+            // Inner-scope boxing: local var declarations captured by closure-creating functions
+            let allCapturedInSFunc = varsCapturedByNestedFuncs ctx.EscapingFunctions body
+            let varsCapturedByEscInSFunc =
+                allCapturedInSFunc
+                |> Set.filter (fun v ->
+                    not (Set.contains v bodyFuncDeclNames) &&
+                    Set.contains v bodyVarOnlyDecls &&
+                    not (isPreludeGlobal v) &&
+                    not (Map.containsKey v ctx.Globals))
+
+            let (innerScopeBoxAllocEsc, innerScopeBoxMapEsc) =
+                varsCapturedByEscInSFunc |> Set.toList |> List.fold (fun (stmts, bmap) varName ->
+                    let boxPtrVar = fresh ctx ("__isbox_" + varName)
+                    let boxAbsVar = fresh ctx ("__isboxabs_" + varName)
+                    let newPtrVar = fresh ctx "__isboxnewptr"
+                    let allocStmts = [
+                        HL.Set(boxAbsVar, HL.AllocPtr)
+                        HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxAbsVar, HL.Const(SpecialValues.undefinedValue())))
+                        HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxAbsVar; HL.Const 8L])))
+                        HL.Set(boxPtrVar, HL.Op(ISub W64, [HL.Var boxAbsVar; HL.HeapBase]))
+                    ]
+                    (stmts @ allocStmts, Map.add varName boxPtrVar bmap)
+                ) ([], Map.empty)
+
+            // Include box pointer variable names in DeclaredVars for lambda-lifted call sites
+            let escBoxPtrVarNames = innerScopeBoxMapEsc |> Map.toList |> List.map snd |> Set.ofList
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
                               Locals = bodyVarOnlyDecls
                               KnownFunctions = Set.add origName ctx.KnownFunctions |> fun s -> Set.difference s paramNameSet
-                              BoxedVars = innerBoxedVars
+                              BoxedVars = Map.foldBack Map.add innerScopeBoxMapEsc innerBoxedVars
                               InThisFunction = bodyUsesThis
                               InEscapingFunction = true
-                              // DeclaredVars for escaping function: lifted params + captured vars + body declarations + rest param.
+                              // DeclaredVars for escaping function: lifted params + captured vars + body declarations + rest param + box pointers.
                               // NOT inheriting parent DeclaredVars - only closure captures are available from outer scope.
-                              DeclaredVars = Set.ofList liftedParams |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) |> fun s -> match restParamName with Some rp -> Set.add rp s | None -> s
+                              DeclaredVars = Set.ofList liftedParams |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) |> Set.union escBoxPtrVarNames |> fun s -> match restParamName with Some rp -> Set.add rp s | None -> s
                               PrecomputedCaptures = Map.empty }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
@@ -6681,7 +6874,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | Some rp ->
                     emitRestParamPrologue funcCtx rp (1 + parameters.Length)
                 | None -> []
-            let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmtsEsc @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
+            let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmtsEsc @ innerScopeBoxAllocEsc @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
 
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
@@ -6695,11 +6888,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let funcPtrStmts = emitClosureSetFunc ctx (HL.Var closureTmp) name
 
             // For mutable captures: allocate box in enclosing scope, store initial value,
-            // then put box pointer into closure slot
+            // then put box pointer into closure slot.
+            // Skip variables already boxed at outer scope (they share the existing box).
             let (boxAllocStmts, boxVarMap) =
                 captured
                 |> List.choose (fun v ->
-                    if Set.contains v mutableCaptures then Some v else None)
+                    if Set.contains v mutableCaptures && not (Map.containsKey v ctx.BoxedVars) then Some v else None)
                 |> List.fold (fun (stmts, bmap) v ->
                     let boxPtrVar = fresh ctx ("box_" + v)
                     let boxAbsVar = fresh ctx ("boxabs_" + v)
@@ -6728,9 +6922,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let captureStmts =
                 captured |> List.mapi (fun i capturedVar ->
                     if Set.contains capturedVar mutableCaptures then
-                        // Store box pointer (not value) into closure
-                        let boxPtrVar = Map.find capturedVar boxVarMap
-                        emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var boxPtrVar)
+                        // Store box pointer (not value) into closure.
+                        // Use newly allocated box if available, otherwise use existing outer box.
+                        match Map.tryFind capturedVar boxVarMap with
+                        | Some boxPtrVar ->
+                            emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var boxPtrVar)
+                        | None ->
+                            match Map.tryFind capturedVar ctx.BoxedVars with
+                            | Some outerBoxPtr ->
+                                emitClosureSetCapture ctx (HL.Var closureTmp) i (HL.Var outerBoxPtr)
+                            | None -> failwithf "Mutable capture '%s' has no box" capturedVar
                     else
                         // Use compileExpr to properly resolve FuncRenames, globals, boxed vars
                         let (valExpr, valPre) = compileExpr ctx (EVar capturedVar)
@@ -6780,18 +6981,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             if not newBoxVarMap.IsEmpty then
                 ctx.BoxedVars <- Map.foldBack Map.add newBoxVarMap ctx.BoxedVars
 
-            // Build capture list for call sites:
-            // For boxed captures, pass the box pointer variable from outer scope
-            // For plain captures, pass the original variable name
-            let captureForCallSite =
-                captured |> List.map (fun v ->
-                    if Set.contains v needsBoxPtr then
-                        match Map.tryFind v ctx.BoxedVars with
-                        | Some boxVar -> boxVar
-                        | None -> v
-                    else v
-                )
-            ctx.FunctionCaptures <- Map.add name captureForCallSite ctx.FunctionCaptures
+            // Store original variable names in FunctionCaptures.
+            // At call sites, the caller resolves box pointers from its own BoxedVars map.
+            // This avoids name mismatches when intermediate functions use different box pointer
+            // variable names (e.g., "__isbox_jn" in outer scope vs "__box_jn" in a lambda-lifted caller).
+            ctx.FunctionCaptures <- Map.add name captured ctx.FunctionCaptures
 
             // Lambda lifting: use __box_v param names for boxed captures
             let liftedCaptures =
@@ -7240,6 +7434,35 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     // Initialize context with known function names and declared vars
     let ctx = { ctx with KnownFunctions = funcNames; DeclaredVars = declaredVars }
 
+    // Pre-compute outer-scope boxing: variables declared in mainStmts that are captured
+    // by hoisted escaping function declarations need boxing (capture by reference).
+    // Without this, closures created at hoist time capture undefined for vars not yet assigned.
+    let mainDeclaredVarNames =
+        Set.difference (collectAllDeclaredNames mainStmts) funcNames
+    let allCapturedAtTopLevel = varsCapturedByNestedFuncs escaping (funcStmts @ mainStmts)
+    let varsCapturedByEscaping =
+        allCapturedAtTopLevel
+        |> Set.filter (fun v ->
+            not (Set.contains v funcNames) &&
+            Set.contains v mainDeclaredVarNames &&
+            not (isPreludeGlobal v) &&
+            not (Map.containsKey v ctx.Globals))
+    let outerBoxAllocCode =
+        varsCapturedByEscaping |> Set.toList |> List.collect (fun varName ->
+            let boxPtrVar = fresh ctx ("__outerbox_" + varName)
+            let boxAbsVar = fresh ctx ("__outerboxabs_" + varName)
+            let newPtrVar = fresh ctx "__newboxptr"
+            ctx.BoxedVars <- Map.add varName boxPtrVar ctx.BoxedVars
+            [
+                HL.Set(boxAbsVar, HL.AllocPtr)
+                HL.Set(fresh ctx "_", HL.Store(W64, HL.Var boxAbsVar, HL.Const(SpecialValues.undefinedValue())))
+                HL.Set(newPtrVar, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var boxAbsVar; HL.Const 8L])))
+                HL.Set(boxPtrVar, HL.Op(ISub W64, [HL.Var boxAbsVar; HL.HeapBase]))
+            ])
+    // Include box pointer variable names in DeclaredVars for lambda-lifted call sites
+    for KeyValue(_, boxPtrVar) in ctx.BoxedVars do
+        ctx.DeclaredVars <- Set.add boxPtrVar ctx.DeclaredVars
+
     // Compile function declarations (adds to ctx.Functions with lambda lifting)
     // For escaping functions, this returns closure allocation code that must run
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)
@@ -7307,8 +7530,8 @@ let compileProgramToIR (program: Js.Lang.Ast.Program) : HL.Module =
     // Set __this to globalThis for top-level 'this' references (e.g., IIFE .call(this))
     let globalThisInit = [HL.Set("__this", HL.Const(NetRuntime.getGlobalThis()))]
 
-    // Prepend function initialization (closure allocation) + globalSets to main body
-    let mainBody = HL.seqList (globalThisInit @ funcInitCode @ globalSets @ [compileMainStmts mainStmts])
+    // Prepend outer box allocation + function initialization (closure allocation) + globalSets to main body
+    let mainBody = HL.seqList (globalThisInit @ outerBoxAllocCode @ funcInitCode @ globalSets @ [compileMainStmts mainStmts])
 
     let funcs = List.rev ctx.Functions
     // Save FuncTable indices for post-JIT patching

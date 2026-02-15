@@ -287,6 +287,8 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         timeTotal <- timeTotal + t4
         let codeBase = jit.WriteCode(code)
         // Patch FuncTable entries with absolute function addresses
+        let ftBase = Js.Runtime.FuncTable.baseAddress()
+        eprintfn "[ft-debug] FuncTable base=0x%X count=%d" ftBase (Js.Runtime.FuncTable.getCount())
         // JsToIR closure funcTable entries
         let funcTableIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
         for KeyValue(funcName, ftIdx) in funcTableIndices do
@@ -297,6 +299,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
             | None ->
                 eprintfn "WARNING: JsToIR funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
                 eprintfn "  Available labels: %A" (labelOffsets |> Map.toList |> List.map fst)
+        eprintfn "[ft-debug] JsToIR: patched %d entries" funcTableIndices.Count
         // Linearity continuation funcTable entries
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
         let mutable patchCount = 0
@@ -310,8 +313,14 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
             | None ->
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
                 missCount <- missCount + 1
-        if missCount > 0 then
-            eprintfn "  Linearity funcTable: %d patched, %d missing (of %d)" patchCount missCount linearityFtIndices.Count
+        eprintfn "[ft-debug] Linearity: %d patched, %d missing (of %d)" patchCount missCount linearityFtIndices.Count
+        // Verify: dump entries that are still 0
+        let ftCount = Js.Runtime.FuncTable.getCount()
+        let mutable zeroCount = 0
+        for i in 0..ftCount-1 do
+            if Js.Runtime.FuncTable.lookup i = 0L then
+                zeroCount <- zeroCount + 1
+        eprintfn "[ft-debug] After patching: %d/%d entries still zero" zeroCount ftCount
         codeBase
     )
 
@@ -1451,10 +1460,15 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             callbackDelegate.Invoke(contextPtr) |> ignore
 
     // Flush console output buffer
-    match Js.Runtime.Context.flushConsoleOutput() with
-    | Some output -> printf "%s" output
-    | None -> ()
-
+    let consPos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
+    if consPos > 0L then
+        let consLen = int consPos
+        let consBytes = Array.zeroCreate<byte> consLen
+        Marshal.Copy(Js.Runtime.Context.consoleOutputPtr, consBytes, 0, consLen)
+        let consStr = System.Text.Encoding.UTF8.GetString(consBytes, 0, consLen)
+        Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
+        System.Console.Out.Write(consStr)
+        System.Console.Out.Flush()
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers use int32 truncation for JsValue.FromBits, or jitValueToAbsolute for pointers
     result

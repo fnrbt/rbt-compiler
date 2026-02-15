@@ -1021,20 +1021,24 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 Instr(X64.push Reg.RCX)
             ])
         let argBytes = List.length args * 8
+        let totalPushes = allocatedCallerSaved.Length + List.length args
+        let alignPad = if totalPushes % 2 = 1 then 8 else 0
         seqList [
             // Sync R12 (AllocPtr) to context before call so builtins that read
             // AllocPtr from context memory see the current value.
             storeContextField 0 allocPtrReg
             // Save caller-saved registers
             yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
+            // Align stack to 16 bytes before call
+            if alignPad > 0 then Instr(X64.subImm32 Reg.RSP alignPad) else Nil
             // Push arguments
             yield! pushArgs
             // Load function address and call
             Instr(X64.movImm64 Reg.RAX (uint64 addr))
             Instr(X64.callReg Reg.RAX)
             // Clean up stack (caller cleanup)
-            if argBytes > 0 then
-                Instr(X64.addImm32 Reg.RSP argBytes)
+            if argBytes + alignPad > 0 then
+                Instr(X64.addImm32 Reg.RSP (argBytes + alignPad))
             // Restore caller-saved registers (reverse order)
             yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
             // Reload R12 from context after call. Builtins that allocate via context
@@ -1165,25 +1169,35 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
             let allocatedCallerSaved = allocatableRegs
+            let totalPushes = allocatedCallerSaved.Length + args.Length
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
+            if alignPad > 0 then acc.Add(Instr(X64.subImm32 Reg.RSP alignPad))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
                 acc.Add(Instr(X64.push Reg.RCX))
             acc.Add(CallLabel funcName)
-            if args.Length > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP (args.Length * 8)))
+            let cleanup = args.Length * 8 + alignPad
+            if cleanup > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
         | CallIndirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
             let allocatedCallerSaved = allocatableRegs
+            let totalPushes = allocatedCallerSaved.Length + args.Length
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
+            if alignPad > 0 then acc.Add(Instr(X64.subImm32 Reg.RSP alignPad))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
                 acc.Add(Instr(X64.push Reg.RCX))
             acc.Add(loadAtomTo ctx addr Reg.RAX)
+            // Debug trap: test rax,rax; jnz +1; int3
+            acc.Add(Instr([| 0x48uy; 0x85uy; 0xC0uy; 0x75uy; 0x01uy; 0xCCuy |]))
             acc.Add(Instr(callReg Reg.RAX))
-            if args.Length > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP (args.Length * 8)))
+            let cleanup = args.Length * 8 + alignPad
+            if cleanup > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
             current <- body
@@ -1205,8 +1219,12 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
         | JsCall(vr, funcName, thisArg, args, body) ->
             let loc = allocate ctx vr
             let allocatedCallerSaved = allocatableRegs
-            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             let argCount = List.length args
+            // Total pushes: saved regs + args + argCount + thisArg
+            let totalPushes = allocatedCallerSaved.Length + argCount + 2
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
+            if alignPad > 0 then acc.Add(Instr(X64.subImm32 Reg.RSP alignPad))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RAX)
                 acc.Add(Instr(X64.push Reg.RAX))
@@ -1215,7 +1233,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(loadAtomTo ctx thisArg Reg.RAX)
             acc.Add(Instr(X64.push Reg.RAX))
             acc.Add(CallLabel funcName)
-            let stackUsed = (argCount + 2) * 8
+            let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
@@ -1223,8 +1241,11 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             let loc = allocate ctx vr
             let allocatedCallerSaved = allocatableRegs
-            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             let argCount = List.length args
+            let totalPushes = allocatedCallerSaved.Length + argCount + 2
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
+            if alignPad > 0 then acc.Add(Instr(X64.subImm32 Reg.RSP alignPad))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RAX)
                 acc.Add(Instr(X64.push Reg.RAX))
@@ -1233,8 +1254,10 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(loadAtomTo ctx thisArg Reg.RAX)
             acc.Add(Instr(X64.push Reg.RAX))
             acc.Add(loadAtomTo ctx addr Reg.RCX)
+            // Debug trap: test rcx,rcx; jnz +1; int3
+            acc.Add(Instr([| 0x48uy; 0x85uy; 0xC9uy; 0x75uy; 0x01uy; 0xCCuy |]))
             acc.Add(Instr(callReg Reg.RCX))
-            let stackUsed = (argCount + 2) * 8
+            let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             acc.Add(storeTo ctx loc)
@@ -1262,15 +1285,17 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         // === Terminal cases: accumulate final code, stop ===
         | Return(atom) ->
             if ctx.IsMainEntry then
-                // Main entry point: save R12 to context [R14 - contextSize], restore callee-saved regs
+                // Main entry point: save R12 to context, restore ALL callee-saved regs
                 acc.Add(loadAtom ctx atom)
                 acc.Add(Instr(X64.movRegReg Reg.RCX Reg.RAX))
                 // Write R12 (allocPtr) back to context AllocPtr field [R14 - 192]
                 acc.Add(storeContextField 0 Reg.R12)
                 acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RCX))
-                // Restore: lea RSP, [RBP-16] to point at pushed R14
-                // Push order was: push RBP, mov RBP RSP, push R12 [RBP-8], push R14 [RBP-16]
-                acc.Add(Instr(movRegMemDisp8 Reg.R14 Reg.RBP -16y))
+                // Restore callee-saved regs
+                // Push order: RBP, R12[-8], R13[-16], R14[-24], R15[-32]
+                acc.Add(Instr(movRegMemDisp8 Reg.R15 Reg.RBP -32y))
+                acc.Add(Instr(movRegMemDisp8 Reg.R14 Reg.RBP -24y))
+                acc.Add(Instr(movRegMemDisp8 Reg.R13 Reg.RBP -16y))
                 acc.Add(Instr(movRegMemDisp8 Reg.R12 Reg.RBP -8y))
                 acc.Add(Instr(X64.movRegReg Reg.RSP Reg.RBP))
                 acc.Add(Instr(X64.pop Reg.RBP))
@@ -1724,7 +1749,7 @@ let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) : S =
 /// Generated function signature: nativeint (contextPtr) -> int64
 /// contextPtr points to RuntimeContext (immediately before heap base)
 let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
-    let initialStackOffset = -24
+    let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
@@ -1737,12 +1762,15 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
     let body = compile ctx builtins expr
     let argReg = if isWindows then Reg.RCX else Reg.RDI
     let frameSize = computeFrameSize ctx initialStackOffset
+    eprintfn "[codegen-main] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
 
     let full = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
+        Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
+        Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
         if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
@@ -1757,7 +1785,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
 /// Compile to executable bytes with patches for direct calls
 /// Generated function signature: nativeint (contextPtr) -> int64
 let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
-    let initialStackOffset = -24
+    let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
@@ -1770,12 +1798,15 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
     let body = compile ctx builtins expr
     let argReg = if isWindows then Reg.RCX else Reg.RDI
     let frameSize = computeFrameSize ctx initialStackOffset
+    eprintfn "[codegen-main-p] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
 
     let full = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
+        Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
+        Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
         if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
@@ -1973,7 +2004,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             (func.Name, seqList [prologue; loadParams; body]))
 
     // Compile main (with context setup)
-    let mainInitialStackOffset2 = -24
+    let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
@@ -1989,7 +2020,9 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
+        Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
+        Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
         if mainFrameSize2 > 0 then Instr(X64.subImm32 Reg.RSP mainFrameSize2) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
@@ -2064,11 +2097,11 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
                 genZeroInit ctx initialStackOffset
             ]
             (func.Name, seqList [prologue; loadParams; body]))
-    let mainInitialStackOffset = -24
+    let mainInitialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = mainInitialStackOffset  // Skip saved callee-saved regs at [RBP-8]=R12, [RBP-16]=R14
+        StackOffset = mainInitialStackOffset  // Skip saved callee-saved regs: R12[-8], R13[-16], R14[-24], R15[-32]
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
@@ -2076,11 +2109,14 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let argReg = if isWindows then Reg.RCX else Reg.RDI
     let mainBody = compile mainCtx builtins prog.Main
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
+    eprintfn "[codegen-main] frameSize=%d stackOffset=%d initialStackOffset=%d" mainFrameSize mainCtx.StackOffset mainInitialStackOffset
     let mainPrologue = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
+        Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
+        Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
         if mainFrameSize > 0 then Instr(X64.subImm32 Reg.RSP mainFrameSize) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
@@ -2101,4 +2137,5 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     )
     let cfg = Js.Asm.StructuredAsm.lowerToCfg "main" Map.empty full
     let (code, _, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfg
+    eprintfn "[codegen] total code size: %d bytes" code.Length
     (code, labelOffsets)
