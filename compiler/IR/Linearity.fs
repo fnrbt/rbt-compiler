@@ -224,7 +224,7 @@ let rec freeVarsL (e: LExpr) : Set<string> =
 // ============================================================================
 
 /// Count uses of each variable in an expression using a single mutable dictionary.
-/// Simple recursive walk — O(n) with O(1) amortized per variable reference.
+/// Iterative walk to avoid stack overflows on long cons-shaped CPS terms.
 let countUses (e: CpsExpr) : Map<string, int> =
     let counts = System.Collections.Generic.Dictionary<string, int>()
     let inline addUse (var: string) =
@@ -233,44 +233,106 @@ let countUses (e: CpsExpr) : Map<string, int> =
         | _ -> counts.[var] <- 1
     let countValue = function CpsVar x -> addUse x | CpsConst _ -> ()
     let countValues vs = List.iter countValue vs
-
-    let rec loop (e: CpsExpr) : unit =
-        match e with
-        | CpsLetVal(_, v, body) -> countValue v; loop body
-        | CpsLetPrim(_, _, args, body) -> countValues args; loop body
-        | CpsLetLoad(_, _, ptr, body) -> countValue ptr; loop body
-        | CpsStore(_, ptr, value, body) -> countValue ptr; countValue value; loop body
-        | CpsLetAllocBox(_, initial, body) -> countValue initial; loop body
-        | CpsLetLoadBox(_, box, body) -> countValue box; loop body
-        | CpsStoreBox(box, value, body) -> countValue box; countValue value; loop body
-        | CpsLetMakeClosure(_, _, captures, body) -> countValues captures; loop body
-        | CpsLetEnvGet(_, _, body) -> loop body
-        | CpsLetJsPropGet(_, obj, _, body) -> countValue obj; loop body
-        | CpsJsPropSet(obj, _, value, body) -> countValue obj; countValue value; loop body
-        | CpsLetJsPropGetDyn(_, obj, key, body) -> countValue obj; countValue key; loop body
-        | CpsJsPropSetDyn(obj, key, value, body) -> countValue obj; countValue key; countValue value; loop body
-        | CpsLetJsArrayGet(_, arr, idx, body) -> countValue arr; countValue idx; loop body
-        | CpsJsArraySet(arr, idx, value, body) -> countValue arr; countValue idx; countValue value; loop body
-        | CpsLetJsNewArray(_, elems, body) -> countValues elems; loop body
-        | CpsLetJsNewObject(_, props, body) -> List.iter (snd >> countValue) props; loop body
-        | CpsLetFuncAddr(_, _, body) -> loop body
-        | CpsLetICGet(_, obj, _, _, body) -> countValue obj; loop body
-        | CpsCall(_, _, args, body) -> countValues args; loop body
-        | CpsCallIndirect(_, addr, args, body) -> countValue addr; countValues args; loop body
-        | CpsClosureCall(_, closure, args, body) -> countValue closure; countValues args; loop body
-        | CpsLetCont(_, _, _, contBody, body) -> loop contBody; loop body
-        | CpsIf(cond, thn, els) -> countValue cond; loop thn; loop els
-        | CpsLetRec(funs, body) -> funs |> List.iter (fun f -> loop f.Body); loop body
+    let work = System.Collections.Generic.Stack<CpsExpr>()
+    work.Push(e)
+    while work.Count > 0 do
+        match work.Pop() with
+        | CpsLetVal(_, v, body) ->
+            countValue v
+            work.Push(body)
+        | CpsLetPrim(_, _, args, body) ->
+            countValues args
+            work.Push(body)
+        | CpsLetLoad(_, _, ptr, body) ->
+            countValue ptr
+            work.Push(body)
+        | CpsStore(_, ptr, value, body) ->
+            countValue ptr
+            countValue value
+            work.Push(body)
+        | CpsLetAllocBox(_, initial, body) ->
+            countValue initial
+            work.Push(body)
+        | CpsLetLoadBox(_, box, body) ->
+            countValue box
+            work.Push(body)
+        | CpsStoreBox(box, value, body) ->
+            countValue box
+            countValue value
+            work.Push(body)
+        | CpsLetMakeClosure(_, _, captures, body) ->
+            countValues captures
+            work.Push(body)
+        | CpsLetEnvGet(_, _, body) ->
+            work.Push(body)
+        | CpsLetJsPropGet(_, obj, _, body) ->
+            countValue obj
+            work.Push(body)
+        | CpsJsPropSet(obj, _, value, body) ->
+            countValue obj
+            countValue value
+            work.Push(body)
+        | CpsLetJsPropGetDyn(_, obj, key, body) ->
+            countValue obj
+            countValue key
+            work.Push(body)
+        | CpsJsPropSetDyn(obj, key, value, body) ->
+            countValue obj
+            countValue key
+            countValue value
+            work.Push(body)
+        | CpsLetJsArrayGet(_, arr, idx, body) ->
+            countValue arr
+            countValue idx
+            work.Push(body)
+        | CpsJsArraySet(arr, idx, value, body) ->
+            countValue arr
+            countValue idx
+            countValue value
+            work.Push(body)
+        | CpsLetJsNewArray(_, elems, body) ->
+            countValues elems
+            work.Push(body)
+        | CpsLetJsNewObject(_, props, body) ->
+            List.iter (snd >> countValue) props
+            work.Push(body)
+        | CpsLetFuncAddr(_, _, body) ->
+            work.Push(body)
+        | CpsLetICGet(_, obj, _, _, body) ->
+            countValue obj
+            work.Push(body)
+        | CpsAppFun(_, args, _) ->
+            countValues args
+        | CpsAppFunIndirect(addr, args, _) ->
+            countValue addr
+            countValues args
+        | CpsAppClosure(closure, args, _) ->
+            countValue closure
+            countValues args
+        | CpsLetCont(_, _, _, contBody, body) ->
+            work.Push(body)
+            work.Push(contBody)
+        | CpsIf(cond, thn, els) ->
+            countValue cond
+            work.Push(els)
+            work.Push(thn)
+        | CpsLetRec(funs, body) ->
+            work.Push(body)
+            for f in funs do work.Push(f.Body)
         | CpsTry(body, catches, catchAll) ->
-            loop body
-            catches |> List.iter (fun (_, _, h) -> loop h)
-            catchAll |> Option.iter loop
-        | CpsAppCont(_, args) -> countValues args
-        | CpsThrow(_, payload) -> countValues payload
+            work.Push(body)
+            for (_, _, h) in catches do work.Push(h)
+            match catchAll with
+            | Some h -> work.Push(h)
+            | None -> ()
+        | CpsAppCont(_, args) ->
+            countValues args
+        | CpsThrow(_, payload) ->
+            countValues payload
         | CpsRethrow _ -> ()
-        | CpsHalt v -> countValue v
+        | CpsHalt v ->
+            countValue v
 
-    loop e
     counts |> Seq.fold (fun m kv -> Map.add kv.Key kv.Value m) Map.empty
 
 // ============================================================================
@@ -289,6 +351,8 @@ type LinearCtx = {
     /// Map from original var to list of available copies
     /// When empty, var has been consumed
     Copies: Map<string, string list>
+    /// Functions hoisted out of CpsLetRec during linearization.
+    HoistedFuns: ResizeArray<LFunDef>
 }
 
 /// Get a copy of a variable (consumes one copy)
@@ -333,215 +397,239 @@ let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
     linearizeWithCounts ctx (countUses e) e
 
 and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsExpr) : LExpr =
-    // Use an explicit stack for tail-recursive sequential cases
-    // This prevents stack overflow on deeply nested let-chains
-    let rec loop (ctx: LinearCtx) (e: CpsExpr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
-        match e with
-        // Sequential binding cases - push frame and continue with body
-        | CpsLetVal(var, value, body) ->
-            let lv, ctx' = linearizeValue ctx value
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetVal(var, lv, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+    let applyStack (result: LExpr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
+        let mutable res = result
+        let mutable remaining = stack
+        while not (List.isEmpty remaining) do
+            match remaining with
+            | [] -> ()
+            | (_, frame) :: rest ->
+                res <- frame res
+                remaining <- rest
+        res
 
-        | CpsLetPrim(var, prim, args, body) ->
-            let largs, ctx' = linearizeValues ctx args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetPrim(var, linearizePrim prim, largs, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+    let rec descend (ctx: LinearCtx) (e: CpsExpr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
+        // Peel sequential cons-shaped chains iteratively.
+        let mutable curCtx = ctx
+        let mutable curExpr = e
+        let mutable curStack = stack
+        let mutable continuePeeling = true
 
-        | CpsLetLoad(var, width, ptr, body) ->
-            let lptr, ctx' = linearizeValue ctx ptr
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetLoad(var, width, lptr, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+        while continuePeeling do
+            match curExpr with
+            | CpsLetVal(var, value, body) ->
+                let lv, ctx' = linearizeValue curCtx value
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetVal(var, lv, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsStore(width, ptr, value, body) ->
-            let lptr, ctx' = linearizeValue ctx ptr
-            let lvalue, ctx'' = linearizeValue ctx' value
-            let frame = fun result -> LStore(width, lptr, lvalue, result)
-            loop ctx'' body ((ctx'', frame) :: stack)
+            | CpsLetPrim(var, prim, args, body) ->
+                let largs, ctx' = linearizeValues curCtx args
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetPrim(var, linearizePrim prim, largs, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetAllocBox(var, initial, body) ->
-            let linitial, ctx' = linearizeValue ctx initial
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetAllocBox(var, linitial, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsLetLoad(var, width, ptr, body) ->
+                let lptr, ctx' = linearizeValue curCtx ptr
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetLoad(var, width, lptr, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetLoadBox(var, box, body) ->
-            let lbox, ctx' = linearizeValue ctx box
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetLoadBox(var, lbox, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsStore(width, ptr, value, body) ->
+                let lptr, ctx' = linearizeValue curCtx ptr
+                let lvalue, ctx'' = linearizeValue ctx' value
+                let frame = fun result -> LStore(width, lptr, lvalue, result)
+                curStack <- (ctx'', frame) :: curStack
+                curCtx <- ctx''
+                curExpr <- body
 
-        | CpsStoreBox(box, value, body) ->
-            let lbox, ctx' = linearizeValue ctx box
-            let lvalue, ctx'' = linearizeValue ctx' value
-            let frame = fun result -> LStoreBox(lbox, lvalue, result)
-            loop ctx'' body ((ctx'', frame) :: stack)
+            | CpsLetAllocBox(var, initial, body) ->
+                let linitial, ctx' = linearizeValue curCtx initial
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetAllocBox(var, linitial, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetMakeClosure(var, funcName, captures, body) ->
-            let lcaptures, ctx' = linearizeValues ctx captures
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsLetLoadBox(var, box, body) ->
+                let lbox, ctx' = linearizeValue curCtx box
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetLoadBox(var, lbox, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetEnvGet(var, slot, body) ->
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx', wrapper = createCopies ctx var uses
-            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-            let frame = fun result -> LLetEnvGet(var, slot, wrapper result)
-            loop ctx'' body ((ctx'', frame) :: stack)
+            | CpsStoreBox(box, value, body) ->
+                let lbox, ctx' = linearizeValue curCtx box
+                let lvalue, ctx'' = linearizeValue ctx' value
+                let frame = fun result -> LStoreBox(lbox, lvalue, result)
+                curStack <- (ctx'', frame) :: curStack
+                curCtx <- ctx''
+                curExpr <- body
 
-        | CpsLetJsPropGet(var, obj, prop, body) ->
-            let lobj, ctx' = linearizeValue ctx obj
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetJsPropGet(var, lobj, prop, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsLetMakeClosure(var, funcName, captures, body) ->
+                let lcaptures, ctx' = linearizeValues curCtx captures
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsJsPropSet(obj, prop, value, body) ->
-            let lobj, ctx' = linearizeValue ctx obj
-            let lvalue, ctx'' = linearizeValue ctx' value
-            let frame = fun result -> LJsPropSet(lobj, prop, lvalue, result)
-            loop ctx'' body ((ctx'', frame) :: stack)
+            | CpsLetEnvGet(var, slot, body) ->
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx', wrapper = createCopies curCtx var uses
+                let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
+                let frame = fun result -> LLetEnvGet(var, slot, wrapper result)
+                curStack <- (ctx'', frame) :: curStack
+                curCtx <- ctx''
+                curExpr <- body
 
-        | CpsLetJsPropGetDyn(var, obj, key, body) ->
-            let lobj, ctx' = linearizeValue ctx obj
-            let lkey, ctx'' = linearizeValue ctx' key
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx''', wrapper = createCopies ctx'' var uses
-            let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-            let frame = fun result -> LLetJsPropGetDyn(var, lobj, lkey, wrapper result)
-            loop ctx4 body ((ctx4, frame) :: stack)
+            | CpsLetJsPropGet(var, obj, prop, body) ->
+                let lobj, ctx' = linearizeValue curCtx obj
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetJsPropGet(var, lobj, prop, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsJsPropSetDyn(obj, key, value, body) ->
-            let lobj, ctx' = linearizeValue ctx obj
-            let lkey, ctx'' = linearizeValue ctx' key
-            let lvalue, ctx''' = linearizeValue ctx'' value
-            let frame = fun result -> LJsPropSetDyn(lobj, lkey, lvalue, result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsJsPropSet(obj, prop, value, body) ->
+                let lobj, ctx' = linearizeValue curCtx obj
+                let lvalue, ctx'' = linearizeValue ctx' value
+                let frame = fun result -> LJsPropSet(lobj, prop, lvalue, result)
+                curStack <- (ctx'', frame) :: curStack
+                curCtx <- ctx''
+                curExpr <- body
 
-        | CpsLetJsArrayGet(var, arr, idx, body) ->
-            let larr, ctx' = linearizeValue ctx arr
-            let lidx, ctx'' = linearizeValue ctx' idx
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx''', wrapper = createCopies ctx'' var uses
-            let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-            let frame = fun result -> LLetJsArrayGet(var, larr, lidx, wrapper result)
-            loop ctx4 body ((ctx4, frame) :: stack)
+            | CpsLetJsPropGetDyn(var, obj, key, body) ->
+                let lobj, ctx' = linearizeValue curCtx obj
+                let lkey, ctx'' = linearizeValue ctx' key
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx''', wrapper = createCopies ctx'' var uses
+                let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
+                let frame = fun result -> LLetJsPropGetDyn(var, lobj, lkey, wrapper result)
+                curStack <- (ctx4, frame) :: curStack
+                curCtx <- ctx4
+                curExpr <- body
 
-        | CpsJsArraySet(arr, idx, value, body) ->
-            let larr, ctx' = linearizeValue ctx arr
-            let lidx, ctx'' = linearizeValue ctx' idx
-            let lvalue, ctx''' = linearizeValue ctx'' value
-            let frame = fun result -> LJsArraySet(larr, lidx, lvalue, result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsJsPropSetDyn(obj, key, value, body) ->
+                let lobj, ctx' = linearizeValue curCtx obj
+                let lkey, ctx'' = linearizeValue ctx' key
+                let lvalue, ctx''' = linearizeValue ctx'' value
+                let frame = fun result -> LJsPropSetDyn(lobj, lkey, lvalue, result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetJsNewArray(var, elems, body) ->
-            let lelems, ctx' = linearizeValues ctx elems
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetJsNewArray(var, lelems, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsLetJsArrayGet(var, arr, idx, body) ->
+                let larr, ctx' = linearizeValue curCtx arr
+                let lidx, ctx'' = linearizeValue ctx' idx
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx''', wrapper = createCopies ctx'' var uses
+                let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
+                let frame = fun result -> LLetJsArrayGet(var, larr, lidx, wrapper result)
+                curStack <- (ctx4, frame) :: curStack
+                curCtx <- ctx4
+                curExpr <- body
 
-        | CpsLetJsNewObject(var, props, body) ->
-            let rec linearizeProps ctx acc = function
-                | [] -> List.rev acc, ctx
-                | (name, v) :: rest ->
-                    let lv, ctx' = linearizeValue ctx v
-                    linearizeProps ctx' ((name, lv) :: acc) rest
-            let lprops, ctx' = linearizeProps ctx [] props
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetJsNewObject(var, lprops, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsJsArraySet(arr, idx, value, body) ->
+                let larr, ctx' = linearizeValue curCtx arr
+                let lidx, ctx'' = linearizeValue ctx' idx
+                let lvalue, ctx''' = linearizeValue ctx'' value
+                let frame = fun result -> LJsArraySet(larr, lidx, lvalue, result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetFuncAddr(var, funcName, body) ->
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx', wrapper = createCopies ctx var uses
-            let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
-            let frame = fun result -> LLetFuncAddr(var, funcName, wrapper result)
-            loop ctx'' body ((ctx'', frame) :: stack)
+            | CpsLetJsNewArray(var, elems, body) ->
+                let lelems, ctx' = linearizeValues curCtx elems
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetJsNewArray(var, lelems, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsLetICGet(var, obj, propHash, icDataAddr, body) ->
-            let lobj, ctx' = linearizeValue ctx obj
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsLetJsNewObject(var, props, body) ->
+                let rec linearizeProps ctx acc = function
+                    | [] -> List.rev acc, ctx
+                    | (name, v) :: rest ->
+                        let lv, ctx' = linearizeValue ctx v
+                        linearizeProps ctx' ((name, lv) :: acc) rest
+                let lprops, ctx' = linearizeProps curCtx [] props
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetJsNewObject(var, lprops, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsCall(var, func, args, body) ->
-            let largs, ctx' = linearizeValues ctx args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx'', wrapper = createCopies ctx' var uses
-            let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
-            let frame = fun result -> LCall(var, func, largs, wrapper result)
-            loop ctx''' body ((ctx''', frame) :: stack)
+            | CpsLetFuncAddr(var, funcName, body) ->
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx', wrapper = createCopies curCtx var uses
+                let ctx'' = { ctx' with Copies = Map.add var copies ctx'.Copies }
+                let frame = fun result -> LLetFuncAddr(var, funcName, wrapper result)
+                curStack <- (ctx'', frame) :: curStack
+                curCtx <- ctx''
+                curExpr <- body
 
-        | CpsCallIndirect(var, addr, args, body) ->
-            let laddr, ctx' = linearizeValue ctx addr
-            let largs, ctx'' = linearizeValues ctx' args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx''', wrapper = createCopies ctx'' var uses
-            let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-            let frame = fun result -> LCallIndirect(var, laddr, largs, wrapper result)
-            loop ctx4 body ((ctx4, frame) :: stack)
+            | CpsLetICGet(var, obj, propHash, icDataAddr, body) ->
+                let lobj, ctx' = linearizeValue curCtx obj
+                let uses = Map.tryFind var useCounts |> Option.defaultValue 0
+                let copies, ctx'', wrapper = createCopies ctx' var uses
+                let ctx''' = { ctx'' with Copies = Map.add var copies ctx''.Copies }
+                let frame = fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)
+                curStack <- (ctx''', frame) :: curStack
+                curCtx <- ctx'''
+                curExpr <- body
 
-        | CpsClosureCall(var, closure, args, body) ->
-            let lclosure, ctx' = linearizeValue ctx closure
-            let largs, ctx'' = linearizeValues ctx' args
-            let uses = Map.tryFind var useCounts |> Option.defaultValue 0
-            let copies, ctx''', wrapper = createCopies ctx'' var uses
-            let ctx4 = { ctx''' with Copies = Map.add var copies ctx'''.Copies }
-            let frame = fun result -> LClosureCall(var, lclosure, largs, wrapper result)
-            loop ctx4 body ((ctx4, frame) :: stack)
+            | CpsLetCont(name, pars, kind, contBody, body) ->
+                let contCtx = { curCtx with Copies = Map.empty }
+                let lcontBody = descend contCtx contBody []
+                let lkind = match kind with
+                            | CpsConvert.OneShot -> OneShot
+                            | CpsConvert.AwaitResume -> AwaitResume
+                            | CpsConvert.Escaping -> Escaping
 
-        // Branching/non-sequential cases - process recursively then apply stack
-        | CpsLetCont(name, pars, kind, contBody, body) ->
-            // Continuations are tricky - params are bound in contBody
-            let contCtx = { ctx with Copies = Map.empty }
-            let lcontBody = linearizeWithCounts contCtx useCounts contBody
-            let lbody = linearizeWithCounts ctx useCounts body
-
-            // Convert CpsConvert.LambdaKind to Linearity.LambdaKind
-            let lkind = match kind with
-                        | CpsConvert.OneShot -> OneShot
-                        | CpsConvert.AwaitResume -> AwaitResume
-                        | CpsConvert.Escaping -> Escaping
-
-            let terminal =
                 match lkind with
                 | OneShot ->
-                    LLetCont(name, pars, OneShot, lcontBody, lbody)
+                    let frame = fun result -> LLetCont(name, pars, OneShot, lcontBody, result)
+                    curStack <- (curCtx, frame) :: curStack
+                    curExpr <- body
+
                 | AwaitResume | Escaping ->
                     let bodyFreeVars = freeVarsL lcontBody
                     let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
-                    // Self-reference: if name appears in freeVars (e.g. loop cont calling itself),
-                    // exclude it from captures and bind name = envParam inside the body
                     let isSelfRef = List.contains name freeVars
                     let captureVars = if isSelfRef then List.filter (fun v -> v <> name) freeVars else freeVars
 
                     if List.isEmpty captureVars && not isSelfRef then
-                        LLetCont(name, pars, Escaping, lcontBody, lbody)
+                        let frame = fun result -> LLetCont(name, pars, Escaping, lcontBody, result)
+                        curStack <- (curCtx, frame) :: curStack
+                        curExpr <- body
                     else
-                        let envParam = ctx.Fresh.Fresh "env"
+                        let envParam = curCtx.Fresh.Fresh "env"
                         let envParams = envParam :: pars
 
                         let rec addEnvGets (slot: int) (fvs: string list) (innerBody: LExpr) : LExpr =
@@ -551,68 +639,87 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
                                 LLetEnvGet(fv, slot, addEnvGets (slot + 1) rest innerBody)
 
                         let lcontBodyWithEnv = addEnvGets 0 captureVars lcontBody
-                        // If self-referential, bind name = env param (the closure IS the env)
                         let lcontBodyFinal =
                             if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
                             else lcontBodyWithEnv
 
-                        let captureVals, ctx' =
+                        let captureVals, ctxAfterCaps =
                             captureVars |> List.fold (fun (vals, c) fv ->
                                 let lval, c' = linearizeValue c (CpsVar fv)
                                 (vals @ [lval], c')
-                            ) ([], ctx)
+                            ) ([], curCtx)
 
-                        let lbody' = linearizeWithCounts ctx' useCounts body
-                        LLetCont(name, envParams, Escaping, lcontBodyFinal,
-                            LLetMakeClosure(name, name, captureVals, lbody'))
+                        let frame =
+                            fun result ->
+                                LLetCont(name, envParams, Escaping, lcontBodyFinal,
+                                    LLetMakeClosure(name, name, captureVals, result))
+                        curStack <- (ctxAfterCaps, frame) :: curStack
+                        curCtx <- ctxAfterCaps
+                        curExpr <- body
 
-            applyStack terminal stack
+            | CpsLetRec(funs, body) ->
+                for f in funs do
+                    let funCtx = { curCtx with Copies = Map.empty }
+                    let lfunBody = descend funCtx f.Body []
+                    curCtx.HoistedFuns.Add({ Name = f.Name; Params = f.Params; Body = lfunBody })
+                curExpr <- body
+
+            | _ ->
+                continuePeeling <- false
+
+        match curExpr with
+        | CpsAppFun(func, args, cont) ->
+            let largs, ctx' = linearizeValues curCtx args
+            let tmp = ctx'.Fresh.Fresh "call"
+            let terminal = LCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))
+            applyStack terminal curStack
+
+        | CpsAppFunIndirect(addr, args, cont) ->
+            let laddr, ctx' = linearizeValue curCtx addr
+            let largs, ctx'' = linearizeValues ctx' args
+            let tmp = ctx''.Fresh.Fresh "calli"
+            let terminal = LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))
+            applyStack terminal curStack
+
+        | CpsAppClosure(closure, args, cont) ->
+            let lclosure, ctx' = linearizeValue curCtx closure
+            let largs, ctx'' = linearizeValues ctx' args
+            let tmp = ctx''.Fresh.Fresh "clo"
+            let terminal = LClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))
+            applyStack terminal curStack
 
         | CpsIf(cond, thn, els) ->
-            let lcond, ctx' = linearizeValue ctx cond
-            let lthn = linearizeWithCounts ctx' useCounts thn
-            let lels = linearizeWithCounts ctx' useCounts els
-            applyStack (LIf(lcond, lthn, lels)) stack
-
-        | CpsLetRec(funs, body) ->
-            // LetRec: linearize each function body and the main body independently
-            let lfuns = funs |> List.map (fun f ->
-                let funCtx = { ctx with Copies = Map.empty }
-                { Name = f.Name; Params = f.Params; Body = linearizeWithCounts funCtx useCounts f.Body } : LFunDef)
-            let lbody = linearizeWithCounts ctx useCounts body
-            // For now, hoist letrec funs to top-level by failing gracefully
-            // (the pipeline doesn't currently produce CpsLetRec)
-            applyStack lbody stack
+            let lcond, ctx' = linearizeValue curCtx cond
+            let lthn = descend ctx' thn []
+            let lels = descend ctx' els []
+            applyStack (LIf(lcond, lthn, lels)) curStack
 
         | CpsTry(body, catches, catchAll) ->
-            let lbody = linearizeWithCounts ctx useCounts body
+            let lbody = descend curCtx body []
             let lcatches = catches |> List.map (fun (tag, pars, h) ->
-                (tag, pars, linearizeWithCounts ctx useCounts h))
-            let lcatchAll = catchAll |> Option.map (linearizeWithCounts ctx useCounts)
-            applyStack (LTry(lbody, lcatches, lcatchAll)) stack
+                (tag, pars, descend curCtx h []))
+            let lcatchAll = catchAll |> Option.map (fun h -> descend curCtx h [])
+            applyStack (LTry(lbody, lcatches, lcatchAll)) curStack
 
-        // Terminal cases - apply stack
         | CpsAppCont(cont, args) ->
-            let largs, _ = linearizeValues ctx args
-            applyStack (LAppCont(cont, largs)) stack
+            let largs, _ = linearizeValues curCtx args
+            applyStack (LAppCont(cont, largs)) curStack
 
         | CpsThrow(tag, payload) ->
-            let lpayload, _ = linearizeValues ctx payload
-            applyStack (LThrow(tag, lpayload)) stack
+            let lpayload, _ = linearizeValues curCtx payload
+            applyStack (LThrow(tag, lpayload)) curStack
 
         | CpsRethrow depth ->
-            applyStack (LRethrow depth) stack
+            applyStack (LRethrow depth) curStack
 
         | CpsHalt v ->
-            let lv, _ = linearizeValue ctx v
-            applyStack (LHalt lv) stack
+            let lv, _ = linearizeValue curCtx v
+            applyStack (LHalt lv) curStack
 
-    and applyStack (result: LExpr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
-        match stack with
-        | [] -> result
-        | (_, frame) :: rest -> applyStack (frame result) rest
+        | _ ->
+            failwith "internal linearizeWithCounts: unhandled sequential form after peeling"
 
-    loop ctx e []
+    descend ctx e []
 
 /// Create copies for a variable based on use count
 /// Returns: list of copy names, updated context, wrapper function
@@ -647,15 +754,16 @@ and createCopies (ctx: LinearCtx) (var: string) (uses: int) : string list * Line
 /// Linearize a CPS program
 let linearizeProgram (prog: CpsProgram) : LProgram =
     let fresh = FreshGen()
+    let hoisted = ResizeArray<LFunDef>()
 
     let linearizeFun (f: CpsFunDef) : LFunDef =
-        let ctx = { Fresh = fresh; Copies = Map.empty }
+        let ctx = { Fresh = fresh; Copies = Map.empty; HoistedFuns = hoisted }
         { Name = f.Name
           Params = f.Params
           Body = linearize ctx f.Body }
 
-    { Functions = prog.Functions |> List.map linearizeFun
-      Main = linearize { Fresh = fresh; Copies = Map.empty } prog.Main }
+    { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)
+      Main = linearize { Fresh = fresh; Copies = Map.empty; HoistedFuns = hoisted } prog.Main }
 
 // ============================================================================
 // Pretty printer
