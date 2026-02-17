@@ -51,6 +51,7 @@ type AllocCtx = {
     mutable FreeRegs: Reg list
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
     mutable StackOffset: int
+    ExnChainSlot: int option
     /// True for main entry point (saves R12 to heapState on return)
     /// False for internal functions (R12 is preserved across calls)
     IsMainEntry: bool
@@ -309,6 +310,36 @@ let storeTo (ctx: AllocCtx) (loc: Location) : S =
             Instr(movMemDisp8Reg Reg.RBP (int8 offset) Reg.RAX)
         else
             Instr(movMemDisp32Reg Reg.RBP offset Reg.RAX)
+
+let private loadStackSlotToReg (offset: int) (dst: Reg) : S =
+    if offset >= -128 && offset <= 127 then
+        Instr(movRegMemDisp8 dst Reg.RBP (int8 offset))
+    else
+        Instr(movRegMemDisp32 dst Reg.RBP offset)
+
+let private storeRegToStackSlot (offset: int) (src: Reg) : S =
+    if offset >= -128 && offset <= 127 then
+        Instr(movMemDisp8Reg Reg.RBP (int8 offset) src)
+    else
+        Instr(movMemDisp32Reg Reg.RBP offset src)
+
+let private saveEntryExnChain (ctx: AllocCtx) : S =
+    match ctx.ExnChainSlot with
+    | Some slot ->
+        seqList [
+            loadContextField Reg.RDX 112
+            storeRegToStackSlot slot Reg.RDX
+        ]
+    | None -> Nil
+
+let private restoreEntryExnChain (ctx: AllocCtx) : S =
+    match ctx.ExnChainSlot with
+    | Some slot ->
+        seqList [
+            loadStackSlotToReg slot Reg.RDX
+            storeContextField 112 Reg.RDX
+        ]
+    | None -> Nil
 
 // ============================================================================
 // JS Function Prologue
@@ -1400,6 +1431,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 // Main entry point: save R12 to context, restore ALL callee-saved regs
                 acc.Add(loadAtom ctx atom)
                 acc.Add(Instr(X64.movRegReg Reg.RCX Reg.RAX))
+                acc.Add(restoreEntryExnChain ctx)
                 // Write R12 (allocPtr) back to context AllocPtr field [R14 - 192]
                 acc.Add(storeContextField 0 Reg.R12)
                 acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RCX))
@@ -1415,6 +1447,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             else
                 // Internal function: standard epilogue
                 acc.Add(loadAtom ctx atom)
+                acc.Add(restoreEntryExnChain ctx)
                 acc.Add(Instr(X64.movRegReg Reg.RSP Reg.RBP))
                 acc.Add(Instr(X64.pop Reg.RBP))
                 acc.Add(Ret)
@@ -1564,6 +1597,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 ])
                 ("throw_abort", seqList [
                     Instr(X64.pop Reg.RAX)
+                    restoreEntryExnChain ctx
                     Instr(X64.movRegReg Reg.RSP Reg.RBP)
                     Instr(X64.pop Reg.RBP)
                     Ret
@@ -1876,10 +1910,12 @@ let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) : S =
 /// contextPtr points to RuntimeContext (immediately before heap base)
 let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
+    let exnChainSlot = initialStackOffset
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = initialStackOffset
+        StackOffset = initialStackOffset - 8
+        ExnChainSlot = Some exnChainSlot
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
@@ -1903,6 +1939,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         // Store entry RBP in context for GC stack scanning
         storeContextField 168 Reg.RBP  // EntryRBP offset = 168
         genZeroInit ctx initialStackOffset
+        saveEntryExnChain ctx
         body
     ]
 
@@ -1912,10 +1949,12 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
 /// Generated function signature: nativeint (contextPtr) -> int64
 let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
+    let exnChainSlot = initialStackOffset
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = initialStackOffset
+        StackOffset = initialStackOffset - 8
+        ExnChainSlot = Some exnChainSlot
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
@@ -1938,6 +1977,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         storeContextField 168 Reg.RBP  // EntryRBP
         genZeroInit ctx initialStackOffset
+        saveEntryExnChain ctx
         body
     ]
 
@@ -1948,10 +1988,12 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
 /// Args passed on stack at [rbp+16], [rbp+24], ...
 let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func: FunDef) : byte[] =
     let initialStackOffset = -8
+    let exnChainSlot = initialStackOffset
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = initialStackOffset
+        StackOffset = initialStackOffset - 8
+        ExnChainSlot = Some exnChainSlot
         IsMainEntry = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
@@ -1987,6 +2029,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
         genZeroInit ctx initialStackOffset
+        saveEntryExnChain ctx
     ]
 
     let full = seqList [prologue; loadParams; body]
@@ -2131,10 +2174,12 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 eprintfn "[codegen-funcs] %d/%d (%dms)" i totalFuncs swFuncs.ElapsedMilliseconds
             let func = prog.Functions.[i]
             let initialStackOffset = -8
+            let exnChainSlot = initialStackOffset
             let ctx = {
                 FreeRegs = allocatableRegs
                 VRegLoc = System.Collections.Generic.Dictionary()
-                StackOffset = initialStackOffset
+                StackOffset = initialStackOffset - 8
+                ExnChainSlot = Some exnChainSlot
                 IsMainEntry = false
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
         
@@ -2179,16 +2224,19 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
                 if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
                 genZeroInit ctx initialStackOffset
+                saveEntryExnChain ctx
             ]
             out.Add((func.Name, seqList [prologue; loadParams; body]))
         out |> Seq.toList
 
     // Compile main (with context setup)
     let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
+    let mainExnChainSlot2 = mainInitialStackOffset2
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = mainInitialStackOffset2
+        StackOffset = mainInitialStackOffset2 - 8
+        ExnChainSlot = Some mainExnChainSlot2
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
@@ -2208,6 +2256,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         storeContextField 168 Reg.RBP  // EntryRBP
         genZeroInit mainCtx mainInitialStackOffset2
+        saveEntryExnChain mainCtx
     ]
 
     // Deduplicate function blocks (keep last definition)
@@ -2334,10 +2383,12 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
             let initialStackOffset = -8
+            let exnChainSlot = initialStackOffset
             let ctx = {
                 FreeRegs = allocatableRegs
                 VRegLoc = System.Collections.Generic.Dictionary()
-                StackOffset = initialStackOffset
+                StackOffset = initialStackOffset - 8
+                ExnChainSlot = Some exnChainSlot
                 IsMainEntry = false
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
         
@@ -2376,13 +2427,16 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
                 if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
                 genZeroInit ctx initialStackOffset
+                saveEntryExnChain ctx
             ]
             (func.Name, seqList [prologue; loadParams; body]))
     let mainInitialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
+    let mainExnChainSlot = mainInitialStackOffset
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = mainInitialStackOffset  // Skip saved callee-saved regs: R12[-8], R13[-16], R14[-24], R15[-32]
+        StackOffset = mainInitialStackOffset - 8  // Skip saved callee-saved regs + exn-chain slot
+        ExnChainSlot = Some mainExnChainSlot
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
@@ -2403,6 +2457,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         storeContextField 168 Reg.RBP  // EntryRBP
         genZeroInit mainCtx mainInitialStackOffset
+        saveEntryExnChain mainCtx
     ]
     // Deduplicate function blocks (keep last definition)
     let deduped =

@@ -74,6 +74,7 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         FreeRegs = LowCodeGen.allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
         StackOffset = -8
+        ExnChainSlot = None
         IsMainEntry = true  // For standalone function demo
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
