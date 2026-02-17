@@ -375,7 +375,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if i >= 0L then
                 Arr.set a i value
                 let len = Arr.length a
-                if i >= len then Arr.setLength a (i + 1L)
+                if i >= len then
+                    Arr.setLength a (i + 1L)
+                    // Grow alloc pointer when logical length extends so future
+                    // allocations do not overwrite newly written elements.
+                    Arr.finish a |> ignore
             value
         @>
 
@@ -391,6 +395,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let oldLen = Arr.length a
             Arr.set a oldLen value
             Arr.setLength a (oldLen + 1L)
+            // Keep allocation frontier past the new logical end.
+            Arr.finish a |> ignore
             value
         @>
 
@@ -500,6 +506,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.set a 0L value |> ignore
             let newLen = oldLen + 1L
             Arr.setLength a newLen
+            // unshift grows array by 1; keep alloc pointer in sync.
+            Arr.finish a |> ignore
             mkSmi (int32 newLen)
         @>
 
@@ -688,6 +696,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pos <- pos - 1L
                             temp <- temp / 10L
                         writePos <- writePos + digitCount
+                elif elemTag = 5 then
+                    // true
+                    Str.set strAddr writePos 116L; writePos <- writePos + 1L  // 't'
+                    Str.set strAddr writePos 114L; writePos <- writePos + 1L  // 'r'
+                    Str.set strAddr writePos 117L; writePos <- writePos + 1L  // 'u'
+                    Str.set strAddr writePos 101L; writePos <- writePos + 1L  // 'e'
+                elif elemTag = 4 then
+                    // false
+                    Str.set strAddr writePos 102L; writePos <- writePos + 1L  // 'f'
+                    Str.set strAddr writePos 97L; writePos <- writePos + 1L   // 'a'
+                    Str.set strAddr writePos 108L; writePos <- writePos + 1L  // 'l'
+                    Str.set strAddr writePos 115L; writePos <- writePos + 1L  // 's'
+                    Str.set strAddr writePos 101L; writePos <- writePos + 1L  // 'e'
                 elif elemTag = 0 && value <> 0 then
                     // Heap pointer: check if string (heap tag = 1)
                     let absElem = toAbsolute value
@@ -1114,7 +1135,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 1L then
                     // Heap string pass-through
                     value
-                elif heapTag = 4L then
+                elif heapTag = 4L || heapTag = 5L then
                     // Array default stringification follows Array#join(",")
                     let a = Arr.open_ value
                     let len = Arr.length a
@@ -1150,6 +1171,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     pos <- pos - 1L
                                     temp <- temp / 10L
                                 writePos <- writePos + digitCount
+                        elif elemTag = 5 then
+                            Str.set strAddr writePos 116L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 114L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 117L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 101L; writePos <- writePos + 1L
+                        elif elemTag = 4 then
+                            Str.set strAddr writePos 102L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 97L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 108L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 115L; writePos <- writePos + 1L
+                            Str.set strAddr writePos 101L; writePos <- writePos + 1L
                         elif elemTag = 0 && elem <> 0 then
                             let absElem = toAbsolute elem
                             let elemHeapTag = load8i absElem

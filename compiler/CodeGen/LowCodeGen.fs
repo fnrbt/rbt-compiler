@@ -1393,6 +1393,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             if indirectCallGuardStart < indirectCallGuardEnd then
                 let chkHi = freshGuardLabel "join_K_calli_chk_hi"
                 let okLbl = freshGuardLabel "join_K_calli_ok"
+                let okCallLbl = freshGuardLabel "join_K_calli_ok_call"
                 let badLbl = freshGuardLabel "join_K_calli_bad"
                 let contLbl = freshGuardLabel "join_K_calli_cont"
                 acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
@@ -1407,6 +1408,19 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Goto contLbl
                     ])
                     (okLbl, seqList [
+                        if indirectCallValidatorAddr <> 0L then
+                            seqList [
+                                Instr(X64.movRegReg Reg.RDI Reg.RAX)
+                                Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr))
+                                Instr(X64.callReg Reg.RDX)
+                                Br(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl)
+                            ]
+                        else
+                            Goto okCallLbl
+                    ])
+                    (okCallLbl, seqList [
+                        // Validator call clobbers caller-saved regs; reload target before call.
+                        loadAtomTo ctx addr Reg.RAX
                         Instr(callReg Reg.RAX)
                         Goto contLbl
                     ])
@@ -1497,6 +1511,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             if indirectCallGuardStart < indirectCallGuardEnd then
                 let chkHi = freshGuardLabel "join_K_jscalli_chk_hi"
                 let okLbl = freshGuardLabel "join_K_jscalli_ok"
+                let okCallLbl = freshGuardLabel "join_K_jscalli_ok_call"
                 let badLbl = freshGuardLabel "join_K_jscalli_bad"
                 let contLbl = freshGuardLabel "join_K_jscalli_cont"
                 acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
@@ -1511,6 +1526,19 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Goto contLbl
                     ])
                     (okLbl, seqList [
+                        if indirectCallValidatorAddr <> 0L then
+                            seqList [
+                                Instr(X64.movRegReg Reg.RDI Reg.RCX)
+                                Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr))
+                                Instr(X64.callReg Reg.RDX)
+                                Br(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl)
+                            ]
+                        else
+                            Goto okCallLbl
+                    ])
+                    (okCallLbl, seqList [
+                        // Validator call clobbers caller-saved regs; reload target before call.
+                        loadAtomTo ctx addr Reg.RCX
                         Instr(callReg Reg.RCX)
                         Goto contLbl
                     ])

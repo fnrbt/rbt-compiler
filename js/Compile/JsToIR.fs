@@ -1623,7 +1623,7 @@ let private isBooleanExpr (expr: Expr) =
 /// Raw values like Smi(0)=1, null=2, undefined=3 need conversion via !!.
 let private ensureBoolCond (condExpr: Expr) (c: HL.Expr) =
     if isBooleanExpr condExpr then c
-    else HL.JsOp(JsNot, [HL.JsOp(JsNot, [c])])
+    else HL.Builtin("js_not", [HL.Builtin("js_not", [c])])
 
 /// Compile JS expression to Expr
 /// Returns (expr, prefix_stmts) where prefix_stmts are statements that must execute before
@@ -4015,7 +4015,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EProperty(EVar arrName, "length") when Set.contains arrName ctx.ArrayVars ->
         // JsArray .length access using builtin
-        (HL.Builtin("arr_len_smi", [HL.Var arrName]), [])
+        let resolvedArr = resolveVarName ctx arrName
+        (HL.Builtin("arr_len_smi", [HL.Var resolvedArr]), [])
 
     | EProperty(arrExpr, "length")
         when (match arrExpr with
@@ -4436,9 +4437,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EAssign(EIndex(EVar arrName, idx), value) when Set.contains arrName ctx.ArrayVars ->
         // JsArray index assignment: arr[idx] = value using __arr_set builtin
+        let resolvedArr = resolveVarName ctx arrName
         let (idxExpr, idxPre) = compileExpr ctx idx
         let (valExpr, valPre) = compileExpr ctx value
-        (HL.Builtin("arr_set", [HL.Var arrName; idxExpr; valExpr]), idxPre @ valPre)
+        let resultTmp = fresh ctx "arrSet"
+        (HL.Var resultTmp, idxPre @ valPre @ [HL.Set(resultTmp, HL.Builtin("arr_set", [HL.Var resolvedArr; idxExpr; valExpr]))])
 
     | EAssign(EIndex(arr, idx), value) when isStringExpr ctx idx ->
         // String-keyed property assignment: obj[strExpr] = value using __obj_set_prop
@@ -4831,7 +4834,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                         let idxTmp = fresh ctx "si"
                         let lenTmp = fresh ctx "slen"
                         let elemTmp = fresh ctx "se"
-                        let smiOne = HL.Const ((1L <<< 3) ||| 1L)  // Smi 1
+                        let smiStep = HL.Const 8L  // Increment tagged Smi index by 1
                         // Get length as Smi
                         let lenExpr = HL.Builtin("arr_len_smi", [HL.Var srcTmp])
                         // Loop: for (i = 0; i < len; i++)
@@ -4840,7 +4843,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                             HL.seqList [
                                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var srcTmp; HL.Var idxTmp]))
                                 HL.Set(fresh ctx "_", HL.Builtin("arr_push", [HL.Var arrTmp; HL.Var elemTmp]))
-                                HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; smiOne]))
+                                HL.Set(idxTmp, HL.Op(IAdd W64, [HL.Var idxTmp; smiStep]))
                             ])
                         innerPre @ [
                             HL.Set(srcTmp, innerE)
@@ -4864,6 +4867,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | EIndex(EVar arrName, idx) when Set.contains arrName ctx.ArrayVars ->
         // JsArray access: arr[idx] using __arr_get builtin
         // For constant indices, add bounds check to return undefined for OOB
+        let resolvedArr = resolveVarName ctx arrName
         let (idxExpr, idxPre) = compileExpr ctx idx
         match idx with
         | ENumber n when n >= 0.0 ->
@@ -4871,11 +4875,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let resultTmp = fresh ctx "arrElem"
             let lenTmp = fresh ctx "arrLen"
             let check = HL.Op(ICmp(W64, Lt), [idxExpr; HL.Var lenTmp])
-            let getExpr = HL.Builtin("arr_get", [HL.Var arrName; idxExpr])
+            let getExpr = HL.Builtin("arr_get", [HL.Var resolvedArr; idxExpr])
             let branch = HL.If(check, HL.Set(resultTmp, getExpr), HL.Set(resultTmp, HL.Const Js.Value.Tagged.jsUndefined))
-            (HL.Var resultTmp, idxPre @ [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName])); branch])
+            (HL.Var resultTmp, idxPre @ [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var resolvedArr])); branch])
         | _ ->
-            (HL.Builtin("arr_get", [HL.Var arrName; idxExpr]), idxPre)
+            (HL.Builtin("arr_get", [HL.Var resolvedArr; idxExpr]), idxPre)
 
     | EIndex(arr, idx) when isStringExpr ctx idx ->
         // String-keyed property access: obj[strExpr] using __obj_get_by_name
@@ -7540,9 +7544,16 @@ let rec private preRegisterShapesExpr (ctx: CompileCtx) (expr: Js.Lang.Ast.Expr)
 
 and private preRegisterShapesStmt (ctx: CompileCtx) (stmt: Js.Lang.Ast.Stmt) : unit =
     match stmt with
-    | Js.Lang.Ast.SVar(_, Some e) | Js.Lang.Ast.SLet(_, Some e) -> preRegisterShapesExpr ctx e
-    | Js.Lang.Ast.SVar(_, None) | Js.Lang.Ast.SLet(_, None) -> ()
-    | Js.Lang.Ast.SConst(_, e) -> preRegisterShapesExpr ctx e
+    | Js.Lang.Ast.SVar(name, Some e) | Js.Lang.Ast.SLet(name, Some e) ->
+        // Keep declared-var tracking in sync during pre-scan so numeric
+        // index reservations are recorded for later statements.
+        ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
+        preRegisterShapesExpr ctx e
+    | Js.Lang.Ast.SVar(name, None) | Js.Lang.Ast.SLet(name, None) ->
+        ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
+    | Js.Lang.Ast.SConst(name, e) ->
+        ctx.DeclaredVars <- Set.add name ctx.DeclaredVars
+        preRegisterShapesExpr ctx e
     | Js.Lang.Ast.SExpr e -> preRegisterShapesExpr ctx e
     | Js.Lang.Ast.SBlock stmts -> stmts |> List.iter (preRegisterShapesStmt ctx)
     | Js.Lang.Ast.SIf(c, t, e) ->

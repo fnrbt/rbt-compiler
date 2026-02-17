@@ -367,8 +367,17 @@ let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>
 /// Reverse mapping: FuncTable index -> function name (for lazy compilation callback)
 let private ftIdxToName = System.Collections.Generic.Dictionary<int, string>()
 
+/// Last patched absolute address for each FuncTable slot.
+let private ftIdxToPatchedAddr = System.Collections.Generic.Dictionary<int, int64>()
+
+let private patchFuncTable (ftIdx: int) (absAddr: int64) =
+    Js.Runtime.FuncTable.patch ftIdx absAddr
+    ftIdxToPatchedAddr.[ftIdx] <- absAddr
+
 /// Tracks which functions have already been compiled via compileMiniModule
 let private compiledFunctions = System.Collections.Generic.HashSet<string>()
+/// Tracks compiled deferred FuncTable slots (name-independent).
+let private compiledFtIndices = System.Collections.Generic.HashSet<int>()
 
 /// Saved deferred function bodies for lazy compilation
 /// Key = function name, Value = (name, params, rest, body) binding tuple
@@ -385,9 +394,15 @@ let mutable private savedDeferredLowProgram: Low.Program option = None
 
 /// Name-indexed view of deferred snapshot functions (for on-demand subset compilation).
 let mutable private savedDeferredFunctionsByName: Map<string, Low.FunDef> = Map.empty
+/// FuncTable index -> lowered function name (when available).
+let private savedDeferredLowNameByFtIdx = System.Collections.Generic.Dictionary<int, string>()
+/// FuncTable-indexed view of deferred snapshot functions.
+let mutable private savedDeferredFunctionsByFtIdx: Map<int, Low.FunDef> = Map.empty
 
 /// Direct static-call graph for functions in savedDeferredLowProgram.
 let mutable private savedDeferredDirectCallees: Map<string, Set<string>> = Map.empty
+/// FuncTable-indexed direct static-call graph for deferred snapshot functions.
+let mutable private savedDeferredDirectCalleesByFtIdx: Map<int, Set<int>> = Map.empty
 /// Fallback HL-level direct-call graph for deferred functions (used when no Low snapshot is available).
 let mutable private savedDeferredHlDirectCallees: Map<string, Set<string>> = Map.empty
 /// HL-level direct-call graph for all top-level LetRec bindings.
@@ -577,6 +592,46 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
             | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
                 linear <- false
     (calli, jscalli)
+
+let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
+    let samples = ResizeArray<string>()
+    let work = System.Collections.Generic.Stack<Low.Expr>()
+    work.Push(expr)
+    while work.Count > 0 do
+        let mutable cur = work.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | Low.JsCallIndirect(_, addr, thisArg, args, b) ->
+                if samples.Count < 12 then
+                    samples.Add(sprintf "addr=%A this=%A argc=%d" addr thisArg args.Length)
+                cur <- b
+            | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
+            | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
+            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
+            | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
+            | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
+                cur <- b
+            | Low.Case(_, thn, els) ->
+                work.Push(els)
+                cur <- thn
+            | Low.MultiLabel blocks ->
+                for (_, _, b) in blocks do work.Push(b)
+                linear <- false
+            | Low.Loop(_, _, _, body, after) ->
+                work.Push(after)
+                cur <- body
+            | Low.PushCatchFrame(_, _, body, afterBody) ->
+                work.Push(afterBody)
+                cur <- body
+            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+                linear <- false
+    samples |> Seq.toList
 
 let private collectDirectCallReachableFromMain (prog: Low.Program) : Set<string> =
     let funcBodies = prog.Functions |> List.map (fun f -> (f.Name, f.Body)) |> Map.ofList
@@ -807,7 +862,7 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
             match Map.tryFind funcName labelOffsets with
             | Some byteOffset ->
-                Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+                patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
             | None -> ()
         let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
         validateFuncTableState "compileMiniModule:linearity" linearityEntries
@@ -844,7 +899,7 @@ let private compileLazyFunction (ftIdx: int32) =
         let debugSkip =
             match lazyDebugSkipFtIdx () with
             | Some skipIdx when idx = skipIdx && lazyDebugReturnUndefinedAddr <> 0L ->
-                Js.Runtime.FuncTable.patch idx lazyDebugReturnUndefinedAddr
+                patchFuncTable idx lazyDebugReturnUndefinedAddr
                 eprintfn "[lazy-callback] debug-skip ftIdx=%d -> returnUndefined@0x%X" idx lazyDebugReturnUndefinedAddr
                 true
             | _ -> false
@@ -863,13 +918,40 @@ let private compileLazyFunction (ftIdx: int32) =
             match rootName with
             | None ->
                 // Avoid trampoline spin when FT entry is not owned by deferred compilation.
-                if lazyDebugReturnUndefinedAddr <> 0L then
-                    Js.Runtime.FuncTable.patch idx lazyDebugReturnUndefinedAddr
-                eprintfn "[lazy-callback] unmapped ftIdx=%d name=%s -> patched undefined" idx nameHint
+                if compiledFtIndices.Contains(idx) || compiledFunctions.Contains(nameHint) then
+                    match ftIdxToPatchedAddr.TryGetValue(idx) with
+                    | true, absAddr ->
+                        patchFuncTable idx absAddr
+                        eprintfn "[lazy-callback] remapped compiled ftIdx=%d name=%s -> 0x%X" idx nameHint absAddr
+                    | _ ->
+                        eprintfn "[lazy-callback] compiled but missing addr ftIdx=%d name=%s" idx nameHint
+                else
+                    // Avoid trampoline spin when FT entry is not owned by deferred compilation.
+                    if lazyDebugReturnUndefinedAddr <> 0L then
+                        patchFuncTable idx lazyDebugReturnUndefinedAddr
+                    eprintfn "[lazy-callback] unmapped ftIdx=%d name=%s -> patched undefined" idx nameHint
             | Some root ->
                 match lazyJit with
                 | None -> eprintfn "[lazy] ERROR: no JIT available"
                 | Some jit ->
+                    let rootLowName =
+                        match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                        | true, lowName -> lowName
+                        | _ -> root
+                    let rootNodes =
+                        match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                        | Some f -> lowExprNodeCount f.Body
+                        | None -> 0
+                    let rootCallees =
+                        match Map.tryFind rootLowName savedDeferredDirectCallees with
+                        | Some s -> s |> Seq.truncate 12 |> Seq.toList
+                        | None -> []
+                    let rootJsCalliSamples =
+                        match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                        | Some f -> lowExprJsCalliSamples f.Body
+                        | None -> []
+                    eprintfn "[lazy-callback] shape root=%s nodes=%d directCallees=%A jsCalli=%A"
+                        root rootNodes rootCallees rootJsCalliSamples
                     // Sync heap state (JS code may have allocated since startup)
                     Js.Runtime.Heap.syncWithJitAllocPtr(readCtx(int ContextOffsets.AllocPtr))
 
@@ -903,13 +985,13 @@ let private compileLazyFunction (ftIdx: int32) =
 
                     match savedDeferredLowProgram with
                     | Some _ ->
-                        match Map.tryFind root savedDeferredFunctionsByName with
+                        match Map.tryFind rootLowName savedDeferredFunctionsByName with
                         | Some f ->
                             let (calli, jscalli) = lowExprIndirectCallCounts f.Body
                             eprintfn "[lazy-callback] root=%s this=%b params=%d calli=%d jscalli=%d"
                                 root f.ThisParam f.Params calli jscalli
                         | None -> ()
-                        let closure = collectDeferredCompileClosure [root]
+                        let closure = collectDeferredCompileClosure [rootLowName]
                         if not (Set.isEmpty closure) then
                             // Compile only the requested function and its static closure (direct calls + function-label refs).
                             let moduleFunctions =
@@ -927,31 +1009,59 @@ let private compileLazyFunction (ftIdx: int32) =
                             let mutable patchCount = 0
                             let mutable missCount = 0
                             let misses = ResizeArray<string>()
-                            let toPatch =
+                            let toPatchNames =
                                 closure
-                                |> Seq.filter (fun name -> deferredFunctionNames.Contains(name) && not (compiledFunctions.Contains(name)))
+                                |> Seq.filter (fun name ->
+                                    let ftFromLow = savedDeferredLinearityFtIndices.TryGetValue(name)
+                                    let ftFromJs = funcNameToFtIdx.TryGetValue(name)
+                                    let hasFt, ftIdx =
+                                        match ftFromLow, ftFromJs with
+                                        | (true, x), _ -> (true, x)
+                                        | _, (true, x) -> (true, x)
+                                        | _ -> (false, -1)
+                                    hasFt && not (compiledFtIndices.Contains(ftIdx)))
                                 |> Seq.toList
-                            for name in toPatch do
-                                match Map.tryFind name labelOffsets, funcNameToFtIdx.TryGetValue(name) with
-                                | Some byteOffset, (true, ftIdx) ->
+                            for name in toPatchNames do
+                                let ftInfo =
+                                    match savedDeferredLinearityFtIndices.TryGetValue(name) with
+                                    | true, ft -> Some ft
+                                    | _ ->
+                                        match funcNameToFtIdx.TryGetValue(name) with
+                                        | true, ft -> Some ft
+                                        | _ -> None
+                                match ftInfo, Map.tryFind name labelOffsets with
+                                | Some ftIdx, Some byteOffset ->
                                     let absAddr = int64 codeBase + int64 byteOffset
-                                    Js.Runtime.FuncTable.patch ftIdx absAddr
+                                    patchFuncTable ftIdx absAddr
                                     patchCount <- patchCount + 1
-                                | _ ->
+                                | Some ftIdx, None ->
                                     missCount <- missCount + 1
                                     if misses.Count < 20 then
-                                        let idxLabel =
-                                            match funcNameToFtIdx.TryGetValue(name) with
-                                            | true, ftIdx -> sprintf "#%d" ftIdx
-                                            | _ -> "#?"
-                                        misses.Add(sprintf "%s%s" name idxLabel)
+                                        misses.Add(sprintf "%s#%d" name ftIdx)
+                                | None, _ -> ()
                             eprintfn "[lazy-callback] compiled=%d patched=%d misses=%d codeSize=%d"
-                                toPatch.Length patchCount missCount codeSize
+                                toPatchNames.Length patchCount missCount codeSize
                             if missCount > 0 then
                                 eprintfn "[lazy-callback] missing labels (sample): %A" (misses |> Seq.toList)
 
-                            for name in toPatch do
-                                compiledFunctions.Add(name) |> ignore
+                            for name in toPatchNames do
+                                let ftInfo =
+                                    match savedDeferredLinearityFtIndices.TryGetValue(name) with
+                                    | true, ft -> Some ft
+                                    | _ ->
+                                        match funcNameToFtIdx.TryGetValue(name) with
+                                        | true, ft -> Some ft
+                                        | _ -> None
+                                match ftInfo with
+                                | Some ftIdx ->
+                                    compiledFtIndices.Add(ftIdx) |> ignore
+                                    match ftIdxToName.TryGetValue(ftIdx) with
+                                    | true, canonical -> compiledFunctions.Add(canonical) |> ignore
+                                    | _ ->
+                                        match Map.tryFind ftIdx savedDeferredFunctionsByFtIdx with
+                                        | Some f -> compiledFunctions.Add(f.Name) |> ignore
+                                        | None -> ()
+                                | None -> ()
                     | None ->
                         // Fallback path (small modules / explicitly disabled low snapshot).
                         compileAllRemainingHl ()
@@ -1051,7 +1161,7 @@ let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * in
     for (_, ftIdx) in deferrableIndices do
         let stubOffset = stubPositions.[ftIdx]
         let stubAddr = int64 codeBase + int64 stubOffset
-        Js.Runtime.FuncTable.patch ftIdx stubAddr
+        patchFuncTable ftIdx stubAddr
 
     eprintfn "[lazy] installed %d stubs + shared trampoline (%d bytes total) at base 0x%X" stubCount code.Length codeBase
     for (name, ftIdx) in deferrableIndices do
@@ -1167,7 +1277,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
             match Map.tryFind funcName labelOffsets with
             | Some byteOffset ->
-                Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+                patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
             | None -> ()
         let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
         validateFuncTableState "compileMainOnlyModule:linearity" linearityEntries
@@ -1212,7 +1322,7 @@ let private useLowSnapshotLazy () =
     let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_USE_LOW_SNAPSHOT")
     match System.Int32.TryParse(raw) with
     | true, v -> v <> 0
-    | _ -> false
+    | _ -> true
 
 let private useStrictInitReachable () =
     let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_STRICT_INIT_REACHABLE")
@@ -1230,13 +1340,18 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
     funcNameToFtIdx.Clear()
     ftIdxToName.Clear()
+    ftIdxToPatchedAddr.Clear()
     compiledFunctions.Clear()
+    compiledFtIndices.Clear()
     savedDeferredBodies.Clear()
     savedNonEscapingBindings.Clear()
     savedAllBindingsByName.Clear()
     savedDeferredLowProgram <- None
     savedDeferredFunctionsByName <- Map.empty
+    savedDeferredLowNameByFtIdx.Clear()
+    savedDeferredFunctionsByFtIdx <- Map.empty
     savedDeferredDirectCallees <- Map.empty
+    savedDeferredDirectCalleesByFtIdx <- Map.empty
     savedDeferredHlDirectCallees <- Map.empty
     savedAllHlDirectCallees <- Map.empty
     savedAllHlDeps <- Map.empty
@@ -1263,7 +1378,8 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     let strictInitReachable = useStrictInitReachable ()
     let preseedAll = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
     let lowSnapshotLazy =
-        // For large modules, force low-snapshot mode to avoid HL fallback recompiling huge graphs.
+        // Keep per-function lazy compilation by default.
+        // Disabling this falls back to HL mini-module compilation.
         if lowSnapshotRequested then true
         else totalIrFunctions > 256
     if not lowSnapshotRequested && lowSnapshotLazy then
@@ -1343,14 +1459,41 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
             savedDeferredFunctionsByName <- funcsByName
             savedDeferredDirectCallees <- calleesByName
             savedDeferredLinearityFtIndices.Clear()
+            savedDeferredLowNameByFtIdx.Clear()
             for (name, idx) in deferredLinearityFt do
                 savedDeferredLinearityFtIndices.[name] <- idx
+                savedDeferredLowNameByFtIdx.[idx] <- name
+            let ftIdxByLowName = deferredLinearityFt |> Map.ofList
+            savedDeferredFunctionsByFtIdx <-
+                funcsByName
+                |> Map.toList
+                |> List.choose (fun (name, f) ->
+                    match Map.tryFind name ftIdxByLowName with
+                    | Some ftIdx -> Some (ftIdx, f)
+                    | None -> None)
+                |> Map.ofList
+            savedDeferredDirectCalleesByFtIdx <-
+                calleesByName
+                |> Map.toList
+                |> List.choose (fun (name, callees) ->
+                    match Map.tryFind name ftIdxByLowName with
+                    | None -> None
+                    | Some ftIdx ->
+                        let calleeFt =
+                            callees
+                            |> Seq.choose (fun callee -> Map.tryFind callee ftIdxByLowName)
+                            |> Set.ofSeq
+                        Some (ftIdx, calleeFt))
+                |> Map.ofList
         | _ ->
             // No upfront lowered snapshot: keep startup latency bounded and compile deferred
             // functions from HL bindings when first invoked.
             savedDeferredLowProgram <- None
             savedDeferredFunctionsByName <- Map.empty
+            savedDeferredLowNameByFtIdx.Clear()
+            savedDeferredFunctionsByFtIdx <- Map.empty
             savedDeferredDirectCallees <- Map.empty
+            savedDeferredDirectCalleesByFtIdx <- Map.empty
             savedDeferredLinearityFtIndices.Clear()
 
         // Large program: defer escaping functions via lazy stubs
