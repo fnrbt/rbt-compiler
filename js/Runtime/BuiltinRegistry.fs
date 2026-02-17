@@ -284,6 +284,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "small_arr_alloc" <@ fun (len: int32) ->
             let rawLen = int64 (decodeSmi len)
             let a = Arr.create rawLen
+            // Initialize element slots to undefined so Array(n) has holes, not garbage.
+            let mutable i = 0L
+            while i < rawLen do
+                Arr.set a i 3
+                i <- i + 1L
             Arr.finish a
         @>
 
@@ -303,22 +308,74 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "arr_alloc" <@ fun (len: int32) ->
             let rawLen = int64 (decodeSmi len)
             let a = Arr.create rawLen
+            // Initialize element slots to undefined so callers can safely read before writes.
+            let mutable i = 0L
+            while i < rawLen do
+                Arr.set a i 3
+                i <- i + 1L
             Arr.finish a
         @>
 
         // Get element from array (idx is Smi-encoded)
         define "arr_get" <@ fun (arr: Val) (idx: int32) ->
-            Arr.get (Arr.open_ arr) (int64 (decodeSmi idx))
+            let index =
+                let tag = idx &&& 7
+                if tag = 1 then int64 (decodeSmi idx)
+                elif tag = 0 && idx <> 0 then
+                    let absIdx = toAbsolute idx
+                    if load8i absIdx = 0L then
+                        let bits = Num.bits absIdx
+                        let sign = bits >>> 63
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& 0x000FFFFFFFFFFFFFL
+                        let intPart =
+                            if exp = 0x7FFL then 0L
+                            elif exp = 0L then 0L
+                            else
+                                let e = exp - 1023L
+                                if e < 0L || e > 62L then 0L
+                                else
+                                    let mant = (1L <<< 52) ||| man
+                                    if e >= 52L then mant <<< int (e - 52L)
+                                    else mant >>> int (52L - e)
+                        if sign = 1L then -intPart else intPart
+                    else 0L
+                else 0L
+            if index < 0L then 3
+            else Arr.get (Arr.open_ arr) index
         @>
 
         // Set element in array (idx is Smi-encoded)
         // If idx extends past current length, update length to idx+1.
         define "arr_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
             let a = Arr.open_ arr
-            let i = int64 (decodeSmi idx)
-            Arr.set a i value
-            let len = Arr.length a
-            if i >= len then Arr.setLength a (i + 1L)
+            let i =
+                let tag = idx &&& 7
+                if tag = 1 then int64 (decodeSmi idx)
+                elif tag = 0 && idx <> 0 then
+                    let absIdx = toAbsolute idx
+                    if load8i absIdx = 0L then
+                        let bits = Num.bits absIdx
+                        let sign = bits >>> 63
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& 0x000FFFFFFFFFFFFFL
+                        let intPart =
+                            if exp = 0x7FFL then 0L
+                            elif exp = 0L then 0L
+                            else
+                                let e = exp - 1023L
+                                if e < 0L || e > 62L then 0L
+                                else
+                                    let mant = (1L <<< 52) ||| man
+                                    if e >= 52L then mant <<< int (e - 52L)
+                                    else mant >>> int (52L - e)
+                        if sign = 1L then -intPart else intPart
+                    else 0L
+                else 0L
+            if i >= 0L then
+                Arr.set a i value
+                let len = Arr.length a
+                if i >= len then Arr.setLength a (i + 1L)
             value
         @>
 
@@ -1130,10 +1187,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "js_not" <@ fun (value: Val) ->
             if value < 5 then 5  // true: immediate falsy (Smi 0, null, undefined, false)
             elif value &&& 7 = 0 && value <> 0 then
-                let heapTag = load8i (toAbsolute value)
+                let absVal = toAbsolute value
+                let heapTag = load8i absVal
                 if heapTag = 1L then
                     // String: empty string is falsy
-                    if Str.length (toAbsolute value) = 0L then 5 else 4
+                    if Str.length absVal = 0L then 5 else 4
+                elif heapTag = 0L then
+                    // HeapNumber: +0, -0, and NaN are falsy
+                    let bits = Num.bits absVal
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if (exp = 0L && man = 0L) || (exp = 0x7FFL && man <> 0L) then 5 else 4
                 else 4  // other heap objects are truthy
             else 4  // truthy (true, non-zero Smi, symbol)
         @>

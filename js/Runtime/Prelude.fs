@@ -118,7 +118,13 @@ __ArrayProto.some = function(fn) {
 __ArrayProto.fill = function(value) { return $method_arr_fill($this_arg(), value); };
 
 var Array = {
-    __call__: function(n) { var r = []; r.length = n; return r; },
+    __call__: function(n) {
+        if (arguments.length === 0) return [];
+        if (arguments.length === 1) return $arr_alloc(n);
+        var r = [];
+        for (var i = 0; i < arguments.length; i++) { r.push(arguments[i]); }
+        return r;
+    },
     isArray: function(x) { return $arr_is_array(x); },
     from: function(arr, mapFn) {
         if (mapFn) {

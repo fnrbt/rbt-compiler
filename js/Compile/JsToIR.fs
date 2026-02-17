@@ -3126,8 +3126,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // join(separator)
             (HL.Builtin("method_arr_join", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
         | "concat" ->
-            // concat(other) - concatenate two arrays
-            (HL.Builtin("method_arr_concat", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
+            // concat(a, b, ...) - chain pairwise concat for array arguments
+            if argExprs.Length = 0 then
+                let lenTmp = fresh ctx "concatLen"
+                let smiZero = HL.Const 1L
+                (HL.Builtin("method_arr_slice", [HL.Var arrName; smiZero; HL.Var lenTmp]),
+                 [HL.Set(lenTmp, HL.Builtin("arr_len_smi", [HL.Var arrName]))])
+            else
+                let allPre = List.concat argPres
+                let accTmp = fresh ctx "concatAcc"
+                let mutable pre = allPre @ [HL.Set(accTmp, HL.Var arrName)]
+                for argE in argExprs do
+                    pre <- pre @ [HL.Set(accTmp, HL.Builtin("method_arr_concat", [HL.Var accTmp; argE]))]
+                (HL.Var accTmp, pre)
         | "fill" ->
             // fill(value) - fill array with value, returns array
             (HL.Builtin("method_arr_fill", [HL.Var arrName; argExprs.[0]]), List.concat argPres)
@@ -3249,7 +3260,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
                 // If test is truthy (not false=4, not undefined=3, not null=2, not 0=Smi(0)=1)
                 // Simple check: test != false(4) and test != Smi(0)=1
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.Set(fresh ctx "_", HL.Builtin("method_arr_push", [HL.Var resultArr; HL.Var elemTmp])),
                     HL.seqList [])
                 HL.Set(iTmp, HL.Op(IAdd W64, [HL.Var iTmp; HL.Const 8L]))
@@ -3305,7 +3316,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.seqList [
                         HL.Set(resultTmp, HL.Var elemTmp)
                         HL.Set(iTmp, HL.Var lenTmp)  // Break out of loop by setting i = len
@@ -3336,7 +3347,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.seqList [
                         // Convert loop index (Smi) to 0-based: idx = (i - 1) / 8 then Smi encode
                         // Actually i is already a Smi loop index. Convert: (i >> 3) is raw index, then re-encode
@@ -3376,7 +3387,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.seqList [
                         HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))
                         HL.Set(iTmp, HL.Var lenTmp)  // Break
@@ -3406,7 +3417,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let loopBody = HL.seqList [
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.seqList [],  // truthy - continue
                     HL.seqList [
                         HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))
@@ -3482,7 +3493,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.seqList [
                         HL.Set(resultTmp, HL.Var elemTmp)
                         HL.Set(iTmp, HL.Const 1L)  // Break by setting i to Smi(0)
@@ -3513,7 +3524,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 HL.Set(iTmp, HL.Op(ISub W64, [HL.Var iTmp; HL.Const 8L]))
                 HL.Set(elemTmp, HL.Builtin("arr_get", [HL.Var arrName; HL.Var iTmp]))
                 HL.Set(testTmp, HL.Call(fnPtr, jsUndefined :: [HL.Var fnTmp; HL.Var elemTmp]))
-                HL.If(HL.Var testTmp,
+                HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var testTmp])]),
                     HL.seqList [
                         HL.Set(resultTmp, HL.Var iTmp)  // i IS the Smi index
                         HL.Set(iTmp, HL.Const 1L)  // Break
@@ -4476,7 +4487,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var arrTmp; HL.Const 7L]); HL.Const 0L]);
             HL.Op(ICmp(W64, Ne), [HL.Var arrTmp; HL.Const 0L])])
         let arrHeapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var arrTmp; HL.HeapBase]))
-        let arrIsArray = HL.Op(IAnd W64, [arrIsHeap; HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 4L])])
+        let arrIsArray =
+            HL.Op(IAnd W64, [
+                arrIsHeap
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 4L])
+                    HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 5L])
+                ])
+            ])
         let arrSet = HL.Set(valTmp, HL.Builtin("arr_set", [HL.Var arrTmp; HL.Var idxTmp; valExpr]))
         // Non-array object numeric index: slot-based set
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
@@ -4897,7 +4915,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var arrTmp; HL.Const 7L]); HL.Const 0L]);
             HL.Op(ICmp(W64, Ne), [HL.Var arrTmp; HL.Const 0L])])
         let arrHeapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var arrTmp; HL.HeapBase]))
-        let arrIsArray = HL.Op(IAnd W64, [arrIsHeap; HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 4L])])
+        let arrIsArray =
+            HL.Op(IAnd W64, [
+                arrIsHeap
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 4L])
+                    HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 5L])
+                ])
+            ])
         let arrayGet = HL.Set(resultTmp, HL.Builtin("arr_get", [HL.Var arrTmp; HL.Var idxTmp]))
         // Non-array object numeric index: slot-based get
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
@@ -6298,6 +6323,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx (EArray elems)
             HL.seqList(pre @ [HL.Set(name, e)])
+        | Some (ECall(EVar "Array", _) as expr) ->
+            // Array(...) constructor call returns an array value.
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
+            HL.seqList(pre @ [HL.Set(name, e)])
 
         | Some (ENew(EVar "Map", _) as expr) ->
             // Map constructor: track as MapVar
@@ -6483,6 +6513,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Track as JsArray-format variable
             ctx.ArrayVars <- Set.add name ctx.ArrayVars
             let (e, pre) = compileExpr ctx (EArray elems)
+            HL.seqList(pre @ [HL.Set(name, e)])
+        | ECall(EVar "Array", _) as expr ->
+            // Array(...) constructor call returns an array value.
+            ctx.ArrayVars <- Set.add name ctx.ArrayVars
+            let (e, pre) = compileExpr ctx expr
             HL.seqList(pre @ [HL.Set(name, e)])
 
         | ENew(EVar "Map", _) as expr ->
