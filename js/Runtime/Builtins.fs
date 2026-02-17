@@ -199,7 +199,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     // Function: check companion first, then Function.prototype
                     let companionRaw = int64 (load32i(ptr + 8L))
                     let companionResult =
-                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                        if propHash = lengthHash && (companionRaw &&& 7L) = 1L then
+                            companionRaw
+                        elif (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
                             let heapBase0 = load64i(ctxAddr + heapBaseOffset)
                             let compAbs = companionRaw + heapBase0
                             let compShapeId = int64 (load32i(compAbs + 4L))
@@ -456,7 +458,38 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     else
                         protoOff2 <- arrayProtoOffset
                 elif tag = 3L then
-                    protoOff2 <- functionProtoOffset
+                    // Function: check companion first, then Function.prototype
+                    let companionRaw = int64 (load32i(ptr + 8L))
+                    let companionResult =
+                        if propHash = lengthHash && (companionRaw &&& 7L) = 1L then
+                            companionRaw
+                        elif (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                            let heapBase0 = load64i(ctxAddr + heapBaseOffset)
+                            let compAbs = companionRaw + heapBase0
+                            let compShapeId = int64 (load32i(compAbs + 4L))
+                            let stBase0 = load64i(ctxAddr + shapeTableOffset)
+                            let compTableIdx = compShapeId >>> 8
+                            let compDescAddr = stBase0 + compTableIdx * shapeDescSize
+                            let compPropCount = int64 (load32i(compDescAddr + propCountOffset))
+                            let rec scanComp (blk: int64) (j: int64) (i: int64) : int64 =
+                                if i < compPropCount then
+                                    if j >= maxPB then
+                                        let nextBlk = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                        scanComp nextBlk 0L i
+                                    else
+                                        let d = blk + shapeHeaderSize + j * propDescSize
+                                        if load64i(d + descNameHashOffset) = propHash then
+                                            let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
+                                            int64 (load32i(compAbs + 8L + si * 4L))
+                                        else scanComp blk (j + 1L) (i + 1L)
+                                else -1L
+                            scanComp compDescAddr 0L 0L
+                        else -1L
+                    if companionResult >= 0L then
+                        earlyResult2 <- companionResult
+                        protoOff2 <- -1L
+                    else
+                        protoOff2 <- functionProtoOffset
                 elif tag = 1L then
                     if propHash = lengthHash then
                         let strLen = headerWord >>> 16

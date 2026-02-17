@@ -182,6 +182,7 @@ var __BooleanProto = {
 };
 
 var Number = {
+    __call__: function(x) { if (x === undefined) return 0; return $to_number(x); },
     isNaN: function(x) { return $number_isNaN(x); },
     isFinite: function(x) { return $number_isFinite(x); },
     isInteger: function(x) { return $number_isInteger(x); },
@@ -197,6 +198,7 @@ var Number = {
 };
 
 var Boolean = {
+    __call__: function(x) { if (x) return true; return false; },
     prototype: __BooleanProto
 };
 
@@ -242,6 +244,7 @@ __StringProto.toString = function() { return $this_arg(); };
 __StringProto.valueOf = function() { return $this_arg(); };
 
 var String = {
+    __call__: function(x) { return $to_string(x); },
     fromCharCode: function(code) { return $str_fromCharCode(code); },
     fromCodePoint: function(code) { return $str_fromCharCode(code); },
     prototype: __StringProto

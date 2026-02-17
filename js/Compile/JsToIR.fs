@@ -1390,6 +1390,10 @@ let getFuncTableSmi (ctx: CompileCtx) (funcName: string) : int64 =
 /// The actual address is patched after JIT.
 let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcName: string) : HL.Expr list =
     let smiIdx = getFuncTableSmi ctx funcName
+    let lengthValue =
+        match Map.tryFind funcName ctx.FunctionParamCounts with
+        | Some arity -> (int64 arity <<< 3) ||| 1L
+        | None -> SpecialValues.undefinedValue()
     let ptrTmp = fresh ctx "cptr"
     let addrTmp = fresh ctx "faddr"
     let compTmp = fresh ctx "ccomp"
@@ -1399,9 +1403,10 @@ let emitClosureSetFunc (ctx: CompileCtx) (closureExpr: HL.Expr) (funcName: strin
         HL.Set(addrTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]))
         // Store SMI funcIdx at offset 4 (32-bit constant)
         HL.Set(fresh ctx "_", HL.Store(W32, HL.Var addrTmp, HL.Const smiIdx))
-        // Initialize companion at offset 8 to undefined (3)
+        // Initialize companion slot with Smi arity for function.length.
+        // setprop on a function promotes this slot to a companion object.
         HL.Set(compTmp, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]))
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var compTmp, HL.Const 3L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var compTmp, HL.Const lengthValue))
     ]
 
 /// Emit IR to set closure captured variable (captures start at offset 12)
@@ -5283,6 +5288,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 (nonRest, Some restName)
             else
                 (parameters, None)
+        // Track declared arity for Function.prototype.length.
+        ctx.FunctionParamCounts <- Map.add funcName nonRestParams.Length ctx.FunctionParamCounts
 
         // Function takes __this as first parameter (JsCall this slot), closure as second
         // ALL functions have __this as first param in the JsCall convention
