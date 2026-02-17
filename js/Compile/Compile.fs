@@ -2,7 +2,9 @@
 /// JS → Expr → CPS → Linear → LowIR → x64
 module Js.Compile.Compile
 
+open System
 open System.Runtime.InteropServices
+open System.Security.Cryptography
 open Microsoft.FSharp.NativeInterop
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
@@ -46,9 +48,9 @@ let getHeapStateBase () = readCtx(int ContextOffsets.HeapBase)
 let getHeapStateAllocPtr () = readCtx(int ContextOffsets.AllocPtr)
 
 /// Shape table for IC slow path (native memory, growable)
-/// Each shape entry is ShapeBlockSize (512) bytes.
+/// Each shape entry is ShapeBlockSize bytes.
 /// Overflow blocks for shapes with >30 properties are allocated from the same table.
-let mutable private shapeCapacity = 256
+let mutable private shapeCapacity = 2048
 let mutable private shapeTableBase =
     let size = shapeCapacity * ShapeDescriptorSize
     let p = Marshal.AllocHGlobal(size)
@@ -172,32 +174,20 @@ type CompiledFunc = delegate of unit -> int64
 // Full Compilation Pipeline
 // ============================================================================
 
-/// Reusable large-stack worker thread to avoid creating 64MB threads per compilation.
-/// The thread blocks on a semaphore waiting for work, executes it, and signals completion.
-let private workerWork = System.Threading.SemaphoreSlim(0, 1)
-let private workerDone = System.Threading.SemaphoreSlim(0, 1)
-let mutable private workerFunc: (unit -> unit) = fun () -> ()
-let private workerThread =
-    let t = System.Threading.Thread(
-        (fun () ->
-            while true do
-                workerWork.Wait()
-                workerFunc()
-                workerDone.Release() |> ignore
-        ), 64 * 1024 * 1024)
-    t.IsBackground <- true
-    t.Start()
-    t
-
-/// Run a function on the reusable large-stack thread
+/// Run compilation on a dedicated large-stack thread.
+/// This keeps deep CPS/linearity passes from overflowing the default stack.
 let private runWithLargeStack (f: unit -> 'T) : 'T =
     let mutable result = Unchecked.defaultof<'T>
     let mutable exn: System.Exception = null
-    workerFunc <- fun () ->
-        try result <- f()
-        with e -> exn <- e
-    workerWork.Release() |> ignore
-    workerDone.Wait()
+    let t =
+        System.Threading.Thread(
+            (fun () ->
+                try result <- f()
+                with e -> exn <- e),
+            64 * 1024 * 1024)
+    t.IsBackground <- true
+    t.Start()
+    t.Join()
     if exn <> null then
         eprintfn "Inner stack trace: %s" exn.StackTrace
         raise exn
@@ -239,9 +229,29 @@ let dumpLazyCompileStats () =
         eprintfn "[lazy-compile] eager=%d bytes, deferred=%d bytes (%d mini-modules), total=%d bytes"
             lazyEagerBytes lazyDeferredBytes lazyDeferredModules (lazyEagerBytes + lazyDeferredBytes)
 
+let private validateFuncTableState (phase: string) (entries: (string * int) list) : unit =
+    let duplicateIdx =
+        entries
+        |> Seq.groupBy snd
+        |> Seq.choose (fun (idx, pairs) ->
+            let names = pairs |> Seq.map fst |> Seq.distinct |> Seq.toList
+            if List.length names > 1 then Some(idx, names) else None)
+        |> Seq.toList
+    if not (List.isEmpty duplicateIdx) then
+        failwithf "[%s] duplicate FuncTable index ownership: %A" phase (duplicateIdx |> List.truncate 8)
+
+    let missing =
+        entries
+        |> List.choose (fun (name, idx) ->
+            let addr = Js.Runtime.FuncTable.lookup idx
+            if addr = 0L then Some(name, idx) else None)
+    if not (List.isEmpty missing) then
+        failwithf "[%s] unpatched FuncTable entries (%d): %A" phase missing.Length (missing |> List.truncate 12)
+
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
     runWithLargeStack (fun () ->
+        configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let prog: HL.Module = { Main = ir }
@@ -266,6 +276,7 @@ let mutable dumpLowIR = false
 /// Compile Module (with functions) through full pipeline to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
+        configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
         // Set up funcTable callbacks and heap base for Linearity closure format
         LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
@@ -280,12 +291,18 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let t3 = sw.ElapsedMilliseconds
         dumpLowIR <- false
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        lastMainModuleCodeSize <- code.Length
+        let codeHash =
+            let bytes = SHA256.HashData(code)
+            BitConverter.ToString(bytes).Replace("-", "").Substring(0, 16)
+        eprintfn "[code-hash] bytes=%d labels=%d hash=%s" code.Length labelOffsets.Count codeHash
         let t4 = sw.ElapsedMilliseconds
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
         let codeBase = jit.WriteCode(code)
+        eprintfn "[code-base] base=0x%X len=%d labels=%d" codeBase code.Length labelOffsets.Count
         // Patch FuncTable entries with absolute function addresses
         // JsToIR closure funcTable entries
         let funcTableIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
@@ -306,6 +323,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 Js.Runtime.FuncTable.patch ftIdx absAddr
             | None ->
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
+        let jsToIrEntries = funcTableIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+        let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+        validateFuncTableState "compileProgramToMachineCode:jsToIr" jsToIrEntries
+        validateFuncTableState "compileProgramToMachineCode:linearity" linearityEntries
         codeBase
     )
 
@@ -329,6 +350,20 @@ let private savedDeferredBodies = System.Collections.Generic.Dictionary<string, 
 /// Saved non-escaping LetRec bindings (needed in mini-module for direct calls from deferred functions)
 let private savedNonEscapingBindings = ResizeArray<string * string list * string option * HL.Expr>()
 
+/// Snapshot of lowered LowIR program captured before lazy stubbing.
+/// Lazy callback compiles from this snapshot to preserve closure/capture decisions.
+let mutable private savedDeferredLowProgram: Low.Program option = None
+
+/// Name-indexed view of deferred snapshot functions (for on-demand subset compilation).
+let mutable private savedDeferredFunctionsByName: Map<string, Low.FunDef> = Map.empty
+
+/// Direct static-call graph for functions in savedDeferredLowProgram.
+let mutable private savedDeferredDirectCallees: Map<string, Set<string>> = Map.empty
+
+/// Linearity FuncTable indices corresponding to savedDeferredLowProgram.
+let private savedDeferredLinearityFtIndices = System.Collections.Generic.Dictionary<string, int>()
+let private deferredFunctionNames = System.Collections.Generic.HashSet<string>()
+
 // ============================================================================
 // Lazy Compilation Infrastructure
 // ============================================================================
@@ -349,9 +384,113 @@ let mutable private lazyCallbackDelegate: LazyCompileDelegate = null
 /// Whether lazy trampoline has been initialized
 let mutable private lazyTrampolineInitialized = false
 
+/// Build a full lowered LowIR snapshot from the original HL module.
+/// This captures closure layout and direct-call structure once, up front.
+let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (preseed: (string * int) list) =
+    runWithLargeStack (fun () ->
+        configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
+        LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+        LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+        LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+        LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        LowerToLowIR.preseedIndices <- preseed
+        let cpsProg = compileModuleToCps prog
+        let linearProg = Linearity.linearizeProgram cpsProg
+        let lowProg = LowerToLowIR.lowerProgram linearProg true
+        let linearityFtIndices =
+            LowerToLowIR.getLinearityFuncTableIndices()
+            |> Seq.map (fun kv -> (kv.Key, kv.Value))
+            |> Seq.toList
+        (lowProg, linearityFtIndices)
+    )
+
+let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
+    let calls = System.Collections.Generic.HashSet<string>()
+    let work = System.Collections.Generic.Stack<Low.Expr>()
+    work.Push(expr)
+    while work.Count > 0 do
+        let mutable cur = work.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
+            | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
+            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
+            | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
+            | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) ->
+                cur <- b
+            | Low.Call(_, fn, _, b) | Low.JsCall(_, fn, _, _, b) ->
+                calls.Add(fn) |> ignore
+                cur <- b
+            | Low.LetFuncAddr(_, _, b) ->
+                cur <- b
+            | Low.Case(_, thn, els) ->
+                work.Push(els)
+                cur <- thn
+            | Low.MultiLabel blocks ->
+                for (_, _, b) in blocks do work.Push(b)
+                linear <- false
+            | Low.Loop(_, _, _, body, after) ->
+                work.Push(after)
+                cur <- body
+            | Low.PushCatchFrame(_, _, body, afterBody) ->
+                work.Push(afterBody)
+                cur <- body
+            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+                linear <- false
+    calls |> Seq.toList |> Set.ofList
+
+let private collectDirectCallReachableFromMain (prog: Low.Program) : Set<string> =
+    let funcBodies = prog.Functions |> List.map (fun f -> (f.Name, f.Body)) |> Map.ofList
+    let visited = System.Collections.Generic.HashSet<string>()
+    let queue = System.Collections.Generic.Queue<string>()
+    for name in collectDirectCalleesInLowExpr prog.Main do
+        queue.Enqueue(name)
+    while queue.Count > 0 do
+        let name = queue.Dequeue()
+        if visited.Add(name) then
+            match Map.tryFind name funcBodies with
+            | Some body ->
+                for callee in collectDirectCalleesInLowExpr body do
+                    if not (visited.Contains(callee)) then
+                        queue.Enqueue(callee)
+            | None -> ()
+    visited |> Seq.toList |> Set.ofList
+
+let private buildDeferredCallGraph (prog: Low.Program) =
+    let funcsByName = prog.Functions |> List.map (fun f -> (f.Name, f)) |> Map.ofList
+    let calleesByName =
+        prog.Functions
+        |> List.map (fun f -> (f.Name, collectDirectCalleesInLowExpr f.Body))
+        |> Map.ofList
+    (funcsByName, calleesByName)
+
+let private collectDeferredCompileClosure (roots: string list) : Set<string> =
+    let visited = System.Collections.Generic.HashSet<string>()
+    let q = System.Collections.Generic.Queue<string>()
+    for r in roots do
+        if Map.containsKey r savedDeferredFunctionsByName then
+            q.Enqueue(r)
+    while q.Count > 0 do
+        let name = q.Dequeue()
+        if visited.Add(name) then
+            match Map.tryFind name savedDeferredDirectCallees with
+            | Some callees ->
+                for callee in callees do
+                    if Map.containsKey callee savedDeferredFunctionsByName && not (visited.Contains(callee)) then
+                        q.Enqueue(callee)
+            | None -> ()
+    visited |> Seq.toList |> Set.ofList
+
 /// Compile a mini-module (subset of functions) through the full pipeline
 let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
     runWithLargeStack (fun () ->
+        configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
         LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
@@ -376,6 +515,18 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
             | None ->
                 if savedDeferredBodies.Count > 0 then
                     eprintfn "[lazy-debug] MISS: funcName='%s' ftIdx=%d" funcName ftIdx
+        let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+        validateFuncTableState "compileMiniModule:linearity" linearityEntries
+        (codeBase, labelOffsets, code.Length)
+    )
+
+/// Compile an already-lowered LowIR program as a standalone module.
+let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
+    runWithLargeStack (fun () ->
+        configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
+        let backend = X64Backend() :> IBackend
+        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) prog true
+        let codeBase = jit.WriteCode(code)
         (codeBase, labelOffsets, code.Length)
     )
 
@@ -385,80 +536,75 @@ let private compileLazyFunction (ftIdx: int32) =
     try
         lazyCallCount <- lazyCallCount + 1
         let idx = int ftIdx
-        // On first callback, compile ALL deferred functions at once (avoids repeated JIT→managed transitions)
-        let toCompile =
-            if lazyCallCount = 1 then
-                ftIdxToName
-                |> Seq.filter (fun kv -> not (compiledFunctions.Contains(kv.Value)))
-                |> Seq.map (fun kv -> (kv.Key, kv.Value))
-                |> Seq.toList
-            else
-                match ftIdxToName.TryGetValue(idx) with
-                | true, name when not (compiledFunctions.Contains(name)) -> [(idx, name)]
-                | _ -> []
-        if List.isEmpty toCompile then () else
+        let nameHint =
+            match ftIdxToName.TryGetValue(idx) with
+            | true, n -> n
+            | _ -> "<unknown>"
+        eprintfn "[lazy-callback] call=%d ftIdx=%d name=%s" lazyCallCount idx nameHint
+        let rootName =
+            match ftIdxToName.TryGetValue(idx) with
+            | true, name when deferredFunctionNames.Contains(name) && not (compiledFunctions.Contains(name)) -> Some name
+            | _ -> None
+        match rootName with
+        | None -> ()
+        | Some root ->
         match lazyJit with
         | None -> eprintfn "[lazy] ERROR: no JIT available"
         | Some jit ->
             // Sync heap state (JS code may have allocated since startup)
             Js.Runtime.Heap.syncWithJitAllocPtr(readCtx(int ContextOffsets.AllocPtr))
 
-            // Build mini-module with deferred function bodies + non-escaping helpers
-            let deferredBindings = toCompile |> List.choose (fun (_, name) ->
-                match savedDeferredBodies.TryGetValue(name) with
-                | true, binding -> Some binding
-                | _ -> None)
-            let allBindings = List.ofSeq savedNonEscapingBindings @ deferredBindings
-
-            // Add dummy LetRec bindings for variables referenced by deferred function
-            // bodies that aren't already LetRec siblings. This ensures CoreToCFG sees
-            // functions as "extractable" (no free vars) so they get separate labels for
-            // FuncTable patching.
-            let bindingNames = allBindings |> List.map (fun (n,_,_,_) -> n) |> Set.ofList
-            let allFreeVars =
-                deferredBindings |> List.fold (fun acc (_, parms, rest, expr) ->
-                    let bodyFree = HL.freeVars expr
-                    let paramSet = Set.ofList parms
-                    let paramSet = match rest with Some r -> Set.add r paramSet | None -> paramSet
-                    Set.union acc (Set.difference bodyFree paramSet)
-                ) Set.empty
-            let missingVars = Set.difference allFreeVars bindingNames
-            let dummyBindings = missingVars |> Set.toList |> List.map (fun v ->
-                (v, [], None, HL.Lit(HL.LInt 0L)))
-            let allBindingsWithDummies = allBindings @ dummyBindings
-
-            // Body references all deferred functions as values so they "escape" —
-            // this forces the CPS pass to create MakeClosure (with preseed FT indices)
-            // and compile their bodies instead of treating them as dead code.
-            let miniBody =
-                let funcRefs = deferredBindings |> List.map (fun (name, _, _, _) -> HL.Var name)
-                HL.JsNewArray(funcRefs)
-            let miniModule = { HL.Main = HL.LetRec(allBindingsWithDummies, miniBody) }
-
-            // Pre-seed FuncTable indices so compiled code patches the right entries
-            let preseed = toCompile |> List.map (fun (idx, name) -> (name, idx))
-            LowerToLowIR.preseedIndices <- preseed
-
-            // Compile mini-module and patch FuncTable entries
-            let (codeBase, labelOffsets, codeSize) = compileMiniModule jit miniModule
+            match savedDeferredLowProgram with
+            | None ->
+                eprintfn "[lazy] ERROR: missing deferred LowIR snapshot"
+            | Some _ ->
+            let closure = collectDeferredCompileClosure [root]
+            if Set.isEmpty closure then () else
+            // Compile only the requested function and its direct-call closure.
+            // This keeps lazy compile cost proportional to actually executed code.
+            let moduleFunctions =
+                savedDeferredFunctionsByName
+                |> Map.toList
+                |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
+            let lowModule: Low.Program =
+                { Functions = moduleFunctions
+                  Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
+            let (codeBase, labelOffsets, codeSize) = compileLowProgramModule jit lowModule
             lazyDeferredBytes <- lazyDeferredBytes + codeSize
             lazyDeferredModules <- lazyDeferredModules + 1
 
-            // Patch deferred functions' FT entries from label offsets
+            // Patch only newly requested deferred functions from the compiled closure.
             let mutable patchCount = 0
-            for (ftIdx, name) in toCompile do
-                match Map.tryFind name labelOffsets with
-                | Some byteOffset ->
+            let mutable missCount = 0
+            let misses = ResizeArray<string>()
+            let toPatch =
+                closure
+                |> Seq.filter (fun name -> deferredFunctionNames.Contains(name) && not (compiledFunctions.Contains(name)))
+                |> Seq.toList
+            for name in toPatch do
+                match Map.tryFind name labelOffsets, funcNameToFtIdx.TryGetValue(name) with
+                | Some byteOffset, (true, ftIdx) ->
                     let absAddr = int64 codeBase + int64 byteOffset
                     Js.Runtime.FuncTable.patch ftIdx absAddr
                     patchCount <- patchCount + 1
-                | None -> ()  // capturable function — FT entry stays as lazy stub
+                | _ ->
+                    missCount <- missCount + 1
+                    if misses.Count < 20 then
+                        let idxLabel =
+                            match funcNameToFtIdx.TryGetValue(name) with
+                            | true, ftIdx -> sprintf "#%d" ftIdx
+                            | _ -> "#?"
+                        misses.Add(sprintf "%s%s" name idxLabel)
+            eprintfn "[lazy-callback] compiled=%d patched=%d misses=%d codeSize=%d"
+                toPatch.Length patchCount missCount codeSize
+            if missCount > 0 then
+                eprintfn "[lazy-callback] missing labels (sample): %A" (misses |> Seq.toList)
 
             // Sync heap back (compilation may have allocated)
             let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
             writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
 
-            for (_, name) in toCompile do
+            for name in toPatch do
                 compiledFunctions.Add(name) |> ignore
 
             // Update native counter
@@ -470,6 +616,7 @@ let private compileLazyFunction (ftIdx: int32) =
 /// Each deferrable function gets a 10-byte stub: mov edi, <ftIdx>; jmp shared_body
 /// The shared body calls the .NET callback to compile-on-demand, then tail-calls the real code.
 let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * int) list) =
+    let deferrableIndices = deferrableIndices |> List.sortBy snd
     let buf = CodeBuffer()
 
     // --- Emit per-function stubs first ---
@@ -497,16 +644,24 @@ let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * in
         buf.PatchInt32(stubJmpPos + 1, int32 rel)
 
     // Shared body:
-    // push rbx; push r15       — save callee-saved
+    // Save all callee-saved registers from the engine's fixed internal calling contract.
+    // Important: this JIT uses one internal convention across platforms (no OS ABI split).
     buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
     buf.Emit(X64.push Reg.R15)
     // mov rbx, rsp             — save stack pointer
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
     // mov r15d, edi            — save FT index (callee-saved, 32-bit mov zero-extends)
     // Encoding: MOV r32, r32 (no REX.W, but needs REX.B for R15)
     buf.Emit([| 0x41uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.RDI) (Reg.low3 Reg.R15) |])
-    // sub rsp, 8               — align stack to 16 bytes (pushed 2 regs = 16, need +8 for alignment before call)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
+    // Dynamically align stack for callback call regardless of caller alignment.
+    // Keep RSP 16-byte aligned at the call site.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+    buf.Emit(andImm32 Reg.RAX 15)
+    buf.Emit(subRegReg Reg.RSP Reg.RAX)
     // movabs rax, <callback_addr>
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(lazyCallbackDelegate)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
@@ -517,8 +672,12 @@ let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * in
     // Extract ftIdx from R15 BEFORE restoring it
     // mov eax, r15d            — FT index (must read before pop r15 clobbers it)
     buf.Emit([| 0x44uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.R15) (Reg.low3 Reg.RAX) |])
-    // pop r15; pop rbx         — restore callee-saved
+    // Restore callee-saved registers from the engine's fixed internal calling contract.
     buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.pop Reg.RBX)
     // shl rax, 3               — byte offset (idx * 8)
     buf.Emit(X64.shlImm Reg.RAX 3)
@@ -602,6 +761,7 @@ let mutable private dynCompileFunc: (JitCompiler -> string -> CompiledFuncWithHe
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
+        configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
         LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
@@ -628,6 +788,8 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
             | Some byteOffset ->
                 Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
             | None -> ()
+        let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+        validateFuncTableState "compileMainOnlyModule:linearity" linearityEntries
         codeBase
     )
 
@@ -655,9 +817,15 @@ let compile (jit: JitCompiler) (source: string) : CompiledFunc =
     let addr = compileIRToMachineCode backend jit ir
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
-/// Minimum number of deferrable functions to trigger lazy compilation.
-/// Small programs compile eagerly (no trampoline overhead); large programs benefit from deferral.
-let [<Literal>] private LazyThreshold = 9999
+/// Default minimum number of deferrable functions to trigger lazy compilation.
+/// Can be overridden with JS_LAZY_THRESHOLD.
+let [<Literal>] private DefaultLazyThreshold = 32
+
+let private getLazyThreshold () =
+    let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_THRESHOLD")
+    match System.Int32.TryParse(raw) with
+    | true, v when v >= 0 -> v
+    | _ -> DefaultLazyThreshold
 
 /// Compile JS source with functions to executable
 /// Escaping functions are deferred (lazy stubs installed) when above threshold; otherwise compiled eagerly.
@@ -672,6 +840,11 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     compiledFunctions.Clear()
     savedDeferredBodies.Clear()
     savedNonEscapingBindings.Clear()
+    savedDeferredLowProgram <- None
+    savedDeferredFunctionsByName <- Map.empty
+    savedDeferredDirectCallees <- Map.empty
+    savedDeferredLinearityFtIndices.Clear()
+    deferredFunctionNames.Clear()
     lazyCallCount <- 0
 
     let ftIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
@@ -681,18 +854,60 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
     lazyCompilations <- lazyCompilations + 1
 
-    // Identify deferrable functions (those with FuncTable entries = escaping)
-    let deferrableCount = ftIndices.Count
+    // Identify top-level IR function bindings and the subset with FuncTable entries (escaping).
+    let allBindings =
+        match prog.Main with
+        | HL.LetRec(bindings, _) -> bindings
+        | _ -> []
+    let allBindingNames = allBindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
+    let totalIrFunctions = allBindings.Length
+    let lazyThreshold = getLazyThreshold ()
+    let preseedAll = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    let (deferredLowSnapshot, deferredLinearityFt) = buildDeferredLowSnapshot jit prog preseedAll
+    let directCallReachable = collectDirectCallReachableFromMain deferredLowSnapshot
+    let rawDeferrableNames =
+        ftIndices
+        |> Seq.map (fun kv -> kv.Key)
+        |> Seq.filter (fun name -> Set.contains name allBindingNames && not (Set.contains name directCallReachable))
+        |> Set.ofSeq
+    // Safety rail: never defer every IR function in a module.
+    // If we stub all bindings, top-level initialization can observe placeholder
+    // bodies before stubs patch in (e.g. IIFE-heavy bundles). In that case,
+    // compile eagerly and keep lazy for larger mixed modules.
+    let deferrableNames =
+        if totalIrFunctions > 0 && rawDeferrableNames.Count = totalIrFunctions then
+            Set.empty
+        else
+            rawDeferrableNames
+    let deferrableCount = deferrableNames.Count
+    let eagerCount = max 0 (totalIrFunctions - deferrableCount)
 
-    if deferrableCount < LazyThreshold then
+    lazyTotalIRFunctions <- totalIrFunctions
+    lazyEagerCount <- eagerCount
+    lazyDeferrableCount <- deferrableCount
+    eprintfn "[lazy] threshold=%d total=%d eager=%d deferrable=%d directCallReachable=%d (funcTable=%d)"
+        lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count ftIndices.Count
+
+    if deferrableCount < lazyThreshold then
         // Small program: compile everything eagerly (no trampoline overhead)
         LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
         let addr = compileProgramToMachineCode backend jit prog
+        lazyEagerBytes <- lastMainModuleCodeSize
+        lazyDeferredBytes <- 0
+        lazyDeferredModules <- 0
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
-        // Large program: defer escaping functions via lazy stubs
-        let deferrableNames = ftIndices |> Seq.map (fun kv -> kv.Key) |> Set.ofSeq
+        // Capture lowered snapshot before stubbing so lazy callback reuses finalized closure layout.
+        for name in deferrableNames do deferredFunctionNames.Add(name) |> ignore
+        let deferredSnapshot = { deferredLowSnapshot with Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
+        savedDeferredLowProgram <- Some deferredSnapshot
+        let (funcsByName, calleesByName) = buildDeferredCallGraph deferredSnapshot
+        savedDeferredFunctionsByName <- funcsByName
+        savedDeferredDirectCallees <- calleesByName
+        for (name, idx) in deferredLinearityFt do
+            savedDeferredLinearityFtIndices.[name] <- idx
 
+        // Large program: defer escaping functions via lazy stubs
         // Walk the LetRec bindings: save deferred bodies, stub them out
         let stubbedProg =
             match prog.Main with
@@ -717,9 +932,6 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                         eagerCount <- eagerCount + 1
                         binding
                 )
-                lazyTotalIRFunctions <- List.length bindings
-                lazyEagerCount <- eagerCount
-                lazyDeferrableCount <- savedDeferredBodies.Count
                 eprintfn "[lazy] %d total IR functions: %d eager, %d deferrable"
                     (List.length bindings) eagerCount savedDeferredBodies.Count
                 { HL.Main = HL.LetRec(stubbedBindings, body) }
@@ -737,7 +949,11 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
         // Install lazy stubs for deferrable functions
         if savedDeferredBodies.Count > 0 then
-            let deferrableIndices = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+            let deferrableIndices =
+                ftIndices
+                |> Seq.filter (fun kv -> Set.contains kv.Key deferrableNames)
+                |> Seq.map (fun kv -> (kv.Key, kv.Value))
+                |> Seq.toList
             compileLazyStubs jit deferrableIndices |> ignore
 
         lazyJit <- Some jit
@@ -854,49 +1070,10 @@ let initDynCompile (jit: JitCompiler) =
 // TypeError Throw (property access on null/undefined)
 // ============================================================================
 
-/// Delegate type for the createTypeError callback from JIT
-/// Args: (taggedVal: int64, handlerChain: int64) -> int64
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type CreateTypeErrorDelegate = delegate of int64 * int64 -> int64
-
-/// Prevent GC from collecting the delegate
-let mutable private createTypeErrorDelegate: CreateTypeErrorDelegate = null
-
-/// Callback: given a tagged value (null=2 or undefined=3), allocate a TypeError object
-/// Second arg is the handler chain pointer from [R14-80] for debugging
-let private createTypeErrorCallback (taggedVal: int64) (handlerChain: int64) : int64 =
-    try
-        let tag = int (taggedVal &&& 7L)
-        let typeName = if tag = 2 then "null" else "undefined"
-        let message = sprintf "Cannot read properties of %s" typeName
-
-        // Sync heap so F# allocations are safe
-        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-
-        // Allocate error object and set properties
-        let ptr = Js.Runtime.Heap.allocObject()
-        let nameVal = Js.Runtime.Heap.allocStringValue "TypeError"
-        Js.Object.JsObject.setProperty ptr "name" nameVal |> ignore
-        let msgVal = Js.Runtime.Heap.allocStringValue message
-        Js.Object.JsObject.setProperty ptr "message" msgVal |> ignore
-
-        // Write updated allocPtr back to context so JIT R12 reload picks it up
-        let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
-        writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
-
-        // Convert to tagged heap offset
-        let result = Js.Value.Tagged.ofPointer ptr
-        int64 result.Bits
-    with _ ->
-        int64 Js.Value.Tagged.jsUndefined
-
 /// Initialize TypeError throw infrastructure
-/// Creates a JIT stub that: calls managed callback to create error object,
-/// then performs ThrowWithUnwind (never returns to caller).
+/// Creates a pure native JIT stub that selects a pre-built TypeError object
+/// (null vs undefined message), then performs ThrowWithUnwind.
 let initTypeErrorThrow (jit: JitCompiler) =
-    createTypeErrorDelegate <- CreateTypeErrorDelegate(createTypeErrorCallback)
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(createTypeErrorDelegate)
-
     // Assemble trampoline stub:
     // Called with [RSP+8] = original tagged value (null/undefined)
     // This stub NEVER RETURNS — it either unwinds to a catch handler or aborts.
@@ -906,28 +1083,40 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
 
-    // --- Phase 1: Create TypeError object via managed callback ---
-    let allocPtrDisp2 = int ContextOffsets.AllocPtr - ContextSize
+    // --- Phase 1: Choose pre-built TypeError object by input tag ---
     let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
     let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
-    // Store R12 (allocPtr) to context
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp2 Reg.R12)
-    // Load arg from stack: [RBX+16] = pushed arg (past saved RBX and return addr)
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    // Also pass handler chain as second arg for debug
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R14 (int8 handlerChainDisp))
-    // Align stack for managed call (System V ABI: RSP must be 16-aligned before call)
-    buf.Emit(andImm32 Reg.RSP -16)
-    // Call managed callback: createTypeErrorCallback(taggedVal) -> tagged error obj
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
-    // RAX = tagged TypeError object
-    // Reload R12 from context
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp2)
+    let typeErrorNullDisp = int ContextOffsets.TypeErrorNullValue - ContextSize
+    let typeErrorUndefDisp = int ContextOffsets.TypeErrorUndefinedValue - ContextSize
+    let emitLoadCtx (dst: Reg) (disp: int) =
+        if disp >= -128 && disp <= 127 then
+            buf.Emit(movRegMemDisp8 dst Reg.R14 (int8 disp))
+        else
+            buf.Emit(movRegMemDisp32 dst Reg.R14 disp)
+    let emitStoreCtx (disp: int) (src: Reg) =
+        if disp >= -128 && disp <= 127 then
+            buf.Emit(movMemDisp8Reg Reg.R14 (int8 disp) src)
+        else
+            buf.Emit(movMemDisp32Reg Reg.R14 disp src)
+    // Load original value from stack and inspect low tag bits.
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 16y)
+    buf.Emit(andImm32 Reg.RCX 7)
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)  // 2 = null
+    // null -> context.TypeErrorNullValue, otherwise -> context.TypeErrorUndefinedValue
+    buf.Emit(X64.jneRel32 0)
+    let jneChooseUndefPatch = buf.Position - 4
+    emitLoadCtx Reg.RAX typeErrorNullDisp
+    buf.Emit(X64.jmpRel32 0)
+    let jmpHaveValuePatch = buf.Position - 4
+    let chooseUndefPos = buf.Position
+    emitLoadCtx Reg.RAX typeErrorUndefDisp
+    let haveValuePos = buf.Position
+    buf.PatchInt32(jneChooseUndefPatch, chooseUndefPos - (jneChooseUndefPatch + 4))
+    buf.PatchInt32(jmpHaveValuePatch, haveValuePos - (jmpHaveValuePatch + 4))
 
     // --- Phase 2: ThrowWithUnwind (RAX = exception value) ---
     // Read ExceptionHandlerChain from context
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R14 (int8 handlerChainDisp))
+    emitLoadCtx Reg.RDX handlerChainDisp
     buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
     // JE abort (forward branch, will patch)
     buf.Emit(X64.jeRel32 0)
@@ -936,9 +1125,9 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)    // R8 = handler address
     buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)   // RBP = saved RBP
     buf.Emit(movRegMem Reg.R9 Reg.RDX)              // R9 = prev handler
-    buf.Emit(movMemDisp8Reg Reg.R14 (int8 handlerChainDisp) Reg.R9)    // unlink handler
+    emitStoreCtx handlerChainDisp Reg.R9    // unlink handler
     // Store exception value to context.ExceptionValue
-    buf.Emit(movMemDisp8Reg Reg.R14 (int8 exceptionValueDisp) Reg.RAX)
+    emitStoreCtx exceptionValueDisp Reg.RAX
     // RAX already has the error value
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)          // RSP = handler frame
     buf.Emit(jmpReg Reg.R8)                           // jump to catch handler
