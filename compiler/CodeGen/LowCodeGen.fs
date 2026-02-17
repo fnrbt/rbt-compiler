@@ -341,6 +341,88 @@ let private restoreEntryExnChain (ctx: AllocCtx) : S =
         ]
     | None -> Nil
 
+let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
+    let inline union2 a b = Set.union a b
+    match expr with
+    | Label(name, body) ->
+        Set.add name (collectLabelsInExpr body)
+    | MultiLabel blocks ->
+        let names = blocks |> List.map (fun (name, _, _) -> name) |> Set.ofList
+        blocks
+        |> List.fold (fun acc (_, _, body) -> union2 acc (collectLabelsInExpr body)) names
+    | Case(_, thn, els) ->
+        union2 (collectLabelsInExpr thn) (collectLabelsInExpr els)
+    | Loop(_, _, _, body, after) ->
+        union2 (collectLabelsInExpr body) (collectLabelsInExpr after)
+    | PushCatchFrame(_, _, body, afterBody) ->
+        union2 (collectLabelsInExpr body) (collectLabelsInExpr afterBody)
+    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+    | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+    | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
+    | LetICGet(_, _, _, _, b)
+    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
+    | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
+    | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
+        collectLabelsInExpr b
+    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ ->
+        Set.empty
+
+let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Expr) : Expr =
+    match expr with
+    | Js.IR.LowIR.Return _ ->
+        PopCatch(expr)
+    | Js.IR.LowIR.Goto name when not (Set.contains name localLabels) ->
+        PopCatch(expr)
+    | LetAtom(v, a, b) -> LetAtom(v, a, ensurePopCatchOnNormalExit localLabels b)
+    | LetPrim(v, p, args, b) -> LetPrim(v, p, args, ensurePopCatchOnNormalExit localLabels b)
+    | LetLoad(v, w, ptr, b) -> LetLoad(v, w, ptr, ensurePopCatchOnNormalExit localLabels b)
+    | Store(w, ptr, value, b) -> Store(w, ptr, value, ensurePopCatchOnNormalExit localLabels b)
+    | LetPtrAdd(v, ptr, off, b) -> LetPtrAdd(v, ptr, off, ensurePopCatchOnNormalExit localLabels b)
+    | LetAllocPtr(v, b) -> LetAllocPtr(v, ensurePopCatchOnNormalExit localLabels b)
+    | SetAllocPtr(a, b) -> SetAllocPtr(a, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsArgCount(v, b) -> LetJsArgCount(v, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsArgsBase(v, b) -> LetJsArgsBase(v, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsPropGet(v, o, p, b) -> LetJsPropGet(v, o, p, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsPropGetDyn(v, o, k, b) -> LetJsPropGetDyn(v, o, k, ensurePopCatchOnNormalExit localLabels b)
+    | JsPropSet(o, p, value, b) -> JsPropSet(o, p, value, ensurePopCatchOnNormalExit localLabels b)
+    | JsPropSetDyn(o, k, value, b) -> JsPropSetDyn(o, k, value, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsArrayGet(v, arr, idx, b) -> LetJsArrayGet(v, arr, idx, ensurePopCatchOnNormalExit localLabels b)
+    | JsArraySet(arr, idx, value, b) -> JsArraySet(arr, idx, value, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, ensurePopCatchOnNormalExit localLabels b)
+    | LetJsNewObject(v, props, b) -> LetJsNewObject(v, props, ensurePopCatchOnNormalExit localLabels b)
+    | LetICGet(v, o, h, d, b) -> LetICGet(v, o, h, d, ensurePopCatchOnNormalExit localLabels b)
+    | Call(v, f, args, b) -> Call(v, f, args, ensurePopCatchOnNormalExit localLabels b)
+    | CallIndirect(v, addr, args, b) -> CallIndirect(v, addr, args, ensurePopCatchOnNormalExit localLabels b)
+    | CallDirect(v, addr, args, b) -> CallDirect(v, addr, args, ensurePopCatchOnNormalExit localLabels b)
+    | JsCall(v, f, thisArg, args, b) -> JsCall(v, f, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
+    | JsCallIndirect(v, addr, thisArg, args, b) -> JsCallIndirect(v, addr, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
+    | Case(cond, thn, els) ->
+        Case(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
+    | MultiLabel blocks ->
+        MultiLabel(blocks |> List.map (fun (name, pars, b) -> (name, pars, ensurePopCatchOnNormalExit localLabels b)))
+    | Loop(loopVars, initVals, cond, body, after) ->
+        Loop(loopVars, initVals, cond, ensurePopCatchOnNormalExit localLabels body, ensurePopCatchOnNormalExit localLabels after)
+    | Label(name, body) ->
+        Label(name, ensurePopCatchOnNormalExit localLabels body)
+    | PushCatchFrame(ctxAddr, handler, body, afterBody) ->
+        PushCatchFrame(
+            ctxAddr,
+            handler,
+            ensurePopCatchOnNormalExit localLabels body,
+            ensurePopCatchOnNormalExit localLabels afterBody
+        )
+    // Already-popped region: keep as-is to avoid double-pop.
+    | PopCatch _ ->
+        expr
+    | PushCatch(handler, body) ->
+        PushCatch(handler, ensurePopCatchOnNormalExit localLabels body)
+    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ | LetFuncAddr(_, _, _) ->
+        expr
+
 // ============================================================================
 // JS Function Prologue
 // ============================================================================
@@ -1517,8 +1599,15 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             let saveInstrs = allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
             let restoreInstrs = allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
             let savedRegsSize = allocatableRegs.Length * 8
+            let pushLbl = freshGuardLabel "catch_push"
+            let bodyLbl = freshGuardLabel "catch_body"
+            let popLbl = freshGuardLabel "catch_pop"
+            let afterLbl = freshGuardLabel "catch_after"
+            // Ensure normal exits from the try body always pop the catch frame before leaving scope.
+            let bodyLocalLabels = collectLabelsInExpr body
+            let bodyWithPop = ensurePopCatchOnNormalExit bodyLocalLabels body
             acc.Add(LabelBlock [
-                ("catch_push", seqList (
+                (pushLbl, seqList (
                     saveInstrs @ [
                     Instr(X64.subImm32 Reg.RSP 24)
                     loadContextField Reg.RDX exnChainOffset
@@ -1527,14 +1616,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     Instr(movMemDisp8Reg Reg.RSP 8y Reg.RCX)
                     Instr(movMemDisp8Reg Reg.RSP 16y Reg.RBP)
                     storeContextField exnChainOffset Reg.RSP
-                    Js.Asm.StructuredAsm.Goto "catch_body"
+                    Js.Asm.StructuredAsm.Goto bodyLbl
                 ]))
-                ("catch_body", compile ctx builtins body)
-                ("catch_pop", seqList [
+                (bodyLbl, compile ctx builtins bodyWithPop)
+                (popLbl, seqList [
                     Instr(movRegMem Reg.RDX Reg.RSP)
                     storeContextField exnChainOffset Reg.RDX
                     Instr(X64.addImm32 Reg.RSP (24 + savedRegsSize))
-                    Js.Asm.StructuredAsm.Goto "catch_after"
+                    Js.Asm.StructuredAsm.Goto afterLbl
                 ])
                 (handlerLabel, seqList (
                     [Instr(movRegMem Reg.RDX Reg.RSP)
@@ -1543,7 +1632,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     @ restoreInstrs
                     @ [compile ctx builtins afterBody]
                 ))
-                ("catch_after", seqList [])
+                (afterLbl, seqList [])
             ])
 
         | PushCatch(handlerLabel, body) ->
