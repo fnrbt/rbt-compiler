@@ -3,39 +3,72 @@ module Js.Asm.Jit
 
 open System
 open System.Runtime.InteropServices
+open System.Collections.Generic
 open Js.Asm.Encoding
 open Js.Asm.Memory
 
 /// Simple JIT compiler (W^X compliant via dual mapping)
 type JitCompiler(regionSize: int) =
-    let region = new DualMappedRegion(regionSize)
+    let segments = ResizeArray<DualMappedRegion>()
+    do segments.Add(new DualMappedRegion(regionSize))
+
+    let mutable activeSegment = 0
+
+    let ensureCapacity (neededBytes: int) =
+        let cur = segments.[activeSegment]
+        if cur.Position + neededBytes > cur.Size then
+            segments.Add(new DualMappedRegion(regionSize))
+            activeSegment <- segments.Count - 1
+
+    let writeBlock (code: byte[]) : DualMappedRegion * int * nativeint =
+        ensureCapacity code.Length
+        let seg = segments.[activeSegment]
+        let startOffset = seg.Position
+        let execAddr = seg.Write(code)
+        (seg, startOffset, execAddr)
+
+    /// Indirect-call guard base for codegen.
+    /// Segmented code heaps are non-contiguous, so range guarding is disabled.
+    member _.ExecBase : nativeint = nativeint 0
+
+    /// Indirect-call guard size for codegen (0 disables range checks).
+    member _.RegionSize : int = 0
+
+    /// Return true when `addr` points into emitted executable code.
+    member _.ContainsExecAddress(addr: int64) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while (not found) && i < segments.Count do
+            let seg = segments.[i]
+            let startAddr = int64 seg.ExecPtr
+            let endAddr = startAddr + int64 seg.Position
+            if addr >= startAddr && addr < endAddr then
+                found <- true
+            i <- i + 1
+        found
 
     /// Write code bytes and return the executable address
     member _.WriteCode(code: byte[]) : nativeint =
-        region.Write(code)
+        let (_, _, execAddr) = writeBlock code
+        execAddr
 
     /// Write code bytes with address patches (for direct calls)
     /// Patches are applied after loading: rel32 = target - (rip_after_call)
     member this.WriteCodeWithPatches(code: byte[], patches: Js.Asm.StructuredAsm.AddrPatch list) : nativeint =
-        let execAddr = region.Write(code)
-        // Calculate base offset for this code block
-        let baseOffset = region.Position - code.Length
+        let (seg, baseOffset, execAddr) = writeBlock code
         // Apply patches - patch through write view, addresses relative to exec view
         for patch in patches do
-            let callSite = int64 execAddr + int64 patch.Offset - int64 code.Length + int64 code.Length
-            let callSiteActual = int64 execAddr - int64 code.Length + int64 patch.Offset + int64 code.Length
-            // Simpler: execAddr points to start of this code block
             let callSiteRip = int64 execAddr + int64 patch.Offset + 4L  // RIP after the call instruction
             let rel32 = patch.Target - callSiteRip
             if rel32 < int64 System.Int32.MinValue || rel32 > int64 System.Int32.MaxValue then
                 failwithf "Direct call target too far: offset %d exceeds ±2GB" rel32
             // Patch through the write pointer
-            region.Patch(baseOffset + patch.Offset, BitConverter.GetBytes(int32 rel32))
+            seg.Patch(baseOffset + patch.Offset, BitConverter.GetBytes(int32 rel32))
         execAddr
 
     /// Compile code bytes and return a callable function
     member _.CompileRaw<'TDelegate when 'TDelegate :> Delegate>(code: byte[]) : 'TDelegate =
-        let addr = region.Write(code)
+        let (_, _, addr) = writeBlock code
         createDelegate<'TDelegate> addr
 
     /// Compile using a CodeBuffer builder
@@ -45,5 +78,6 @@ type JitCompiler(regionSize: int) =
         this.CompileRaw<'TDelegate>(buf.ToArray())
 
     interface IDisposable with
-        member _.Dispose() = (region :> IDisposable).Dispose()
-
+        member _.Dispose() =
+            for seg in segments do
+                (seg :> IDisposable).Dispose()

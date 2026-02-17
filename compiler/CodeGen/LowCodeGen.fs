@@ -58,7 +58,10 @@ type AllocCtx = {
     AllocatedCallerSaved: System.Collections.Generic.HashSet<Reg>
 }
 
-let private isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
+// Entry context pointer register for generated entrypoints.
+// This is part of the engine's internal calling contract and is OS-independent.
+let private entryContextReg = Reg.RDI
+// through one internal register convention.
 
 /// Available registers for allocation
 /// We reserve:
@@ -71,9 +74,12 @@ let private isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPl
 ///   RSP - stack pointer
 /// Allocatable (all caller-saved):
 ///   R8, R9, R10, R11 - original set
-///   RSI, RDI - free on SysV (caller-saved)
+///   RSI, RDI - caller-saved in the engine's fixed internal calling contract
 ///   R13 - freed from context pointer duty (caller-saved in internal functions)
 let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13]
+
+// IMPORTANT: keep one internal JIT calling convention across platforms.
+// Do not introduce OS-specific ABI code generation paths.
 
 /// Allocation pointer register (pinned)
 let allocPtrReg = Reg.R12
@@ -85,7 +91,26 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 232
+let contextSize = 248
+
+/// Optional guard range for indirect call targets [start, end).
+/// When unset (start >= end), indirect calls are emitted without range checks.
+let mutable private indirectCallGuardStart = 0L
+let mutable private indirectCallGuardEnd = 0L
+let mutable private indirectCallValidatorAddr = 0L
+let mutable private guardLabelCounter = 0
+let private heapOffsetGuardMax = 0x20000000L
+
+let configureIndirectCallGuard (startAddr: int64) (endAddr: int64) =
+    indirectCallGuardStart <- startAddr
+    indirectCallGuardEnd <- endAddr
+
+let configureIndirectCallValidator (validatorAddr: int64) =
+    indirectCallValidatorAddr <- validatorAddr
+
+let private freshGuardLabel (prefix: string) =
+    guardLabelCounter <- guardLabelCounter + 1
+    sprintf "%s_%d" prefix guardLabelCounter
 
 /// Load a field from RuntimeContext (via R14 negative offset) into a register
 /// Context is at [R14 - contextSize + offset], so displacement = offset - contextSize
@@ -160,6 +185,7 @@ let getTypeErrorThrow () = typeErrorThrowAddr
 /// Whether to use polymorphic IC (default: true)
 /// DISABLED for debugging Math.min crash
 let mutable usePolymorphicIC = false
+let mutable disableICGetForDebug = false
 
 // IC instruction helpers
 /// Mask 3 low tag bits: and rax, 0xFFFFFFF8
@@ -1193,9 +1219,52 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
                 acc.Add(Instr(X64.push Reg.RCX))
             acc.Add(loadAtomTo ctx addr Reg.RAX)
-            // Debug trap: test rax,rax; jnz +1; int3
-            acc.Add(Instr([| 0x48uy; 0x85uy; 0xC0uy; 0x75uy; 0x01uy; 0xCCuy |]))
-            acc.Add(Instr(callReg Reg.RAX))
+            if indirectCallGuardStart < indirectCallGuardEnd then
+                let chkHi = freshGuardLabel "join_K_calli_chk_hi"
+                let okLbl = freshGuardLabel "join_K_calli_ok"
+                let badLbl = freshGuardLabel "join_K_calli_bad"
+                let contLbl = freshGuardLabel "join_K_calli_cont"
+                acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
+                acc.Add(Br(Cond.CBelow(Reg.RAX, Reg.RDX), badLbl, chkHi))
+                acc.Add(LabelBlock [
+                    (chkHi, seqList [
+                        Instr(X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd))
+                        Br(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl)
+                    ])
+                    (badLbl, seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        Goto contLbl
+                    ])
+                    (okLbl, seqList [
+                        Instr(callReg Reg.RAX)
+                        Goto contLbl
+                    ])
+                    (contLbl, Nil)
+                    ])
+            else
+                let okLbl = freshGuardLabel "join_K_calli_noguard_ok"
+                let badLbl = freshGuardLabel "join_K_calli_noguard_bad"
+                let contLbl = freshGuardLabel "join_K_calli_noguard_cont"
+                if indirectCallValidatorAddr <> 0L then
+                    acc.Add(Instr(X64.movRegReg Reg.RDI Reg.RAX))
+                    acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
+                    acc.Add(Instr(X64.callReg Reg.RDX))
+                    acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                else
+                    acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                acc.Add(LabelBlock [
+                    (badLbl, seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        Goto contLbl
+                    ])
+                    (okLbl, seqList [
+                        // Validator call clobbers caller-saved regs; reload target before call.
+                        loadAtomTo ctx addr Reg.RAX
+                        Instr(callReg Reg.RAX)
+                        Goto contLbl
+                    ])
+                    (contLbl, Nil)
+                ])
             let cleanup = args.Length * 8 + alignPad
             if cleanup > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
@@ -1254,9 +1323,52 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(loadAtomTo ctx thisArg Reg.RAX)
             acc.Add(Instr(X64.push Reg.RAX))
             acc.Add(loadAtomTo ctx addr Reg.RCX)
-            // Debug trap: test rcx,rcx; jnz +1; int3
-            acc.Add(Instr([| 0x48uy; 0x85uy; 0xC9uy; 0x75uy; 0x01uy; 0xCCuy |]))
-            acc.Add(Instr(callReg Reg.RCX))
+            if indirectCallGuardStart < indirectCallGuardEnd then
+                let chkHi = freshGuardLabel "join_K_jscalli_chk_hi"
+                let okLbl = freshGuardLabel "join_K_jscalli_ok"
+                let badLbl = freshGuardLabel "join_K_jscalli_bad"
+                let contLbl = freshGuardLabel "join_K_jscalli_cont"
+                acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
+                acc.Add(Br(Cond.CBelow(Reg.RCX, Reg.RDX), badLbl, chkHi))
+                acc.Add(LabelBlock [
+                    (chkHi, seqList [
+                        Instr(X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd))
+                        Br(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl)
+                    ])
+                    (badLbl, seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        Goto contLbl
+                    ])
+                    (okLbl, seqList [
+                        Instr(callReg Reg.RCX)
+                        Goto contLbl
+                    ])
+                    (contLbl, Nil)
+                    ])
+            else
+                let okLbl = freshGuardLabel "join_K_jscalli_noguard_ok"
+                let badLbl = freshGuardLabel "join_K_jscalli_noguard_bad"
+                let contLbl = freshGuardLabel "join_K_jscalli_noguard_cont"
+                if indirectCallValidatorAddr <> 0L then
+                    acc.Add(Instr(X64.movRegReg Reg.RDI Reg.RCX))
+                    acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
+                    acc.Add(Instr(X64.callReg Reg.RDX))
+                    acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                else
+                    acc.Add(Br(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
+                acc.Add(LabelBlock [
+                    (badLbl, seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        Goto contLbl
+                    ])
+                    (okLbl, seqList [
+                        // Validator call clobbers caller-saved regs; reload target before call.
+                        loadAtomTo ctx addr Reg.RCX
+                        Instr(callReg Reg.RCX)
+                        Goto contLbl
+                    ])
+                    (contLbl, Nil)
+                ])
             let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
@@ -1460,7 +1572,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
 
         | LetICGet(vr, obj, propHash, icDataAddr, body) ->
             let loc = allocate ctx vr
-            if not usePolymorphicIC then
+            if disableICGetForDebug then
+                acc.Add(seqList [
+                    Instr(X64.movImm64 Reg.RAX 3UL)
+                    storeTo ctx loc
+                    compile ctx builtins body
+                ])
+            elif not usePolymorphicIC then
                 // Save ALL allocatable regs unconditionally. In loops, regs allocated
                 // after the IC block (later in the loop body) are live on re-entry.
                 // Only saving currently-allocated regs would miss those later allocations.
@@ -1479,7 +1597,11 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.movRegReg Reg.RDX Reg.RAX)
                         Instr(andImm32 Reg.RDX 7)
                     ]))
-                    ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_fast"))
+                    ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_range"))
+                    ("ic_range", seqList [
+                        Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
+                        Br(Cond.CBelow(Reg.RAX, Reg.RCX), "ic_fast", "ic_undef")
+                    ])
                     ("ic_undef", seqList [
                         // RDX = tag (obj & 7), RAX = original value
                         // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
@@ -1582,7 +1704,11 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.movRegReg Reg.RDX Reg.RAX)
                         Instr(andImm32 Reg.RDX 7)
                     ]))
-                    ("pic_guard", Br(Cond.CNotZero(Reg.RDX), "pic_undef", "pic_fast"))
+                    ("pic_guard", Br(Cond.CNotZero(Reg.RDX), "pic_undef", "pic_range"))
+                    ("pic_range", seqList [
+                        Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
+                        Br(Cond.CBelow(Reg.RAX, Reg.RCX), "pic_fast", "pic_undef")
+                    ])
                     ("pic_undef", seqList [
                         // RDX = tag (obj & 7), RAX = original value
                         // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
@@ -1760,7 +1886,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
     }
 
     let body = compile ctx builtins expr
-    let argReg = if isWindows then Reg.RCX else Reg.RDI
+    let argReg = entryContextReg
     let frameSize = computeFrameSize ctx initialStackOffset
     eprintfn "[codegen-main] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
 
@@ -1796,7 +1922,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
     }
 
     let body = compile ctx builtins expr
-    let argReg = if isWindows then Reg.RCX else Reg.RDI
+    let argReg = entryContextReg
     let frameSize = computeFrameSize ctx initialStackOffset
     eprintfn "[codegen-main-p] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
 
@@ -1948,9 +2074,62 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
+    // Collect internal function labels referenced by calls/func-addr so we can
+    // materialize any missing synthesized stubs (e.g. S_fn*) instead of failing
+    // during StructuredAsm label resolution.
+    let collectReferencedFuncLabels (e: Expr) : Set<string> =
+        let refs = System.Collections.Generic.HashSet<string>()
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push(e)
+        while work.Count > 0 do
+            let mutable cur = work.Pop()
+            let mutable linear = true
+            while linear do
+                match cur with
+                | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+                | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+                | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+                | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+                | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+                | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
+                | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
+                | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
+                | PushCatch(_, b) | PopCatch(b) ->
+                    cur <- b
+                | LetFuncAddr(_, fn, b) ->
+                    refs.Add(fn) |> ignore
+                    cur <- b
+                | Call(_, fn, _, b) | JsCall(_, fn, _, _, b) ->
+                    refs.Add(fn) |> ignore
+                    cur <- b
+                | Label(_, b) ->
+                    cur <- b
+                | Case(_, thn, els) ->
+                    work.Push(els)
+                    cur <- thn
+                | MultiLabel blocks ->
+                    for (_, _, b) in blocks do work.Push(b)
+                    linear <- false
+                | Loop(_, _, _, body, after) ->
+                    work.Push(after)
+                    cur <- body
+                | PushCatchFrame(_, _, body, afterBody) ->
+                    work.Push(afterBody)
+                    cur <- body
+                | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
+                    linear <- false
+        refs |> Seq.toList |> Set.ofList
+
     // Compile each function as a labeled block
+    let swFuncs = System.Diagnostics.Stopwatch.StartNew()
     let funcBlocks =
-        prog.Functions |> List.map (fun func ->
+        let out = ResizeArray<_>()
+        let totalFuncs = prog.Functions.Length
+        for i = 0 to totalFuncs - 1 do
+            if i > 0 && i % 100 = 0 then
+                eprintfn "[codegen-funcs] %d/%d (%dms)" i totalFuncs swFuncs.ElapsedMilliseconds
+            let func = prog.Functions.[i]
             let initialStackOffset = -8
             let ctx = {
                 FreeRegs = allocatableRegs
@@ -2001,7 +2180,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
                 genZeroInit ctx initialStackOffset
             ]
-            (func.Name, seqList [prologue; loadParams; body]))
+            out.Add((func.Name, seqList [prologue; loadParams; body]))
+        out |> Seq.toList
 
     // Compile main (with context setup)
     let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
@@ -2013,7 +2193,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
     }
-    let argReg = if isWindows then Reg.RCX else Reg.RDI
+    let argReg = entryContextReg
     let mainBody = compile mainCtx builtins prog.Main
     let mainFrameSize2 = computeFrameSize mainCtx mainInitialStackOffset2
     let mainPrologue = seqList [
@@ -2040,6 +2220,63 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         let uniqueIndices = seen.Values |> Seq.toArray |> Array.sort
         uniqueIndices |> Array.map (fun i -> blocks.[i]) |> Array.toList
 
+    let definedFuncNames = deduped |> List.map fst |> Set.ofList
+    let referencedFuncNames =
+        let mainRefs = collectReferencedFuncLabels prog.Main
+        let funRefs = prog.Functions |> List.fold (fun acc f -> Set.union acc (collectReferencedFuncLabels f.Body)) Set.empty
+        Set.union mainRefs funRefs
+    let missingSynthRefs =
+        referencedFuncNames
+        |> Set.filter (fun n -> n.StartsWith("S_fn") && not (Set.contains n definedFuncNames))
+        |> Set.toList
+    if not missingSynthRefs.IsEmpty then
+        let findRefSources (target: string) =
+            let sources = ResizeArray<string>()
+            let scan (owner: string) (e: Expr) =
+                let work = System.Collections.Generic.Stack<Expr>()
+                work.Push(e)
+                while work.Count > 0 do
+                    match work.Pop() with
+                    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+                    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+                    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+                    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+                    | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+                    | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
+                    | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
+                    | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
+                    | PushCatch(_, b) | PopCatch(b) | Label(_, b) ->
+                        work.Push(b)
+                    | LetFuncAddr(_, fn, b) ->
+                        if fn = target then sources.Add(sprintf "%s:LetFuncAddr" owner)
+                        work.Push(b)
+                    | Call(_, fn, _, b) ->
+                        if fn = target then sources.Add(sprintf "%s:Call" owner)
+                        work.Push(b)
+                    | JsCall(_, fn, _, _, b) ->
+                        if fn = target then sources.Add(sprintf "%s:JsCall" owner)
+                        work.Push(b)
+                    | Case(_, thn, els) ->
+                        work.Push(thn); work.Push(els)
+                    | MultiLabel blocks ->
+                        for (_, _, b) in blocks do work.Push(b)
+                    | Loop(_, _, _, body, after) ->
+                        work.Push(body); work.Push(after)
+                    | PushCatchFrame(_, _, body, afterBody) ->
+                        work.Push(body); work.Push(afterBody)
+                    | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
+            scan "<main>" prog.Main
+            for f in prog.Functions do scan f.Name f.Body
+            sources |> Seq.distinct |> Seq.truncate 10 |> Seq.toList
+
+        let details =
+            missingSynthRefs
+            |> List.truncate 5
+            |> List.map (fun n -> sprintf "%s <= %A" n (findRefSources n))
+        let knownSFn = prog.Functions |> List.map (fun f -> f.Name) |> List.filter (fun n -> n.StartsWith("S_fn")) |> List.truncate 20
+        eprintfn "WARNING: missing synthesized function labels (compileProgramToBytes): %A; defs=%A" details knownSFn
+
     // Assemble everything: main first, then functions
     let full = LabelBlock (
         ("main", seqList [mainPrologue; mainBody]) :: deduped
@@ -2050,6 +2287,50 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
 /// Compile a program to machine code bytes, also returning label→byte-offset map
 let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Map<string, int> =
+    let collectReferencedFuncLabels (e: Expr) : Set<string> =
+        let refs = System.Collections.Generic.HashSet<string>()
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push(e)
+        while work.Count > 0 do
+            let mutable cur = work.Pop()
+            let mutable linear = true
+            while linear do
+                match cur with
+                | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+                | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+                | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+                | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+                | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+                | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
+                | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
+                | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
+                | PushCatch(_, b) | PopCatch(b) ->
+                    cur <- b
+                | LetFuncAddr(_, fn, b) ->
+                    refs.Add(fn) |> ignore
+                    cur <- b
+                | Call(_, fn, _, b) | JsCall(_, fn, _, _, b) ->
+                    refs.Add(fn) |> ignore
+                    cur <- b
+                | Label(_, b) ->
+                    cur <- b
+                | Case(_, thn, els) ->
+                    work.Push(els)
+                    cur <- thn
+                | MultiLabel blocks ->
+                    for (_, _, b) in blocks do work.Push(b)
+                    linear <- false
+                | Loop(_, _, _, body, after) ->
+                    work.Push(after)
+                    cur <- body
+                | PushCatchFrame(_, _, body, afterBody) ->
+                    work.Push(afterBody)
+                    cur <- body
+                | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
+                    linear <- false
+        refs |> Seq.toList |> Set.ofList
+
     let funcBlocks =
         prog.Functions |> List.map (fun func ->
             let initialStackOffset = -8
@@ -2106,7 +2387,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
 
     }
-    let argReg = if isWindows then Reg.RCX else Reg.RDI
+    let argReg = entryContextReg
     let mainBody = compile mainCtx builtins prog.Main
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
     eprintfn "[codegen-main] frameSize=%d stackOffset=%d initialStackOffset=%d" mainFrameSize mainCtx.StackOffset mainInitialStackOffset
@@ -2132,6 +2413,62 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             seen.[name] <- i
         let uniqueIndices = seen.Values |> Seq.toArray |> Array.sort
         uniqueIndices |> Array.map (fun i -> blocks.[i]) |> Array.toList
+    let definedFuncNames = deduped |> List.map fst |> Set.ofList
+    let referencedFuncNames =
+        let mainRefs = collectReferencedFuncLabels prog.Main
+        let funRefs = prog.Functions |> List.fold (fun acc f -> Set.union acc (collectReferencedFuncLabels f.Body)) Set.empty
+        Set.union mainRefs funRefs
+    let missingSynthRefs =
+        referencedFuncNames
+        |> Set.filter (fun n -> n.StartsWith("S_fn") && not (Set.contains n definedFuncNames))
+        |> Set.toList
+    if not missingSynthRefs.IsEmpty then
+        let findRefSources (target: string) =
+            let sources = ResizeArray<string>()
+            let scan (owner: string) (e: Expr) =
+                let work = System.Collections.Generic.Stack<Expr>()
+                work.Push(e)
+                while work.Count > 0 do
+                    match work.Pop() with
+                    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+                    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+                    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+                    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+                    | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+                    | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
+                    | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
+                    | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
+                    | PushCatch(_, b) | PopCatch(b) | Label(_, b) ->
+                        work.Push(b)
+                    | LetFuncAddr(_, fn, b) ->
+                        if fn = target then sources.Add(sprintf "%s:LetFuncAddr" owner)
+                        work.Push(b)
+                    | Call(_, fn, _, b) ->
+                        if fn = target then sources.Add(sprintf "%s:Call" owner)
+                        work.Push(b)
+                    | JsCall(_, fn, _, _, b) ->
+                        if fn = target then sources.Add(sprintf "%s:JsCall" owner)
+                        work.Push(b)
+                    | Case(_, thn, els) ->
+                        work.Push(thn); work.Push(els)
+                    | MultiLabel blocks ->
+                        for (_, _, b) in blocks do work.Push(b)
+                    | Loop(_, _, _, body, after) ->
+                        work.Push(body); work.Push(after)
+                    | PushCatchFrame(_, _, body, afterBody) ->
+                        work.Push(body); work.Push(afterBody)
+                    | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
+            scan "<main>" prog.Main
+            for f in prog.Functions do scan f.Name f.Body
+            sources |> Seq.distinct |> Seq.truncate 10 |> Seq.toList
+
+        let details =
+            missingSynthRefs
+            |> List.truncate 5
+            |> List.map (fun n -> sprintf "%s <= %A" n (findRefSources n))
+        let knownSFn = prog.Functions |> List.map (fun f -> f.Name) |> List.filter (fun n -> n.StartsWith("S_fn")) |> List.truncate 20
+        eprintfn "WARNING: missing synthesized function labels (compileProgramToBytesWithLabels): %A; defs=%A" details knownSFn
     let full = LabelBlock (
         ("main", seqList [mainPrologue; mainBody]) :: deduped
     )
