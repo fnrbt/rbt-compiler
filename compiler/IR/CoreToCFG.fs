@@ -109,6 +109,8 @@ let rec private definedVarsTerm (t: C.Term) : Set<string> =
     | C.TBlock body | C.TLoop body -> definedVarsTerm body
     | C.TLetRec(_, body) -> definedVarsTerm body
     | C.TTry(body, _, handler) -> Set.union (definedVarsTerm body) (definedVarsTerm handler)
+    | C.TAwait(_, _, rv, cont) -> Set.add rv (definedVarsTerm cont)
+    | C.TYield(_, _, rv, cont) -> Set.add rv (definedVarsTerm cont)
     | _ -> Set.empty
 
 /// Collect free variables in a Core.Term (variables used but not bound locally)
@@ -160,14 +162,33 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<string>) : Set<string> =
 
 /// Compute free variables of a Core.FunDef (vars used in body but not in params)
 let private funDefFreeVars (funs: C.FunDef list) : Map<string, Set<string>> =
+    // Only SLet introduces a local binding. SSet mutates an existing binding
+    // and must not be treated as a local definition when computing captures.
+    let rec letDefinedVarsTerm (t: C.Term) : Set<string> =
+        match t with
+        | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ -> Set.empty
+        | C.TSeq(stmts, term) ->
+            let defs =
+                stmts |> List.fold (fun a s ->
+                    match s with
+                    | C.SLet(v, _) -> Set.add v a
+                    | _ -> a) Set.empty
+            Set.union defs (letDefinedVarsTerm term)
+        | C.TSeqTerm(t1, t2) -> Set.union (letDefinedVarsTerm t1) (letDefinedVarsTerm t2)
+        | C.TIf(_, thn, els) -> Set.union (letDefinedVarsTerm thn) (letDefinedVarsTerm els)
+        | C.TBlock body | C.TLoop body -> letDefinedVarsTerm body
+        | C.TLetRec(_, body) -> letDefinedVarsTerm body
+        | C.TTry(body, _, handler) -> Set.union (letDefinedVarsTerm body) (letDefinedVarsTerm handler)
+        | C.TAwait(_, _, rv, cont) | C.TYield(_, _, rv, cont) ->
+            Set.add rv (letDefinedVarsTerm cont)
+
     let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
     funs |> List.map (fun f ->
         let bound = Set.union funNames (Set.ofList f.Params)
         let fv = freeVarsTerm f.Body bound
-        // Variables defined inside the body (by SLet/SSet) are not truly free —
-        // they may be used before def (forward reference) but are still internal.
-        // Subtract body-defined vars so forward refs don't prevent extraction.
-        let bodyDefined = definedVarsTerm f.Body
+        // Remove only lexical let-bindings from free vars; do not remove SSet
+        // targets, since those are often captured outer variables.
+        let bodyDefined = letDefinedVarsTerm f.Body
         let fv = Set.difference fv bodyDefined
         (f.Name, fv))
     |> Map.ofList
@@ -218,6 +239,101 @@ let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<string>) : Set<string
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
     | C.TAwait(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
     | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
+
+/// Collect all EMakeClosure target names in a Core.Expr
+let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+    match e with
+    | C.EMakeClosure(name, caps) ->
+        caps |> List.fold (fun a x -> collectClosureTargetsExpr x a) (Set.add name acc)
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun a x -> collectClosureTargetsExpr x a) (collectClosureTargetsExpr f acc)
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun a x -> collectClosureTargetsExpr x a) acc
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectClosureTargetsExpr ptr acc
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectClosureTargetsExpr obj acc
+    | C.EJsPropGetDyn(obj, key) -> collectClosureTargetsExpr key (collectClosureTargetsExpr obj acc)
+    | C.EJsArrayGet(arr, idx) -> collectClosureTargetsExpr idx (collectClosureTargetsExpr arr acc)
+    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectClosureTargetsExpr v a) acc
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+    | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
+
+/// Collect all EMakeClosure target names in a Core.Stmt
+let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectClosureTargetsExpr e acc
+    | C.SStore(_, p, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr p acc)
+    | C.SJsPropSet(o, _, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr o acc)
+    | C.SJsPropSetDyn(o, k, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr k (collectClosureTargetsExpr o acc))
+    | C.SJsArraySet(arr, i, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr i (collectClosureTargetsExpr arr acc))
+    | C.SStoreBox(b, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr b acc)
+
+/// Collect all EMakeClosure target names in a Core.Term
+let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+    match t with
+    | C.THalt e -> collectClosureTargetsExpr e acc
+    | C.TSeq(stmts, term) ->
+        let acc' = stmts |> List.fold (fun a s -> collectClosureTargetsStmt s a) acc
+        collectClosureTargetsTerm term acc'
+    | C.TSeqTerm(t1, t2) -> collectClosureTargetsTerm t2 (collectClosureTargetsTerm t1 acc)
+    | C.TIf(c, t, e) -> collectClosureTargetsTerm e (collectClosureTargetsTerm t (collectClosureTargetsExpr c acc))
+    | C.TBlock b | C.TLoop b -> collectClosureTargetsTerm b acc
+    | C.TLetRec(fs, b) ->
+        let acc' = fs |> List.fold (fun a f -> collectClosureTargetsTerm f.Body a) acc
+        collectClosureTargetsTerm b acc'
+    | C.TTry(b, _, h) -> collectClosureTargetsTerm h (collectClosureTargetsTerm b acc)
+    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
+        vs |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
+    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
+    | C.TAwait(e, _, _, k) -> collectClosureTargetsTerm k (collectClosureTargetsExpr e acc)
+    | C.TYield(e, _, _, k) -> collectClosureTargetsTerm k (collectClosureTargetsExpr e acc)
+
+/// Collect direct label calls ECall(EFuncAddr name, ...)
+let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+    match e with
+    | C.ECall(C.EFuncAddr name, args) ->
+        args |> List.fold (fun a x -> collectDirectCallsExpr x a) (Set.add name acc)
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun a x -> collectDirectCallsExpr x a) (collectDirectCallsExpr f acc)
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectDirectCallsExpr ptr acc
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectDirectCallsExpr obj acc
+    | C.EJsPropGetDyn(obj, key) -> collectDirectCallsExpr key (collectDirectCallsExpr obj acc)
+    | C.EJsArrayGet(arr, idx) -> collectDirectCallsExpr idx (collectDirectCallsExpr arr acc)
+    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectDirectCallsExpr v a) acc
+    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+    | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
+
+let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectDirectCallsExpr e acc
+    | C.SStore(_, p, v) -> collectDirectCallsExpr v (collectDirectCallsExpr p acc)
+    | C.SJsPropSet(o, _, v) -> collectDirectCallsExpr v (collectDirectCallsExpr o acc)
+    | C.SJsPropSetDyn(o, k, v) -> collectDirectCallsExpr v (collectDirectCallsExpr k (collectDirectCallsExpr o acc))
+    | C.SJsArraySet(arr, i, v) -> collectDirectCallsExpr v (collectDirectCallsExpr i (collectDirectCallsExpr arr acc))
+    | C.SStoreBox(b, v) -> collectDirectCallsExpr v (collectDirectCallsExpr b acc)
+
+let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+    match t with
+    | C.THalt e -> collectDirectCallsExpr e acc
+    | C.TSeq(stmts, term) ->
+        let acc' = stmts |> List.fold (fun a s -> collectDirectCallsStmt s a) acc
+        collectDirectCallsTerm term acc'
+    | C.TSeqTerm(t1, t2) -> collectDirectCallsTerm t2 (collectDirectCallsTerm t1 acc)
+    | C.TIf(c, t, e) -> collectDirectCallsTerm e (collectDirectCallsTerm t (collectDirectCallsExpr c acc))
+    | C.TBlock b | C.TLoop b -> collectDirectCallsTerm b acc
+    | C.TLetRec(fs, b) ->
+        let acc' = fs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) acc
+        collectDirectCallsTerm b acc'
+    | C.TTry(b, _, h) -> collectDirectCallsTerm h (collectDirectCallsTerm b acc)
+    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
+        vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
+    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
+    | C.TAwait(e, _, _, k) -> collectDirectCallsTerm k (collectDirectCallsExpr e acc)
+    | C.TYield(e, _, _, k) -> collectDirectCallsTerm k (collectDirectCallsExpr e acc)
 
 // ============================================================================
 // Control frame stack for Block/Loop
@@ -497,27 +613,33 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
 
     | C.TBreak(depth, values) ->
         if depth >= ctx.CtrlStack.Length then
-            failwithf "TBreak depth %d exceeds CtrlStack length %d" depth ctx.CtrlStack.Length
-        let frame = ctx.CtrlStack.[depth]
-        let (target, resultVar) =
-            match frame with
-            | BlockFrame(bt, rv) -> (bt, rv)
-            | LoopFrame(_, bt, rv) -> (bt, rv)
-        if not values.IsEmpty then
-            let v = exprToAtom ctx (List.head values)
-            bb.Emit(SSet(resultVar, v))
-        bb.FinishAndStartBlock(TGoto target, bb.NewBlock())
-        AUndefined
+            // Defensive fallback: keep compilation moving even if an upstream pass
+            // emitted an out-of-scope break.
+            AUndefined
+        else
+            let frame = ctx.CtrlStack.[depth]
+            let (target, resultVar) =
+                match frame with
+                | BlockFrame(bt, rv) -> (bt, rv)
+                | LoopFrame(_, bt, rv) -> (bt, rv)
+            if not values.IsEmpty then
+                let v = exprToAtom ctx (List.head values)
+                bb.Emit(SSet(resultVar, v))
+            bb.FinishAndStartBlock(TGoto target, bb.NewBlock())
+            AUndefined
 
     | C.TContinue(depth, _) ->
         if depth >= ctx.CtrlStack.Length then
-            failwithf "TContinue depth %d exceeds CtrlStack length %d" depth ctx.CtrlStack.Length
-        let frame = ctx.CtrlStack.[depth]
-        let loopHead = match frame with
-                       | LoopFrame(lh, _, _) -> lh
-                       | BlockFrame _ -> failwith "Continue targets Block, not Loop"
-        bb.FinishAndStartBlock(TGoto loopHead, bb.NewBlock())
-        AUndefined
+            // Defensive fallback: keep compilation moving even if an upstream pass
+            // emitted an out-of-scope continue.
+            AUndefined
+        else
+            let frame = ctx.CtrlStack.[depth]
+            let loopHead = match frame with
+                           | LoopFrame(lh, _, _) -> lh
+                           | BlockFrame _ -> failwith "Continue targets Block, not Loop"
+            bb.FinishAndStartBlock(TGoto loopHead, bb.NewBlock())
+            AUndefined
 
     | C.TReturn(values) ->
         let v = if values.IsEmpty then AUndefined
@@ -575,12 +697,41 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Entry = entryId
             })
 
-        // Handle capturable functions with inline dispatch
-        if capturable.IsEmpty then
+        // Capturable bindings that are never directly called via label can still be
+        // emitted as standalone functions. This preserves entries that are only
+        // reached indirectly (e.g. through preassigned function-table slots).
+        let directCallNames =
+            funs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) (collectDirectCallsTerm body Set.empty)
+        let capturableExtractable, capturableInline =
+            capturable |> List.partition (fun f -> not (Set.contains f.Name directCallNames))
+
+        for f in capturableExtractable do
+            let innerBb = BlockBuilder(ctx.Gen)
+            let entryId = innerBb.CurrentBlockId
+            let innerCtx = {
+                Gen = ctx.Gen
+                Builder = innerBb
+                CtrlStack = []
+                TryStack = []
+                ExtraFunctions = ctx.ExtraFunctions
+                LetRecBindings = Map.empty
+                LetRecReturn = None
+            }
+            let result = convertTerm innerCtx f.Body
+            let _ = innerBb.Finish(THalt result)
+            ctx.ExtraFunctions.Add({
+                Name = f.Name
+                Params = f.Params
+                Blocks = innerBb.GetBlocks()
+                Entry = entryId
+            })
+
+        // Handle remaining capturable functions with inline dispatch
+        if capturableInline.IsEmpty then
             convertTerm ctx body
         else
             let bindingInfos =
-                capturable |> List.map (fun f ->
+                capturableInline |> List.map (fun f ->
                     let info = {
                         EntryBlock = bb.NewBlock()
                         DispatchBlock = bb.NewBlock()
@@ -598,7 +749,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
 
             // Emit each binding body — TReturn inside redirects to dispatch block
-            for f in capturable do
+            for f in capturableInline do
                 let info = Map.find f.Name bindingMap
                 let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
                 bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)

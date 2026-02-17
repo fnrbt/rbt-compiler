@@ -290,7 +290,7 @@ let private newPipelineTest (label: string) (m: HL.Module) : bool =
         printfn "Main: %A" linear.Main
 
         // Run through LowIR
-        let lowIR = LOWER.lowerProgram linear false
+        let lowIR = LOWER.lowerProgram linear false false
         printSection "LowIR (pipeline)"
         printfn "Main: %A" lowIR.Main
 

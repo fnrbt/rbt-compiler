@@ -63,35 +63,84 @@ let private yieldGen = CpsGen()
 // Statement → CpsExpr (thread body as continuation)
 // ============================================================================
 
+let private callGen = CpsGen()
+
 let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     match s with
     | SLet(vars, expr) ->
         let v = if vars.IsEmpty then "_unused" else List.head vars
+        let contBody = body
         match expr with
-        | EAtom a -> CpsLetVal(v, atomToValue a, body)
-        | EOp(op, args) -> CpsLetPrim(v, CpsOp op, atomsToValues args, body)
-        | EJsOp(op, args) -> CpsLetPrim(v, CpsJsOp op, atomsToValues args, body)
-        | ELoad(w, ptr) -> CpsLetLoad(v, w, atomToValue ptr, body)
-        | EJsPropGet(obj, prop) -> CpsLetJsPropGet(v, atomToValue obj, prop, body)
-        | EJsPropGetDyn(obj, key) -> CpsLetJsPropGetDyn(v, atomToValue obj, atomToValue key, body)
-        | EJsArrayGet(arr, idx) -> CpsLetJsArrayGet(v, atomToValue arr, atomToValue idx, body)
-        | EJsNewArray elems -> CpsLetJsNewArray(v, atomsToValues elems, body)
+        | EAtom a ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetVal(v, atomToValue a, CpsAppCont(k, [CpsVar v])))
+        | EOp(op, args) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetPrim(v, CpsOp op, atomsToValues args, CpsAppCont(k, [CpsVar v])))
+        | EJsOp(op, args) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetPrim(v, CpsJsOp op, atomsToValues args, CpsAppCont(k, [CpsVar v])))
+        | ELoad(w, ptr) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetLoad(v, w, atomToValue ptr, CpsAppCont(k, [CpsVar v])))
+        | EJsPropGet(obj, prop) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsPropGet(v, atomToValue obj, prop, CpsAppCont(k, [CpsVar v])))
+        | EJsPropGetDyn(obj, key) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsPropGetDyn(v, atomToValue obj, atomToValue key, CpsAppCont(k, [CpsVar v])))
+        | EJsArrayGet(arr, idx) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsArrayGet(v, atomToValue arr, atomToValue idx, CpsAppCont(k, [CpsVar v])))
+        | EJsNewArray elems ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsNewArray(v, atomsToValues elems, CpsAppCont(k, [CpsVar v])))
         | EJsNewObject props ->
-            CpsLetJsNewObject(v, props |> List.map (fun (k, a) -> (k, atomToValue a)), body)
-        | EFuncAddr name -> CpsLetFuncAddr(v, name, body)
-        | EICGet(obj, h, ic) -> CpsLetICGet(v, atomToValue obj, h, ic, body)
-        | EAllocBox a -> CpsLetAllocBox(v, atomToValue a, body)
-        | ELoadBox a -> CpsLetLoadBox(v, atomToValue a, body)
-        | EMakeClosure(f, caps) -> CpsLetMakeClosure(v, f, atomsToValues caps, body)
-        | EEnvGet slot -> CpsLetEnvGet(v, slot, body)
-    | SStore(w, ptr, v) -> CpsStore(w, atomToValue ptr, atomToValue v, body)
-    | SJsPropSet(obj, prop, v) -> CpsJsPropSet(atomToValue obj, prop, atomToValue v, body)
-    | SJsPropSetDyn(obj, key, v) -> CpsJsPropSetDyn(atomToValue obj, atomToValue key, atomToValue v, body)
-    | SJsArraySet(arr, idx, v) -> CpsJsArraySet(atomToValue arr, atomToValue idx, atomToValue v, body)
-    | SStoreBox(b, v) -> CpsStoreBox(atomToValue b, atomToValue v, body)
-    | SCall(r, f, args) -> CpsCall(r, f, atomsToValues args, body)
-    | SCallIndirect(r, addr, args) -> CpsCallIndirect(r, atomToValue addr, atomsToValues args, body)
-    | SClosureCall(r, clo, args) -> CpsClosureCall(r, atomToValue clo, atomsToValues args, body)
+            let k = callGen.Fresh("K_stmt")
+            let ps = props |> List.map (fun (k, a) -> (k, atomToValue a))
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsNewObject(v, ps, CpsAppCont(k, [CpsVar v])))
+        | EFuncAddr name ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetFuncAddr(v, name, CpsAppCont(k, [CpsVar v])))
+        | EICGet(obj, h, ic) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetICGet(v, atomToValue obj, h, ic, CpsAppCont(k, [CpsVar v])))
+        | EAllocBox a ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetAllocBox(v, atomToValue a, CpsAppCont(k, [CpsVar v])))
+        | ELoadBox a ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetLoadBox(v, atomToValue a, CpsAppCont(k, [CpsVar v])))
+        | EMakeClosure(f, caps) ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetMakeClosure(v, f, atomsToValues caps, CpsAppCont(k, [CpsVar v])))
+        | EEnvGet slot ->
+            let k = callGen.Fresh("K_stmt")
+            CpsLetCont(k, [v], OneShot, contBody, CpsLetEnvGet(v, slot, CpsAppCont(k, [CpsVar v])))
+    | SStore(w, ptr, v) ->
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsStore(w, atomToValue ptr, atomToValue v, CpsAppCont(k, [])))
+    | SJsPropSet(obj, prop, v) ->
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsJsPropSet(atomToValue obj, prop, atomToValue v, CpsAppCont(k, [])))
+    | SJsPropSetDyn(obj, key, v) ->
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsJsPropSetDyn(atomToValue obj, atomToValue key, atomToValue v, CpsAppCont(k, [])))
+    | SJsArraySet(arr, idx, v) ->
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsJsArraySet(atomToValue arr, atomToValue idx, atomToValue v, CpsAppCont(k, [])))
+    | SStoreBox(b, v) ->
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsStoreBox(atomToValue b, atomToValue v, CpsAppCont(k, [])))
+    | SCall(r, f, args) ->
+        let k = callGen.Fresh("K_call")
+        CpsLetCont(k, [r], OneShot, body, CpsAppFun(f, atomsToValues args, k))
+    | SCallIndirect(r, addr, args) ->
+        let k = callGen.Fresh("K_calli")
+        CpsLetCont(k, [r], OneShot, body, CpsAppFunIndirect(atomToValue addr, atomsToValues args, k))
+    | SClosureCall(r, clo, args) ->
+        let k = callGen.Fresh("K_clo")
+        CpsLetCont(k, [r], OneShot, body, CpsAppClosure(atomToValue clo, atomsToValues args, k))
     | SBuiltin(r, name, args) -> CpsLetPrim(r, CpsBuiltin name, atomsToValues args, body)
     | SIntrinsic(r, intr, args) -> CpsLetPrim(r, CpsIntrinsic intr, atomsToValues args, body)
     | SSet _ ->
@@ -99,7 +148,8 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         failwith "SSet should not exist after SSA construction"
     | SAwait(r, p, ap) ->
         // Await becomes a builtin call + continuation for now
-        CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], body)
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [r], OneShot, body, CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
     | SYield(r, v, genState) ->
         // Yield: save continuation to generator state, halt with yielded value
         // The rest of the code (body) becomes the resume continuation
@@ -121,9 +171,11 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
                 [CpsVar genState; CpsVar kResume],
                 CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->
-        CpsLetPrim("_pc", CpsBuiltin (sprintf "push_catch:%s" (contName handlerBlock)), [], body)
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsLetPrim("_pc", CpsBuiltin (sprintf "push_catch:%s" (contName handlerBlock)), [], CpsAppCont(k, [])))
     | SPopCatch ->
-        CpsLetPrim("_popc", CpsBuiltin "pop_catch", [], body)
+        let k = callGen.Fresh("K_stmt")
+        CpsLetCont(k, [], OneShot, body, CpsLetPrim("_popc", CpsBuiltin "pop_catch", [], CpsAppCont(k, [])))
 
 // ============================================================================
 // Emit statements as a chain, followed by the terminator CPS
@@ -189,10 +241,10 @@ let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * st
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
-            | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
-            | CpsClosureCall(_, _, _, body) ->
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
                 cur <- body
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+                linear <- false
             | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
                 for (_, _, h) in catches do worklist.Push(h)
@@ -225,10 +277,10 @@ let private collectAppContTargets (e: CpsExpr) : Set<string> =
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
-            | CpsCall(_, _, _, body) | CpsCallIndirect(_, _, _, body)
-            | CpsClosureCall(_, _, _, body) ->
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
                 cur <- body
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+                linear <- false
             | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
                 for (_, _, h) in catches do worklist.Push(h)
@@ -270,10 +322,10 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
                             | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
                             | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
                             | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
-                            | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
-                            | CpsCall(_, _, _, b) | CpsCallIndirect(_, _, _, b)
-                            | CpsClosureCall(_, _, _, b) ->
+                            | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b) ->
                                 cur <- b
+                            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+                                lin <- false
                             | CpsIf(_, t, e) -> wl.Push(e); cur <- t
                             | CpsTry(b, catches, catchAll) ->
                                 for (_, _, h) in catches do wl.Push(h)
@@ -324,16 +376,16 @@ let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr
         | CpsLetJsNewObject(v, props, body) -> frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
         | CpsLetFuncAddr(v, f, body) -> frames.Add(fun b -> CpsLetFuncAddr(v, f, b)); cur <- body
         | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
-        | CpsCall(v, f, args, body) -> frames.Add(fun b -> CpsCall(v, f, args, b)); cur <- body
-        | CpsCallIndirect(v, addr, args, body) -> frames.Add(fun b -> CpsCallIndirect(v, addr, args, b)); cur <- body
-        | CpsClosureCall(v, clo, args, body) -> frames.Add(fun b -> CpsClosureCall(v, clo, args, b)); cur <- body
+        | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+            iterating <- false
         | _ -> iterating <- false
     // Handle the tail (non-linear) node
     let mutable result =
         match cur with
         | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
             let retVar = sprintf "_esc_%s" cont
-            CpsClosureCall(retVar, CpsVar cont, args, CpsHalt(CpsVar retVar))
+            let k = callGen.Fresh("K_app")
+            CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppClosure(CpsVar cont, args, k))
         | CpsIf(c, thn, els) -> CpsIf(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(rewriteEscaping mustEscape body,

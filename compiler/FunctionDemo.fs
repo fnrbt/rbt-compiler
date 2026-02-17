@@ -54,14 +54,14 @@ let transformExprToLowIR (expr: HL.Expr) : Js.IR.LowIR.Expr =
     let hlModule: HL.Module = { Main = expr }
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false
+    let lowModule = LowerToLowIR.lowerProgram linearModule false false
     lowModule.Main
 
 /// Transform a program through the full pipeline
 let transformProgramToLowIR (prog: HL.Module) : Js.IR.LowIR.Program =
     let cpsModule = Pipeline.compile prog
     let linearModule = Linearity.linearizeProgram cpsModule
-    LowerToLowIR.lowerProgram linearModule false
+    LowerToLowIR.lowerProgram linearModule false false
 
 /// Compile a function body with parameters to a CPS expression
 let transformWithParams (paramNames: string list) (stmt: HL.Expr) : LinearCps.Expr =

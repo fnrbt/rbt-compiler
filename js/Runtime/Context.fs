@@ -48,14 +48,15 @@ type ShapeHeader =
 /// Maximum properties per shape (for fixed-size allocation, legacy)
 let MaxPropsPerShape = 32
 
-/// Maximum usable property descriptors per 512-byte shape block (before link slot)
-let MaxPropsPerBlock = 30
+/// Maximum usable property descriptors per shape block (before link slot)
+/// Block layout: 16-byte header + 2047 descriptors; last descriptor slot is reserved as overflow link.
+let MaxPropsPerBlock = 2046
 
-/// Size of each shape block in bytes: 16-byte header + 31 PropDescriptor slots (31 × 16 = 496)
-let ShapeBlockSize = 512
+/// Size of each shape block in bytes: 16-byte header + 2047 PropDescriptor slots (2047 x 16 = 32752)
+let ShapeBlockSize = 32768
 
-/// Size of shape descriptor in bytes: one 512-byte block
-let ShapeDescriptorSize = ShapeBlockSize  // 512 bytes
+/// Size of shape descriptor in bytes: one shape block
+let ShapeDescriptorSize = ShapeBlockSize
 
 // ============================================================================
 // Runtime Context (native memory layout)
@@ -109,6 +110,9 @@ type RuntimeContext =
     val mutable NumberProtoAddr: int64       // [208:8] Compressed pointer to Number.prototype object
     val mutable BooleanProtoAddr: int64      // [216:8] Compressed pointer to Boolean.prototype object
     val mutable ArrayProtoAddr: int64        // [224:8] Compressed pointer to Array.prototype object
+    // Prebuilt TypeError objects (allocated by JS prelude, loaded by throw stub)
+    val mutable TypeErrorNullValue: int64       // [232:8] "Cannot read properties of null"
+    val mutable TypeErrorUndefinedValue: int64  // [240:8] "Cannot read properties of undefined"
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -151,6 +155,8 @@ module ContextOffsets =
     let NumberProtoAddr = 208L
     let BooleanProtoAddr = 216L
     let ArrayProtoAddr = 224L
+    let TypeErrorNullValue = 232L
+    let TypeErrorUndefinedValue = 240L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -167,7 +173,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 232
+let ContextSize = 248
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.
@@ -301,4 +307,3 @@ module ICState =
 
 /// Size of polymorphic IC data
 let PolyICDataSize = Marshal.SizeOf<PolyICData>()
-

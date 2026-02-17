@@ -69,10 +69,10 @@ type CpsExpr =
     // Conditional
     | CpsIf of cond: CpsValue * thn: CpsExpr * els: CpsExpr
 
-    // Calls (with continuation)
-    | CpsCall of var: string * func: string * args: CpsValue list * body: CpsExpr
-    | CpsCallIndirect of var: string * addr: CpsValue * args: CpsValue list * body: CpsExpr
-    | CpsClosureCall of var: string * closure: CpsValue * args: CpsValue list * body: CpsExpr
+    // Calls (no return; continuation is explicit)
+    | CpsAppFun of func: string * args: CpsValue list * cont: string
+    | CpsAppFunIndirect of addr: CpsValue * args: CpsValue list * cont: string
+    | CpsAppClosure of closure: CpsValue * args: CpsValue list * cont: string
 
     // Exception handling (regions, not edges)
     | CpsTry of body: CpsExpr
@@ -134,9 +134,9 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%s%s(%s)" indent cont argsStr
     | CpsIf(c, t, e) ->
         sprintf "%sif %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
-    | CpsCall(x, f, args, body) ->
+    | CpsAppFun(f, args, k) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = call %s(%s)\n%s" indent x f argsStr (prettyExpr indent body)
+        sprintf "%scall %s(%s) -> %s" indent f argsStr k
     | CpsLetRec(funs, body) ->
         let funsStr =
             funs |> List.map (fun f ->
@@ -166,10 +166,10 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%slet %s = { %s }\n%s" indent x propsStr (prettyExpr indent body)
     | CpsJsPropSet(obj, prop, v, body) ->
         sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
-    | CpsCallIndirect(x, addr, args, body) ->
-        sprintf "%slet %s = call_indirect %s(%s)\n%s" indent x (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | CpsClosureCall(x, clo, args, body) ->
-        sprintf "%slet %s = closure_call %s(%s)\n%s" indent x (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | CpsAppFunIndirect(addr, args, k) ->
+        sprintf "%scall_indirect %s(%s) -> %s" indent (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") k
+    | CpsAppClosure(clo, args, k) ->
+        sprintf "%sclosure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") k
     | _ -> sprintf "%s<unhandled>" indent
 
 let prettyProgram (p: CpsProgram) : string =

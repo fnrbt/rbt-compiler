@@ -131,7 +131,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     }
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false
+    let lowModule = LowerToLowIR.lowerProgram linearModule false false
     let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
     let codeBase = jitCompiler.WriteCode(code)
@@ -312,8 +312,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Set element in array (idx is Smi-encoded)
+        // If idx extends past current length, update length to idx+1.
         define "arr_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
-            Arr.set (Arr.open_ arr) (int64 (decodeSmi idx)) value
+            let a = Arr.open_ arr
+            let i = int64 (decodeSmi idx)
+            Arr.set a i value
+            let len = Arr.length a
+            if i >= len then Arr.setLength a (i + 1L)
             value
         @>
 
@@ -1015,7 +1020,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.char (int64 (decodeSmi code))
         @>
 
-        // Convert any value to string representation
+        // Convert any value to string representation.
+        // Keep this runtime-path free of managed calls.
         define "to_string" <@ fun (value: Val) ->
             if value = 5 then Str.literal "true"
             elif value = 4 then Str.literal "false"
@@ -1045,7 +1051,68 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pos <- pos - 1L
                 if isNeg then Str.set newStr 0L 45L  // '-'
                 Str.finish newStr
-            else value  // heap string pass-through
+            elif value &&& 7 = 0 && value <> 0 then
+                let absVal = toAbsolute value
+                let heapTag = load8i absVal
+                if heapTag = 1L then
+                    // Heap string pass-through
+                    value
+                elif heapTag = 4L then
+                    // Array default stringification follows Array#join(",")
+                    let a = Arr.open_ value
+                    let len = Arr.length a
+                    let strAddr = allocPtr()
+                    let mutable writePos = 0L
+                    let mutable i = 0L
+                    while i < len do
+                        if i > 0L then
+                            Str.set strAddr writePos 44L  // ','
+                            writePos <- writePos + 1L
+                        let elem = Arr.get a i
+                        let elemTag = elem &&& 7
+                        if elemTag = 1 then
+                            let raw = int64 (decodeSmi elem)
+                            if raw = 0L then
+                                Str.set strAddr writePos 48L
+                                writePos <- writePos + 1L
+                            else
+                                let mutable n = raw
+                                if n < 0L then
+                                    Str.set strAddr writePos 45L
+                                    writePos <- writePos + 1L
+                                    n <- 0L - n
+                                let mutable digitCount = 0L
+                                let mutable temp = n
+                                while temp > 0L do
+                                    digitCount <- digitCount + 1L
+                                    temp <- temp / 10L
+                                let mutable pos = writePos + digitCount - 1L
+                                temp <- n
+                                while temp > 0L do
+                                    Str.set strAddr pos (temp % 10L + 48L)
+                                    pos <- pos - 1L
+                                    temp <- temp / 10L
+                                writePos <- writePos + digitCount
+                        elif elemTag = 0 && elem <> 0 then
+                            let absElem = toAbsolute elem
+                            let elemHeapTag = load8i absElem
+                            if elemHeapTag = 1L then
+                                let elemLen = Str.length absElem
+                                let mutable k = 0L
+                                while k < elemLen do
+                                    Str.set strAddr writePos (Str.get absElem k)
+                                    writePos <- writePos + 1L
+                                    k <- k + 1L
+                        // null/undefined and unsupported element kinds stringify as empty
+                        i <- i + 1L
+                    store32i strAddr (int32 (1L ||| (writePos <<< 16))) |> ignore
+                    Str.finish strAddr
+                elif heapTag = 3L then
+                    Str.literal "function() { [native code] }"
+                else
+                    Str.literal "[object Object]"
+            else
+                Str.literal "[object Object]"
         @>
 
         // Get 3-bit tag: 0=heap, 1=Smi, 2=null, 3=undefined, 4=false, 5=true, 6=symbol
@@ -4042,4 +4109,3 @@ let isBuiltin (name: string) : bool =
 /// Get all builtin names
 let getAllNames () : string list =
     builtinsByName |> Map.toList |> List.map fst
-

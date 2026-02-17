@@ -75,6 +75,7 @@ type private LowerCtx = {
     Blocks: ResizeArray<CBlock>
     LabelScopes: Stack<Dictionary<string, int>>
     mutable TopLevelLabels: Map<string, int>  // Top-level labels for function calls
+    PendingForwardJoinLabels: HashSet<string>
 }
 
 let private newBlock (ctx: LowerCtx) =
@@ -111,6 +112,13 @@ let private resolveLabel (ctx: LowerCtx) (name: string) : int =
         // Fallback: check global labels (for cross-scope jumps like exception handlers)
         match ctx.TopLevelLabels.TryFind(name) with
         | Some idx -> idx
+        | None when name.StartsWith("join_K_") ->
+            // Forward-reference support for generated labels that may be emitted
+            // before their defining LabelBlock.
+            let idx = newBlock ctx
+            ctx.TopLevelLabels <- ctx.TopLevelLabels |> Map.add name idx
+            ctx.PendingForwardJoinLabels.Add(name) |> ignore
+            idx
         | None -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
 
 let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
@@ -184,7 +192,12 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
         for (label, _) in items do
             if scope.ContainsKey(label) then
                 failwithf "Duplicate label '%s' in %s" label ctx.FuncName
-            let blockIdx = newBlock ctx
+            let blockIdx =
+                match ctx.TopLevelLabels.TryFind(label) with
+                | Some idx when label.StartsWith("join_K_") ->
+                    ctx.PendingForwardJoinLabels.Remove(label) |> ignore
+                    idx
+                | _ -> newBlock ctx
             scope.[label] <- blockIdx
             created.Add(blockIdx)
 
@@ -231,6 +244,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         Blocks = ResizeArray<CBlock>()
         LabelScopes = Stack<Dictionary<string, int>>()
         TopLevelLabels = Map.empty
+        PendingForwardJoinLabels = HashSet<string>()
     }
 
     // Create entry block
@@ -241,6 +255,10 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
     let lastBlock = ctx.Blocks.[cur]
     if lastBlock.Term.IsNone then
         setTerm ctx cur CRet
+
+    if ctx.PendingForwardJoinLabels.Count > 0 then
+        let missing = ctx.PendingForwardJoinLabels |> Seq.head
+        failwithf "Undefined label '%s' in %s" missing ctx.FuncName
 
     { Blocks = ctx.Blocks.ToArray(); Entry = entry; LabelMap = ctx.TopLevelLabels }
 
@@ -378,6 +396,13 @@ let private blockPlacement (func: CFunc) : BlockOrder =
         if not (visited.Contains(idx)) && idx < func.Blocks.Length then
             visited.Add(idx) |> ignore
             order.Add(idx)
+
+            // Call/LEA targets are code references that must be emitted even if
+            // they are not reachable via CFG jump edges.
+            for insn in func.Blocks.[idx].Insns do
+                match insn with
+                | CCallLabel tgt | CLeaLabel(_, tgt) -> visit tgt
+                | _ -> ()
 
             match func.Blocks.[idx].Term with
             | Some (CJmp tgt) -> visit tgt

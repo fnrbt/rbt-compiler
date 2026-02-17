@@ -67,6 +67,15 @@ let run (code: string) : JsValue =
     let result = runWithHeap func
     JsValue.FromBits(int32 result)
 
+let private safeTopLevelDisplay (v: JsValue) : string option =
+    let bits = v.Bits
+    if isUndefined bits then None
+    elif isNull bits then Some "null"
+    elif isBool bits then Some(if toBool bits then "true" else "false")
+    elif isSmi bits then Some(sprintf "%d" (toInt32 bits))
+    elif isHeap bits then Some(sprintf "[heap %08X]" bits)
+    else Some(sprintf "[unknown %08X]" bits)
+
 /// Demo: NaN-boxing value representation
 let demoTaggedValues() =
     printfn "=== Tagged Values Demo ==="
@@ -2998,9 +3007,9 @@ let private mainInner (args: string[]) =
             let code = System.IO.File.ReadAllText(filePath)
             try
                 let result = run code
-                let display = Js.Runtime.NetRuntime.valueToString result
-                if display <> "undefined" then
-                    printfn "%s" display
+                match safeTopLevelDisplay result with
+                | Some display -> printfn "%s" display
+                | None -> ()
                 Js.Compile.Compile.dumpTimingStats()
                 Js.Compile.Compile.dumpLazyCompileStats()
                 0
@@ -3023,4 +3032,3 @@ let private mainInner (args: string[]) =
 [<EntryPoint>]
 let main args =
     mainInner args
-

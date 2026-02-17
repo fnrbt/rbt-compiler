@@ -25,7 +25,7 @@ let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
     let hlModule: HL.Module = { Main = expr }
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false
+    let lowModule = LowerToLowIR.lowerProgram linearModule false false
     lowModule.Main
 
 // ============================================================================
@@ -171,7 +171,7 @@ let compileQuotation (backend: IBackend) (bodyExpr: Microsoft.FSharp.Quotations.
     // Compile through pipeline
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false
+    let lowModule = LowerToLowIR.lowerProgram linearModule false false
     // Get the compiled function
     let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = "compiled_quotation")
     Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun
@@ -216,7 +216,7 @@ let compileImpProgram (backend: IBackend) (paramNames: string list) (stmt: Expr)
     // Compile through pipeline
     let cpsModule = Js.IR.NewPipeline.compileNew hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false
+    let lowModule = LowerToLowIR.lowerProgram linearModule false false
     // Get the compiled function
     let lowFun = lowModule.Functions |> List.find (fun f -> f.Name = "compiled_imp")
     Js.IR.LowCodeGen.compileFunctionToBytes backend Js.IR.Types.BuiltinRegistry.empty lowFun

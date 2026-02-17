@@ -148,7 +148,7 @@ let pass3_linearize (p: CPS.CpsProgram) : LIN.LProgram =
 
 /// Pass 4: Lower to LowIR (vregs, heap ops)
 let pass4_lowerToLowIR (p: LIN.LProgram) : LOW.Program =
-    LOWER.lowerProgram p false
+    LOWER.lowerProgram p false false
 
 // ============================================================================
 // Full pipeline

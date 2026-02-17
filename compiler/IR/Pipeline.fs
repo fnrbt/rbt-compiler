@@ -21,7 +21,11 @@ let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
                 | SPushCatch(handlerBlock) -> Some handlerBlock
                 | _ -> None)
             |> function
-            | Some handler -> { block with CFG.Block.ExnSucc = Some handler }
+            | Some handler ->
+                let succs =
+                    if List.contains handler block.Succs then block.Succs
+                    else handler :: block.Succs
+                { block with CFG.Block.ExnSucc = Some handler; Succs = succs }
             | None -> block)
     { cfg with CFG.FunCFG.Blocks = blocks' }
 
@@ -69,17 +73,6 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 // Full pipeline
 // ============================================================================
 
-/// Flatten top-level CpsLetRec back to CpsProgram for downstream passes
-let private flattenToProgram (expr: CpsExpr) : CpsProgram =
-    let rec extract (e: CpsExpr) =
-        match e with
-        | CpsLetRec(funs, body) ->
-            let moreFuns, innerBody = extract body
-            funs @ moreFuns, innerBody
-        | _ -> [], e
-    let funs, main = extract expr
-    { Functions = funs; Main = main }
-
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
@@ -93,12 +86,10 @@ let compile (m: HL.Module) : CpsProgram =
     // Compile main (includes LetRec-bound functions as TLetRec dispatch blocks)
     let main = compileMainBlocks cfg.MainEntry cfg.MainBlocks
 
-    // Wrap extracted functions as CpsLetRec, then run contification and flatten
-    let expr =
-        if functions.IsEmpty then main
-        else CpsLetRec(functions, main)
-    let contified = Contification.contify expr
-    flattenToProgram contified
+    // Keep CPS direct for now; contification can be reintroduced once catch-handler
+    // continuation naming is made robust across all lowering paths.
+    { Functions = functions
+      Main = main }
 
 // ============================================================================
 // Debug / dump helpers

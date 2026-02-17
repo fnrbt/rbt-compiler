@@ -70,8 +70,49 @@ type private FunInfo = {
     Callers: Set<string option>
 }
 
+/// Collect continuations that are a direct "halt with param" shape.
+let private collectHaltConts (expr: CpsExpr) : Set<string> =
+    let mutable haltConts = Set.empty
+    let worklist = System.Collections.Generic.Stack<CpsExpr>()
+    worklist.Push(expr)
+    while worklist.Count > 0 do
+        let mutable cur = worklist.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | CpsLetCont(name, [p], _, CpsHalt(CpsVar v), body) when v = p ->
+                haltConts <- Set.add name haltConts
+                cur <- body
+            | CpsLetCont(_, _, _, contBody, body) ->
+                worklist.Push(contBody)
+                cur <- body
+            | CpsLetVal(_, _, body) | CpsLetPrim(_, _, _, body)
+            | CpsLetLoad(_, _, _, body) | CpsStore(_, _, _, body)
+            | CpsLetAllocBox(_, _, body) | CpsLetLoadBox(_, _, body) | CpsStoreBox(_, _, body)
+            | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
+            | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
+            | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
+            | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
+            | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
+                cur <- body
+            | CpsIf(_, thn, els) ->
+                worklist.Push(els)
+                cur <- thn
+            | CpsTry(body, catches, catchAll) ->
+                for (_, _, h) in catches do worklist.Push(h)
+                match catchAll with Some c -> worklist.Push(c) | None -> ()
+                cur <- body
+            | CpsLetRec(funs, body) ->
+                for f in funs do worklist.Push(f.Body)
+                cur <- body
+            | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _
+            | CpsThrow _ | CpsRethrow _ | CpsHalt _ ->
+                linear <- false
+    haltConts
+
 /// Analyze a CpsLetRec group for escape, tail-call, and call-graph information.
-let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, FunInfo> =
+let private analyzeGroup (haltConts: Set<string>) (funs: CpsFunDef list) (body: CpsExpr) : Map<string, FunInfo> =
     let names = funs |> List.map (fun f -> f.Name) |> Set.ofList
     let paramCounts = funs |> List.map (fun f -> f.Name, f.Params.Length) |> Map.ofList
     let escaped = System.Collections.Generic.HashSet<string>()
@@ -97,15 +138,13 @@ let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, Fu
 
     let rec walk (enclosing: string option) (e: CpsExpr) =
         match e with
-        | CpsCall(r, f, args, callBody) ->
+        | CpsAppFun(f, args, cont) ->
             checkValues args
             if names.Contains(f) then
                 called.Add(f) |> ignore
                 addCaller f enclosing
-                // Tail call check: body must be CpsHalt(CpsVar r)
-                match callBody with
-                | CpsHalt(CpsVar v) when v = r -> ()
-                | _ -> nonTail.Add(f) |> ignore
+                if not (haltConts.Contains(cont)) then
+                    nonTail.Add(f) |> ignore
                 // Arg count check
                 match Map.tryFind f paramCounts with
                 | Some pc when pc <> args.Length -> nonTail.Add(f) |> ignore
@@ -115,7 +154,6 @@ let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, Fu
                 | Some caller when callGraph.ContainsKey(caller) ->
                     callGraph.[caller] <- callGraph.[caller] |> Set.add f
                 | _ -> ()
-            walk enclosing callBody
         | CpsLetVal(_, v, body) -> checkValue v; walk enclosing body
         | CpsLetPrim(_, _, args, body) -> checkValues args; walk enclosing body
         | CpsLetLoad(_, _, ptr, body) -> checkValue ptr; walk enclosing body
@@ -148,10 +186,10 @@ let private analyzeGroup (funs: CpsFunDef list) (body: CpsExpr) : Map<string, Fu
         | CpsAppCont(_, args) -> checkValues args
         | CpsIf(cond, thn, els) ->
             checkValue cond; walk enclosing thn; walk enclosing els
-        | CpsCallIndirect(_, addr, args, body) ->
-            checkValue addr; checkValues args; walk enclosing body
-        | CpsClosureCall(_, closure, args, body) ->
-            checkValue closure; checkValues args; walk enclosing body
+        | CpsAppFunIndirect(addr, args, _) ->
+            checkValue addr; checkValues args
+        | CpsAppClosure(closure, args, _) ->
+            checkValue closure; checkValues args
         | CpsTry(body', catches, catchAll) ->
             walk enclosing body'
             for (_, _, h) in catches do walk enclosing h
@@ -263,16 +301,17 @@ let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsEx
             CpsAppCont(rename cont, renameVals args)
         | CpsIf(cond, thn, els) ->
             CpsIf(renameVal cond, walk thn, walk els)
-        | CpsCall(v, f, args, body) ->
-            // f is a global function name — don't rename it
-            let args' = renameVals args in let v' = bind v
-            CpsCall(v', f, args', walk body)
-        | CpsCallIndirect(v, addr, args, body) ->
-            let addr' = renameVal addr in let args' = renameVals args in let v' = bind v
-            CpsCallIndirect(v', addr', args', walk body)
-        | CpsClosureCall(v, clo, args, body) ->
-            let clo' = renameVal clo in let args' = renameVals args in let v' = bind v
-            CpsClosureCall(v', clo', args', walk body)
+        | CpsAppFun(f, args, cont) ->
+            let args' = renameVals args
+            CpsAppFun(f, args', rename cont)
+        | CpsAppFunIndirect(addr, args, cont) ->
+            let addr' = renameVal addr
+            let args' = renameVals args
+            CpsAppFunIndirect(addr', args', rename cont)
+        | CpsAppClosure(clo, args, cont) ->
+            let clo' = renameVal clo
+            let args' = renameVals args
+            CpsAppClosure(clo', args', rename cont)
         | CpsTry(body', catches, catchAll) ->
             CpsTry(walk body',
                    catches |> List.map (fun (tag, binds, h) ->
@@ -295,14 +334,14 @@ let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsEx
 // Rewrite: tail calls to contified functions → CpsAppCont
 // ============================================================================
 
-/// Replace CpsCall(r, f, args, CpsHalt(CpsVar r)) → CpsAppCont(f, args)
-/// for all f in the contifiable set.
-let private rewriteCalls (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
+/// Replace CpsAppFun(f, args, k) → CpsAppCont(f, args)
+/// for all f in the contifiable set, but only when k is a halt continuation.
+let private rewriteCalls (haltConts: Set<string>) (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
     let rec walk (e: CpsExpr) =
         match e with
-        | CpsCall(r, f, args, CpsHalt(CpsVar v)) when contifiable.Contains(f) && v = r ->
+        | CpsAppFun(f, args, k) when contifiable.Contains(f) && haltConts.Contains(k) ->
             CpsAppCont(f, args)
-        | CpsCall(v, f, args, body) -> CpsCall(v, f, args, walk body)
+        | CpsAppFun(f, args, k) -> CpsAppFun(f, args, k)
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, walk body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, walk body)
         | CpsLetLoad(v, w, ptr, body) -> CpsLetLoad(v, w, ptr, walk body)
@@ -326,8 +365,8 @@ let private rewriteCalls (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
             CpsLetCont(name, pars, kind, walk contBody, walk body)
         | CpsAppCont _ -> e
         | CpsIf(cond, thn, els) -> CpsIf(cond, walk thn, walk els)
-        | CpsCallIndirect(v, addr, args, body) -> CpsCallIndirect(v, addr, args, walk body)
-        | CpsClosureCall(v, clo, args, body) -> CpsClosureCall(v, clo, args, walk body)
+        | CpsAppFunIndirect(addr, args, k) -> CpsAppFunIndirect(addr, args, k)
+        | CpsAppClosure(clo, args, k) -> CpsAppClosure(clo, args, k)
         | CpsTry(body', catches, catchAll) ->
             CpsTry(walk body',
                    catches |> List.map (fun (tag, binds, h) -> (tag, binds, walk h)),
@@ -347,7 +386,8 @@ let private processLetRec (funs: CpsFunDef list) (body: CpsExpr) : CpsExpr =
     if funs.IsEmpty then body
     else
 
-    let info = analyzeGroup funs body
+    let haltConts = collectHaltConts (CpsLetRec(funs, body))
+    let info = analyzeGroup haltConts funs body
     let names = funs |> List.map (fun f -> f.Name)
 
     // SCC decomposition
@@ -393,7 +433,7 @@ let private processLetRec (funs: CpsFunDef list) (body: CpsExpr) : CpsExpr =
     let remaining = funs |> List.filter (fun f -> not (candidates.Contains f.Name))
 
     // Rewrite tail calls → CpsAppCont in all bodies
-    let rewrite = rewriteCalls candidates
+    let rewrite = rewriteCalls haltConts candidates
     let remaining' = remaining |> List.map (fun f -> { f with Body = rewrite f.Body })
     let body' = rewrite body
 
@@ -473,12 +513,8 @@ let contify (expr: CpsExpr) : CpsExpr =
                 frames.Add(fun b -> CpsLetFuncAddr(v, fn, b)); cur <- body
             | CpsLetICGet(v, obj, ph, ic, body) ->
                 frames.Add(fun b -> CpsLetICGet(v, obj, ph, ic, b)); cur <- body
-            | CpsCall(v, f, args, body) ->
-                frames.Add(fun b -> CpsCall(v, f, args, b)); cur <- body
-            | CpsCallIndirect(v, addr, args, body) ->
-                frames.Add(fun b -> CpsCallIndirect(v, addr, args, b)); cur <- body
-            | CpsClosureCall(v, clo, args, body) ->
-                frames.Add(fun b -> CpsClosureCall(v, clo, args, b)); cur <- body
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+                keepGoing <- false
             | CpsLetRec(funs, body) ->
                 let funs' = funs |> List.map (fun f -> { f with Body = contifyBranch f.Body })
                 frames.Add(fun b -> processLetRec funs' b); cur <- body
@@ -494,7 +530,8 @@ let contify (expr: CpsExpr) : CpsExpr =
                               catches |> List.map (fun (tag, binds, h) -> (tag, binds, contifyBranch h)),
                               catchAll |> Option.map contifyBranch)
                 keepGoing <- false
-            | CpsAppCont _ | CpsThrow _ | CpsRethrow _ | CpsHalt _ ->
+            | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _
+            | CpsThrow _ | CpsRethrow _ | CpsHalt _ ->
                 keepGoing <- false
         // Rebuild chain from bottom up
         let mutable result = cur

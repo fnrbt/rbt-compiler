@@ -158,5 +158,6 @@ let rewrite (cfg: FunCFG) (boxed: Set<Var>) : FunCFG =
 
 /// Run boxing analysis and rewrite in one step
 let analyzeAndRewrite (cfg: FunCFG) : FunCFG =
-    let boxed = decideBoxing cfg
-    rewrite cfg boxed
+    // TODO: re-enable after boxed-read/write rewrite is made sound for SSet-only defs.
+    // Current rewrite can introduce unbound *_box vars for variables first defined via SSet.
+    cfg

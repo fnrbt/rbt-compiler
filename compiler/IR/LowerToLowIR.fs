@@ -94,6 +94,8 @@ type LowerCtx = {
     UninitVRegs: ResizeArray<Low.VReg>
     /// Continuation names that are catch handlers (force to MultiLabel)
     CatchHandlerConts: System.Collections.Generic.HashSet<string>
+    /// When true, lower one-shot continuations as labels/gotos (no inlining).
+    ForceOneShotLabels: bool
 }
 
 /// Check if an expression contains AppCont to a specific continuation
@@ -537,6 +539,25 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     | LLetCont(name, pars, kind, contBody, body) ->
         match kind with
         | Linearity.OneShot ->
+            if ctx.ForceOneShotLabels then
+                let labelName =
+                    match ctx.LoopConts.TryGetValue(name) with
+                    | true, (existingLabel, _) -> existingLabel
+                    | _ -> sprintf "join_%s" name
+                let paramVregs =
+                    match ctx.LoopConts.TryGetValue(name) with
+                    | true, (_, regs) -> regs
+                    | _ ->
+                        let regs = pars |> List.map (bindVar ctx)
+                        ctx.LoopConts.[name] <- (labelName, regs)
+                        regs
+                let lowContBody = lower ctx contBody
+                let lowBody = lower ctx body
+                Low.MultiLabel([
+                    (sprintf "__body_%s" name, [], lowBody)
+                    (labelName, paramVregs, lowContBody)
+                ])
+            else
             // Force handler continuations to MultiLabel (implicit use from PushCatch)
             if ctx.CatchHandlerConts.Contains(name) then
                 // LoopConts entry was pre-registered by preRegisterHandlerConts.
@@ -552,63 +573,18 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     (sprintf "__body_%s" name, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
-            // OneShot (administrative): inline or stack-allocate, no heap
-            // Check if this is a loop continuation (contBody contains AppCont back to itself)
-            elif containsAppCont name contBody then
-                // Loop continuation: use Label/Goto
-                // Structure for loop:
-                //   letcont k(params) = loopBody  (loopBody has AppCont(k) to continue)
-                //   in body  (body is AppCont(k, initArgs) to enter loop)
-                //
-                // Becomes:
-                //   init params from initArgs
-                //   Label(loop_k, loweredLoopBody)  // loopBody has Goto back to loop_k
-                //
-                let labelName = sprintf "loop_%s" name
-                // Allocate vregs for params
+            // OneShot (administrative): represent as explicit join labels.
+            // This avoids repeated full-tree continuation-use scans on large functions.
+            else
+                let labelName = sprintf "join_%s" name
                 let paramVregs = pars |> List.map (bindVar ctx)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
-
-                // Body should be AppCont(name, initArgs) - extract init args
-                match body with
-                | LAppCont(contName, initArgs) when contName = name ->
-                    // Initialize params and jump into loop
-                    let argAtoms = initArgs |> List.map (lowerValue ctx)
-                    let rec initParams vregs atoms cont =
-                        match vregs, atoms with
-                        | [], [] -> cont
-                        | v :: vs, a :: as' ->
-                            Low.LetAtom(v, a, initParams vs as' cont)
-                        | _ -> failwith "Param/arg count mismatch in loop init"
-                    // Lower the loop body (this will use Goto for back-edges)
-                    let lowLoopBody = lower ctx contBody
-                    initParams paramVregs argAtoms (Low.Label(labelName, lowLoopBody))
-                | _ ->
-                    // Body is not a simple AppCont — use MultiLabel like join points
-                    let lowLoopBody = lower ctx contBody
-                    let lowBody = lower ctx body
-                    Low.MultiLabel([
-                        (sprintf "__body_%s" name, [], lowBody)
-                        (labelName, paramVregs, lowLoopBody)
-                    ])
-            else
-                // Check if this continuation is called from multiple sites
-                let useCount = countAppCont name body
-                if useCount > 1 then
-                    // Multi-use join point: use Label/Goto to avoid code duplication
-                    let labelName = sprintf "join_%s" name
-                    let paramVregs = pars |> List.map (bindVar ctx)
-                    ctx.LoopConts.[name] <- (labelName, paramVregs)
-                    let lowContBody = lower ctx contBody
-                    let lowBody = lower ctx body
-                    Low.MultiLabel([
-                        (sprintf "__body_%s" name, [], lowBody)
-                        (labelName, paramVregs, lowContBody)
-                    ])
-                else
-                    // Single-use continuation: inline at AppCont
-                    ctx.PendingConts.[name] <- (pars, contBody)
-                    lower ctx body
+                let lowContBody = lower ctx contBody
+                let lowBody = lower ctx body
+                Low.MultiLabel([
+                    (sprintf "__body_%s" name, [], lowBody)
+                    (labelName, paramVregs, lowContBody)
+                ])
 
         | Linearity.AwaitResume | Linearity.Escaping ->
             // Closure-converted continuation: emit as a separate function
@@ -627,6 +603,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 JsCallConvention = ctx.JsCallConvention
                 UninitVRegs = ResizeArray<Low.VReg>()
                 CatchHandlerConts = System.Collections.Generic.HashSet<string>()
+                ForceOneShotLabels = ctx.ForceOneShotLabels
             }
             // Bind parameters to VRegs (env is first if present)
             pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
@@ -771,7 +748,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 let mutable preseedIndices: (string * int) list = []
 
 /// Lower a linear program to LowIR
-let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
+let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: bool) : Low.Program =
     // Reset Linearity funcTable tracking for fresh compilation
     linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
     // Apply pre-seeded FuncTable indices (for lazy compilation — reuse JsToIR indices)
@@ -793,6 +770,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
             JsCallConvention = jsCallConvention
             UninitVRegs = ResizeArray<Low.VReg>()
             CatchHandlerConts = scanCatchHandlers f.Body
+            ForceOneShotLabels = forceOneShotLabels
         }
         // When JsCallConvention and first param is __this:
         // param 0 (__this) comes from [RBP+16], params 1+ from [RBP+32+]
@@ -824,10 +802,36 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) : Low.Program =
         JsCallConvention = jsCallConvention
         UninitVRegs = ResizeArray<Low.VReg>()
         CatchHandlerConts = scanCatchHandlers prog.Main
+        ForceOneShotLabels = forceOneShotLabels
     }
 
-    let loweredFunctions = prog.Functions |> List.map lowerFun
+    let loweredFunctions =
+        let totalFuncs = prog.Functions.Length
+        if totalFuncs > 200 then
+            eprintfn "[lower] lowering %d functions..." totalFuncs
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let mutable nextLogMs = 500L
+        prog.Functions
+        |> List.mapi (fun i f ->
+            let fiStart = sw.ElapsedMilliseconds
+            if totalFuncs > 200 then
+                if i > 0 && i % 100 = 0 then
+                    eprintfn "[lower] funcs %d/%d (%dms)" i totalFuncs sw.ElapsedMilliseconds
+                let now = sw.ElapsedMilliseconds
+                if now >= nextLogMs then
+                    eprintfn "[lower] at func %d/%d name=%s (%dms)" i totalFuncs f.Name now
+                    nextLogMs <- now + 500L
+                if i >= 580 then
+                    eprintfn "[lower] enter func %d/%d name=%s" i totalFuncs f.Name
+            let lowered = lowerFun f
+            if totalFuncs > 200 then
+                let fiDur = sw.ElapsedMilliseconds - fiStart
+                if fiDur >= 200L then
+                    eprintfn "[lower] slow-func %d/%d name=%s dur=%dms" i totalFuncs f.Name fiDur
+            lowered)
     preRegisterHandlerConts mainCtx prog.Main
+    if prog.Functions.Length > 200 then
+        eprintfn "[lower] lowering main..."
     let loweredMain = lower mainCtx prog.Main |> prependUninitInits mainCtx
 
     // Combine original functions with lifted continuations

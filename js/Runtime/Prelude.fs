@@ -414,6 +414,8 @@ var URIError = function(msg) { return {name: "URIError", message: msg || ""}; };
 var EvalError = function(msg) { return {name: "EvalError", message: msg || ""}; };
 
 var __compiledCount = function() { return $lazy_compiled_count(); };
+var __TypeErrorNullObj = TypeError("Cannot read properties of null");
+var __TypeErrorUndefinedObj = TypeError("Cannot read properties of undefined");
 
 var __globals = {
     Array: Array,
@@ -443,7 +445,9 @@ var __globals = {
     __NumberProto: __NumberProto,
     __BooleanProto: __BooleanProto,
     __ArrayProto: __ArrayProto,
-    __compiledCount: __compiledCount
+    __compiledCount: __compiledCount,
+    __TypeErrorNullObj: __TypeErrorNullObj,
+    __TypeErrorUndefinedObj: __TypeErrorUndefinedObj
 };
 __globals
 """
@@ -546,6 +550,15 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         let arrProtoValue = getGlobalProp "__ArrayProto"
         if int32 arrProtoValue <> Js.Value.Tagged.jsUndefined && (arrProtoValue &&& 7L) = 0L then
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ArrayProtoAddr) arrProtoValue
+
+        // Prebuilt TypeError objects used by native throw trampoline.
+        let typeErrorNullValue = getGlobalProp "__TypeErrorNullObj"
+        if int32 typeErrorNullValue <> Js.Value.Tagged.jsUndefined && (typeErrorNullValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.TypeErrorNullValue) typeErrorNullValue
+
+        let typeErrorUndefValue = getGlobalProp "__TypeErrorUndefinedObj"
+        if int32 typeErrorUndefValue <> Js.Value.Tagged.jsUndefined && (typeErrorUndefValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue) typeErrorUndefValue
 
         // Populate globalThis with all registered globals
         // globalThis is the object at ContextOffsets.GlobalThis

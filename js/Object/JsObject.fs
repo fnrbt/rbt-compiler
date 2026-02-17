@@ -24,7 +24,7 @@ let SLOT_SIZE = 4
 
 /// Maximum number of slots per object (for initial allocation)
 [<Literal>]
-let MAX_SLOTS = 32
+let MAX_SLOTS = 256
 
 /// Read the shape ID from an object pointer (32-bit at offset 4, after uniform header)
 let readShapeId (objPtr: nativeint) : int64 =

@@ -535,6 +535,49 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
                 linear <- false
     count
 
+let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
+    let work = System.Collections.Generic.Stack<Low.Expr>()
+    let mutable calli = 0
+    let mutable jscalli = 0
+    work.Push(expr)
+    while work.Count > 0 do
+        let mutable cur = work.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | Low.CallIndirect(_, _, _, b) ->
+                calli <- calli + 1
+                cur <- b
+            | Low.JsCallIndirect(_, _, _, _, b) ->
+                jscalli <- jscalli + 1
+                cur <- b
+            | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
+            | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
+            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetICGet(_, _, _, _, b)
+            | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
+            | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
+                cur <- b
+            | Low.Case(_, thn, els) ->
+                work.Push(els)
+                cur <- thn
+            | Low.MultiLabel blocks ->
+                for (_, _, b) in blocks do work.Push(b)
+                linear <- false
+            | Low.Loop(_, _, _, body, after) ->
+                work.Push(after)
+                cur <- body
+            | Low.PushCatchFrame(_, _, body, afterBody) ->
+                work.Push(afterBody)
+                cur <- body
+            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+                linear <- false
+    (calli, jscalli)
+
 let private collectDirectCallReachableFromMain (prog: Low.Program) : Set<string> =
     let funcBodies = prog.Functions |> List.map (fun f -> (f.Name, f.Body)) |> Map.ofList
     let visited = System.Collections.Generic.HashSet<string>()
@@ -818,7 +861,11 @@ let private compileLazyFunction (ftIdx: int32) =
                 | true, name when deferredFunctionNames.Contains(name) && not (compiledFunctions.Contains(name)) -> Some name
                 | _ -> None
             match rootName with
-            | None -> ()
+            | None ->
+                // Avoid trampoline spin when FT entry is not owned by deferred compilation.
+                if lazyDebugReturnUndefinedAddr <> 0L then
+                    Js.Runtime.FuncTable.patch idx lazyDebugReturnUndefinedAddr
+                eprintfn "[lazy-callback] unmapped ftIdx=%d name=%s -> patched undefined" idx nameHint
             | Some root ->
                 match lazyJit with
                 | None -> eprintfn "[lazy] ERROR: no JIT available"
@@ -856,6 +903,12 @@ let private compileLazyFunction (ftIdx: int32) =
 
                     match savedDeferredLowProgram with
                     | Some _ ->
+                        match Map.tryFind root savedDeferredFunctionsByName with
+                        | Some f ->
+                            let (calli, jscalli) = lowExprIndirectCallCounts f.Body
+                            eprintfn "[lazy-callback] root=%s this=%b params=%d calli=%d jscalli=%d"
+                                root f.ThisParam f.Params calli jscalli
+                        | None -> ()
                         let closure = collectDeferredCompileClosure [root]
                         if not (Set.isEmpty closure) then
                             // Compile only the requested function and its static closure (direct calls + function-label refs).
@@ -1455,8 +1508,9 @@ let initDynCompile (jit: JitCompiler) =
     // Load arg from [RBX+16] (RBX=RSP after push; [RBX]=saved RBX, [RBX+8]=retaddr, [RBX+16]=arg1)
     // Note: can't use RSP directly as base register (x64 SIB encoding issue)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-    // Keep callback-call alignment correct: entry is 8 mod 16, push RBX makes it 0 mod 16.
-    // Calling managed callback from this point is then aligned.
+    // Force call-site alignment for managed callback entry regardless of caller state.
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(andImm32 Reg.RSP -16)
     // Call managed callback
     buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
     buf.Emit(X64.callReg Reg.RAX)

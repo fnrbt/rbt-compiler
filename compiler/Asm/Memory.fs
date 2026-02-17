@@ -4,7 +4,8 @@ module Js.Asm.Memory
 open System
 open System.Runtime.InteropServices
 
-// Platform detection
+// Platform detection for VM APIs only (VirtualAlloc/mmap/etc.).
+// This does not imply or select any calling-convention/register ABI in JIT codegen.
 let isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
 let isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
 let isMacOS = RuntimeInformation.IsOSPlatform(OSPlatform.OSX)

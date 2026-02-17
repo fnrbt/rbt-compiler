@@ -284,48 +284,93 @@ let rec modifiedVars (expr: Expr) : Set<string> =
     | Await(promise, _) -> modifiedVars promise
     | Yield(value, _) -> modifiedVars value
 
-/// Find all free variables in an expression (referenced but not locally bound)
-let rec freeVars (expr: Expr) : Set<string> =
-    match expr with
-    | Lit _ -> Set.empty
-    | Var v -> Set.singleton v
-    | Let(names, value, body) ->
-        Set.union (freeVars value) (Set.difference (freeVars body) (Set.ofList names))
-    | Set(name, value) -> Set.add name (freeVars value)
-    | LetRec(bindings, body) ->
-        let funcNames = bindings |> List.map (fun (n,_,_,_) -> n) |> Set.ofList
-        let bindingFree = bindings |> List.map (fun (_, parms, rest, b) ->
-            let parmSet = Set.ofList parms
-            let parmSet = match rest with Some r -> Set.add r parmSet | None -> parmSet
-            Set.difference (freeVars b) parmSet) |> Set.unionMany
-        Set.difference (Set.union bindingFree (freeVars body)) funcNames
-    | Lambda(parms, rest, body) ->
-        let parmSet = Set.ofList parms
-        let parmSet = match rest with Some r -> Set.add r parmSet | None -> parmSet
-        Set.difference (freeVars body) parmSet
-    | Seq(a, b) -> Set.union (freeVars a) (freeVars b)
-    | If(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
-    | Block body | Loop body -> freeVars body
-    | Break(_, vs) | Return vs -> vs |> List.map freeVars |> Set.unionMany
-    | Continue _ -> Set.empty
-    | Op(_, args) | JsOp(_, args) -> args |> List.map freeVars |> Set.unionMany
-    | Load(_, ptr) -> freeVars ptr
-    | Store(_, ptr, v) -> Set.union (freeVars ptr) (freeVars v)
-    | JsPropGet(obj, _) | ICGet(obj, _, _) -> freeVars obj
-    | JsPropSet(obj, _, v) -> Set.union (freeVars obj) (freeVars v)
-    | JsPropGetDyn(obj, key) | JsArrayGet(obj, key) -> Set.union (freeVars obj) (freeVars key)
-    | JsPropSetDyn(obj, key, v) | JsArraySet(obj, key, v) -> Set.unionMany [freeVars obj; freeVars key; freeVars v]
-    | JsNewArray elems -> elems |> List.map freeVars |> Set.unionMany
-    | JsNewObject props -> props |> List.map (snd >> freeVars) |> Set.unionMany
-    | Call(f, args) -> Set.union (freeVars f) (args |> List.map freeVars |> Set.unionMany)
-    | Builtin(_, args) | Intrinsic(_, args) -> args |> List.map freeVars |> Set.unionMany
-    | Throw(_, payload) -> payload |> List.map freeVars |> Set.unionMany
-    | Try(body, catches, catchAll) ->
-        let bodyFree = freeVars body
-        let catchFree = catches |> List.map (fun (_, bindings, h) ->
-            Set.difference (freeVars h) (Set.ofList bindings)) |> Set.unionMany
-        let catchAllFree = catchAll |> Option.map freeVars |> Option.defaultValue Set.empty
-        Set.unionMany [bodyFree; catchFree; catchAllFree]
-    | Rethrow _ -> Set.empty
-    | Await(promise, _) -> freeVars promise
-    | Yield(value, _) -> freeVars value
+/// Find all free variables in an expression (referenced but not locally bound).
+/// Iterative to stay stack-safe on deeply nested JS-generated HL trees.
+let freeVars (expr: Expr) : Set<string> =
+    let mutable free = Set.empty
+    let work = System.Collections.Generic.Stack<Expr * Set<string>>()
+    work.Push(expr, Set.empty)
+
+    while work.Count > 0 do
+        let cur, bound = work.Pop()
+        match cur with
+        | Lit _ -> ()
+        | Var v ->
+            if not (Set.contains v bound) then
+                free <- Set.add v free
+        | Let(names, value, body) ->
+            work.Push(body, Set.union bound (Set.ofList names))
+            work.Push(value, bound)
+        | Set(name, value) ->
+            free <- Set.add name free
+            work.Push(value, bound)
+        | LetRec(bindings, body) ->
+            let funcNames = bindings |> List.map (fun (n, _, _, _) -> n) |> Set.ofList
+            let boundWithFuncs = Set.union bound funcNames
+            work.Push(body, boundWithFuncs)
+            for (_, parms, rest, b) in bindings do
+                let mutable bodyBound = Set.union boundWithFuncs (Set.ofList parms)
+                match rest with
+                | Some r -> bodyBound <- Set.add r bodyBound
+                | None -> ()
+                work.Push(b, bodyBound)
+        | Lambda(parms, rest, body) ->
+            let mutable bodyBound = Set.union bound (Set.ofList parms)
+            match rest with
+            | Some r -> bodyBound <- Set.add r bodyBound
+            | None -> ()
+            work.Push(body, bodyBound)
+        | Seq(a, b) ->
+            work.Push(b, bound)
+            work.Push(a, bound)
+        | If(c, t, e) ->
+            work.Push(e, bound)
+            work.Push(t, bound)
+            work.Push(c, bound)
+        | Block body | Loop body ->
+            work.Push(body, bound)
+        | Break(_, vs) | Return vs ->
+            for v in vs do work.Push(v, bound)
+        | Continue _ -> ()
+        | Op(_, args) | JsOp(_, args) | Builtin(_, args) | Intrinsic(_, args) ->
+            for a in args do work.Push(a, bound)
+        | Load(_, ptr) ->
+            work.Push(ptr, bound)
+        | Store(_, ptr, v) ->
+            work.Push(v, bound)
+            work.Push(ptr, bound)
+        | JsPropGet(obj, _) | ICGet(obj, _, _) ->
+            work.Push(obj, bound)
+        | JsPropSet(obj, _, v) ->
+            work.Push(v, bound)
+            work.Push(obj, bound)
+        | JsPropGetDyn(obj, key) | JsArrayGet(obj, key) ->
+            work.Push(key, bound)
+            work.Push(obj, bound)
+        | JsPropSetDyn(obj, key, v) | JsArraySet(obj, key, v) ->
+            work.Push(v, bound)
+            work.Push(key, bound)
+            work.Push(obj, bound)
+        | JsNewArray elems ->
+            for e in elems do work.Push(e, bound)
+        | JsNewObject props ->
+            for (_, v) in props do work.Push(v, bound)
+        | Call(f, args) ->
+            for a in args do work.Push(a, bound)
+            work.Push(f, bound)
+        | Throw(_, payload) ->
+            for p in payload do work.Push(p, bound)
+        | Try(body, catches, catchAll) ->
+            work.Push(body, bound)
+            for (_, bindings, h) in catches do
+                work.Push(h, Set.union bound (Set.ofList bindings))
+            match catchAll with
+            | Some h -> work.Push(h, bound)
+            | None -> ()
+        | Rethrow _ -> ()
+        | Await(promise, _) ->
+            work.Push(promise, bound)
+        | Yield(value, _) ->
+            work.Push(value, bound)
+
+    free

@@ -1593,6 +1593,12 @@ let private resolveVarName (ctx: CompileCtx) (name: string) =
             | Some renamed -> renamed
             | None -> name
 
+/// Returns true when compileExpr can resolve `name` directly as a lexical or global value.
+let private canResolveVarName (ctx: CompileCtx) (name: string) =
+    Set.contains name ctx.DeclaredVars
+    || Map.containsKey name ctx.BoxedVars
+    || Map.containsKey name ctx.Globals
+
 /// Check if an AST expression produces a tagged boolean (4=false, 5=true)
 /// Used to determine if a condition needs !! wrapping for correct truthiness
 let private isBooleanExpr (expr: Expr) =
@@ -4030,12 +4036,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (HL.Var tmp, valPre @ [HL.Set(tmp, HL.Builtin("runtime_length", [valE]))])
 
     | EProperty(EVar ctorName, "prototype")
-        when Map.containsKey ctorName ctx.PrototypeValues ->
+        when Map.containsKey ctorName ctx.PrototypeValues
+             && not (Set.contains ctorName ctx.Params || Set.contains ctorName ctx.Locals)
+             && canResolveVarName ctx ctx.PrototypeValues.[ctorName] ->
         // Read Foo.prototype: return the tracked proto variable
         (HL.Var ctx.PrototypeValues.[ctorName], [])
 
     | EProperty(EProperty(EVar ctorName, "prototype"), prop)
-        when Map.containsKey ctorName ctx.PrototypeValues ->
+        when Map.containsKey ctorName ctx.PrototypeValues
+             && not (Set.contains ctorName ctx.Params || Set.contains ctorName ctx.Locals)
+             && canResolveVarName ctx ctx.PrototypeValues.[ctorName] ->
         // Read Foo.prototype.prop: redirect to reading from proto variable
         let protoVar = ctx.PrototypeValues.[ctorName]
         compileExpr ctx (EProperty(EVar protoVar, prop))
@@ -4229,8 +4239,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     [HL.Const globalThisOff; nameStr; v]))])
 
     | EAssign(EProperty(EVar ctorName, "prototype"), value)
-        when Set.contains ctorName ctx.KnownFunctions
-              || Map.containsKey ctorName ctx.FunctionCaptures ->
+        when (Set.contains ctorName ctx.KnownFunctions
+              || Map.containsKey ctorName ctx.FunctionCaptures)
+              && not (Set.contains ctorName ctx.Params || Set.contains ctorName ctx.Locals) ->
         let thisMethods =
             match value with
             | EObject props ->
@@ -4259,8 +4270,9 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         (protoExpr, protoPre @ [HL.Set(protoTmp, protoExpr)])
 
     | EAssign(EProperty(EProperty(EVar ctorName, "prototype"), prop), value)
-        when Set.contains ctorName ctx.KnownFunctions
-              || Map.containsKey ctorName ctx.FunctionCaptures ->
+        when (Set.contains ctorName ctx.KnownFunctions
+              || Map.containsKey ctorName ctx.FunctionCaptures)
+              && not (Set.contains ctorName ctx.Params || Set.contains ctorName ctx.Locals) ->
         // Foo.prototype.method = expr: redirect to setting on the proto variable
         // Auto-create prototype object if not exists yet
         let (protoVar, protoAllocStmts) =
