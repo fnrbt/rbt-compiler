@@ -899,49 +899,107 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         ]
 
     | LowJsOp(JsDiv), [a; b] ->
-        // Smi div: untag both, divide, retag. Guard against div-by-zero (JS returns 0).
+        // Smi div fast path. Div-by-zero returns HeapNumber NaN / +/-Infinity.
+        let chkLbl = freshGuardLabel "jsdiv_chk"
+        let zeroLbl = freshGuardLabel "jsdiv_zero"
+        let zeroNumLbl = freshGuardLabel "jsdiv_zero_num"
+        let posInfLbl = freshGuardLabel "jsdiv_pos_inf"
+        let negInfLbl = freshGuardLabel "jsdiv_neg_inf"
+        let doDivLbl = freshGuardLabel "jsdiv_do"
+        let doneLbl = freshGuardLabel "jsdiv_done"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             Instr(X64.shrImm Reg.RAX 3)
             Instr(X64.shrImm Reg.RCX 3)
             LabelBlock [
-                ("div_chk", Br(Cond.CZero(Reg.RCX), "div_zero", "div_ok"))
-                ("div_zero", seqList [
-                    Instr(X64.movImm64 Reg.RAX 1UL)  // Smi 0
-                    Goto "div_done"
+                (chkLbl, Br(Cond.CZero(Reg.RCX), zeroLbl, doDivLbl))
+                (zeroLbl, seqList [
+                    Instr(testRegReg Reg.RAX Reg.RAX)
+                    Br(Cond.CZero Reg.RAX, zeroNumLbl, posInfLbl)
                 ])
-                ("div_ok", seqList [
+                (zeroNumLbl, seqList [
+                    // HeapNumber NaN (0x7FF8000000000000)
+                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RCX)
+                    Instr(X64.movImm64 Reg.RCX 0x7FF8000000000000UL)
+                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RCX)
+                    Instr(X64.movRegReg Reg.RAX Reg.R12)
+                    Instr(subRegReg Reg.RAX Reg.R14)
+                    Instr(X64.addImm32 Reg.R12 16)
+                    Goto doneLbl
+                ])
+                (posInfLbl, seqList [
+                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
+                    Br(Cond.CLess(Reg.RAX, Reg.RDX), negInfLbl, doDivLbl)
+                ])
+                (negInfLbl, seqList [
+                    // HeapNumber -Infinity (0xFFF0000000000000)
+                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RCX)
+                    Instr(X64.movImm64 Reg.RCX 0xFFF0000000000000UL)
+                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RCX)
+                    Instr(X64.movRegReg Reg.RAX Reg.R12)
+                    Instr(subRegReg Reg.RAX Reg.R14)
+                    Instr(X64.addImm32 Reg.R12 16)
+                    Goto doneLbl
+                ])
+                (doDivLbl, seqList [
+                    // If we got here from div-by-zero path with non-negative numerator:
+                    // HeapNumber +Infinity (0x7FF0000000000000).
+                    Instr(testRegReg Reg.RCX Reg.RCX)
+                    Br(Cond.CZero Reg.RCX, posInfLbl + "_alloc", doDivLbl + "_int")
+                ])
+                (posInfLbl + "_alloc", seqList [
+                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RCX)
+                    Instr(X64.movImm64 Reg.RCX 0x7FF0000000000000UL)
+                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RCX)
+                    Instr(X64.movRegReg Reg.RAX Reg.R12)
+                    Instr(subRegReg Reg.RAX Reg.R14)
+                    Instr(X64.addImm32 Reg.R12 16)
+                    Goto doneLbl
+                ])
+                (doDivLbl + "_int", seqList [
                     Instr(cqo())
                     Instr(idivReg Reg.RCX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImm32 Reg.RAX 1)
+                    Goto doneLbl
                 ])
-                ("div_done", Nil)
+                (doneLbl, Nil)
             ]
         ]
 
     | LowJsOp(JsMod), [a; b] ->
-        // Smi mod: untag both, divide, get remainder, retag. Guard against div-by-zero.
+        // Smi mod fast path. Div-by-zero returns HeapNumber NaN.
+        let chkLbl = freshGuardLabel "jsmod_chk"
+        let zeroLbl = freshGuardLabel "jsmod_zero"
+        let okLbl = freshGuardLabel "jsmod_ok"
+        let doneLbl = freshGuardLabel "jsmod_done"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             Instr(X64.shrImm Reg.RAX 3)
             Instr(X64.shrImm Reg.RCX 3)
             LabelBlock [
-                ("mod_chk", Br(Cond.CZero(Reg.RCX), "mod_zero", "mod_ok"))
-                ("mod_zero", seqList [
-                    Instr(X64.movImm64 Reg.RAX 1UL)  // Smi 0
-                    Goto "mod_done"
+                (chkLbl, Br(Cond.CZero(Reg.RCX), zeroLbl, okLbl))
+                (zeroLbl, seqList [
+                    // HeapNumber NaN (0x7FF8000000000000)
+                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RCX)
+                    Instr(X64.movImm64 Reg.RCX 0x7FF8000000000000UL)
+                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RCX)
+                    Instr(X64.movRegReg Reg.RAX Reg.R12)
+                    Instr(subRegReg Reg.RAX Reg.R14)
+                    Instr(X64.addImm32 Reg.R12 16)
+                    Goto doneLbl
                 ])
-                ("mod_ok", seqList [
+                (okLbl, seqList [
                     Instr(cqo())
                     Instr(idivReg Reg.RCX)
                     Instr(X64.movRegReg Reg.RAX Reg.RDX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImm32 Reg.RAX 1)
+                    Goto doneLbl
                 ])
-                ("mod_done", Nil)
+                (doneLbl, Nil)
             ]
         ]
 
@@ -1685,9 +1743,18 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     Instr(jmpReg Reg.R8)
                 ])
                 ("throw_abort", seqList [
+                    // No catch frame in chain: abort current JS activation.
+                    // Preserve exception payload and jump directly to the main-entry epilogue.
                     Instr(X64.pop Reg.RAX)
+                    storeContextField 192 Reg.RAX
                     restoreEntryExnChain ctx
-                    Instr(X64.movRegReg Reg.RSP Reg.RBP)
+                    loadContextField Reg.RDI 168  // EntryRBP from context
+                    storeContextField 0 Reg.R12   // sync alloc ptr before escaping
+                    Instr(movRegMemDisp8 Reg.R15 Reg.RDI -32y)
+                    Instr(movRegMemDisp8 Reg.R14 Reg.RDI -24y)
+                    Instr(movRegMemDisp8 Reg.R13 Reg.RDI -16y)
+                    Instr(movRegMemDisp8 Reg.R12 Reg.RDI -8y)
+                    Instr(X64.movRegReg Reg.RSP Reg.RDI)
                     Instr(X64.pop Reg.RBP)
                     Ret
                 ])
