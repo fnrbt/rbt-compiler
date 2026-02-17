@@ -163,7 +163,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let lengthHash = hashPropertyName "length"
 
-    let maxPB = 30L  // max properties per block before link
+    let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -189,7 +189,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 if tag = 4L || tag = 5L then
                     // Array: check for .length intrinsic, then Array.prototype
                     if propHash = lengthHash then
-                        let arrLen = int64 (load32i(ptr + 8L))  // array length at offset 8
+                        // Array header is packed: [tag:16|length:16] at offset 0.
+                        let arrLen = (int64 (load32i ptr)) >>> 16
                         earlyResult <- (arrLen <<< 3) ||| 1L    // encode as Smi
                         protoOff <- -1L
                     else
@@ -427,7 +428,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let lengthHash = hashPropertyName "length"
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -448,7 +449,8 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 if tag = 4L || tag = 5L then
                     // Array: .length intrinsic or Array.prototype
                     if propHash = lengthHash then
-                        let arrLen = int64 (load32i(ptr + 8L))
+                        // Array header is packed: [tag:16|length:16] at offset 0.
+                        let arrLen = (int64 (load32i ptr)) >>> 16
                         earlyResult2 <- (arrLen <<< 3) ||| 1L
                         protoOff2 <- -1L
                     else
@@ -727,7 +729,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let heapTagObject = 2L
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
+    let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
 
     let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
@@ -743,12 +746,12 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 let companionOff =
                     if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
                     else
-                        // Allocate companion: 8-byte header + 32 slots = 136 bytes
+                        // Allocate companion with the runtime default object slot capacity.
                         let allocPtr = load64i(ctxAddr + allocPtrOffset)
-                        let companionSize = 136L
+                        let companionSize = (8L + companionSlots * 4L + 7L) &&& ~~~7L
                         let newAllocPtr = allocPtr + companionSize
                         store64i(ctxAddr + allocPtrOffset) newAllocPtr |> ignore
-                        let companionHeader = 2L ||| (32L <<< 16)
+                        let companionHeader = 2L ||| (companionSlots <<< 16)
                         store32i(allocPtr) (int32 companionHeader) |> ignore
                         store32i(allocPtr + 4L) 0 |> ignore
                         let heapBase = load64i(ctxAddr + heapBaseOffset)
@@ -986,7 +989,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -1068,7 +1071,7 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
 
@@ -1124,7 +1127,7 @@ let createObjValuesBuiltin (ctxAddr: int64) : Builtin =
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) ->
@@ -1169,7 +1172,7 @@ let createObjEntriesBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) ->
@@ -1224,7 +1227,7 @@ let createObjAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (target: int64) (source: int64) ->
@@ -1268,7 +1271,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (flags: int64) ->
@@ -1326,7 +1329,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -1385,7 +1388,7 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) ->
@@ -1556,7 +1559,7 @@ let createLookupPropertyDirectBuiltin (ctxAddr: int64) : Builtin =
     let shapeDescSize = int64 ShapeDescriptorSize
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) (propHash: int64) ->
@@ -1613,7 +1616,7 @@ let createHasOwnPropertyLookupBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
 
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
     let quot = <@
         fun (obj: int64) (propHash: int64) ->
             let ptr = obj
@@ -1828,7 +1831,7 @@ let createJsonWriteObjBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-    let maxPB = 30L
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (buf: int64) (pos: int64) (objVal: int64) ->

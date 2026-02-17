@@ -4017,12 +4017,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (arrE, arrPre) = compileExpr ctx arrExpr
         (HL.Builtin("arr_len_smi", [HL.Var arrTmp]), arrPre @ [HL.Set(arrTmp, arrE)])
 
-    // General .length fallback: runtime type-checked (works for function params, return values, etc.)
+    // General .length fallback for non-lvalue expressions (e.g. fn().length).
+    // Named variables should flow through normal property access so object
+    // "length" fields don't get rewritten into runtime_length calls.
     | EProperty(expr, "length")
         when (match expr with
               | ECall(EVar _, _) -> true     // fn().length
               | ECall(EProperty _, _) -> true // obj.fn().length
-              | EVar _ -> true               // param.length, any var
               | _ -> false) ->
         let (valE, valPre) = compileExpr ctx expr
         let tmp = fresh ctx "rtLen"
@@ -4346,15 +4347,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var resolvedObjName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
                 (setExpr, valPre @ setStmts @ [shapeWriteStmt])
         | None ->
-            // No known layout: create one starting at slot 0
-            let layout = Map.ofList [(prop, 0)]
-            ctx.ObjectLayouts <- Map.add objName layout ctx.ObjectLayouts
+            // Unknown/extern object layout: use runtime property set instead of
+            // inventing a compile-time layout and mutating shape words directly.
+            // This is required for globals and values not allocated by this function.
+            let (objExpr, objPre) =
+                if Map.containsKey objName ctx.Globals then
+                    (HL.Const ctx.Globals.[objName], [])
+                elif Set.contains objName ctx.DeclaredVars then
+                    (HL.Var resolvedObjName, [])
+                else
+                    compileExpr ctx (EVar objName)
             let (valExpr, valPre) = compileExpr ctx value
-            let (setExpr, setStmts) = emitObjSet ctx (HL.Var resolvedObjName) (HL.Const 0L) valExpr
-            // Update shape ID to reflect new property
-            let newShape = ctx.Shapes.GetOrCreate(layout)
-            let shapeWriteStmt = HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var resolvedObjName; HL.HeapBase]); HL.Const 4L]), HL.Const newShape.Id))
-            (setExpr, valPre @ setStmts @ [shapeWriteStmt])
+            let (nameStr, namePre) = emitStringAlloc ctx prop
+            let resultTmp = fresh ctx "setPropResult"
+            (HL.Var resultTmp, objPre @ valPre @ namePre @ [HL.Set(resultTmp, HL.Builtin("obj_set_prop", [objExpr; nameStr; valExpr]))])
 
     | EAssign(EProperty(EThis, prop), value) ->
         // Property assignment on 'this' (inside constructor via new)
@@ -4391,24 +4397,14 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             (setExpr, valPre @ setStmts @ [shapeWriteStmt])
 
     | EAssign(EProperty(obj, prop), value) ->
-        // Generic property assignment on computed expression (e.g. a.b = value)
+        // Generic property assignment on computed expression (e.g. a.b = value).
+        // Do not guess slot layouts here (boxed vars and extern objects can hit this path).
+        // Route through runtime shape transition logic.
         let (objExpr, objPre) = compileExpr ctx obj
         let (valExpr, valPre) = compileExpr ctx value
-        let objTmp = fresh ctx "obj"
-        // Try to find a shape with this property for IC initialization
-        let expectedShape =
-            ctx.Shapes.All()
-            |> List.tryPick (fun shape ->
-                match Map.tryFind prop shape.Slots with
-                | Some slotIdx -> Some (shape.Id, slotIdx)
-                | None -> None)
-        let slotOffset =
-            match expectedShape with
-            | Some (_, slot) -> slot
-            | None -> 0
-        let slotConst = HL.Const (int64 slotOffset)
-        let (setExpr, setStmts) = emitObjSet ctx (HL.Var objTmp) slotConst valExpr
-        (setExpr, objPre @ valPre @ [HL.Set(objTmp, objExpr)] @ setStmts)
+        let (nameStr, namePre) = emitStringAlloc ctx prop
+        let resultTmp = fresh ctx "setPropResult"
+        (HL.Var resultTmp, objPre @ valPre @ namePre @ [HL.Set(resultTmp, HL.Builtin("obj_set_prop", [objExpr; nameStr; valExpr]))])
 
     | EAssign(EIndex(EVar arrName, idx), value) when Set.contains arrName ctx.ArrayVars ->
         // JsArray index assignment: arr[idx] = value using __arr_set builtin
@@ -4458,11 +4454,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
         // String path: __obj_set_prop
         let strSet = HL.Set(valTmp, HL.Builtin("obj_set_prop", [HL.Var arrTmp; HL.Var idxTmp; valExpr]))
-        // Smi path: slot-based set
+        // Smi path: runtime array element set (if arr is array), else slot-based object set.
+        let arrIsHeap = HL.Op(IAnd W64, [
+            HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var arrTmp; HL.Const 7L]); HL.Const 0L]);
+            HL.Op(ICmp(W64, Ne), [HL.Var arrTmp; HL.Const 0L])])
+        let arrHeapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var arrTmp; HL.HeapBase]))
+        let arrIsArray = HL.Op(IAnd W64, [arrIsHeap; HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 4L])])
+        let arrSet = HL.Set(valTmp, HL.Builtin("arr_set", [HL.Var arrTmp; HL.Var idxTmp; valExpr]))
+        // Non-array object numeric index: slot-based set
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
         let (_, smiSetStmts) = emitGenericIndexSet ctx (HL.Var arrTmp) slotIdx valExpr
         let smiSet = HL.seqList (smiSetStmts @ [HL.Set(valTmp, valExpr)])
-        let branch = HL.If(isSymbol, symbolSet, HL.If(isString, strSet, smiSet))
+        let numericSet = HL.If(arrIsArray, arrSet, smiSet)
+        let branch = HL.If(isSymbol, symbolSet, HL.If(isString, strSet, numericSet))
         (HL.Var valTmp, arrPre @ idxPre @ valPre @
             [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr); branch])
 
@@ -4638,7 +4642,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let tmp = fresh ctx "tern"
         // JsOp comparisons return tagged bool (4=false, 5=true)
         // Codegen compares against 4 (false) to determine truthiness
-        let stmt = HL.If(c,
+        let cBool = ensureBoolCond cond c
+        let stmt = HL.If(cBool,
             HL.seqList(tPre @ [HL.Set(tmp, t)]),
             HL.seqList(ePre @ [HL.Set(tmp, e)]))
         (HL.Var tmp, cPre @ [stmt])
@@ -4870,11 +4875,19 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let isString = HL.Op(IAnd W64, [isHeap; HL.Op(ICmp(W64, Eq), [heapTag; HL.Const 1L])])
         // String path: __obj_get_by_name
         let stringGet = HL.Set(resultTmp, HL.Builtin("obj_get_by_name", [HL.Var arrTmp; HL.Var idxTmp]))
-        // Smi path: slot-based get
+        // Smi path: runtime array element get (if arr is array), else slot-based object get.
+        let arrIsHeap = HL.Op(IAnd W64, [
+            HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var arrTmp; HL.Const 7L]); HL.Const 0L]);
+            HL.Op(ICmp(W64, Ne), [HL.Var arrTmp; HL.Const 0L])])
+        let arrHeapTag = HL.Load(W8, HL.Op(IAdd W64, [HL.Var arrTmp; HL.HeapBase]))
+        let arrIsArray = HL.Op(IAnd W64, [arrIsHeap; HL.Op(ICmp(W64, Eq), [arrHeapTag; HL.Const 4L])])
+        let arrayGet = HL.Set(resultTmp, HL.Builtin("arr_get", [HL.Var arrTmp; HL.Var idxTmp]))
+        // Non-array object numeric index: slot-based get
         let slotIdx = HL.Op(IShr W64, [HL.Var idxTmp; HL.Const 3L])
         let (smiGetExpr, smiGetStmts) = emitGenericIndexGet ctx (HL.Var arrTmp) slotIdx
         let smiGet = HL.seqList (smiGetStmts @ [HL.Set(resultTmp, smiGetExpr)])
-        let branch = HL.If(isSymbol, symbolGet, HL.If(isString, stringGet, smiGet))
+        let numericGet = HL.If(arrIsArray, arrayGet, smiGet)
+        let branch = HL.If(isSymbol, symbolGet, HL.If(isString, stringGet, numericGet))
         (HL.Var resultTmp, arrPre @ idxPre @ [HL.Set(arrTmp, arrExpr); HL.Set(idxTmp, idxExpr); branch])
 
     | EThis ->
@@ -5312,6 +5325,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             else
                 Map.empty
 
+
         // Compile function body - captures are loaded from closure
         // Save and restore __this__ layout to avoid polluting outer scope
         let savedThisLayout = Map.tryFind "__this__" ctx.ObjectLayouts
@@ -5338,6 +5352,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 Set.contains v bodyVarOnlyDecls &&
                 not (isPreludeGlobal v) &&
                 not (Map.containsKey v ctx.Globals))
+
 
         let (innerScopeBoxAlloc, innerScopeBoxMap) =
             varsCapturedByEscapingInBody |> Set.toList |> List.fold (fun (stmts, bmap) varName ->
@@ -5469,7 +5484,8 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Compile body statements in source order (no reordering)
         // SFunction handler will skip allocation for pre-allocated closures and only set captures.
         let bodyStmts = body |> List.map (compileStmt funcCtx)
-        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ funcPreAllocCode @ innerScopeBoxAlloc @ bodyStmts)
+        // JS functions with no explicit return must return undefined on fallthrough.
+        let funcBody = HL.seqList (restPrologue @ captureLoads @ varInitStmts @ funcPreAllocCode @ innerScopeBoxAlloc @ bodyStmts @ [HL.Return [HL.Const(SpecialValues.undefinedValue())]])
         // Restore __this__ layout
         match savedThisLayout with
         | Some l -> ctx.ObjectLayouts <- Map.add "__this__" l ctx.ObjectLayouts
@@ -5478,6 +5494,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         // Merge any functions added by inner functions back to parent
         ctx.Functions <- funcCtx.Functions
         ctx.FuncTableIndices <- funcCtx.FuncTableIndices
+        ctx.FreshCounter <- funcCtx.FreshCounter
 
         ctx.Functions <- (funcName, liftedParams, restParamName, funcBody) :: ctx.Functions
 
@@ -5737,6 +5754,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             bodyCaptured |> List.mapi (fun i v -> (v, i)) |> Map.ofList
         ctx.ClosureLayouts <- Map.add bodyFuncName bodyClosureLayout ctx.ClosureLayouts
 
+        // Captured values are loaded into plain locals in the generator body.
+        // Drop boxed-var indirections for those names so EVar resolves to the
+        // captured local directly.
+        let bodyBoxedVars =
+            captured
+            |> List.fold (fun m v -> Map.remove v m) ctx.BoxedVars
+
         let funcCtx = { ctx with
                           Params = Set.ofList bodyLiftedParams
                           Locals = Set.empty
@@ -5744,6 +5768,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                           GeneratorStateVar = Some genStateTmp
                           AsyncPromiseVar = None
                           InEscapingFunction = true
+                          BoxedVars = bodyBoxedVars
                           DeclaredVars = ctx.DeclaredVars |> Set.union (Set.ofList bodyLiftedParams) |> Set.union (Set.ofList bodyCaptured) |> Set.union (collectAllDeclaredNames body) }
 
         // Generate capture loading for body function
@@ -6841,6 +6866,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // preventing e.g. `var r = []` from being renamed to `r_fn4` when the parent
             // scope has `function r(...)` renamed via FuncRenames.
             let bodyFuncDeclNames = body |> List.choose (function SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> Some n | _ -> None) |> Set.ofList
+            // Rename function declarations in this body to avoid collisions with inherited renames.
+            // Without this, an inner `function e(...)` can reuse an outer `e_fnN` name and clobber it.
+            let bodyFuncRenames =
+                body |> List.choose (function
+                    | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) ->
+                        ctx.FreshCounter <- ctx.FreshCounter + 1
+                        Some (n, n + "_fn" + string ctx.FreshCounter)
+                    | _ -> None)
+                |> Map.ofList
             let bodyVarOnlyDecls = Set.difference (collectAllDeclaredNames body) bodyFuncDeclNames
 
             // Inner-scope boxing: local var declarations captured by closure-creating functions
@@ -6879,7 +6913,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               // DeclaredVars for escaping function: lifted params + captured vars + body declarations + rest param + box pointers.
                               // NOT inheriting parent DeclaredVars - only closure captures are available from outer scope.
                               DeclaredVars = Set.ofList liftedParams |> Set.union (Set.ofList captured) |> Set.union (collectAllDeclaredNames body) |> Set.union escBoxPtrVarNames |> fun s -> match restParamName with Some rp -> Set.add rp s | None -> s
-                              PrecomputedCaptures = Map.empty }
+                              FuncRenames = Map.foldBack Map.add bodyFuncRenames ctx.FuncRenames
+                              PrecomputedCaptures = Map.empty
+                              PreAllocatedClosures = Map.empty }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
@@ -6952,6 +6988,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
             ctx.FuncTableIndices <- funcCtx.FuncTableIndices
+            ctx.FreshCounter <- funcCtx.FreshCounter
 
             ctx.Functions <- (name, liftedParams, restParamName, funcBody) :: ctx.Functions
 
@@ -7110,6 +7147,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // preventing e.g. `var r = []` from being renamed to `r_fn4` when the parent
             // scope has `function r(...)` renamed via FuncRenames.
             let bodyFuncDeclNamesNE = body |> List.choose (function SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) -> Some n | _ -> None) |> Set.ofList
+            // Rename function declarations in this body to avoid collisions with inherited renames.
+            let bodyFuncRenamesNE =
+                body |> List.choose (function
+                    | SFunction(n, _, _) | SAsyncFunction(n, _, _) | SGeneratorFunction(n, _, _) ->
+                        ctx.FreshCounter <- ctx.FreshCounter + 1
+                        Some (n, n + "_fn" + string ctx.FreshCounter)
+                    | _ -> None)
+                |> Map.ofList
             let bodyVarOnlyDeclsNE = Set.difference (collectAllDeclaredNames body) bodyFuncDeclNamesNE
             let funcCtx = { ctx with
                               Params = Set.ofList liftedParams
@@ -7122,7 +7167,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                               // NOT inheriting parent DeclaredVars because only captured vars are available,
                               // and those are already in liftedParams as extra parameters.
                               DeclaredVars = Set.ofList liftedParams |> Set.union (collectAllDeclaredNames body) |> fun s -> match restParamName with Some rp -> Set.add rp s | None -> s
-                              PrecomputedCaptures = Map.empty }
+                              FuncRenames = Map.foldBack Map.add bodyFuncRenamesNE ctx.FuncRenames
+                              PrecomputedCaptures = Map.empty
+                              PreAllocatedClosures = Map.empty }
             // Mark rest param as ArrayVar so array methods work on it
             match restParamName with
             | Some rp -> funcCtx.ArrayVars <- Set.add rp funcCtx.ArrayVars
@@ -7169,6 +7216,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Merge any functions added by inner (escaping) functions back to parent
             ctx.Functions <- funcCtx.Functions
             ctx.FuncTableIndices <- funcCtx.FuncTableIndices
+            ctx.FreshCounter <- funcCtx.FreshCounter
 
             ctx.Functions <- (name, liftedParams, restParamName, funcBody) :: ctx.Functions
 
@@ -7408,11 +7456,13 @@ let rec private preRegisterShapesExpr (ctx: CompileCtx) (expr: Js.Lang.Ast.Expr)
     | Js.Lang.Ast.EAssign(Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar arrName, Js.Lang.Ast.ENumber n), r) when canBeSmi n ->
         // Reserve slot in ObjectLayouts for constant numeric index assignments
         // to prevent collision with named properties (e.g. arr[0] vs arr.length)
-        let intIdx = int n
-        let idxKey = string intIdx
-        let layout = defaultArg (Map.tryFind arrName ctx.ObjectLayouts) Map.empty
-        if not (Map.containsKey idxKey layout) then
-            ctx.ObjectLayouts <- Map.add arrName (Map.add idxKey intIdx layout) ctx.ObjectLayouts
+        // Only track declared vars here; unknown/global bindings must stay runtime-driven.
+        if Set.contains arrName ctx.DeclaredVars then
+            let intIdx = int n
+            let idxKey = string intIdx
+            let layout = defaultArg (Map.tryFind arrName ctx.ObjectLayouts) Map.empty
+            if not (Map.containsKey idxKey layout) then
+                ctx.ObjectLayouts <- Map.add arrName (Map.add idxKey intIdx layout) ctx.ObjectLayouts
         preRegisterShapesExpr ctx r
     | Js.Lang.Ast.EAssign(l, r) ->
         preRegisterShapesExpr ctx l
@@ -7749,4 +7799,3 @@ let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : 
 
     // Compile the concatenated program
     compileProgramToIR allStmts
-
