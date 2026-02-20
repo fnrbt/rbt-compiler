@@ -17,7 +17,7 @@ var __ArrayProto = {};
 __ArrayProto.push = function(...items) {
     var self = $this_arg();
     for (var pi = 0; pi < items.length; pi++) {
-        $arr_push(self, items[pi]);
+        $method_arr_push(self, items[pi]);
     }
     return self.length;
 };
@@ -59,6 +59,11 @@ __ArrayProto.sort = function(compareFn) {
     return $method_arr_sort_numeric(self);
 };
 __ArrayProto.indexOf = function(elem) { return $method_arr_indexOf($this_arg(), elem); };
+__ArrayProto.lastIndexOf = function(elem) {
+    var self = $this_arg();
+    for (var i = self.length - 1; i >= 0; i--) { if (self[i] === elem) return i; }
+    return -1;
+};
 __ArrayProto.includes = function(elem) { return $method_arr_includes($this_arg(), elem); };
 __ArrayProto.concat = function(other) { return $method_arr_concat($this_arg(), other); };
 __ArrayProto.forEach = function(fn) {
@@ -177,7 +182,10 @@ var Math = {
 };
 
 var __NumberProto = {
-    toString: function() { return $to_string($this_arg()); },
+    toString: function(radix) {
+        if (radix === undefined || radix === 10) return $to_string($this_arg());
+        return $num_toString_radix($this_arg(), radix);
+    },
     valueOf: function() { return $this_arg(); },
     toFixed: function(n) { if (n === undefined) n = 0; return $num_toFixed($this_arg(), n); }
 };
@@ -192,7 +200,7 @@ var Number = {
     isNaN: function(x) { return $number_isNaN(x); },
     isFinite: function(x) { return $number_isFinite(x); },
     isInteger: function(x) { return $number_isInteger(x); },
-    parseInt: function(s) { return $parseInt(s); },
+    parseInt: function(s, radix) { return radix === undefined ? $parseInt(s) : $parseInt_radix(s, radix); },
     parseFloat: function(s) { return $to_number(s); },
     MAX_SAFE_INTEGER: 9007199254740991,
     MIN_SAFE_INTEGER: -9007199254740991,
@@ -203,13 +211,39 @@ var Number = {
     prototype: __NumberProto
 };
 
-var Boolean = {
-    __call__: function(x) { if (x) return true; return false; },
-    prototype: __BooleanProto
-};
+var Boolean = function(x) { if (x) return true; return false; };
+Boolean.prototype = __BooleanProto;
 
 var __StringProto = {};
-__StringProto.replace = function(search, replacement) { return $method_str_replace($this_arg(), search, replacement); };
+__StringProto.replace = function(search, replacement) {
+    var self = $this_arg();
+    if ($is_regex(search)) {
+        if (typeof replacement === 'function') {
+            var isGlobal = $regex_is_global(search);
+            var result = "";
+            var remaining = self;
+            for (;;) {
+                var m = remaining.match(search);
+                if (m === null || m === undefined) { result = result + remaining; break; }
+                var matched = m[0];
+                var pos = remaining.indexOf(matched);
+                var mlen = matched.length;
+                if (mlen === 0) mlen = 1;
+                result = result + remaining.substring(0, pos) + replacement(matched);
+                remaining = remaining.substring(pos + mlen);
+                if (!isGlobal) { result = result + remaining; break; }
+            }
+            return result;
+        }
+        return $str_replace_re(self, search, replacement);
+    }
+    if (typeof replacement === 'function') {
+        var pos = self.indexOf(search);
+        if (pos === -1) return self;
+        return self.substring(0, pos) + replacement(search) + self.substring(pos + search.length);
+    }
+    return $method_str_replace(self, search, replacement);
+};
 __StringProto.split = function(sep) { return $method_str_split($this_arg(), sep); };
 __StringProto.charAt = function(idx) { return $method_str_charAt($this_arg(), idx); };
 __StringProto.charCodeAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
@@ -261,7 +295,15 @@ var Object = {
     keys: function(obj) { return $obj_keys_enum(obj); },
     values: function(obj) { return $obj_values(obj); },
     entries: function(obj) { return $obj_entries(obj); },
-    assign: function(target, source) { return $obj_assign(target, source); },
+    assign: function(target, source) {
+        if (source !== undefined && source !== null) {
+            var keys = $obj_keys_enum(source);
+            for (var i = 0; i < keys.length; i++) {
+                target[keys[i]] = source[keys[i]];
+            }
+        }
+        return target;
+    },
     defineProperty: function(obj, key, desc) {
         var value = desc.value;
         $obj_set_prop(obj, key, value);
@@ -288,7 +330,7 @@ var Object = {
         };
     },
     getOwnPropertyNames: function(obj) { return $obj_keys(obj); },
-    create: function(proto) { return $obj_create(proto); },
+    create: function(proto) { var obj = {}; obj.__proto__ = proto; return obj; },
     freeze: function(obj) { return obj; },
     seal: function(obj) { return obj; },
     isFrozen: function(obj) { return false; },
@@ -349,7 +391,127 @@ var __FunctionProto = {
 
 var JSON = {
     stringify: function(x) { return $json_stringify(x); },
-    parse: function(s) { return $json_parse(s); }
+    parse: function(s) {
+        var pos = 0;
+        var len = s.length;
+
+        function skipWs() {
+            while (pos < len) {
+                var c = s.charCodeAt(pos);
+                if (c === 32 || c === 9 || c === 10 || c === 13) { pos = pos + 1; }
+                else { return; }
+            }
+        }
+
+        function parseValue() {
+            skipWs();
+            if (pos >= len) return undefined;
+            var c = s.charCodeAt(pos);
+            if (c === 123) return parseObject();
+            if (c === 91) return parseArray();
+            if (c === 34) return parseString();
+            if (c === 116) { pos = pos + 4; return true; }
+            if (c === 102) { pos = pos + 5; return false; }
+            if (c === 110) { pos = pos + 4; return null; }
+            return parseNumber();
+        }
+
+        function parseString() {
+            pos = pos + 1;
+            var result = "";
+            while (pos < len) {
+                var c = s.charCodeAt(pos);
+                if (c === 34) { pos = pos + 1; return result; }
+                if (c === 92) {
+                    pos = pos + 1;
+                    var esc = s.charCodeAt(pos);
+                    if (esc === 110) { result = result + "\n"; }
+                    else if (esc === 116) { result = result + "\t"; }
+                    else if (esc === 114) { result = result + "\r"; }
+                    else if (esc === 92) { result = result + "\\"; }
+                    else if (esc === 34) { result = result + "\""; }
+                    else if (esc === 47) { result = result + "/"; }
+                    else if (esc === 117) {
+                        var hex = s.substring(pos + 1, pos + 5);
+                        result = result + String.fromCharCode(parseInt(hex, 16));
+                        pos = pos + 4;
+                    }
+                    else { result = result + s.charAt(pos); }
+                    pos = pos + 1;
+                } else {
+                    result = result + s.charAt(pos);
+                    pos = pos + 1;
+                }
+            }
+            return result;
+        }
+
+        function parseNumber() {
+            var start = pos;
+            var neg = false;
+            if (s.charCodeAt(pos) === 45) { neg = true; pos = pos + 1; }
+            var intPart = 0;
+            while (pos < len && s.charCodeAt(pos) >= 48 && s.charCodeAt(pos) <= 57) {
+                intPart = intPart * 10 + (s.charCodeAt(pos) - 48);
+                pos = pos + 1;
+            }
+            if (pos < len && s.charCodeAt(pos) === 46) {
+                pos = pos + 1;
+                var mantissa = intPart;
+                var divisor = 1;
+                while (pos < len && s.charCodeAt(pos) >= 48 && s.charCodeAt(pos) <= 57) {
+                    mantissa = mantissa * 10 + (s.charCodeAt(pos) - 48);
+                    divisor = divisor * 10;
+                    pos = pos + 1;
+                }
+                var result = mantissa / divisor;
+                if (neg) result = 0 - result;
+                return result;
+            }
+            if (neg) intPart = 0 - intPart;
+            return intPart;
+        }
+
+        function parseArray() {
+            pos = pos + 1;
+            skipWs();
+            var arr = [];
+            if (pos < len && s.charCodeAt(pos) === 93) { pos = pos + 1; return arr; }
+            while (pos < len) {
+                var val = parseValue();
+                arr.push(val);
+                skipWs();
+                if (pos < len && s.charCodeAt(pos) === 44) { pos = pos + 1; }
+                else { break; }
+            }
+            skipWs();
+            if (pos < len && s.charCodeAt(pos) === 93) { pos = pos + 1; }
+            return arr;
+        }
+
+        function parseObject() {
+            pos = pos + 1;
+            skipWs();
+            var obj = {};
+            if (pos < len && s.charCodeAt(pos) === 125) { pos = pos + 1; return obj; }
+            while (pos < len) {
+                skipWs();
+                var key = parseString();
+                skipWs();
+                if (pos < len && s.charCodeAt(pos) === 58) { pos = pos + 1; }
+                var val = parseValue();
+                obj[key] = val;
+                skipWs();
+                if (pos < len && s.charCodeAt(pos) === 44) { pos = pos + 1; }
+                else { break; }
+            }
+            skipWs();
+            if (pos < len && s.charCodeAt(pos) === 125) { pos = pos + 1; }
+            return obj;
+        }
+
+        return parseValue();
+    }
 };
 
 var console = {
@@ -387,10 +549,47 @@ var Symbol = {
     hasInstance: $symbol_wellknown(4)
 };
 
-var isNaN = function(x) { return $number_isNaN(x); };
+var isNaN = function(x) { if (x === undefined) return true; if (typeof x === "number") return $number_isNaN(x); return false; };
 var isFinite = function(x) { return $number_isFinite(x); };
-var parseInt = function(s) { return $parseInt(s); };
-var parseFloat = function(s) { return $to_number(s); };
+var parseInt = function(s, radix) { return radix === undefined ? $parseInt(s) : $parseInt_radix(s, radix); };
+var parseFloat = function(s) {
+    if (typeof s === "number") return s;
+    if (typeof s !== "string") return 0/0;
+    var i = 0;
+    var len = s.length;
+    while (i < len && (s.charAt(i) === " " || s.charAt(i) === "\t")) i++;
+    if (i >= len) return 0/0;
+    var neg = false;
+    if (s.charAt(i) === "-") { neg = true; i++; }
+    else if (s.charAt(i) === "+") { i++; }
+    var mantissa = 0;
+    var divisor = 1;
+    var valid = false;
+    var hasDot = false;
+    while (i < len) {
+        var c = s.charCodeAt(i);
+        if (c >= 48 && c <= 57) {
+            mantissa = mantissa * 10 + (c - 48);
+            if (hasDot) divisor = divisor * 10;
+            valid = true;
+            i++;
+        } else if (c === 46 && !hasDot) {
+            hasDot = true;
+            i++;
+        } else {
+            break;
+        }
+    }
+    if (!valid) return 0/0;
+    var result;
+    if (hasDot) {
+        result = mantissa / divisor;
+    } else {
+        result = mantissa;
+    }
+    if (neg) result = 0 - result;
+    return result;
+};
 
 var Promise = {
     resolve: function(value) {
@@ -430,6 +629,7 @@ var __globals = {
     Array: Array,
     Math: Math,
     Number: Number,
+    Boolean: Boolean,
     String: String,
     Object: Object,
     Symbol: Symbol,

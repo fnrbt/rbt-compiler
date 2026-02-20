@@ -28,3 +28,15 @@ let atan2 (bits1: int64) (bits2: int64) : int64 = 0L
 let hypot (bits1: int64) (bits2: int64) : int64 = 0L
 /// int → double bits
 let fromInt (n: int64) : int64 = 0L
+/// double + double → double (bits)
+let add (a: int64) (b: int64) : int64 = 0L
+/// double - double → double (bits)
+let sub (a: int64) (b: int64) : int64 = 0L
+/// double * double → double (bits)
+let mul (a: int64) (b: int64) : int64 = 0L
+/// double / double → double (bits)
+let div (a: int64) (b: int64) : int64 = 0L
+/// truncate double to int64
+let toInt (bits: int64) : int64 = 0L
+/// compare: -1 if a < b, 0 if equal, 1 if a > b
+let cmp (a: int64) (b: int64) : int64 = 0L

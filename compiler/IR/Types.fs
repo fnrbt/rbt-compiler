@@ -35,6 +35,9 @@ type Intrinsic =
     | FloatLog | FloatLog2 | FloatLog10 | FloatExp
     | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot
     | FloatFromInt       // int → double bits
+    | FloatAdd | FloatSub | FloatMul | FloatDiv  // binary float arithmetic
+    | FloatToInt         // truncate double to int64
+    | FloatCmp           // compare: -1, 0, 1
 
 /// JS semantics operations (call runtime, may specialize later)
 /// This is a closed set - uniform "op + args" pattern

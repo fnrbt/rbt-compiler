@@ -576,8 +576,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // int32: 'T -> int32 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt32" || mi.Name = "ToInt" ->
         let (argImp, argType, env') = compileExpr env arg
-        // Truncate to 32 bits by masking with 0xFFFFFFFF
-        (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)]), TInt32, env')
+        // Sign-extend from 32 to 64 bits: shift left 32, arithmetic shift right 32
+        let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
+        (HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)]), TInt32, env')
 
     // ========================================================================
     // Typed pointer functions (from TypedPtr module)
@@ -1017,19 +1018,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // ========================================================================
 
     // mkSmi: (n: int32) -> int32 = (n << 3) | 1
+    // Use W64 to preserve sign through 64-bit registers (32-bit ops zero-extend upper bits)
     | Call(None, mi, [arg]) when mi.Name = "mkSmi" ->
-        let (argImp, argTy, env') = compileExpr env arg
-        let w = inferWidth argTy argTy
+        let (argImp, _argTy, env') = compileExpr env arg
         let retTy = typeToTracked mi.ReturnType
-        let shifted = HL.Op(IShl w, [argImp; HL.Lit (HL.LInt 3L)])
-        (HL.Op(IOr w, [shifted; HL.Lit (HL.LInt 1L)]), retTy, env')
+        let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 3L)])
+        (HL.Op(IOr W64, [shifted; HL.Lit (HL.LInt 1L)]), retTy, env')
 
     // decodeSmi: (v: int32) -> int32 = v >>> 3 (arithmetic right shift)
+    // Use W64 for consistent sign preservation
     | Call(None, mi, [arg]) when mi.Name = "decodeSmi" ->
-        let (argImp, argTy, env') = compileExpr env arg
-        let w = inferWidth argTy argTy
+        let (argImp, _argTy, env') = compileExpr env arg
         let retTy = typeToTracked mi.ReturnType
-        (HL.Op(IShr w, [argImp; HL.Lit (HL.LInt 3L)]), retTy, env')
+        (HL.Op(IShr W64, [argImp; HL.Lit (HL.LInt 3L)]), retTy, env')
 
     // toAbsolute: (offset: int32) -> int64 = offset + heapBase
     // 32-bit value zero-extends in register, then 64-bit add with HeapBase
@@ -1377,9 +1378,23 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // ========================================================================
 
     // Arr.open_: int64 → int64 (heap offset → absolute pointer)
+    // Follows forwarding pointers (heap tag 7) so relocated arrays are transparent.
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Arr" ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
+        let absVar = "__ao_a"
+        let absExpr = HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])])
+        // Loop to follow forwarding chain: while tag==7, read forwarding offset at +4
+        let loopBody =
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Load(W8, HL.Var absVar); HL.Lit(HL.LInt 7L)]),
+                HL.Seq(
+                    HL.Set(absVar,
+                        HL.Op(IAdd W64, [
+                            HL.Load(W32, HL.Op(IAdd W64, [HL.Var absVar; HL.Lit(HL.LInt 4L)]));
+                            HL.Builtin("HeapBase", [])])),
+                    HL.Continue 0),
+                HL.Break(0, []))
+        (HL.Let([absVar], absExpr,
+            HL.Seq(HL.Loop(loopBody), HL.Var absVar)), TInt64, env')
 
     // Arr.length: int64 → int64 (upper 16 bits of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Arr" ->
@@ -1421,12 +1436,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Var v)), TInt64, env')
 
     // Arr.finish: int64 → int64 (read len from header, align(4+len*4), bump alloc, return offset)
+    // Only bumps alloc pointer forward — never backward.  This prevents arr_push
+    // from overwriting objects allocated after the array.
     | Call(None, mi, [aExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
         let len = HL.Op(IShrU W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 16L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
-        let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [aImp; aligned])])
+        let newEnd = HL.Op(IAdd W64, [aImp; aligned])
+        let v = "__arrfin_cur"
+        let bump = HL.Let([v], HL.Builtin("AllocPtr", []),
+            HL.If(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var v]),
+                HL.Builtin("AllocPtrSet", [newEnd]),
+                HL.Lit(HL.LInt 0L)))
         let offset = HL.Op(ISub W64, [aImp; HL.Builtin("HeapBase", [])])
         (HL.Seq(bump, offset), TInt64, env')
 
@@ -1477,23 +1499,25 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Float module: SSE float intrinsics (markers compiled to inline SSE)
     // ========================================================================
 
-    // Unary float ops: sqrt, sin, cos, tan, log, log2, log10, exp, cbrt, fromInt
+    // Unary float ops: sqrt, sin, cos, tan, log, log2, log10, exp, cbrt, fromInt, toInt
     | Call(None, mi, [arg]) when mi.DeclaringType <> null && mi.DeclaringType.Name = "Float" ->
         let (argImp, _, env') = compileExpr env arg
         let intr = match mi.Name with
                    | "sqrt" -> FloatSqrt | "sin" -> FloatSin | "cos" -> FloatCos
                    | "tan" -> FloatTan | "log" -> FloatLog | "log2" -> FloatLog2
                    | "log10" -> FloatLog10 | "exp" -> FloatExp | "cbrt" -> FloatCbrt
-                   | "fromInt" -> FloatFromInt
+                   | "fromInt" -> FloatFromInt | "toInt" -> FloatToInt
                    | _ -> failwithf "Unknown Float method: %s" mi.Name
         (HL.Intrinsic(intr, [argImp]), TInt64, env')
 
-    // Binary float ops: pow, atan2, hypot
+    // Binary float ops: pow, atan2, hypot, add, sub, mul, div, cmp
     | Call(None, mi, [arg1; arg2]) when mi.DeclaringType <> null && mi.DeclaringType.Name = "Float" ->
         let (arg1Imp, _, env') = compileExpr env arg1
         let (arg2Imp, _, env'') = compileExpr env' arg2
         let intr = match mi.Name with
                    | "pow" -> FloatPow | "atan2" -> FloatAtan2 | "hypot" -> FloatHypot
+                   | "add" -> FloatAdd | "sub" -> FloatSub | "mul" -> FloatMul | "div" -> FloatDiv
+                   | "cmp" -> FloatCmp
                    | _ -> failwithf "Unknown binary Float method: %s" mi.Name
         (HL.Intrinsic(intr, [arg1Imp; arg2Imp]), TInt64, env'')
 

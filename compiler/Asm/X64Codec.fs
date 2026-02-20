@@ -184,6 +184,11 @@ let setl  (dst: Reg) = setcc 0x9Cuy dst
 let setle (dst: Reg) = setcc 0x9Euy dst
 let setg  (dst: Reg) = setcc 0x9Fuy dst
 let setge (dst: Reg) = setcc 0x9Duy dst
+let seta  (dst: Reg) = setcc 0x97uy dst
+let setae (dst: Reg) = setcc 0x93uy dst
+let setb  (dst: Reg) = setcc 0x92uy dst
+let setbe (dst: Reg) = setcc 0x96uy dst
+let setnp (dst: Reg) = setcc 0x9Buy dst
 
 // ============================================================================
 // Miscellaneous
@@ -310,6 +315,11 @@ let movqRegXmm (dst: Reg) (xmm: Xmm) : byte[] =
     [| 0x66uy; rex 1 (int xmm >>> 3) 0 (hi dst); 0x0Fuy; 0x7Euy;
        modrm 0b11 (int xmm &&& 7) (lo dst) |]
 
+/// MOVSD xmm, [reg+disp8] — Load scalar double from memory (F2 0F 10 /r)
+let movsdXmmMemDisp8 (xmm: Xmm) (baseReg: Reg) (disp: int8) : byte[] =
+    [| 0xF2uy; rex 0 (int xmm >>> 3) 0 (hi baseReg); 0x0Fuy; 0x10uy;
+       modrm 0b01 (int xmm &&& 7) (lo baseReg); byte disp |]
+
 /// SQRTSD xmm0, xmm0 — Square root of double (F2 0F 51 C0)
 let sqrtsdXmm0 () : byte[] =
     [| 0xF2uy; 0x0Fuy; 0x51uy; 0xC0uy |]
@@ -318,6 +328,32 @@ let sqrtsdXmm0 () : byte[] =
 let cvtsi2sdXmmReg (xmm: Xmm) (src: Reg) : byte[] =
     [| 0xF2uy; rex 1 (int xmm >>> 3) 0 (hi src); 0x0Fuy; 0x2Auy;
        modrm 0b11 (int xmm &&& 7) (lo src) |]
+
+/// CVTTSD2SI r64, xmm — Convert with truncation double to int64 (F2 REX.W 0F 2C /r)
+let cvttsd2siRegXmm (dst: Reg) (src: Xmm) : byte[] =
+    [| 0xF2uy; rex 1 (hi dst) 0 (int src >>> 3); 0x0Fuy; 0x2Cuy;
+       modrm 0b11 (lo dst) (int src &&& 7) |]
+
+/// UCOMISD xmm, xmm — Unordered compare scalar double, sets CF/ZF/PF (66 0F 2E /r)
+let ucomisd (xmm1: Xmm) (xmm2: Xmm) : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x2Euy; modrm 0b11 (int xmm1 &&& 7) (int xmm2 &&& 7) |]
+
+/// DIVSD xmm, xmm — Divide scalar double (F2 0F 5E /r)
+/// ADDSD xmm, xmm — Add scalar double (F2 0F 58 /r)
+let addsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x58uy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// SUBSD xmm, xmm — Subtract scalar double (F2 0F 5C /r)
+let subsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Cuy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// MULSD xmm, xmm — Multiply scalar double (F2 0F 59 /r)
+let mulsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x59uy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// DIVSD xmm, xmm — Divide scalar double (F2 0F 5E /r)
+let divsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Euy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
 
 /// MOVSD xmm1, xmm0 — Move between XMM regs (F2 0F 10 C8 = movsd xmm1, xmm0)
 let movsdXmm1Xmm0 () : byte[] =

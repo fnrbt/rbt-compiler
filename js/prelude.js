@@ -51,8 +51,10 @@ Array.isArray = function(value) {
 // Array.prototype methods
 Array.prototype = {};
 
-Array.prototype.push = function(value) {
-    __arr_push(this, value);
+Array.prototype.push = function() {
+    for (var __i = 0; __i < arguments.length; __i++) {
+        __arr_push(this, arguments[__i]);
+    }
     return __arr_len(this);
 };
 

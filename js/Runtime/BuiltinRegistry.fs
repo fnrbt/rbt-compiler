@@ -267,13 +267,316 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Strict equality builtin (reference equality only for now)
         // =========================================================================
 
-        // Strict equality (===):
-        // Currently just reference equality - string content comparison
-        // is handled by the __str_eq intrinsic which uses typed pointers
-        // TODO: Call __str_eq for heap string comparison once builtin-to-intrinsic
-        // calls are supported
+        // Strict equality (===) reference check only (legacy, used by some IR paths)
         define "strict_eq" <@ fun (a: Val) (b: Val) ->
             if a = b then 1 else 0
+        @>
+
+        // Strict equality same-value check: returns 5 (true) unless value is NaN.
+        // NaN === NaN must return false per JS spec.
+        define "strict_eq_same" <@ fun (v: Val) ->
+            let tag = v &&& 7
+            if tag = 0 && v <> 0 then
+                let abs = toAbsolute v
+                let ht = load8i abs
+                if ht = 0L then
+                    // Heap number - check for NaN
+                    let bits = Num.bits abs
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL && man <> 0L then 4  // NaN: not equal to itself
+                    else 5
+                else 5  // same non-number heap object
+            else 5  // same non-heap value
+        @>
+
+        // Strict equality slow path: called when raw comparison fails.
+        // Handles string content comparison and heap number comparison.
+        // Returns tagged boolean: 4=false, 5=true.
+        define "strict_eq_slow" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            if tagA = 0 && tagB = 0 && a <> 0 && b <> 0 then
+                let absA = toAbsolute a
+                let absB = toAbsolute b
+                let htA = load8i absA
+                let htB = load8i absB
+                if htA = 1L && htB = 1L then
+                    // Both strings: compare content byte-by-byte
+                    let lenA = Str.length absA
+                    let lenB = Str.length absB
+                    if lenA <> lenB then 4
+                    else
+                        let mutable eq = 1L
+                        let mutable i = 0L
+                        while i < lenA do
+                            if Str.get absA i <> Str.get absB i then eq <- 0L
+                            i <- i + 1L
+                        if eq = 1L then 5 else 4
+                elif htA = 0L && htB = 0L then
+                    // Both heap numbers: compare double bits
+                    let bitsA = Num.bits absA
+                    let bitsB = Num.bits absB
+                    if bitsA = bitsB then
+                        // Check for NaN (NaN !== NaN per JS spec)
+                        let exp = (bitsA >>> 52) &&& 0x7FFL
+                        let man = bitsA &&& 0x000FFFFFFFFFFFFFL
+                        if exp = 0x7FFL && man <> 0L then 4  // NaN
+                        else 5
+                    // +0.0 === -0.0 per JS spec
+                    elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                    else 4
+                else 4  // different heap types
+            // HeapNumber vs Smi: convert Smi to float64 bits and compare
+            elif tagA = 0 && a <> 0 && tagB = 1 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then
+                    let bitsA = Num.bits absA
+                    let bitsB = FloatI.fromInt (b >>> 3)
+                    if bitsA = bitsB then 5
+                    // +0.0 === -0.0
+                    elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                    else 4
+                else 4  // non-number heap object vs Smi
+            elif tagB = 0 && b <> 0 && tagA = 1 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then
+                    let bitsB = Num.bits absB
+                    let bitsA = FloatI.fromInt (a >>> 3)
+                    if bitsA = bitsB then 5
+                    elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                    else 4
+                else 4  // non-number heap object vs Smi
+            else 4  // incompatible types
+        @>
+
+        // Loose equality (==): handles type coercion per JS spec
+        // null == undefined → true
+        // NaN == anything → false
+        // HeapNumber vs Smi → numeric compare
+        // Boolean → convert to Smi, retry
+        // Returns tagged boolean: 4=false, 5=true
+        define "loose_eq" <@ fun (a: Val) (b: Val) ->
+            if a = b then
+                // Same bit pattern: true unless NaN
+                let tag = a &&& 7
+                if tag = 0 && a <> 0 then
+                    let abs = toAbsolute a
+                    let ht = load8i abs
+                    if ht = 0L then
+                        let bits = Num.bits abs
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& 0x000FFFFFFFFFFFFFL
+                        if exp = 0x7FFL && man <> 0L then 4  // NaN !== NaN
+                        else 5
+                    else 5
+                else 5
+            else
+                let tagA = a &&& 7
+                let tagB = b &&& 7
+                // null == undefined (and vice versa)
+                // null=2, undefined=3, so (tag & ~1) = 2 for both
+                let aIsNullish = (tagA ||| 1) = 3  // tag is 2 or 3
+                let bIsNullish = (tagB ||| 1) = 3
+                if aIsNullish && bIsNullish then 5
+                elif aIsNullish || bIsNullish then 4  // null/undefined != anything else
+                else
+                    // Convert booleans to Smi: false(4)→Smi(0)=1, true(5)→Smi(1)=9
+                    let a2 = if tagA = 4 then 1 elif tagA = 5 then 9 else a
+                    let b2 = if tagB = 4 then 1 elif tagB = 5 then 9 else b
+                    if a2 = b2 then 5
+                    else
+                        let tagA2 = a2 &&& 7
+                        let tagB2 = b2 &&& 7
+                        // Both Smi → already compared above, must be different
+                        if tagA2 = 1 && tagB2 = 1 then 4
+                        else
+                            // Determine heap types for each side (if heap pointer)
+                            let htA = if tagA2 = 0 && a2 <> 0 then load8i (toAbsolute a2) else -1L
+                            let htB = if tagB2 = 0 && b2 <> 0 then load8i (toAbsolute b2) else -1L
+                            // HeapNum(0) vs HeapNum(0)
+                            if htA = 0L && htB = 0L then
+                                let bitsA = Num.bits (toAbsolute a2)
+                                let bitsB = Num.bits (toAbsolute b2)
+                                if bitsA = bitsB then
+                                    let exp = (bitsA >>> 52) &&& 0x7FFL
+                                    let man = bitsA &&& 0x000FFFFFFFFFFFFFL
+                                    if exp = 0x7FFL && man <> 0L then 4 else 5
+                                elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                                else 4
+                            // HeapNum vs Smi
+                            elif htA = 0L && tagB2 = 1 then
+                                let bitsA = Num.bits (toAbsolute a2)
+                                let bitsB = FloatI.fromInt (b2 >>> 3)
+                                if bitsA = bitsB then 5
+                                elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                                else 4
+                            // Smi vs HeapNum
+                            elif tagA2 = 1 && htB = 0L then
+                                let bitsA = FloatI.fromInt (a2 >>> 3)
+                                let bitsB = Num.bits (toAbsolute b2)
+                                if bitsA = bitsB then 5
+                                elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                                else 4
+                            // String vs Smi: parse string to number
+                            elif htA = 1L && tagB2 = 1 then
+                                let s = toAbsolute a2
+                                let len = Str.length s
+                                let mutable result = 0L
+                                let mutable i = 0L
+                                let mutable neg = 0L
+                                while i < len do
+                                    let ws = Str.get s i
+                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
+                                    else i <- i + len + 1L
+                                if i > len then i <- i - len - 1L
+                                if i >= len then
+                                    if 1 = b2 then 5 else 4  // "" → 0, compare Smi(0)=1 with b2
+                                else
+                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                                    elif Str.get s i = 43L then i <- i + 1L
+                                    let mutable valid = 0L
+                                    while i < len do
+                                        let c = Str.get s i
+                                        if c >= 48L && c <= 57L then
+                                            result <- result * 10L + (c - 48L)
+                                            valid <- 1L
+                                        else i <- i + len + 1L
+                                        i <- i + 1L
+                                    let mutable trailOk = 1L
+                                    if i > len then
+                                        let actualEnd = i - len - 1L
+                                        let mutable ti = actualEnd
+                                        while ti < len do
+                                            let tc = Str.get s ti
+                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                            else trailOk <- 0L; ti <- len
+                                    if valid = 1L && trailOk = 1L then
+                                        let numA = mkSmi (int32 (if neg = 1L then -result else result))
+                                        if numA = b2 then 5 else 4
+                                    else 4
+                            // Smi vs String: parse string to number
+                            elif tagA2 = 1 && htB = 1L then
+                                let s = toAbsolute b2
+                                let len = Str.length s
+                                let mutable result = 0L
+                                let mutable i = 0L
+                                let mutable neg = 0L
+                                while i < len do
+                                    let ws = Str.get s i
+                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
+                                    else i <- i + len + 1L
+                                if i > len then i <- i - len - 1L
+                                if i >= len then
+                                    if a2 = 1 then 5 else 4  // "" → 0
+                                else
+                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                                    elif Str.get s i = 43L then i <- i + 1L
+                                    let mutable valid = 0L
+                                    while i < len do
+                                        let c = Str.get s i
+                                        if c >= 48L && c <= 57L then
+                                            result <- result * 10L + (c - 48L)
+                                            valid <- 1L
+                                        else i <- i + len + 1L
+                                        i <- i + 1L
+                                    let mutable trailOk = 1L
+                                    if i > len then
+                                        let actualEnd = i - len - 1L
+                                        let mutable ti = actualEnd
+                                        while ti < len do
+                                            let tc = Str.get s ti
+                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                            else trailOk <- 0L; ti <- len
+                                    if valid = 1L && trailOk = 1L then
+                                        let numB = mkSmi (int32 (if neg = 1L then -result else result))
+                                        if a2 = numB then 5 else 4
+                                    else 4
+                            // String vs HeapNum: parse string, compare as float
+                            elif htA = 1L && htB = 0L then
+                                let s = toAbsolute a2
+                                let len = Str.length s
+                                let mutable result = 0L
+                                let mutable i = 0L
+                                let mutable neg = 0L
+                                while i < len do
+                                    let ws = Str.get s i
+                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
+                                    else i <- i + len + 1L
+                                if i > len then i <- i - len - 1L
+                                if i >= len then
+                                    let bitsB = Num.bits (toAbsolute b2)
+                                    if bitsB &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5 else 4
+                                else
+                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                                    elif Str.get s i = 43L then i <- i + 1L
+                                    let mutable valid = 0L
+                                    while i < len do
+                                        let c = Str.get s i
+                                        if c >= 48L && c <= 57L then
+                                            result <- result * 10L + (c - 48L)
+                                            valid <- 1L
+                                        else i <- i + len + 1L
+                                        i <- i + 1L
+                                    let mutable trailOk = 1L
+                                    if i > len then
+                                        let actualEnd = i - len - 1L
+                                        let mutable ti = actualEnd
+                                        while ti < len do
+                                            let tc = Str.get s ti
+                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                            else trailOk <- 0L; ti <- len
+                                    if valid = 1L && trailOk = 1L then
+                                        let bitsA = FloatI.fromInt (if neg = 1L then -result else result)
+                                        let bitsB = Num.bits (toAbsolute b2)
+                                        if bitsA = bitsB then 5
+                                        elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                                        else 4
+                                    else 4
+                            // HeapNum vs String: parse string, compare as float
+                            elif htA = 0L && htB = 1L then
+                                let s = toAbsolute b2
+                                let len = Str.length s
+                                let mutable result = 0L
+                                let mutable i = 0L
+                                let mutable neg = 0L
+                                while i < len do
+                                    let ws = Str.get s i
+                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
+                                    else i <- i + len + 1L
+                                if i > len then i <- i - len - 1L
+                                if i >= len then
+                                    let bitsA = Num.bits (toAbsolute a2)
+                                    if bitsA &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5 else 4
+                                else
+                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                                    elif Str.get s i = 43L then i <- i + 1L
+                                    let mutable valid = 0L
+                                    while i < len do
+                                        let c = Str.get s i
+                                        if c >= 48L && c <= 57L then
+                                            result <- result * 10L + (c - 48L)
+                                            valid <- 1L
+                                        else i <- i + len + 1L
+                                        i <- i + 1L
+                                    let mutable trailOk = 1L
+                                    if i > len then
+                                        let actualEnd = i - len - 1L
+                                        let mutable ti = actualEnd
+                                        while ti < len do
+                                            let tc = Str.get s ti
+                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                            else trailOk <- 0L; ti <- len
+                                    if valid = 1L && trailOk = 1L then
+                                        let bitsB = FloatI.fromInt (if neg = 1L then -result else result)
+                                        let bitsA = Num.bits (toAbsolute a2)
+                                        if bitsA = bitsB then 5
+                                        elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
+                                        else 4
+                                    else 4
+                            else 4  // incompatible types (obj vs obj, etc.)
         @>
 
         // =========================================================================
@@ -325,7 +628,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let absIdx = toAbsolute idx
                     if load8i absIdx = 0L then
                         let bits = Num.bits absIdx
-                        let sign = bits >>> 63
+                        let sign = (bits >>> 63) &&& 1L
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& 0x000FFFFFFFFFFFFFL
                         let intPart =
@@ -356,7 +659,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let absIdx = toAbsolute idx
                     if load8i absIdx = 0L then
                         let bits = Num.bits absIdx
-                        let sign = bits >>> 63
+                        let sign = (bits >>> 63) &&& 1L
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& 0x000FFFFFFFFFFFFFL
                         let intPart =
@@ -373,13 +676,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else 0L
                 else 0L
             if i >= 0L then
-                Arr.set a i value
                 let len = Arr.length a
-                if i >= len then
-                    Arr.setLength a (i + 1L)
-                    // Grow alloc pointer when logical length extends so future
-                    // allocations do not overwrite newly written elements.
-                    Arr.finish a |> ignore
+                if i < len then
+                    // In-bounds write: safe, slot is already allocated
+                    Arr.set a i value
+                else
+                    // Extension write: check for collision like method_arr_push
+                    let writePos = a + 4L + i * 4L
+                    let cur = allocPtr()
+                    if writePos < cur then
+                        // Collision: relocate array to allocation frontier
+                        let newLen = i + 1L
+                        let newCap = if newLen < 4L then 8L else newLen * 2L
+                        let newArr = Arr.create newCap
+                        let mutable ci = 0L
+                        while ci < len do
+                            Arr.set newArr ci (Arr.get a ci)
+                            ci <- ci + 1L
+                        Arr.set newArr i value
+                        Arr.setLength newArr newLen
+                        let newEnd = newArr + 4L + newCap * 4L
+                        let newAligned = (newEnd + 7L) &&& -8L
+                        allocPtrSet newAligned |> ignore
+                        store32i a (int32 7L) |> ignore
+                        let newOffset = int32 (newArr - heapBase())
+                        store32i (a + 4L) newOffset |> ignore
+                    else
+                        // No collision: write in place
+                        Arr.set a i value
+                        Arr.setLength a (i + 1L)
+                        Arr.finish a |> ignore
             value
         @>
 
@@ -389,14 +715,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             len
         @>
 
-        // Push element to array
+        // Push element to array (with collision detection)
         define "arr_push" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
-            Arr.set a oldLen value
-            Arr.setLength a (oldLen + 1L)
-            // Keep allocation frontier past the new logical end.
-            Arr.finish a |> ignore
+            let writePos = a + 4L + oldLen * 4L
+            let cur = allocPtr()
+            if writePos < cur then
+                // Collision: relocate array
+                let newCap = if oldLen < 4L then 8L else oldLen * 2L
+                let newArr = Arr.create newCap
+                let mutable ci = 0L
+                while ci < oldLen do
+                    Arr.set newArr ci (Arr.get a ci)
+                    ci <- ci + 1L
+                Arr.set newArr oldLen value
+                let newLen = oldLen + 1L
+                Arr.setLength newArr newLen
+                let newEnd = newArr + 4L + newCap * 4L
+                let newAligned = (newEnd + 7L) &&& -8L
+                allocPtrSet newAligned |> ignore
+                store32i a (int32 7L) |> ignore
+                let newOffset = int32 (newArr - heapBase())
+                store32i (a + 4L) newOffset |> ignore
+            else
+                // No collision: write in place
+                Arr.set a oldLen value
+                let newLen = oldLen + 1L
+                Arr.setLength a newLen
+                let pastEnd = a + 4L + newLen * 4L
+                let aligned = (pastEnd + 7L) &&& -8L
+                if aligned > cur then
+                    allocPtrSet aligned |> ignore
             value
         @>
 
@@ -450,20 +800,47 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // =========================================================================
 
         // push: append element, return new length as Smi
-        // After writing, bump allocPtr forward if needed so subsequent
-        // allocations don't overwrite the pushed element
+        // Detects when pushing would overwrite other heap objects and relocates
+        // the array to the allocation frontier with doubled capacity.
+        // The old array header is replaced with a forwarding pointer (tag=7).
         define "method_arr_push" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
-            Arr.set a oldLen value
-            let newLen = oldLen + 1L
-            Arr.setLength a newLen
-            let pastEnd = a + 4L + newLen * 4L
-            let aligned = (pastEnd + 7L) &&& -8L
+            let writePos = a + 4L + oldLen * 4L
             let cur = allocPtr()
-            if aligned > cur then
-                allocPtrSet aligned |> ignore
-            mkSmi (int32 newLen)
+            if writePos < cur then
+                // Collision: another object was allocated after this array.
+                // Relocate to a new array at the allocation frontier.
+                let newCap = if oldLen < 4L then 8L else oldLen * 2L
+                let newArr = Arr.create newCap
+                // Copy existing elements
+                let mutable ci = 0L
+                while ci < oldLen do
+                    Arr.set newArr ci (Arr.get a ci)
+                    ci <- ci + 1L
+                // Write new element
+                Arr.set newArr oldLen value
+                let newLen = oldLen + 1L
+                Arr.setLength newArr newLen
+                // Bump alloc pointer past the new array's full capacity
+                let newEnd = newArr + 4L + newCap * 4L
+                let newAligned = (newEnd + 7L) &&& -8L
+                allocPtrSet newAligned |> ignore
+                // Write forwarding marker at old location: tag=7 at byte 0, new heap offset at +4
+                store32i a (int32 7L) |> ignore
+                let newOffset = int32 (newArr - heapBase())
+                store32i (a + 4L) newOffset |> ignore
+                mkSmi (int32 newLen)
+            else
+                // No collision: write in place (array is at allocation frontier)
+                Arr.set a oldLen value
+                let newLen = oldLen + 1L
+                Arr.setLength a newLen
+                let pastEnd = a + 4L + newLen * 4L
+                let aligned = (pastEnd + 7L) &&& -8L
+                if aligned > cur then
+                    allocPtrSet aligned |> ignore
+                mkSmi (int32 newLen)
         @>
 
         // pop: remove last element, return it
@@ -515,22 +892,94 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_arr_indexOf" <@ fun (arr: Val) (elem: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
-            let rec search (i: int64) : int64 =
-                if i < len then
-                    if Arr.get a i = elem then i
-                    else search (i + 1L)
-                else -1L
-            mkSmi (int32 (search 0L))
+            let elemTag = elem &&& 7
+            let mutable result = -1L
+            let mutable i = 0L
+            while i < len do
+                let v = Arr.get a i
+                if v = elem then
+                    result <- i; i <- len  // found, break
+                elif elemTag = 0 && elem <> 0 && (v &&& 7) = 0 && v <> 0 then
+                    // Both heap: check if both strings
+                    let htE = load8i (toAbsolute elem)
+                    let htV = load8i (toAbsolute v)
+                    if htE = 1L && htV = 1L then
+                        let sE = toAbsolute elem
+                        let sV = toAbsolute v
+                        let lenE = Str.length sE
+                        let lenV = Str.length sV
+                        if lenE = lenV then
+                            let mutable eq = 1L
+                            let mutable j = 0L
+                            while j < lenE do
+                                if Str.get sE j <> Str.get sV j then
+                                    eq <- 0L; j <- lenE
+                                j <- j + 1L
+                            if eq = 1L then result <- i; i <- len
+                i <- i + 1L
+            mkSmi (int32 result)
+        @>
+
+        // indexOf with fromIndex: find element starting at fromIndex
+        define "method_arr_indexOf_from" <@ fun (arr: Val) (elem: Val) (fromSmi: int32) ->
+            let a = Arr.open_ arr
+            let len = Arr.length a
+            let mutable start = int64 (decodeSmi fromSmi)
+            if start < 0L then start <- len + start
+            if start < 0L then start <- 0L
+            let elemTag = elem &&& 7
+            let mutable result = -1L
+            let mutable i = start
+            while i < len do
+                let v = Arr.get a i
+                if v = elem then
+                    result <- i; i <- len
+                elif elemTag = 0 && elem <> 0 && (v &&& 7) = 0 && v <> 0 then
+                    let htE = load8i (toAbsolute elem)
+                    let htV = load8i (toAbsolute v)
+                    if htE = 1L && htV = 1L then
+                        let sE = toAbsolute elem
+                        let sV = toAbsolute v
+                        let lenE = Str.length sE
+                        let lenV = Str.length sV
+                        if lenE = lenV then
+                            let mutable eq = 1L
+                            let mutable j = 0L
+                            while j < lenE do
+                                if Str.get sE j <> Str.get sV j then
+                                    eq <- 0L; j <- lenE
+                                j <- j + 1L
+                            if eq = 1L then result <- i; i <- len
+                i <- i + 1L
+            mkSmi (int32 result)
         @>
 
         // includes: check if element exists, return true(5)/false(4)
         define "method_arr_includes" <@ fun (arr: Val) (elem: Val) ->
             let a = Arr.open_ arr
             let len = Arr.length a
+            let elemTag = elem &&& 7
             let mutable found = 0L
             let mutable i = 0L
             while i < len do
-                if Arr.get a i = elem then found <- 1L
+                let v = Arr.get a i
+                if v = elem then found <- 1L; i <- len
+                elif elemTag = 0 && elem <> 0 && (v &&& 7) = 0 && v <> 0 then
+                    let htE = load8i (toAbsolute elem)
+                    let htV = load8i (toAbsolute v)
+                    if htE = 1L && htV = 1L then
+                        let sE = toAbsolute elem
+                        let sV = toAbsolute v
+                        let lenE = Str.length sE
+                        let lenV = Str.length sV
+                        if lenE = lenV then
+                            let mutable eq = 1L
+                            let mutable j = 0L
+                            while j < lenE do
+                                if Str.get sE j <> Str.get sV j then
+                                    eq <- 0L; j <- lenE
+                                j <- j + 1L
+                            if eq = 1L then found <- 1L; i <- len
                 i <- i + 1L
             if found = 1L then 5 else 4
         @>
@@ -554,23 +1003,51 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // slice: create new array from range [start, end), Smi-encoded
         define "method_arr_slice" <@ fun (arr: Val) (startSmi: int32) (endSmi: int32) ->
             let a = Arr.open_ arr
-            let startIdx = int64 (decodeSmi startSmi)
-            let newLen = int64 (decodeSmi endSmi) - startIdx
-            let newArr = Arr.create newLen
-            Arr.copy newArr 0L a startIdx newLen
-            Arr.finish newArr
+            let len = Arr.length a
+            let mutable startIdx = int64 (decodeSmi startSmi)
+            let mutable endIdx = int64 (decodeSmi endSmi)
+            // Handle negative indices (relative to end)
+            if startIdx < 0L then startIdx <- len + startIdx
+            if startIdx < 0L then startIdx <- 0L
+            if endIdx < 0L then endIdx <- len + endIdx
+            if endIdx < 0L then endIdx <- 0L
+            if endIdx > len then endIdx <- len
+            let newLen = endIdx - startIdx
+            if newLen <= 0L then
+                let emptyArr = Arr.create 0L
+                Arr.finish emptyArr
+            else
+                let newArr = Arr.create newLen
+                Arr.copy newArr 0L a startIdx newLen
+                Arr.finish newArr
         @>
 
-        // Array.concat: concatenate two arrays
+        // Array.concat: concatenate array with another array or scalar value
         define "method_arr_concat" <@ fun (arr: Val) (other: int32) ->
             let a1 = Arr.open_ arr
-            let a2 = Arr.open_ other
             let len1 = Arr.length a1
-            let len2 = Arr.length a2
-            let newArr = Arr.create (len1 + len2)
-            Arr.copy newArr 0L a1 0L len1
-            Arr.copy newArr len1 a2 0L len2
-            Arr.finish newArr
+            let otherTag = int64 other &&& 7L
+            // Check if other is a heap pointer to an array (heapTag 4 or 5)
+            let isArr =
+                if otherTag = 0L && other <> 0 then
+                    let absPtr = toAbsolute other
+                    let ht = load8i absPtr
+                    if ht = 4L || ht = 5L then 1L else 0L
+                else 0L
+            if isArr = 1L then
+                // Array concat
+                let a2 = Arr.open_ other
+                let len2 = Arr.length a2
+                let newArr = Arr.create (len1 + len2)
+                Arr.copy newArr 0L a1 0L len1
+                Arr.copy newArr len1 a2 0L len2
+                Arr.finish newArr
+            else
+                // Scalar: append single element
+                let newArr = Arr.create (len1 + 1L)
+                Arr.copy newArr 0L a1 0L len1
+                Arr.set newArr len1 other
+                Arr.finish newArr
         @>
 
         // Array.fill: fill array elements with a value (mutates, returns array)
@@ -630,13 +1107,41 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Array.isArray builtin
         // =========================================================================
 
-        // Check if a value is a JsArray (heap pointer with tag byte = 4)
+        // Check if a value is a JsArray (heap pointer with tag byte = 4 or 5)
+        // Also handles forwarding pointers (tag byte = 7) for relocated arrays
         define "arr_is_array" <@ fun (value: Val) ->
             let tag = value &&& 7
             if tag = 0 then
                 if value <> 0 then
+                    let a = Arr.open_ value
+                    let heapTag = load8i a
+                    if heapTag = 4L || heapTag = 5L then 5 else 4  // true/false
+                else 4
+            else 4
+        @>
+
+        // Check if a value is a RegExp object (heap tag 6)
+        define "is_regex" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 0 then
+                if value <> 0 then
                     let heapTag = load8i (toAbsolute value)
-                    if heapTag = 4L then 5 else 4  // true/false
+                    if heapTag = 6L then 5 else 4  // true/false
+                else 4
+            else 4
+        @>
+
+        // Check if a RegExp has the global flag (flag bit 0)
+        define "regex_is_global" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 0 then
+                if value <> 0 then
+                    let addr = toAbsolute value
+                    let heapTag = load8i addr
+                    if heapTag = 6L then
+                        let flags = load8i (addr + 1L)
+                        if flags &&& 1L <> 0L then 5 else 4
+                    else 4
                 else 4
             else 4
         @>
@@ -732,6 +1237,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // String method builtins (for Level 16 tests)
         // String layout: [tag:4=1][length:4][utf8-bytes...]
         // =========================================================================
+
+        // String bracket indexing: str[idx] where idx is a tagged Smi
+        // Returns single-char string or undefined
+        define "str_get_index" <@ fun (str: Val) (idx: int32) ->
+            let s = Str.open_ str
+            let len = Str.length s
+            let tag = idx &&& 7
+            let i = if tag = 1 then int64 (decodeSmi idx) else -1L
+            if i >= 0L && i < len then
+                Str.char (Str.get s i)
+            else
+                3  // undefined
+        @>
 
         // charAt: return single-char string at index
         define "method_str_charAt" <@ fun (str: Val) (idx: int32) ->
@@ -1196,6 +1714,142 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         i <- i + 1L
                     store32i strAddr (int32 (1L ||| (writePos <<< 16))) |> ignore
                     Str.finish strAddr
+                elif heapTag = 0L then
+                    // HeapNumber → decimal string conversion
+                    let bits = Num.bits absVal
+                    let sign = (bits >>> 63) &&& 1L
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL then
+                        if man <> 0L then Str.literal "NaN"
+                        elif sign = 1L then Str.literal "-Infinity"
+                        else Str.literal "Infinity"
+                    elif exp = 0L && man = 0L then
+                        if sign = 1L then Str.literal "-0"
+                        else Str.literal "0"
+                    else
+                        let e = exp - 1023L
+                        let fullMan = (1L <<< 52) ||| man
+                        if e >= 52L then
+                            // Large integer: no fractional part
+                            let mutable intVal = fullMan <<< int (e - 52L)
+                            let mutable digitCount = 0L
+                            let mutable tmp = intVal
+                            while tmp > 0L do
+                                digitCount <- digitCount + 1L
+                                tmp <- tmp / 10L
+                            let strLen = if sign = 1L then digitCount + 1L else digitCount
+                            let s = Str.create strLen
+                            let mutable pos = strLen - 1L
+                            while intVal > 0L do
+                                Str.set s pos (intVal % 10L + 48L)
+                                intVal <- intVal / 10L
+                                pos <- pos - 1L
+                            if sign = 1L then Str.set s 0L 45L  // '-'
+                            Str.finish s
+                        elif e >= 0L then
+                            // Has integer and possibly fractional part
+                            let fracBits = 52L - e
+                            let fracMask = (1L <<< int fracBits) - 1L
+                            let intPart = fullMan >>> int fracBits
+                            let fracPart = fullMan &&& fracMask
+                            // Convert integer part
+                            let mutable intVal = if sign = 1L then 0L - intPart else intPart
+                            let mutable absIntVal = intPart
+                            let mutable intDigitCount = 0L
+                            let mutable tmp = absIntVal
+                            if tmp = 0L then intDigitCount <- 1L
+                            else
+                                while tmp > 0L do
+                                    intDigitCount <- intDigitCount + 1L
+                                    tmp <- tmp / 10L
+                            if fracPart = 0L then
+                                // Exact integer (e.g. 3.0)
+                                let strLen = if sign = 1L then intDigitCount + 1L else intDigitCount
+                                let s = Str.create strLen
+                                let mutable pos = strLen - 1L
+                                let mutable n = absIntVal
+                                if n = 0L then Str.set s pos 48L
+                                else
+                                    while n > 0L do
+                                        Str.set s pos (n % 10L + 48L)
+                                        n <- n / 10L
+                                        pos <- pos - 1L
+                                if sign = 1L then Str.set s 0L 45L
+                                Str.finish s
+                            else
+                                // Has fractional part: compute decimal digits
+                                // fracPart/2^fracBits is the fraction
+                                // Extract up to 15 decimal digits
+                                let mutable fracDigits = 0L
+                                let mutable fracVal = fracPart
+                                let mutable fracBuf = allocPtr()  // temp buffer for frac digits
+                                let mutable trailing = 0L  // count trailing zeros to trim
+                                let maxFracDigits = 15L
+                                while fracDigits < maxFracDigits && fracVal > 0L do
+                                    fracVal <- fracVal * 10L
+                                    let digit = fracVal >>> int fracBits
+                                    store8i (fracBuf + 100L + fracDigits) (int32 digit) |> ignore
+                                    fracVal <- fracVal &&& fracMask
+                                    fracDigits <- fracDigits + 1L
+                                // Trim trailing zeros
+                                let mutable trimmed = fracDigits
+                                while trimmed > 1L && (int64 (load8i(fracBuf + 100L + trimmed - 1L))) = 0L do
+                                    trimmed <- trimmed - 1L
+                                let intStart = if sign = 1L then 1L else 0L
+                                let totalLen = intStart + intDigitCount + 1L + trimmed  // sign + int + '.' + frac
+                                let s = Str.create totalLen
+                                if sign = 1L then Str.set s 0L 45L
+                                // Write integer digits
+                                let mutable pos = intStart + intDigitCount - 1L
+                                let mutable n = absIntVal
+                                if n = 0L then Str.set s intStart 48L
+                                else
+                                    while n > 0L do
+                                        Str.set s pos (n % 10L + 48L)
+                                        n <- n / 10L
+                                        pos <- pos - 1L
+                                // Write decimal point
+                                Str.set s (intStart + intDigitCount) 46L  // '.'
+                                // Write fractional digits
+                                let mutable fi = 0L
+                                while fi < trimmed do
+                                    Str.set s (intStart + intDigitCount + 1L + fi) (int64 (load8i(fracBuf + 100L + fi)) + 48L)
+                                    fi <- fi + 1L
+                                Str.finish s
+                        else
+                            // |value| < 1.0 (negative exponent)
+                            let fracBits = 0L - e
+                            // Number is fullMan / 2^(52+|e|) = fullMan / 2^(52-e)
+                            // For simplicity, compute decimal digits
+                            // value = fullMan * 2^(e-52) = fullMan / 2^(52-e)
+                            let totalShift = 52L - e  // positive, how many bits to shift right
+                            // Start building decimal: "0." + digits
+                            let mutable fracVal = fullMan
+                            let mutable fracDigits = 0L
+                            let fracBuf2 = allocPtr()
+                            let maxFracDigits2 = 17L
+                            while fracDigits < maxFracDigits2 && fracVal > 0L do
+                                fracVal <- fracVal * 10L
+                                let digit = fracVal >>> int totalShift
+                                store8i (fracBuf2 + 100L + fracDigits) (int32 digit) |> ignore
+                                fracVal <- fracVal &&& ((1L <<< int totalShift) - 1L)
+                                fracDigits <- fracDigits + 1L
+                            // Trim trailing zeros
+                            let mutable trimmed2 = fracDigits
+                            while trimmed2 > 1L && (int64 (load8i(fracBuf2 + 100L + trimmed2 - 1L))) = 0L do
+                                trimmed2 <- trimmed2 - 1L
+                            let intStart2 = if sign = 1L then 1L else 0L
+                            let totalLen2 = intStart2 + 1L + 1L + trimmed2  // sign + "0" + "." + frac
+                            let s = Str.create totalLen2
+                            if sign = 1L then Str.set s 0L 45L
+                            Str.set s intStart2 48L  // '0'
+                            Str.set s (intStart2 + 1L) 46L  // '.'
+                            let mutable fi2 = 0L
+                            while fi2 < trimmed2 do
+                                Str.set s (intStart2 + 2L + fi2) (int64 (load8i(fracBuf2 + 100L + fi2)) + 48L)
+                                fi2 <- fi2 + 1L
+                            Str.finish s
                 elif heapTag = 3L then
                     Str.literal "function() { [native code] }"
                 else
@@ -1371,30 +2025,186 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable result = 0L
                 let mutable i = 0L
                 let mutable neg = 0L
-                if len > 0L then
-                    if Str.get s 0L = 45L then  // '-'
-                        neg <- 1L
-                        i <- 1L
-                let mutable valid = 0L
+                // Skip leading whitespace (space=32, tab=9, LF=10, CR=13, FF=12, VT=11)
                 while i < len do
-                    let c = Str.get s i
-                    if c >= 48L && c <= 57L then
-                        result <- result * 10L + (c - 48L)
-                        valid <- 1L
+                    let ws = Str.get s i
+                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L || ws = 12L || ws = 11L then
+                        i <- i + 1L
                     else
-                        i <- len
-                    i <- i + 1L
+                        i <- i + len + 1L  // sentinel break: encodes position as i+len+1
+                if i > len then
+                    i <- i - len - 1L  // recover actual position of first non-ws char
+                // else i = len (all whitespace)
+                if i < len then
+                    if Str.get s i = 45L then  // '-'
+                        neg <- 1L
+                        i <- i + 1L
+                    elif Str.get s i = 43L then  // '+'
+                        i <- i + 1L
+                // Check for hex prefix 0x or 0X
+                let mutable isHex = 0L
+                if i + 1L < len then
+                    if Str.get s i = 48L then  // '0'
+                        let nx = Str.get s (i + 1L)
+                        if nx = 120L || nx = 88L then  // 'x' or 'X'
+                            isHex <- 1L
+                            i <- i + 2L
+                let mutable valid = 0L
+                if isHex = 1L then
+                    // Parse hex digits
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then
+                            result <- result * 16L + (c - 48L)
+                            valid <- 1L
+                        elif c >= 97L && c <= 102L then  // a-f
+                            result <- result * 16L + (c - 87L)
+                            valid <- 1L
+                        elif c >= 65L && c <= 70L then  // A-F
+                            result <- result * 16L + (c - 55L)
+                            valid <- 1L
+                        else
+                            i <- len
+                        i <- i + 1L
+                else
+                    // Parse decimal digits
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then
+                            result <- result * 10L + (c - 48L)
+                            valid <- 1L
+                        else
+                            i <- len
+                        i <- i + 1L
                 if valid = 1L then
                     mkSmi (int32 (if neg = 1L then -result else result))
                 else 3  // undefined (NaN approx)
             else 3
         @>
 
-        // Number: convert value to number (identity for Smi)
+        // parseInt with explicit radix (2-36)
+        define "parseInt_radix" <@ fun (str: Val) (radix: int32) ->
+            let tag = str &&& 7
+            if tag = 1 then str  // already Smi
+            elif tag = 0 && str <> 0 then
+                let s = Str.open_ str
+                let len = Str.length s
+                let mutable result = 0L
+                let mutable i = 0L
+                let mutable neg = 0L
+                // Skip leading whitespace
+                while i < len do
+                    let ws = Str.get s i
+                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then
+                        i <- i + 1L
+                    else
+                        i <- i + len + 1L
+                if i > len then i <- i - len - 1L
+                if i < len then
+                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif Str.get s i = 43L then i <- i + 1L
+                // Determine radix
+                let radixTag = radix &&& 7
+                let r = if radixTag = 1 then int64 (decodeSmi radix) else 10L
+                // Skip 0x prefix for radix 16
+                if r = 16L && i + 1L < len then
+                    if Str.get s i = 48L then
+                        let nx = Str.get s (i + 1L)
+                        if nx = 120L || nx = 88L then i <- i + 2L
+                let mutable valid = 0L
+                while i < len do
+                    let c = Str.get s i
+                    let mutable digit = -1L
+                    if c >= 48L && c <= 57L then digit <- c - 48L
+                    elif c >= 97L && c <= 122L then digit <- c - 87L  // a-z → 10-35
+                    elif c >= 65L && c <= 90L then digit <- c - 55L   // A-Z → 10-35
+                    if digit >= 0L && digit < r then
+                        result <- result * r + digit
+                        valid <- 1L
+                        i <- i + 1L
+                    else
+                        i <- len + 1L  // break
+                if valid = 1L then
+                    mkSmi (int32 (if neg = 1L then -result else result))
+                else 3  // NaN
+            else 3
+        @>
+
+        // Number: convert value to number as Smi (identity for Smi, parse strings)
         define "to_number" <@ fun (value: Val) ->
             let tag = value &&& 7
             if tag = 1 then value  // Already Smi
-            else 1  // return 0 as Smi for non-numeric
+            elif tag = 0 && value <> 0 then
+                let abs = toAbsolute value
+                let ht = load8i abs
+                if ht = 1L then
+                    // String: parse as number (with whitespace trimming)
+                    let s = abs
+                    let len = Str.length s
+                    let mutable result = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    // Skip leading whitespace
+                    while i < len do
+                        let ws = Str.get s i
+                        if ws = 32L || ws = 9L || ws = 10L || ws = 13L || ws = 12L || ws = 11L then
+                            i <- i + 1L
+                        else
+                            i <- i + len + 1L
+                    if i > len then i <- i - len - 1L
+                    // Check for empty string (or all whitespace)
+                    if i >= len then 1  // Smi(0)
+                    else
+                        if Str.get s i = 45L then  // '-'
+                            neg <- 1L
+                            i <- i + 1L
+                        elif Str.get s i = 43L then  // '+'
+                            i <- i + 1L
+                        let mutable valid = 0L
+                        while i < len do
+                            let c = Str.get s i
+                            if c >= 48L && c <= 57L then
+                                result <- result * 10L + (c - 48L)
+                                valid <- 1L
+                            else
+                                i <- i + len + 1L  // sentinel break
+                            i <- i + 1L
+                        // Check trailing chars are only whitespace
+                        let mutable trailOk = 1L
+                        if i > len then
+                            let actualEnd = i - len - 1L
+                            let mutable ti = actualEnd
+                            while ti < len do
+                                let tc = Str.get s ti
+                                if tc = 32L || tc = 9L || tc = 10L || tc = 13L then
+                                    ti <- ti + 1L
+                                else
+                                    trailOk <- 0L
+                                    ti <- len
+                        if valid = 1L && trailOk = 1L then
+                            mkSmi (int32 (if neg = 1L then -result else result))
+                        else 1  // NaN → return Smi 0
+                elif ht = 0L then
+                    // Heap number: convert to Smi (truncate)
+                    let bits = Num.bits abs
+                    let sign = (bits >>> 63) &&& 1L
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL then 1  // NaN/Inf → 0
+                    elif exp = 0L then 1  // denormal → 0
+                    else
+                        let e = exp - 1023L
+                        if e < 0L then 1  // fractional → 0
+                        elif e > 30L then 1  // overflow for Smi
+                        else
+                            let mant = (1L <<< 52) ||| man
+                            let intPart = if e >= 52L then mant <<< int (e - 52L)
+                                          else mant >>> int (52L - e)
+                            mkSmi (int32 (if sign = 1L then -intPart else intPart))
+                else 1  // object/array/function → NaN → 0
+            elif tag = 4 then 1  // false → 0
+            elif tag = 5 then mkSmi 1  // true → 1
+            else 1  // null(2)/undefined(3) → 0
         @>
 
         // =========================================================================
@@ -3392,6 +4202,261 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish result
         @>
 
+        // __regex_find_all_pos: string offset -> RegExp offset -> flat Smi array [start0,end0,start1,end1,...]
+        // Returns an array of match positions for use by Prelude replace-with-function.
+        define "regex_find_all_pos" <@ fun (strOff: int32) (reOff: int32) ->
+            let s = Str.open_ strOff
+            let sLen = Str.length s
+            let re = toAbsolute reOff
+            let flags = load8i (re + 1L)
+            let bcLen = int64 (load32i (re + 8L))
+            let bcBase = re + 16L
+
+            let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
+            let numSlots = (numGroups + 1L) * 2L
+            let entrySize = 8L + numSlots * 4L
+            let isGlobal = flags &&& 1L
+
+            // Collect match positions
+            let posBase = allocPtr()
+            let maxMatches = if isGlobal = 1L then 1024L else 1L
+            let mutable matchCount = 0L
+            let mutable tryPos = 0L
+
+            while tryPos <= sLen && matchCount < maxMatches do
+                let scratch = allocPtr()
+                let stackBase = scratch
+                let maxDepth = 1024L
+                let capsBase = stackBase + maxDepth * entrySize
+                allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
+                let mutable stackTop = 0L
+                let mutable ci = 0L
+                while ci < numSlots do
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
+                    ci <- ci + 1L
+                store32i capsBase (int32 tryPos) |> ignore
+                let mutable pc = 0L
+                let mutable sp = tryPos
+                let mutable matched = 0L
+                let mutable running = 1L
+                while running = 1L do
+                    if pc >= bcLen then
+                        if stackTop > 0L then
+                            stackTop <- stackTop - 1L
+                            let entry = stackBase + stackTop * entrySize
+                            pc <- int64 (load32i entry)
+                            sp <- int64 (load32i (entry + 4L))
+                            let mutable ri = 0L
+                            while ri < numSlots do
+                                store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                ri <- ri + 1L
+                        else running <- 0L
+                    else
+                        let op = load8i (bcBase + pc)
+                        let inst = op / 4L
+                        let opFlags = op &&& 3L
+                        if inst = 7L then
+                            store32i (capsBase + 4L) (int32 sp) |> ignore
+                            matched <- 1L
+                            running <- 0L
+                        elif inst = 0L then
+                            if sp < sLen then
+                                let bcD = Utf8.decode bcBase (pc + 1L)
+                                let bcCp = bcD / 8L
+                                let bcW = bcD &&& 7L
+                                let strCp = Str.get s sp
+                                let mutable sCp = strCp
+                                let mutable bCp = bcCp
+                                if flags &&& 2L <> 0L then
+                                    if sCp >= 65L && sCp <= 90L then sCp <- sCp + 32L
+                                    if bCp >= 65L && bCp <= 90L then bCp <- bCp + 32L
+                                if sCp = bCp then
+                                    pc <- pc + 1L + bcW
+                                    sp <- sp + 1L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry)
+                                    sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 1L then
+                            pc <- load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                        elif inst = 2L then
+                            let t1 = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                            let t2 = load8i (bcBase + pc + 3L) * 256L + load8i (bcBase + pc + 4L)
+                            if stackTop < maxDepth then
+                                let entry = stackBase + stackTop * entrySize
+                                store32i entry (int32 t2) |> ignore
+                                store32i (entry + 4L) (int32 sp) |> ignore
+                                let mutable j = 0L
+                                while j < numSlots do
+                                    store32i (entry + 8L + j * 4L) (load32i (capsBase + j * 4L)) |> ignore
+                                    j <- j + 1L
+                                stackTop <- stackTop + 1L
+                            pc <- t1
+                        elif inst = 3L then
+                            let slot = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                            store32i (capsBase + slot * 4L) (int32 sp) |> ignore
+                            pc <- pc + 3L
+                        elif inst = 4L then
+                            if sp < sLen then
+                                let cp = Str.get s sp
+                                if flags &&& 8L <> 0L || cp <> 10L then
+                                    sp <- sp + 1L; pc <- pc + 1L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 5L then
+                            if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
+                                pc <- pc + 1L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 6L then
+                            if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
+                                pc <- pc + 1L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 8L then
+                            if sp < sLen then
+                                let count = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                                let cp = Str.get s sp
+                                let rangeStart = pc + 3L
+                                let mutable found = 0L
+                                let mutable ri = 0L
+                                while ri < count do
+                                    let lo = load8i (bcBase + rangeStart + ri * 2L)
+                                    let hi = load8i (bcBase + rangeStart + ri * 2L + 1L)
+                                    let mutable cmpCp = cp
+                                    if flags &&& 2L <> 0L then
+                                        if cmpCp >= 65L && cmpCp <= 90L then cmpCp <- cmpCp + 32L
+                                    if cmpCp >= lo && cmpCp <= hi then found <- 1L
+                                    ri <- ri + 1L
+                                let inverted = opFlags &&& 1L
+                                let matched' = if inverted = 1L then (if found = 0L then 1L else 0L) else found
+                                if matched' = 1L then
+                                    sp <- sp + 1L
+                                    pc <- rangeStart + count * 2L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 10L then
+                            let mutable lw = 0L
+                            let mutable rw = 0L
+                            if sp > 0L then
+                                let lc = Str.get s (sp - 1L)
+                                if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then lw <- 1L
+                            if sp < sLen then
+                                let rc = Str.get s sp
+                                if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then rw <- 1L
+                            let ib = if lw <> rw then 1L else 0L
+                            let wa = if opFlags &&& 1L = 0L then 1L else 0L
+                            if ib = wa then
+                                pc <- pc + 1L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        else pc <- pc + 1L
+                if matched = 1L then
+                    let ms = int64 (load32i capsBase)
+                    let me = int64 (load32i (capsBase + 4L))
+                    store32i (posBase + matchCount * 8L) (int32 ms) |> ignore
+                    store32i (posBase + matchCount * 8L + 4L) (int32 me) |> ignore
+                    matchCount <- matchCount + 1L
+                    if isGlobal = 0L then tryPos <- sLen + 1L
+                    elif me > ms then tryPos <- me
+                    else tryPos <- me + 1L
+                else tryPos <- tryPos + 1L
+                allocPtrSet (posBase + maxMatches * 8L) |> ignore
+
+            // Build result array of Smi pairs: [Smi(start0), Smi(end0), Smi(start1), Smi(end1), ...]
+            let arrLen = matchCount * 2L
+            let resultArr = Arr.create arrLen
+            let totalBytes = 8L + arrLen * 4L
+            let aligned = (totalBytes + 7L) &&& -8L
+            allocPtrSet (resultArr + aligned) |> ignore
+            let mutable mi = 0L
+            while mi < matchCount do
+                let ms = int64 (load32i (posBase + mi * 8L))
+                let me = int64 (load32i (posBase + mi * 8L + 4L))
+                Arr.set resultArr (mi * 2L) (int32 (ms * 2L + 1L))  // Smi encoding
+                Arr.set resultArr (mi * 2L + 1L) (int32 (me * 2L + 1L))  // Smi encoding
+                mi <- mi + 1L
+            toOffset resultArr
+        @>
+
         // =========================================================================
         // Generator builtins
         // =========================================================================
@@ -3473,32 +4538,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 0L then  // HeapNumber
                     let bits = Num.bits absX
                     let exp = (bits >>> 52) &&& 0x7FFL
-                    let sign = bits &&& 0x8000000000000000L
+                    let sign = (bits >>> 63) &&& 1L
                     let unbiased = exp - 1023L
+                    let fullMan = (1L <<< 52) ||| (bits &&& 0x000FFFFFFFFFFFFFL)
                     if exp = 0x7FFL then x  // NaN/Inf: return as-is
-                    elif unbiased >= 52L then x  // Already integer (large enough)
+                    elif unbiased >= 52L then
+                        // Large integer: extract and return as Smi if fits
+                        let intVal = fullMan <<< int (unbiased - 52L)
+                        if sign = 1L then mkSmi (int32 (0L - intVal))
+                        else mkSmi (int32 intVal)
                     elif unbiased < 0L then
                         // |value| < 1
                         if sign = 0L then mkSmi 0  // positive: floor → 0
                         else mkSmi (0 - 1)  // negative: floor → -1
                     else
-                        // Mask off fractional bits
+                        // Has integer part: extract it
                         let fracBits = 52L - unbiased
                         let fracMask = (1L <<< int fracBits) - 1L
                         let hasFrac = (bits &&& fracMask) <> 0L
-                        let truncated = bits &&& (~~~fracMask)
-                        if sign <> 0L && hasFrac then
-                            // Negative with fraction: subtract 1 ULP from integer part
-                            // Add 1 to the integer portion of mantissa
-                            Num.create (truncated + (1L <<< int fracBits))
+                        let intPart = fullMan >>> int fracBits
+                        if sign = 1L then
+                            if hasFrac then mkSmi (int32 (0L - intPart - 1L))  // floor(-3.7) = -4
+                            else mkSmi (int32 (0L - intPart))
                         else
-                            Num.create truncated
+                            mkSmi (int32 intPart)
                 else x
             else x
         @>
 
         // Math.ceil: round towards positive infinity
-        // ceil(x) = -floor(-x)
         define "math_ceil" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then x  // Smi is already integer
@@ -3508,31 +4576,32 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 0L then  // HeapNumber
                     let bits = Num.bits absX
                     let exp = (bits >>> 52) &&& 0x7FFL
-                    let sign = bits &&& 0x8000000000000000L
+                    let sign = (bits >>> 63) &&& 1L
                     let unbiased = exp - 1023L
+                    let fullMan = (1L <<< 52) ||| (bits &&& 0x000FFFFFFFFFFFFFL)
                     if exp = 0x7FFL then x  // NaN/Inf
-                    elif unbiased >= 52L then x  // Already integer
+                    elif unbiased >= 52L then
+                        let intVal = fullMan <<< int (unbiased - 52L)
+                        if sign = 1L then mkSmi (int32 (0L - intVal))
+                        else mkSmi (int32 intVal)
                     elif unbiased < 0L then
-                        // |value| < 1
-                        if sign <> 0L then mkSmi 0  // negative: ceil → 0  (or -0, but Smi 0 is fine)
+                        if sign <> 0L then mkSmi 0  // negative: ceil → 0
                         else mkSmi 1  // positive: ceil → 1
                     else
                         let fracBits = 52L - unbiased
                         let fracMask = (1L <<< int fracBits) - 1L
                         let hasFrac = (bits &&& fracMask) <> 0L
-                        let truncated = bits &&& (~~~fracMask)
-                        if sign = 0L && hasFrac then
-                            // Positive with fraction: add 1 ULP
-                            Num.create (truncated + (1L <<< int fracBits))
+                        let intPart = fullMan >>> int fracBits
+                        if sign = 1L then
+                            mkSmi (int32 (0L - intPart))  // ceil(-3.7) = -3
                         else
-                            Num.create truncated
+                            if hasFrac then mkSmi (int32 (intPart + 1L))  // ceil(3.2) = 4
+                            else mkSmi (int32 intPart)
                 else x
             else x
         @>
 
         // Math.round: round to nearest integer (ties to +Infinity)
-        // round(x) = floor(x + 0.5) for positive, ceil(x - 0.5) for negative
-        // Simplified: if fractional part >= 0.5, round away from zero
         define "math_round" <@ fun (x: Val) ->
             let tag = x &&& 7
             if tag = 1 then x  // Smi is already integer
@@ -3542,35 +4611,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 0L then  // HeapNumber
                     let bits = Num.bits absX
                     let exp = (bits >>> 52) &&& 0x7FFL
-                    let sign = bits &&& 0x8000000000000000L
+                    let sign = (bits >>> 63) &&& 1L
                     let unbiased = exp - 1023L
+                    let fullMan = (1L <<< 52) ||| (bits &&& 0x000FFFFFFFFFFFFFL)
                     if exp = 0x7FFL then x  // NaN/Inf
-                    elif unbiased >= 52L then x  // Already integer
+                    elif unbiased >= 52L then
+                        let intVal = fullMan <<< int (unbiased - 52L)
+                        if sign = 1L then mkSmi (int32 (0L - intVal))
+                        else mkSmi (int32 intVal)
                     elif unbiased < -1L then
-                        // |value| < 0.5 → round to 0
-                        mkSmi 0
+                        mkSmi 0  // |value| < 0.5 → 0
                     elif unbiased = -1L then
-                        // 0.5 <= |value| < 1
-                        if sign = 0L then mkSmi 1  // positive: round to 1
-                        else mkSmi 0  // negative: round to 0 (ties to +Inf)
+                        if sign = 0L then mkSmi 1  // positive 0.5-1 → 1
+                        else mkSmi 0  // negative 0.5-1 → 0
                     else
                         let fracBits = 52L - unbiased
                         let fracMask = (1L <<< int fracBits) - 1L
                         let halfBit = 1L <<< (int fracBits - 1)
                         let frac = bits &&& fracMask
-                        let truncated = bits &&& (~~~fracMask)
+                        let intPart = fullMan >>> int fracBits
                         if sign = 0L then
-                            // Positive: round up if frac >= 0.5
-                            if frac >= halfBit then
-                                Num.create (truncated + (1L <<< int fracBits))
-                            else
-                                Num.create truncated
+                            if frac >= halfBit then mkSmi (int32 (intPart + 1L))
+                            else mkSmi (int32 intPart)
                         else
-                            // Negative: round up (towards zero) if frac > 0.5
-                            if frac > halfBit then
-                                Num.create (truncated + (1L <<< int fracBits))
-                            else
-                                Num.create truncated
+                            if frac > halfBit then mkSmi (int32 (0L - intPart - 1L))
+                            else mkSmi (int32 (0L - intPart))
                 else x
             else x
         @>
@@ -4166,9 +5231,126 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Str.set newStr (dotPos + 1L + di) 48L  // '0'
                         di <- di + 1L
                     Str.finish newStr
-            else
-                // HeapNumber or other: simplified - return "0"
-                Str.literal "0"
+            elif tag = 0 && num <> 0 then
+                // HeapNumber: extract float, multiply by 10^digs, format
+                let abs = toAbsolute num
+                let ht = load8i abs
+                if ht = 0L then
+                    let digs = int64 (decodeSmi digits)
+                    let bits = Num.bits abs
+                    let sign = (bits >>> 63) &&& 1L
+                    // Multiply by 10^digs to shift decimal part to integer
+                    let scale = FloatI.pow (FloatI.fromInt 10L) (FloatI.fromInt digs)
+                    let scaled = FloatI.mul bits scale
+                    let mutable intVal = FloatI.toInt scaled
+                    if intVal < 0L then intVal <- -intVal
+                    // Split into integer and decimal parts
+                    let mutable pow10 = 1L
+                    let mutable di = 0L
+                    while di < digs do
+                        pow10 <- pow10 * 10L
+                        di <- di + 1L
+                    let intPart = intVal / pow10
+                    let fracPart = intVal - intPart * pow10
+                    // Count digits in integer part
+                    let mutable digitCount = 0L
+                    let mutable tmp = intPart
+                    if tmp = 0L then digitCount <- 1L
+                    else while tmp > 0L do digitCount <- digitCount + 1L; tmp <- tmp / 10L
+                    // Build string
+                    let strLen = (if sign = 1L then 1L else 0L) + digitCount + (if digs > 0L then 1L + digs else 0L)
+                    let newStr = Str.create strLen
+                    let startPos = if sign = 1L then 1L else 0L
+                    if sign = 1L then Str.set newStr 0L 45L  // '-'
+                    // Write integer part
+                    let mutable pos = startPos + digitCount - 1L
+                    let mutable n = intPart
+                    if n = 0L then Str.set newStr startPos 48L
+                    else while n > 0L do Str.set newStr pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
+                    // Write decimal part
+                    if digs > 0L then
+                        let dotPos = startPos + digitCount
+                        Str.set newStr dotPos 46L  // '.'
+                        let mutable fi = digs - 1L
+                        let mutable frac = fracPart
+                        while fi >= 0L do
+                            Str.set newStr (dotPos + 1L + fi) (frac % 10L + 48L)
+                            frac <- frac / 10L
+                            fi <- fi - 1L
+                    Str.finish newStr
+                else Str.literal "0"
+            else Str.literal "0"
+        @>
+
+        // =========================================================================
+        // Number.prototype.toString(radix) builtin
+        // Takes a number Val and radix (Smi 2-36), returns string in that radix
+        // =========================================================================
+        define "num_toString_radix" <@ fun (num: Val) (radix: Val) ->
+            let r = int64 (decodeSmi radix)
+            let tag = num &&& 7
+            if tag = 1 then
+                // Smi: convert integer to string in given radix
+                let raw = int64 (decodeSmi num)
+                let isNeg = raw < 0L
+                let mutable n = if isNeg then -raw else raw
+                // Count digits
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / r
+                let strLen = if isNeg then digitCount + 1L else digitCount
+                let newStr = Str.create strLen
+                let mutable pos = strLen - 1L
+                if n = 0L then
+                    Str.set newStr 0L 48L  // '0'
+                else
+                    while n > 0L do
+                        let d = n % r
+                        let ch = if d < 10L then d + 48L else d - 10L + 97L
+                        Str.set newStr pos ch
+                        n <- n / r
+                        pos <- pos - 1L
+                if isNeg then Str.set newStr 0L 45L  // '-'
+                Str.finish newStr
+            elif tag = 0 && num <> 0 then
+                // HeapNumber: extract float, convert integer part to radix string
+                let abs = toAbsolute num
+                let ht = load8i abs
+                if ht = 0L then
+                    let bits = Num.bits abs
+                    let sign = (bits >>> 63) &&& 1L
+                    // Convert float to integer (truncate)
+                    let mutable n = FloatI.toInt bits
+                    if n < 0L then n <- -n
+                    // Count digits
+                    let mutable digitCount = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then digitCount <- 1L
+                    else
+                        while tmp > 0L do
+                            digitCount <- digitCount + 1L
+                            tmp <- tmp / r
+                    let strLen = if sign = 1L then digitCount + 1L else digitCount
+                    let newStr = Str.create strLen
+                    let mutable pos = strLen - 1L
+                    if n = 0L then
+                        let startPos = if sign = 1L then 1L else 0L
+                        Str.set newStr startPos 48L
+                    else
+                        while n > 0L do
+                            let d = n % r
+                            let ch = if d < 10L then d + 48L else d - 10L + 97L
+                            Str.set newStr pos ch
+                            n <- n / r
+                            pos <- pos - 1L
+                    if sign = 1L then Str.set newStr 0L 45L  // '-'
+                    Str.finish newStr
+                else Str.literal "0"
+            else Str.literal "0"
         @>
 
         // Register extra builtins (SpecBuiltins etc.) into same batch

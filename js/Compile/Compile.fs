@@ -2028,6 +2028,13 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // argsArray is valid. Get absolute address and length
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)           // RAX = absolute array addr
+    // Follow forwarding pointers: while byte[RAX] == 7, read offset at [RAX+4], add R14
+    buf.Emit([| 0x80uy; 0x38uy; 0x07uy |])            // .fwd_check: cmp byte ptr [rax], 7
+    buf.Emit([| 0x75uy; 0x08uy |])                     // jne .not_fwd (+8 bytes)
+    buf.Emit([| 0x8Buy; 0x40uy; 0x04uy |])             // mov eax, dword ptr [rax+4]  (forwarding offset)
+    buf.Emit([| 0x4Cuy; 0x01uy; 0xF0uy |])             // add rax, r14  (absolute addr)
+    buf.Emit([| 0xEBuy; 0xF3uy |])                     // jmp .fwd_check (-13 bytes)
+    // .not_fwd: RAX now points to the actual (non-forwarded) array
     // Array header: [tag:8][flags:8][count:16] packed in first 4 bytes
     // Elements start at offset 4: [elem0:4][elem1:4]...
     buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)    // RDI = header word (32-bit, zero-extended)
