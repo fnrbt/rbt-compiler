@@ -462,12 +462,14 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             closureFuns |> List.map (fun f ->
                 (f.Name, gen.Fresh(f.Name + "_clos"))) |> Map.ofList
 
-        // Build escaping sibling captures map (only for closure-needing functions)
+        // All escaping functions in the group share the same env layout (union of free vars).
+        // This is critical: when function A calls sibling B, A needs B's captures in scope.
+        let sharedCaptureList = Set.toList closureFreeVars |> List.sort
+
+        // Build escaping sibling captures map — all siblings share same capture list
         let escapingSiblingCaptures =
             closureFuns |> List.map (fun f ->
-                let fv = Map.find f.Name freeVarsMap
-                let captureList = Set.toList fv |> List.sort
-                (f.Name, captureList)) |> Map.ofList
+                (f.Name, sharedCaptureList)) |> Map.ofList
 
         // Context for body continuation: has closure vars for closure-needing functions
         let contCtx = {
@@ -491,12 +493,14 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             let relevantBoxedVars = allBoxedVars |> Map.filter (fun k _ -> Set.contains k fv)
             { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false } f.Body })
 
+        // Shared env layout for all escaping functions in the group
+        let sharedEnvVars =
+            sharedCaptureList |> List.mapi (fun i v -> (v, i)) |> Map.ofList
+
         // Rewrite closure-needing function bodies — add __env param, rewrite captures to EEnvGet
         let rwClosure = closureFuns |> List.map (fun f ->
-            let fv = Map.find f.Name freeVarsMap
-            let relevantBoxedVars = allBoxedVars |> Map.filter (fun k _ -> Set.contains k fv)
-            let envVars =
-                Set.toList fv |> List.sort |> List.mapi (fun i v -> (v, i)) |> Map.ofList
+            let relevantBoxedVars = allBoxedVars |> Map.filter (fun k _ -> Set.contains k closureFreeVars)
+            let envVars = sharedEnvVars
             // Add __env as second param (after __this, before user params)
             let newParams =
                 match f.Params with
@@ -513,13 +517,12 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             newBoxedVars |> Map.toList |> List.map (fun (_, boxName) ->
                 C.SLet(boxName, C.EAllocBox(C.EUndefined)))
 
-        // Create closures only for functions that need them
+        // Create closures — all use shared capture list (union of group free vars)
+        let sharedCaptureExprs = sharedCaptureList |> List.map (resolveForCapture contCtx)
         let closureAllocStmts =
             closureFuns |> List.map (fun f ->
                 let closVar = Map.find f.Name closureVarMap
-                let captureList = Set.toList (Map.find f.Name freeVarsMap) |> List.sort
-                let captureExprs = captureList |> List.map (resolveForCapture contCtx)
-                C.SLet(closVar, C.EMakeClosure(f.Name, captureExprs)))
+                C.SLet(closVar, C.EMakeClosure(f.Name, sharedCaptureExprs)))
 
         let allFuns = rwOther @ rwClosure
 
