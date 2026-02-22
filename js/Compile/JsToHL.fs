@@ -1207,11 +1207,13 @@ and private compileNew (ctx: CompileCtx) (ctor: Expr) (args: Expr list) : HL.Exp
         HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
         HL.Set(ctorResultTmp, HL.Call(HL.Var ctorTmp, [HL.Var newObjTmp] @ argExprs))
         // If constructor returned a heap object (tag=000, non-zero), use it; otherwise use newObj
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var ctorResultTmp; HL.Const 7L]); HL.Const 0L]),
-            HL.If(HL.Op(ICmp(W64, Ne), [HL.Var ctorResultTmp; HL.Const 0L]),
-                HL.Set(resultTmp, HL.Var ctorResultTmp),
-                HL.Set(resultTmp, HL.Var newObjTmp)),
-            HL.Set(resultTmp, HL.Var newObjTmp))
+        // Use HL.If as expression (not HL.Set inside branches) to avoid free-var issues in closure convert
+        HL.Set(resultTmp,
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var ctorResultTmp; HL.Const 7L]); HL.Const 0L]),
+                HL.If(HL.Op(ICmp(W64, Ne), [HL.Var ctorResultTmp; HL.Const 0L]),
+                    HL.Var ctorResultTmp,
+                    HL.Var newObjTmp),
+                HL.Var newObjTmp))
     ])
 
 // ============================================================================

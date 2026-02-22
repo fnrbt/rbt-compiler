@@ -275,7 +275,13 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
     | C.EFuncAddr name ->
         match Map.tryFind name ctx.ClosureVars with
         | Some closVar -> C.EVar closVar
-        | None -> e
+        | None ->
+            // Check if target is an escaping sibling — create inline closure
+            match Map.tryFind name ctx.EscapingSiblingCaptures with
+            | Some captures ->
+                let captureExprs = captures |> List.map (resolveForCapture ctx)
+                C.EMakeClosure(name, captureExprs)
+            | None -> e
     | C.EEnvGet _ -> e
     | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteExpr ctx))
     | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteExpr ctx))
