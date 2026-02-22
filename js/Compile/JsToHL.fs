@@ -1308,14 +1308,15 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // Create inner context for function body
     // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
     // access globals via globalThis rather than capturing them as free variables.
-    // KnownFunctions (LetRec-bound names) ARE included — they're direct-call targets,
-    // not globals, and HLToCore converts them to EFuncAddr (not free variables).
+    // Parent KnownFunctions are NOT included in DeclaredVars — inside nested functions,
+    // parent functions must be read from globalThis (not re-created as new closures).
+    // HLToCore still recognises them as KnownFunctions for direct ECall(EFuncAddr, ...).
     let ownVars = Set.union (Set.ofList allParams)
                     (Set.union bodyDeclared
                         (match restParam with Some r -> Set.singleton r | None -> Set.empty))
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
     let innerCtx = { ctx with
-                        DeclaredVars = Set.union innerFuncScope ctx.KnownFunctions
+                        DeclaredVars = innerFuncScope
                         FunctionScopeVars = innerFuncScope
                         KnownFunctions = Set.empty
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
@@ -1764,14 +1765,15 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
     // Create inner context
     // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
     // access globals via globalThis rather than capturing them as free variables.
-    // KnownFunctions (LetRec-bound names) ARE included — they're direct-call targets,
-    // not globals, and HLToCore converts them to EFuncAddr (not free variables).
+    // Parent KnownFunctions are NOT included in DeclaredVars — inside nested functions,
+    // parent functions must be read from globalThis (not re-created as new closures).
+    // HLToCore still recognises them as KnownFunctions for direct ECall(EFuncAddr, ...).
     let ownVars = Set.union (Set.ofList allParams)
                     (Set.union bodyDeclared
                         (match restParam with Some r -> Set.singleton r | None -> Set.empty))
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
     let innerCtx = { ctx with
-                        DeclaredVars = Set.union innerFuncScope ctx.KnownFunctions
+                        DeclaredVars = innerFuncScope
                         FunctionScopeVars = innerFuncScope
                         KnownFunctions = Set.empty
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
