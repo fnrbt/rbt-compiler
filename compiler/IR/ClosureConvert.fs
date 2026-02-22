@@ -220,6 +220,64 @@ let rec private escapingAddrsTerm (t: C.Term) : Set<string> =
     | C.TYield(e, _, _, k) -> Set.union (escapingAddrsExpr e) (escapingAddrsTerm k)
 
 // ============================================================================
+// Non-tail direct call collection
+// ============================================================================
+
+/// Collect names that appear in NON-TAIL direct call position.
+/// Tail calls (THalt(ECall(EFuncAddr name, ...))) are safe for CoreToCFG inline dispatch.
+/// Non-tail calls overwrite the shared return-address variable, breaking recursion.
+let rec private nonTailCallAddrsExpr (e: C.Expr) : Set<string> =
+    match e with
+    | C.ECall(C.EFuncAddr name, args) ->
+        // ALL ECall(EFuncAddr) in expr position are non-tail (result is used)
+        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
+    | C.ECall(f, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr f)
+    | C.EClosureCall(clo, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> nonTailCallAddrsExpr ptr
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> nonTailCallAddrsExpr obj
+    | C.EJsPropGetDyn(obj, key) -> Set.union (nonTailCallAddrsExpr obj) (nonTailCallAddrsExpr key)
+    | C.EJsArrayGet(arr, idx) -> Set.union (nonTailCallAddrsExpr arr) (nonTailCallAddrsExpr idx)
+    | C.EJsNewObject props -> props |> List.fold (fun acc (_, v) -> Set.union acc (nonTailCallAddrsExpr v)) Set.empty
+    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
+    | _ -> Set.empty
+
+let private nonTailCallAddrsStmt (s: C.Stmt) : Set<string> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> nonTailCallAddrsExpr e
+    | C.SStore(_, p, v) -> Set.union (nonTailCallAddrsExpr p) (nonTailCallAddrsExpr v)
+    | C.SJsPropSet(o, _, v) -> Set.union (nonTailCallAddrsExpr o) (nonTailCallAddrsExpr v)
+    | C.SJsPropSetDyn(o, k, v) -> Set.unionMany [nonTailCallAddrsExpr o; nonTailCallAddrsExpr k; nonTailCallAddrsExpr v]
+    | C.SJsArraySet(a, i, v) -> Set.unionMany [nonTailCallAddrsExpr a; nonTailCallAddrsExpr i; nonTailCallAddrsExpr v]
+    | C.SStoreBox(b, v) -> Set.union (nonTailCallAddrsExpr b) (nonTailCallAddrsExpr v)
+
+let rec private nonTailCallAddrsTerm (t: C.Term) : Set<string> =
+    match t with
+    | C.THalt(C.ECall(C.EFuncAddr _, args)) ->
+        // Tail call — the callee name is NOT added, only recurse into args
+        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
+    | C.THalt e -> nonTailCallAddrsExpr e
+    | C.TSeq(stmts, term) ->
+        let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
+        Set.union ss (nonTailCallAddrsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (nonTailCallAddrsTerm t1) (nonTailCallAddrsTerm t2)
+    | C.TIf(cond, thn, els) ->
+        Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTerm thn; nonTailCallAddrsTerm els]
+    | C.TBlock body | C.TLoop body -> nonTailCallAddrsTerm body
+    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+        vs |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
+    | C.TLetRec(funs, body) ->
+        let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTerm f.Body)) Set.empty
+        Set.union fe (nonTailCallAddrsTerm body)
+    | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTerm body) (nonTailCallAddrsTerm handler)
+    | C.TAwait(e, _, _, k) -> Set.union (nonTailCallAddrsExpr e) (nonTailCallAddrsTerm k)
+    | C.TYield(e, _, _, k) -> Set.union (nonTailCallAddrsExpr e) (nonTailCallAddrsTerm k)
+
+// ============================================================================
 // Rewriting
 // ============================================================================
 
@@ -428,6 +486,26 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             else fixpoint promoted
 
     let allEscaping = fixpoint initialEscaping
+
+    // Promote non-escaping functions that have NON-TAIL recursive calls AND free vars.
+    // CoreToCFG's inline dispatch for capturable functions uses a shared return-address
+    // variable per binding. Tail calls (THalt(ECall(...))) work fine — they jump to entry
+    // without changing retAddr. But non-tail calls set retAddr then jump; when the callee
+    // returns, dispatch uses the OVERWRITTEN retAddr, causing infinite loops.
+    // Closure-converting such functions gives them real stack frames per call.
+    let nonTailCallsInBodies =
+        funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTerm f.Body)) Set.empty
+    let recursivePromoted =
+        funs |> List.fold (fun acc f ->
+            if Set.contains f.Name allEscaping then acc  // already escaping
+            elif Set.isEmpty (Map.find f.Name freeVarsMap) then acc  // no captures, CoreToCFG extracts
+            elif not (Set.contains f.Name nonTailCallsInBodies) then acc  // only tail-recursive, safe
+            else Set.add f.Name acc) Set.empty
+    let allEscaping =
+        if Set.isEmpty recursivePromoted then allEscaping
+        else
+            eprintfn "[CC] Promoting non-tail-recursive+capturing to escaping: %s" (recursivePromoted |> Set.toList |> String.concat ", ")
+            Set.union allEscaping recursivePromoted
 
     // All escaping functions need closure conversion — even those with no free vars.
     // Function values in JS must be heap-allocated closure objects (32-bit heap offsets)
