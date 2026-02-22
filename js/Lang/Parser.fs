@@ -670,8 +670,8 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                     for s in stmts do defaults.Add(s)
                     syntheticName
                 else
-                    match advance state with
-                    | TIdent p ->
+                    match tryConsumeIdent state with
+                    | Some p ->
                         names.Add(p)
                         if matchTok state TAssign then
                             let defaultExpr = parseAssignment state
@@ -681,7 +681,7 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                                 SExpr(EAssign(EVar p, defaultExpr)),
                                 None))
                         p
-                    | _ -> failwith "Expected parameter name"
+                    | None -> failwith "Expected parameter name"
             )
             (items, List.ofSeq defaults)
     )

@@ -162,8 +162,20 @@ var Math = {
     floor: function(x) { return $math_floor(x); },
     ceil: function(x) { return $math_ceil(x); },
     round: function(x) { return $math_round(x); },
-    max: function(a, b) { return a > b ? a : b; },
-    min: function(a, b) { return a < b ? a : b; },
+    max: function(...args) {
+        var result = args[0];
+        for (var i = 1; i < args.length; i++) {
+            if (args[i] > result) result = args[i];
+        }
+        return result;
+    },
+    min: function(...args) {
+        var result = args[0];
+        for (var i = 1; i < args.length; i++) {
+            if (args[i] < result) result = args[i];
+        }
+        return result;
+    },
     trunc: function(x) { return x > 0 ? $math_floor(x) : $math_ceil(x); },
     sign: function(x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); },
     random: function() { return $math_random(0); },

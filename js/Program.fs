@@ -3164,13 +3164,19 @@ let private mainInner (args: string[]) =
             let code = System.IO.File.ReadAllText(filePath)
             try
                 let result = run code
+                // Flush console.log output buffer to stdout
+                match Js.Runtime.Context.flushConsoleOutput() with
+                | Some output -> printf "%s" output
+                | None -> ()
                 match safeTopLevelDisplay result with
                 | Some display -> printfn "%s" display
                 | None -> ()
-                Js.Compile.Compile.dumpTimingStats()
-                Js.Compile.Compile.dumpLazyCompileStats()
                 0
             with ex ->
+                // Flush any partial console output on error too
+                match Js.Runtime.Context.flushConsoleOutput() with
+                | Some output -> printf "%s" output
+                | None -> ()
                 eprintfn "Error: %s" ex.Message
                 eprintfn "  %s" (ex.StackTrace.Split('\n').[0])
                 1

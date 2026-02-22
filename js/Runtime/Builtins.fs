@@ -791,8 +791,41 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                 rawAbsPtr <- fwd + QMarkers.heapBase()
                 headerTag <- int64 (load32i rawAbsPtr) &&& 0xFFL
+            // Check if target is an array (tag=4) — handle numeric index and length
+            if headerTag = 4L then
+                let s = Str.open_ (int32 nameStr)
+                let strLen = Str.length s
+                // Parse numeric index
+                let mutable idx = 0L
+                let mutable valid = 1L
+                let mutable pi = 0L
+                if strLen = 0L then valid <- 0L
+                while pi < strLen && valid = 1L do
+                    let ch = Str.get s pi
+                    if ch >= 48L && ch <= 57L then
+                        idx <- idx * 10L + (ch - 48L)
+                    else valid <- 0L
+                    pi <- pi + 1L
+                if valid = 1L then
+                    // Numeric index: write element
+                    let arrLen = (int64 (load32i rawAbsPtr)) >>> 16
+                    if idx < arrLen then
+                        // In-bounds: write directly
+                        store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
+                    else
+                        // Extension: update length
+                        let newLen = idx + 1L
+                        let oldHeader = int64 (load32i rawAbsPtr)
+                        let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
+                        store32i rawAbsPtr (int32 newHeader) |> ignore
+                        store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
+                    value
+                else
+                    // Non-numeric key (e.g. "length" assignment): just return value for now
+                    value
+
             // Check if target is a function (tag=3) — redirect to companion object
-            if headerTag = 3L then
+            elif headerTag = 3L then
                 // Function: get or create companion object, then set property on it
                 let companionRaw = int64 (load32i(rawAbsPtr + 8L))
                 let companionOff =
