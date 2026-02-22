@@ -92,7 +92,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 248
+let contextSize = 256
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -939,21 +939,29 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
 
     // JS semantics operations
     | LowJsOp(JsAdd), [a; b] ->
+        // Get js_add_slow address for the non-Smi path
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_add_slow"
+        // JsAdd does NOT use jsArithNorm: we must pass original tagged values to
+        // js_add_slow so it can distinguish string coercion (true→"true") from
+        // number coercion (true→1). Use strict Smi check: (v & 7) == 1 to avoid
+        // treating true(101) or undefined(011) as Smi.
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            LabelBlock (jsArithNorm "smi_chkA" @ [
-                // Check if a is Smi: (a & 1) != 0
+            LabelBlock [
+                // Strict Smi check for a: (a & 7) == 1
                 ("smi_chkA", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi_chkB")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi_chkB")
                 ])
+                // Strict Smi check for b: (b & 7) == 1
                 ("smi_chkB", seqList [
-                    // Check if b is Smi: (b & 1) != 0
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
                 ("smi", seqList [
                     // Both Smi: add tagged values, subtract tag
@@ -961,54 +969,32 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.subImm32 Reg.RAX 1)
                     Goto "done"
                 ])
-                ("float", seqList [
-                    // Mixed or float: convert both to f64, add, alloc HeapNumber
-                    // Convert a (RAX) to float in xmm0
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)  // untag Smi
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    // HeapNumber: load f64 from heap[offset+4]
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)  // absolute addr
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    // Convert b (RCX) to float in xmm1
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)  // untag Smi
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)  // absolute addr
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(addsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
-                    // Allocate HeapNumber
-                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)  // header = 0
-                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RAX)  // float64 bits
-                    Instr(X64.movRegReg Reg.RAX Reg.R12)
-                    Instr(subRegReg Reg.RAX Reg.R14)
-                    Instr(X64.addImm32 Reg.R12 16)
+                ("slow", seqList [
+                    // Non-Smi path: call js_add_slow(a, b) builtin
+                    // Handles string concat, float add, mixed types, bool/null coercion
+                    // Sync alloc ptr to context
+                    storeContextField 0 allocPtrReg
+                    // Save caller-saved registers
+                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    // 7 saves + 2 args = 9 pushes, need pad for 16-byte alignment
+                    Instr(X64.subImm32 Reg.RSP 8)
+                    // Push args (reverse order: b first, then a)
+                    Instr(X64.push Reg.RCX)  // b
+                    Instr(X64.push Reg.RAX)  // a
+                    // Call js_add_slow
+                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    // Clean up stack (2 args + 8 pad = 24 bytes)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    // Restore caller-saved registers (reverse order)
+                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                    // Reload alloc ptr from context
+                    loadContextField allocPtrReg 0
+                    // Result is in RAX
                     Goto "done"
                 ])
                 ("done", Nil)
-            ])
+            ]
         ]
 
     | LowJsOp(JsSub), [a; b] ->
@@ -1402,33 +1388,95 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         ]
 
     | LowJsOp(JsStrictEq), [a; b] ->
-        // Strict equality: bit-equal fast path, then numeric comparison.
-        // Matches JsGe structure exactly (pre-LabelBlock tag check).
+        // Strict equality:
+        // 1. Bit-equal → true (handles null===null, undef===undef, same-ptr strings, same Smi)
+        // 2. (a|b) & 6 != 0 → false (at least one is null/undefined/bool, bit-equal failed)
+        // 3. Both Smi → false (bit-equal already failed)
+        // 4. At least one heap: check heap tags for string or number comparison
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            // Bit-equal fast path: cmp + je done (returns true)
-            // We set up RAX=5 (true) speculatively, then check.
-            // Actually, simpler: just do a cmp, and if equal jump to true label.
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
             LabelBlock [
-                // Entry: check if a is Smi
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
-                ("smi_chkB", seqList [
+                // 1. Bit-equal fast path
+                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "true", "not_bit_eq"))
+                // 2. Type filter: (a | b) & 6 — if any bits 1-2 set, non-numeric singleton
+                ("not_bit_eq", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(orRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 6)
+                ])
+                ("type_filter", Br(Cond.CNotZero(Reg.RDX), "false", "check_both_smi"))
+                // 3. Both tags are 0 or 1. If both Smi (both & 1 = 1), false
+                ("check_both_smi", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("both_smi", Br(Cond.CNotZero(Reg.RDX), "false", "heap_check"))
+                // 4. At least one is heap (tag 0). Check if it's a string.
+                //    We need to find a heap value to read its heap tag.
+                //    Check a first: if a is heap (tag & 1 = 0), read its heap tag.
+                ("heap_check", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_is_heap"))
+                // a is heap: read heap tag (byte 0 of header)
+                ("a_is_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    // heap tag 1 = String
+                    Instr(X64.subImm32 Reg.RDX 1)
+                ])
+                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "float", "str_check_b"))
+                // a is string. Check if b is also a string.
+                ("str_check_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
                 ])
-                // Both Smi: compare directly
-                ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-                    Instr(sete Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                ("b_tag_str", Br(Cond.CNotZero(Reg.RDX), "false", "b_is_heap_str"))
+                ("b_is_heap_str", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                ])
+                ("b_str_chk", Br(Cond.CNotZero(Reg.RDX), "false", "str_compare"))
+                // Both are strings. Compare content.
+                // RAX = offset a (tag 0), RCX = offset b (tag 0)
+                ("str_compare", seqList [
+                    Instr(X64.addRegReg Reg.RAX Reg.R14)  // abs ptr a
+                    Instr(X64.addRegReg Reg.RCX Reg.R14)  // abs ptr b
+                    // Read lengths from headers (bits 16-31 of 32-bit header)
+                    Instr(movRegMem Reg.RDX Reg.RAX)       // header a (64-bit load)
+                    Instr(X64.shrImm Reg.RDX 16)
+                    Instr(andImm32 Reg.RDX 0xFFFF)         // length a
+                    Instr(movRegMem Reg.R8 Reg.RCX)        // header b
+                    Instr(X64.shrImm Reg.R8 16)
+                    Instr(andImm32 Reg.R8 0xFFFF)          // length b
+                    Instr(X64.cmpRegReg Reg.RDX Reg.R8)
+                ])
+                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "false", "str_loop_init"))
+                // Same length (RDX). Point to first char (offset 4).
+                ("str_loop_init", seqList [
                     Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
+                    Instr(X64.addImm32 Reg.RCX 4)
                 ])
-                // Float path: convert both to f64, ucomisd
+                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "true", "str_cmp_char"))
+                ("str_cmp_char", seqList [
+                    Instr(movzxRegMemWord Reg.R8 Reg.RAX)  // char a
+                    Instr(movzxRegMemWord Reg.R9 Reg.RCX)  // char b
+                    Instr(X64.cmpRegReg Reg.R8 Reg.R9)
+                ])
+                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "false", "str_next"))
+                ("str_next", seqList [
+                    Instr(X64.addImm32 Reg.RAX 2)
+                    Instr(X64.addImm32 Reg.RCX 2)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Goto "str_loop_test"
+                ])
+                // Numeric float comparison path
                 ("float", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX 1)
@@ -1469,33 +1517,96 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addImm32 Reg.RAX 4)
                     Goto "done"
                 ])
+                ("true", seqList [
+                    Instr(X64.movImm32 Reg.RAX 5u)  // JS true
+                    Goto "done"
+                ])
+                ("false", seqList [
+                    Instr(X64.movImm32 Reg.RAX 4u)  // JS false
+                    Goto "done"
+                ])
                 ("done", Nil)
             ]
         ]
 
     | LowJsOp(JsStrictNe), [a; b] ->
-        // Strict not-equal: same structure as strict-eq but inverted.
+        // Strict not-equal: inverse of strict-eq with same type-aware logic.
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
             LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
-                ("smi_chkB", seqList [
+                // 1. Bit-equal → false (same value)
+                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "false", "not_bit_eq"))
+                // 2. Type filter: (a | b) & 6 — non-numeric singleton → true
+                ("not_bit_eq", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(orRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 6)
+                ])
+                ("type_filter", Br(Cond.CNotZero(Reg.RDX), "true", "check_both_smi"))
+                // 3. Both Smi and bit-equal failed → true
+                ("check_both_smi", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("both_smi", Br(Cond.CNotZero(Reg.RDX), "true", "heap_check"))
+                // 4. Check heap tag of a
+                ("heap_check", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_is_heap"))
+                ("a_is_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                ])
+                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "float", "str_check_b"))
+                ("str_check_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
                 ])
-                // Both Smi: compare directly, setne
-                ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-                    Instr(setne Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                ("b_tag_str", Br(Cond.CNotZero(Reg.RDX), "true", "b_is_heap_str"))
+                ("b_is_heap_str", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                ])
+                ("b_str_chk", Br(Cond.CNotZero(Reg.RDX), "true", "str_compare"))
+                // String content comparison (inverted result)
+                ("str_compare", seqList [
+                    Instr(X64.addRegReg Reg.RAX Reg.R14)
+                    Instr(X64.addRegReg Reg.RCX Reg.R14)
+                    Instr(movRegMem Reg.RDX Reg.RAX)
+                    Instr(X64.shrImm Reg.RDX 16)
+                    Instr(andImm32 Reg.RDX 0xFFFF)
+                    Instr(movRegMem Reg.R8 Reg.RCX)
+                    Instr(X64.shrImm Reg.R8 16)
+                    Instr(andImm32 Reg.R8 0xFFFF)
+                    Instr(X64.cmpRegReg Reg.RDX Reg.R8)
+                ])
+                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "true", "str_loop_init"))
+                ("str_loop_init", seqList [
                     Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
+                    Instr(X64.addImm32 Reg.RCX 4)
                 ])
-                // Float path
+                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "false", "str_cmp_char"))
+                ("str_cmp_char", seqList [
+                    Instr(movzxRegMemWord Reg.R8 Reg.RAX)
+                    Instr(movzxRegMemWord Reg.R9 Reg.RCX)
+                    Instr(X64.cmpRegReg Reg.R8 Reg.R9)
+                ])
+                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "true", "str_next"))
+                ("str_next", seqList [
+                    Instr(X64.addImm32 Reg.RAX 2)
+                    Instr(X64.addImm32 Reg.RCX 2)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Goto "str_loop_test"
+                ])
+                // Numeric float comparison
                 ("float", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX 1)
@@ -1537,6 +1648,14 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.movImm64 Reg.RDX 5UL)
                     Instr(subRegReg Reg.RDX Reg.RAX)
                     Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Goto "done"
+                ])
+                ("true", seqList [
+                    Instr(X64.movImm32 Reg.RAX 5u)  // JS true
+                    Goto "done"
+                ])
+                ("false", seqList [
+                    Instr(X64.movImm32 Reg.RAX 4u)  // JS false
                     Goto "done"
                 ])
                 ("done", Nil)

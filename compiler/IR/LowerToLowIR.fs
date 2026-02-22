@@ -90,6 +90,9 @@ type LowerCtx = {
     ClosureConts: System.Collections.Generic.Dictionary<string, int>
     /// When true, internal closure/continuation calls use JsCallIndirect convention
     JsCallConvention: bool
+    /// When true, current function has __env param (closure-converted).
+    /// js_arg_count/js_args_base must adjust to exclude the __env slot.
+    mutable HasEnvParam: bool
     /// VRegs allocated as fallback for undefined variables (need initialization)
     UninitVRegs: ResizeArray<Low.VReg>
     /// Continuation names that are catch handlers (force to MultiLabel)
@@ -297,11 +300,23 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
         | LLetPrim(var, LBuiltin "js_arg_count", [], body) ->
             let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetJsArgCount(vreg, b)); cur <- body
+            if ctx.HasEnvParam then
+                // Closure-converted function: argCount includes __env slot, subtract 1
+                let rawReg = fresh ctx
+                frames.Add(fun b -> Low.LetJsArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit 1L], b)))
+            else
+                frames.Add(fun b -> Low.LetJsArgCount(vreg, b))
+            cur <- body
 
         | LLetPrim(var, LBuiltin "js_args_base", [], body) ->
             let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetJsArgsBase(vreg, b)); cur <- body
+            if ctx.HasEnvParam then
+                // Closure-converted function: skip __env slot (8 bytes)
+                let rawReg = fresh ctx
+                frames.Add(fun b -> Low.LetJsArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit 8L], b)))
+            else
+                frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
+            cur <- body
 
         | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
             let contName = name.Substring(11) // e.g. "K_B3"
@@ -346,24 +361,37 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let vreg = bindVar ctx var
             let initAtom = lowerValue ctx initial
             let allocPtrReg = fresh ctx
+            let absBoxReg = fresh ctx
             let newAllocPtrReg = fresh ctx
+            // Box pointer is stored as heap-relative offset (fits in 32-bit capture slots)
             frames.Add(fun b ->
                 Low.LetAllocPtr(allocPtrReg,
-                    Low.LetAtom(vreg, Low.Vreg allocPtrReg,
-                        Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
-                            Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                Low.Store(W64, Low.Vreg vreg, initAtom, b))))))
+                    Low.LetAtom(absBoxReg, Low.Vreg allocPtrReg,
+                        Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg absBoxReg; Low.Lit heapBaseAddr],
+                            Low.LetPtrAdd(newAllocPtrReg, Low.Vreg absBoxReg, Low.Lit BoxLayout.Size,
+                                Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                    Low.Store(W64, Low.Vreg absBoxReg, initAtom, b)))))))
             cur <- body
 
         | LLetLoadBox(var, box, body) ->
             let vreg = bindVar ctx var
             let boxAtom = lowerValue ctx box
-            frames.Add(fun b -> Low.LetLoad(vreg, W64, boxAtom, b)); cur <- body
+            let absBoxReg = fresh ctx
+            // Convert heap-relative offset back to absolute address before load
+            frames.Add(fun b ->
+                Low.LetPrim(absBoxReg, Low.LowOp(IAdd W64), [boxAtom; Low.Lit heapBaseAddr],
+                    Low.LetLoad(vreg, W64, Low.Vreg absBoxReg, b)))
+            cur <- body
 
         | LStoreBox(box, value, body) ->
             let boxAtom = lowerValue ctx box
             let valAtom = lowerValue ctx value
-            frames.Add(fun b -> Low.Store(W64, boxAtom, valAtom, b)); cur <- body
+            let absBoxReg = fresh ctx
+            // Convert heap-relative offset back to absolute address before store
+            frames.Add(fun b ->
+                Low.LetPrim(absBoxReg, Low.LowOp(IAdd W64), [boxAtom; Low.Lit heapBaseAddr],
+                    Low.Store(W64, Low.Vreg absBoxReg, valAtom, b)))
+            cur <- body
 
         | LLetMakeClosure(var, funcName, captures, body) ->
             let vreg = bindVar ctx var
@@ -410,7 +438,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
         | LLetEnvGet(var, slot, body) ->
             let vreg = bindVar ctx var
-            let envReg = 0
+            let envReg = getVar ctx "__env"
             let absEnvReg = fresh ctx
             let offsetReg = fresh ctx
             frames.Add(fun b ->
@@ -508,6 +536,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let entryAddrReg = fresh ctx
             let funcPtrReg = fresh ctx
             let funcTableBase = funcTableBaseAddr
+            // Args layout: [thisArg, arg1, arg2, ...]
+            // Function params: [__this, __env, arg1, arg2, ...]
+            // Insert closure (__env) after thisArg (args[0])
+            let thisArg, restArgs =
+                match argAtoms with
+                | h :: t -> h, t
+                | [] -> Low.Lit 3L, []  // undefined thisArg fallback
             frames.Add(fun b ->
                 Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
                     Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
@@ -516,9 +551,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
                                     Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
                                         (if ctx.JsCallConvention then
-                                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms, b)
+                                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
                                          else
-                                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)))))))))
+                                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))))
             cur <- body
 
         // Nodes with branches or terminals — stop iteration
@@ -601,6 +636,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 LiftedConts = ctx.LiftedConts  // Share lifted conts collection
                 ClosureConts = System.Collections.Generic.Dictionary<string, int>()  // Fresh for nested
                 JsCallConvention = ctx.JsCallConvention
+                HasEnvParam = false
                 UninitVRegs = ResizeArray<Low.VReg>()
                 CatchHandlerConts = System.Collections.Generic.HashSet<string>()
                 ForceOneShotLabels = ctx.ForceOneShotLabels
@@ -768,6 +804,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             LiftedConts = liftedConts
             ClosureConts = System.Collections.Generic.Dictionary<string, int>()
             JsCallConvention = jsCallConvention
+            HasEnvParam = false
             UninitVRegs = ResizeArray<Low.VReg>()
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
@@ -775,6 +812,8 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         // When JsCallConvention and first param is __this:
         // param 0 (__this) comes from [RBP+16], params 1+ from [RBP+32+]
         let hasThisParam = jsCallConvention && not (List.isEmpty f.Params) && f.Params.Head = "__this"
+        let hasEnvParam = hasThisParam && f.Params.Length >= 2 && f.Params.[1] = "__env"
+        ctx.HasEnvParam <- hasEnvParam
         if hasThisParam then
             // __this gets vreg 0 (loaded from [RBP+16] by codegen prologue)
             ctx.Vars.["__this"] <- 0
@@ -800,6 +839,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         LiftedConts = liftedConts
         ClosureConts = System.Collections.Generic.Dictionary<string, int>()
         JsCallConvention = jsCallConvention
+        HasEnvParam = false
         UninitVRegs = ResizeArray<Low.VReg>()
         CatchHandlerConts = scanCatchHandlers prog.Main
         ForceOneShotLabels = forceOneShotLabels

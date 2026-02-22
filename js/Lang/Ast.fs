@@ -289,6 +289,8 @@ let rec private rewriteExpr (expr: Expr) : Expr =
     match expr with
     | ECall(EVar name, args) when name.Length > 1 && name.[0] = '$' ->
         EBuiltinCall(name.Substring(1), args |> List.map rewriteExpr)
+    | ECall(EVar name, args) when name.Length > 2 && name.[0] = '_' && name.[1] = '_' && name.[2] <> '_' ->
+        EBuiltinCall(name.Substring(2), args |> List.map rewriteExpr)
     | ECall(fn, args) -> ECall(rewriteExpr fn, args |> List.map rewriteExpr)
     | ENew(ctor, args) -> ENew(rewriteExpr ctor, args |> List.map rewriteExpr)
     | EBinary(op, a, b) -> EBinary(op, rewriteExpr a, rewriteExpr b)

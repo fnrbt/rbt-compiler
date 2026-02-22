@@ -1,0 +1,552 @@
+/// Closure conversion pass on Core IR
+/// Runs between HLToCore and CoreToCFG.
+///
+/// Handles TLetRec nodes where functions ESCAPE (are used as first-class values).
+/// Non-escaping TLetRec functions (only called directly) are left for CoreToCFG's
+/// inline dispatch mechanism.
+///
+/// For escaping functions:
+/// - Mutable captured variables are boxed (EAllocBox/ELoadBox/SStoreBox)
+/// - Free variables are replaced with EEnvGet in function bodies
+/// - __env param added at position 1 (after __this) for consistent calling convention
+/// - EMakeClosure wraps the function with its captures
+/// - Call sites become EClosureCall
+module Js.IR.ClosureConvert
+
+open Js.IR.Types
+
+module C = Js.IR.Core
+
+// ============================================================================
+// Fresh name generator
+// ============================================================================
+
+let private ccPrefix = "__cc$"
+
+/// Check if a variable is a source (user-defined) variable, not a compiler-generated temp
+let private isSourceVar (v: C.Var) : bool =
+    not (v.Contains(ccPrefix))
+
+type private FreshGen() =
+    let mutable counter = 0
+    /// Generate a compiler-generated variable (contains __cc$ so isSourceVar returns false)
+    member _.Fresh(prefix: string) : C.Var =
+        counter <- counter + 1
+        sprintf "%s%s%d" prefix ccPrefix counter
+
+// ============================================================================
+// Free variable analysis
+// ============================================================================
+
+/// Compute free variables in a Core.Expr
+let rec private freeVarsExpr (e: C.Expr) : Set<C.Var> =
+    match e with
+    | C.EVar v -> Set.singleton v
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> Set.empty
+    | C.EFuncAddr _ | C.EEnvGet _ -> Set.empty
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (freeVarsExpr a)) Set.empty
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> freeVarsExpr obj
+    | C.EJsPropGetDyn(obj, key) -> Set.union (freeVarsExpr obj) (freeVarsExpr key)
+    | C.EJsArrayGet(arr, idx) -> Set.union (freeVarsExpr arr) (freeVarsExpr idx)
+    | C.EJsNewObject props -> props |> List.fold (fun acc (_, v) -> Set.union acc (freeVarsExpr v)) Set.empty
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (freeVarsExpr a)) (freeVarsExpr f)
+    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
+
+let private freeVarsStmt (s: C.Stmt) : Set<C.Var> * Set<C.Var> =
+    match s with
+    | C.SLet(v, e) -> (freeVarsExpr e, Set.singleton v)
+    | C.SSet(v, e) -> (Set.add v (freeVarsExpr e), Set.empty)
+    | C.SDo e -> (freeVarsExpr e, Set.empty)
+    | C.SStore(_, ptr, v) -> (Set.union (freeVarsExpr ptr) (freeVarsExpr v), Set.empty)
+    | C.SJsPropSet(obj, _, v) -> (Set.union (freeVarsExpr obj) (freeVarsExpr v), Set.empty)
+    | C.SJsPropSetDyn(obj, key, v) ->
+        (Set.unionMany [freeVarsExpr obj; freeVarsExpr key; freeVarsExpr v], Set.empty)
+    | C.SJsArraySet(arr, idx, v) ->
+        (Set.unionMany [freeVarsExpr arr; freeVarsExpr idx; freeVarsExpr v], Set.empty)
+    | C.SStoreBox(b, v) -> (Set.union (freeVarsExpr b) (freeVarsExpr v), Set.empty)
+
+/// Variables defined (via SLet) in a term — used for scope tracking in TSeqTerm.
+let rec private definedVarsTerm (t: C.Term) : Set<C.Var> =
+    match t with
+    | C.TSeq(stmts, term) ->
+        let stmtDefs = stmts |> List.fold (fun acc s ->
+            match s with C.SLet(v, _) -> Set.add v acc | _ -> acc) Set.empty
+        Set.union stmtDefs (definedVarsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
+    | C.TIf(_, t, e) -> Set.union (definedVarsTerm t) (definedVarsTerm e)
+    | C.TBlock body | C.TLoop body -> definedVarsTerm body
+    | C.TLetRec(funs, body) ->
+        let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+        Set.union funcNames (definedVarsTerm body)
+    | C.TTry(body, exn, handler) ->
+        Set.add exn (Set.union (definedVarsTerm body) (definedVarsTerm handler))
+    | _ -> Set.empty
+
+let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
+    match t with
+    | C.THalt e -> freeVarsExpr e
+    | C.TSeq(stmts, term) ->
+        let mutable free = Set.empty
+        let mutable bound = Set.empty
+        for s in stmts do
+            let (sfree, sdefined) = freeVarsStmt s
+            free <- Set.union free (Set.difference sfree bound)
+            bound <- Set.union bound sdefined
+        Set.union free (Set.difference (freeVarsTerm term) bound)
+    | C.TSeqTerm(t1, t2) ->
+        // Bindings from t1 carry forward to t2 (shared scope)
+        let t1defined = definedVarsTerm t1
+        Set.union (freeVarsTerm t1) (Set.difference (freeVarsTerm t2) t1defined)
+    | C.TIf(cond, thn, els) ->
+        Set.unionMany [freeVarsExpr cond; freeVarsTerm thn; freeVarsTerm els]
+    | C.TBlock body | C.TLoop body -> freeVarsTerm body
+    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+        vs |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
+    | C.TLetRec(funs, body) ->
+        let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
+        let bodyFree = freeVarsTerm body
+        let bodyDefined = definedVarsTerm body
+        let funsFree =
+            funs |> List.fold (fun acc (f: C.FunDef) ->
+                let paramBound = Set.ofList f.Params
+                let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
+                let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
+                let fv = Set.difference (freeVarsTerm f.Body) localBound
+                Set.union acc fv) Set.empty
+        Set.union (Set.difference bodyFree funcNameIdents) (Set.difference funsFree bodyDefined)
+    | C.TTry(body, exnVar, handler) ->
+        Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler))
+    | C.TAwait(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k))
+    | C.TYield(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k))
+
+/// Compute free variables for each function in a TLetRec group.
+/// Only source variables (Ident counter = 0) can be free — compiler-generated
+/// temps (counter > 0) are always local to the function body that created them.
+let private computeFunFreeVars (funs: C.FunDef list) : Map<string, Set<C.Var>> =
+    let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
+    funs |> List.map (fun f ->
+        let paramBound = Set.ofList f.Params
+        let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
+        let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
+        let rawFv = freeVarsTerm f.Body
+        let fv = Set.difference rawFv localBound |> Set.filter isSourceVar
+        (f.Name, fv))
+    |> Map.ofList
+
+/// Collect all variables that are targets of SSet in a term
+let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
+    match t with
+    | C.THalt _ -> Set.empty
+    | C.TSeq(stmts, term) ->
+        let stmtMuts =
+            stmts |> List.fold (fun acc s ->
+                match s with
+                | C.SSet(v, _) -> Set.add v acc
+                | _ -> acc) Set.empty
+        Set.union stmtMuts (mutatedVarsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (mutatedVarsTerm t1) (mutatedVarsTerm t2)
+    | C.TIf(_, thn, els) -> Set.union (mutatedVarsTerm thn) (mutatedVarsTerm els)
+    | C.TBlock body | C.TLoop body -> mutatedVarsTerm body
+    | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
+    | C.TLetRec(funs, body) ->
+        let funMuts = funs |> List.fold (fun acc f -> Set.union acc (mutatedVarsTerm f.Body)) Set.empty
+        Set.union funMuts (mutatedVarsTerm body)
+    | C.TTry(body, _, handler) -> Set.union (mutatedVarsTerm body) (mutatedVarsTerm handler)
+    | C.TAwait(_, _, _, k) -> mutatedVarsTerm k
+    | C.TYield(_, _, _, k) -> mutatedVarsTerm k
+
+// ============================================================================
+// Escape analysis: which TLetRec functions are used as values?
+// ============================================================================
+
+/// Collect EFuncAddr names that appear in "escaping" positions.
+/// A name escapes if EFuncAddr(name) appears anywhere except as the callee in
+/// ECall(EFuncAddr(name), args).
+let rec private escapingAddrsExpr (e: C.Expr) : Set<string> =
+    match e with
+    | C.ECall(C.EFuncAddr _, args) ->
+        // Callee is NOT escaping — but args might contain escaping refs
+        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
+    | C.EFuncAddr name -> Set.singleton name
+    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _
+    | C.ENull | C.EUndefined | C.EEnvGet _ -> Set.empty
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> escapingAddrsExpr ptr
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> escapingAddrsExpr obj
+    | C.EJsPropGetDyn(obj, key) -> Set.union (escapingAddrsExpr obj) (escapingAddrsExpr key)
+    | C.EJsArrayGet(arr, idx) -> Set.union (escapingAddrsExpr arr) (escapingAddrsExpr idx)
+    | C.EJsNewObject props -> props |> List.fold (fun acc (_, v) -> Set.union acc (escapingAddrsExpr v)) Set.empty
+    | C.ECall(f, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr f)
+    | C.EClosureCall(clo, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
+    | C.EMakeClosure(_, caps) ->
+        caps |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
+
+let private escapingAddrsStmt (s: C.Stmt) : Set<string> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> escapingAddrsExpr e
+    | C.SStore(_, ptr, v) -> Set.union (escapingAddrsExpr ptr) (escapingAddrsExpr v)
+    | C.SJsPropSet(obj, _, v) -> Set.union (escapingAddrsExpr obj) (escapingAddrsExpr v)
+    | C.SJsPropSetDyn(obj, key, v) ->
+        Set.unionMany [escapingAddrsExpr obj; escapingAddrsExpr key; escapingAddrsExpr v]
+    | C.SJsArraySet(arr, idx, v) ->
+        Set.unionMany [escapingAddrsExpr arr; escapingAddrsExpr idx; escapingAddrsExpr v]
+    | C.SStoreBox(b, v) -> Set.union (escapingAddrsExpr b) (escapingAddrsExpr v)
+
+let rec private escapingAddrsTerm (t: C.Term) : Set<string> =
+    match t with
+    | C.THalt e -> escapingAddrsExpr e
+    | C.TSeq(stmts, term) ->
+        let ss = stmts |> List.fold (fun acc s -> Set.union acc (escapingAddrsStmt s)) Set.empty
+        Set.union ss (escapingAddrsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (escapingAddrsTerm t1) (escapingAddrsTerm t2)
+    | C.TIf(cond, thn, els) ->
+        Set.unionMany [escapingAddrsExpr cond; escapingAddrsTerm thn; escapingAddrsTerm els]
+    | C.TBlock body | C.TLoop body -> escapingAddrsTerm body
+    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+        vs |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
+    | C.TLetRec(funs, body) ->
+        let fe = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
+        Set.union fe (escapingAddrsTerm body)
+    | C.TTry(body, _, handler) -> Set.union (escapingAddrsTerm body) (escapingAddrsTerm handler)
+    | C.TAwait(e, _, _, k) -> Set.union (escapingAddrsExpr e) (escapingAddrsTerm k)
+    | C.TYield(e, _, _, k) -> Set.union (escapingAddrsExpr e) (escapingAddrsTerm k)
+
+// ============================================================================
+// Rewriting
+// ============================================================================
+
+type private RewriteCtx = {
+    /// Variables that have been boxed: original var → box variable
+    BoxedVars: Map<C.Var, C.Var>
+    /// Variables captured via env slots (inside closure-converted function bodies)
+    EnvVars: Map<C.Var, int>
+    /// Maps escaping function names to their closure variable (for body continuation)
+    ClosureVars: Map<string, C.Var>
+    Gen: FreshGen
+    /// Current function being rewritten (for self-recursion detection)
+    CurrentFunc: string option
+    /// Whether the current function is escaping (has __env param)
+    IsEscaping: bool
+    /// Escaping siblings in the current TLetRec group: name → sorted capture list
+    /// Used for within-group calls to escaping siblings
+    EscapingSiblingCaptures: Map<string, C.Var list>
+}
+
+/// Resolve a variable for use as a closure capture expression.
+/// Returns the box pointer for boxed vars, or the value for non-boxed vars.
+/// Uses the current function's context (EnvVars, BoxedVars) to resolve.
+let private resolveForCapture (ctx: RewriteCtx) (v: C.Var) : C.Expr =
+    match Map.tryFind v ctx.BoxedVars with
+    | Some _ ->
+        // Boxed var: want the box pointer (not the value inside)
+        match Map.tryFind v ctx.EnvVars with
+        | Some slot -> C.EEnvGet slot  // env slot holds box pointer
+        | None ->
+            let boxName = Map.find v ctx.BoxedVars
+            C.EVar boxName
+    | None ->
+        match Map.tryFind v ctx.EnvVars with
+        | Some slot -> C.EEnvGet slot
+        | None -> C.EVar v
+
+let private envIdent : C.Var = "__env"
+
+let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
+    match e with
+    | C.EVar v ->
+        match Map.tryFind v ctx.EnvVars with
+        | Some slot ->
+            if Map.containsKey v ctx.BoxedVars then C.ELoadBox(C.EEnvGet slot)
+            else C.EEnvGet slot
+        | None ->
+            match Map.tryFind v ctx.BoxedVars with
+            | Some boxName -> C.ELoadBox(C.EVar boxName)
+            | None -> e
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
+    // EFuncAddr in non-call position — rewrite to closure variable when escaping
+    | C.EFuncAddr name ->
+        match Map.tryFind name ctx.ClosureVars with
+        | Some closVar -> C.EVar closVar
+        | None -> e
+    | C.EEnvGet _ -> e
+    | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteExpr ctx))
+    | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteExpr ctx))
+    | C.ELoad(w, ptr) -> C.ELoad(w, rewriteExpr ctx ptr)
+    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteExpr ctx obj, prop)
+    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteExpr ctx obj, rewriteExpr ctx key)
+    | C.EJsArrayGet(arr, idx) -> C.EJsArrayGet(rewriteExpr ctx arr, rewriteExpr ctx idx)
+    | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteExpr ctx))
+    | C.EJsNewObject props -> C.EJsNewObject(props |> List.map (fun (k, v) -> (k, rewriteExpr ctx v)))
+    | C.EICGet(obj, h, ic) -> C.EICGet(rewriteExpr ctx obj, h, ic)
+    | C.ECall(f, args) ->
+        let args' = args |> List.map (rewriteExpr ctx)
+        match f with
+        | C.EFuncAddr name ->
+            // Self-recursive calls — pass __env through
+            if ctx.CurrentFunc = Some name && ctx.IsEscaping then
+                match args' with
+                | thisArg :: rest -> C.ECall(C.EFuncAddr name, thisArg :: C.EVar envIdent :: rest)
+                | [] -> C.ECall(C.EFuncAddr name, [C.EVar envIdent])
+            else
+                // Check if target has a closure variable (body continuation scope)
+                match Map.tryFind name ctx.ClosureVars with
+                | Some closVar -> C.EClosureCall(C.EVar closVar, args')
+                | None ->
+                    // Check if target is an escaping sibling in the same TLetRec group
+                    match Map.tryFind name ctx.EscapingSiblingCaptures with
+                    | Some captures ->
+                        // Within-group call to escaping sibling: create inline closure
+                        let captureExprs = captures |> List.map (resolveForCapture ctx)
+                        C.EClosureCall(C.EMakeClosure(name, captureExprs), args')
+                    | None ->
+                        C.ECall(C.EFuncAddr name, args')
+        | C.EVar _ ->
+            // Opaque variable callee (loaded from IC, property, etc.) — all JS function
+            // values are closure objects, so treat as closure call to extract funcPtr.
+            C.EClosureCall(rewriteExpr ctx f, args')
+        | _ ->
+            // Literal code address or other expression — keep as direct call
+            C.ECall(rewriteExpr ctx f, args')
+    | C.EClosureCall(clo, args) ->
+        C.EClosureCall(rewriteExpr ctx clo, args |> List.map (rewriteExpr ctx))
+    | C.EBuiltin(name, args) -> C.EBuiltin(name, args |> List.map (rewriteExpr ctx))
+    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteExpr ctx))
+    | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map (rewriteExpr ctx))
+    | C.EAllocBox e -> C.EAllocBox(rewriteExpr ctx e)
+    | C.ELoadBox e -> C.ELoadBox(rewriteExpr ctx e)
+
+let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
+    match s with
+    | C.SLet(v, e) ->
+        match Map.tryFind v ctx.BoxedVars with
+        | Some boxName ->
+            // Variable is boxed — store value into the pre-allocated box.
+            // Resolve box pointer through EnvVars (inside closure) or EVar (body scope).
+            match Map.tryFind v ctx.EnvVars with
+            | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
+            | None -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
+        | None -> C.SLet(v, rewriteExpr ctx e)
+    | C.SSet(v, e) ->
+        match Map.tryFind v ctx.EnvVars with
+        | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
+        | None ->
+            match Map.tryFind v ctx.BoxedVars with
+            | Some boxName -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
+            | None -> C.SSet(v, rewriteExpr ctx e)
+    | C.SDo e -> C.SDo(rewriteExpr ctx e)
+    | C.SStore(w, ptr, v) -> C.SStore(w, rewriteExpr ctx ptr, rewriteExpr ctx v)
+    | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(rewriteExpr ctx obj, prop, rewriteExpr ctx v)
+    | C.SJsPropSetDyn(obj, key, v) -> C.SJsPropSetDyn(rewriteExpr ctx obj, rewriteExpr ctx key, rewriteExpr ctx v)
+    | C.SJsArraySet(arr, idx, v) -> C.SJsArraySet(rewriteExpr ctx arr, rewriteExpr ctx idx, rewriteExpr ctx v)
+    | C.SStoreBox(b, v) -> C.SStoreBox(rewriteExpr ctx b, rewriteExpr ctx v)
+
+let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
+    match t with
+    | C.THalt e -> C.THalt(rewriteExpr ctx e)
+    | C.TSeq(stmts, term) ->
+        C.TSeq(stmts |> List.map (rewriteStmt ctx), rewriteTerm ctx term)
+    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rewriteTerm ctx t1, rewriteTerm ctx t2)
+    | C.TIf(cond, thn, els) ->
+        C.TIf(rewriteExpr ctx cond, rewriteTerm ctx thn, rewriteTerm ctx els)
+    | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
+    | C.TLoop body -> C.TLoop(rewriteTerm ctx body)
+    | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr ctx))
+    | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (rewriteExpr ctx))
+    | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr ctx))
+    | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (rewriteExpr ctx))
+    | C.TTry(body, exnVar, handler) ->
+        C.TTry(rewriteTerm ctx body, exnVar, rewriteTerm ctx handler)
+    | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
+    | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
+    | C.TLetRec(funs, body) -> convertLetRec ctx funs body
+
+/// Handle a TLetRec node.
+///
+/// Only performs closure conversion on functions that ESCAPE (used as values).
+/// Non-escaping functions are left untouched for CoreToCFG inline dispatch.
+and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : C.Term =
+    let gen = ctx.Gen
+    let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+    let freeVarsMap = computeFunFreeVars funs
+
+    // Determine which functions escape (used as first-class values)
+    let initialEscaping =
+        let funEsc = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
+        let bodyEsc = escapingAddrsTerm body
+        Set.intersect funcNames (Set.union funEsc bodyEsc)
+
+    // Debug: trace all escaping functions
+    if not (Set.isEmpty initialEscaping) then
+        eprintfn "[CC] LetRec escaping: %s  in group [%s]" (initialEscaping |> Set.toList |> String.concat ", ") (funcNames |> Set.toList |> String.concat ", ")
+        for name in initialEscaping do
+            let fv = Map.find name freeVarsMap
+            eprintfn "[CC]   %s free(%d): %s  params: %s" name (Set.count fv) (fv |> Set.toList |> List.map id |> String.concat ", ") ((funs |> List.find (fun f -> f.Name = name)).Params |> List.map id |> String.concat ", ")
+
+    // Compute which free vars need boxing (captured by escaping functions AND mutated).
+    // Iterate to fixed point: promoting a non-escaping function to escaping may introduce
+    // new boxed variables, which may require promoting more functions.
+    let allMutated =
+        let funMuts = funs |> List.fold (fun acc f -> Set.union acc (mutatedVarsTerm f.Body)) Set.empty
+        Set.union funMuts (mutatedVarsTerm body)
+
+    let parentBoxedNames = ctx.BoxedVars |> Map.toList |> List.map fst |> Set.ofList
+
+    let rec fixpoint (escaping: Set<string>) =
+        let escFreeVars =
+            escaping |> Set.fold (fun acc name ->
+                Set.union acc (Map.find name freeVarsMap)) Set.empty
+        let needsBoxing =
+            Set.intersect escFreeVars allMutated
+            |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
+        let allBoxedNames = Set.union needsBoxing parentBoxedNames
+        if Set.isEmpty allBoxedNames then escaping
+        else
+            // Promote non-escaping functions that reference any boxed variable
+            let promoted =
+                funs |> List.fold (fun acc f ->
+                    if Set.contains f.Name acc then acc
+                    else
+                        let fv = Map.find f.Name freeVarsMap
+                        if Set.isEmpty (Set.intersect fv allBoxedNames) then acc
+                        else Set.add f.Name acc
+                ) escaping
+            if promoted = escaping then escaping  // stable
+            else fixpoint promoted
+
+    let allEscaping = fixpoint initialEscaping
+
+    // All escaping functions need closure conversion — even those with no free vars.
+    // Function values in JS must be heap-allocated closure objects (32-bit heap offsets)
+    // because object properties use 32-bit tagged values. Raw 64-bit code addresses
+    // from EFuncAddr would be truncated when stored as property values.
+    let needsClosureConversion = allEscaping
+
+    // If no functions need closure conversion, just recurse into bodies for nested TLetRec
+    if Set.isEmpty needsClosureConversion then
+        let funs' = funs |> List.map (fun f ->
+            { f with Body = rewriteTerm ctx f.Body })
+        let body' = rewriteTerm ctx body
+        C.TLetRec(funs', body')
+    else
+        // Split functions into three categories:
+        // 1. closureFuns: escaping + has free vars → full closure conversion
+        // 2. escapingNoCapture: escaping + no free vars → leave as-is in TLetRec
+        // 3. nonEscapingFuns: not escaping → leave as-is in TLetRec
+        let closureFuns = funs |> List.filter (fun f -> Set.contains f.Name needsClosureConversion)
+        let otherFuns = funs |> List.filter (fun f -> not (Set.contains f.Name needsClosureConversion))
+
+        // Recompute free vars for closure-needing functions
+        let closureFreeVars =
+            needsClosureConversion |> Set.fold (fun acc name ->
+                Set.union acc (Map.find name freeVarsMap)) Set.empty
+
+        let needsBoxing =
+            Set.intersect closureFreeVars allMutated
+            |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
+
+        let newBoxedVars =
+            needsBoxing |> Set.fold (fun acc v ->
+                Map.add v (gen.Fresh(v + "_box")) acc) Map.empty
+        let allBoxedVars = Map.foldBack Map.add newBoxedVars ctx.BoxedVars
+
+        // Build closure variables only for functions that need closure conversion
+        let closureVarMap =
+            closureFuns |> List.map (fun f ->
+                (f.Name, gen.Fresh(f.Name + "_clos"))) |> Map.ofList
+
+        // Build escaping sibling captures map (only for closure-needing functions)
+        let escapingSiblingCaptures =
+            closureFuns |> List.map (fun f ->
+                let fv = Map.find f.Name freeVarsMap
+                let captureList = Set.toList fv |> List.sort
+                (f.Name, captureList)) |> Map.ofList
+
+        // Context for body continuation: has closure vars for closure-needing functions
+        let contCtx = {
+            ctx with
+                BoxedVars = allBoxedVars
+                ClosureVars = Map.foldBack Map.add closureVarMap ctx.ClosureVars
+                EscapingSiblingCaptures = Map.empty
+        }
+
+        // Context for function bodies
+        let bodyCtx = {
+            ctx with
+                BoxedVars = allBoxedVars
+                ClosureVars = ctx.ClosureVars
+                EscapingSiblingCaptures = escapingSiblingCaptures
+        }
+
+        // Rewrite "other" function bodies (non-escaping + escaping-no-capture)
+        let rwOther = otherFuns |> List.map (fun f ->
+            let fv = Map.find f.Name freeVarsMap
+            let relevantBoxedVars = allBoxedVars |> Map.filter (fun k _ -> Set.contains k fv)
+            { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false } f.Body })
+
+        // Rewrite closure-needing function bodies — add __env param, rewrite captures to EEnvGet
+        let rwClosure = closureFuns |> List.map (fun f ->
+            let fv = Map.find f.Name freeVarsMap
+            let relevantBoxedVars = allBoxedVars |> Map.filter (fun k _ -> Set.contains k fv)
+            let envVars =
+                Set.toList fv |> List.sort |> List.mapi (fun i v -> (v, i)) |> Map.ofList
+            // Add __env as second param (after __this, before user params)
+            let newParams =
+                match f.Params with
+                | first :: rest -> first :: envIdent :: rest
+                | [] -> [envIdent]
+            let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
+            { f with
+                Params = newParams
+                Body = rewriteTerm { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved } f.Body })
+
+        let body' = rewriteTerm contCtx body
+
+        let boxAllocStmts =
+            newBoxedVars |> Map.toList |> List.map (fun (_, boxName) ->
+                C.SLet(boxName, C.EAllocBox(C.EUndefined)))
+
+        // Create closures only for functions that need them
+        let closureAllocStmts =
+            closureFuns |> List.map (fun f ->
+                let closVar = Map.find f.Name closureVarMap
+                let captureList = Set.toList (Map.find f.Name freeVarsMap) |> List.sort
+                let captureExprs = captureList |> List.map (resolveForCapture contCtx)
+                C.SLet(closVar, C.EMakeClosure(f.Name, captureExprs)))
+
+        let allFuns = rwOther @ rwClosure
+
+        let innerBody =
+            if closureAllocStmts.IsEmpty then body'
+            else C.TSeq(closureAllocStmts, body')
+
+        let result =
+            if allFuns.IsEmpty then innerBody
+            else C.TLetRec(allFuns, innerBody)
+
+        if boxAllocStmts.IsEmpty then result
+        else C.TSeq(boxAllocStmts, result)
+
+// ============================================================================
+// Entry point
+// ============================================================================
+
+let convert (m: C.Module) : C.Module =
+    let gen = FreshGen()
+    let ctx = {
+        BoxedVars = Map.empty
+        EnvVars = Map.empty
+        ClosureVars = Map.empty
+        Gen = gen
+        CurrentFunc = None
+        IsEscaping = false
+        EscapingSiblingCaptures = Map.empty
+    }
+    { C.Module.Main = rewriteTerm ctx m.Main }

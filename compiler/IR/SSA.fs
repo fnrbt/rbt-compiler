@@ -73,12 +73,10 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
         |> List.map (fun (v, pairs) -> (v, pairs |> List.collect snd |> List.distinct))
         |> Map.ofList
 
-    // Only place phis for variables defined in more than one block.
-    // Single-block definitions are already in SSA form (no merging needed).
-    let multiDefVars = allDefs |> Map.filter (fun _ blocks -> blocks.Length > 1)
-
-    // For each multi-def variable, place phis at dominance frontiers
-    for KeyValue(v, defBlocks) in multiDefVars do
+    // For each variable, place phis at dominance frontiers.
+    // Even single-def variables need phis when defined inside loops,
+    // since their dominance frontier includes the loop header.
+    for KeyValue(v, defBlocks) in allDefs do
         let mutable worklist = defBlocks
         let mutable processed = Set.ofList defBlocks
         let mutable hasPhiAt = Set.empty

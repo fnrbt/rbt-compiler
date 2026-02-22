@@ -14,6 +14,10 @@ open System.Runtime.InteropServices
 open Js.Value.Tagged
 open Js.Object.Shape
 
+/// Context base address (set during heap initialization)
+/// Used by getPropertyNative to read the shape table from native memory
+let mutable contextBaseAddr : nativeint = 0n
+
 /// Size of object header (shape ID)
 [<Literal>]
 let HEADER_SIZE = 8
@@ -51,22 +55,76 @@ let writeSlot (objPtr: nativeint) (slotIndex: int) (value: JsValue) =
     Marshal.WriteInt32(objPtr + nativeint offset, value.Bits)
 
 /// Get property value by name (slow path)
-/// Follows prototype chain via __proto__ property
+/// Follows prototype chain via [[Prototype]] at slot 0 when HasProto
 let rec getProperty (objPtr: nativeint) (propertyName: string) : JsValue =
     match getShape objPtr with
     | Some shape ->
-        match lookupSlot shape propertyName with
-        | Some slotIndex -> readSlot objPtr slotIndex
-        | None ->
-            // Property not found, check prototype
-            match lookupSlot shape "__proto__" with
-            | Some protoSlot ->
-                let protoValue = readSlot objPtr protoSlot
-                if protoValue.IsObject then
-                    getProperty (protoValue.ToPointer()) propertyName
-                else
-                    Undefined()
-            | None -> Undefined()
+        // Handle __proto__ access directly
+        if propertyName = "__proto__" && shape.HasProto then
+            readSlot objPtr 0
+        else
+            match lookupSlot shape propertyName with
+            | Some slotIndex -> readSlot objPtr slotIndex
+            | None ->
+                // Property not found, check prototype via slot 0
+                if shape.HasProto then
+                    let protoValue = readSlot objPtr 0
+                    if protoValue.IsObject then
+                        getProperty (protoValue.ToPointer()) propertyName
+                    else
+                        Undefined()
+                else Undefined()
+    | None ->
+        // Managed registry doesn't know this shape — try native shape table
+        getPropertyNative objPtr propertyName
+
+/// Hash a property name using FNV-1a (matches runtime hash)
+and hashPropertyNameFNV (name: string) : int64 =
+    let mutable hash = 0xcbf29ce484222325UL
+    for c in name do
+        hash <- hash ^^^ uint64 c
+        hash <- hash * 0x100000001b3UL
+    int64 hash
+
+/// Look up a slot index from the native shape table
+/// Returns Some slotIndex or None
+and lookupSlotNative (objPtr: nativeint) (propertyName: string) : int option =
+    let shapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
+    let tableIdx = shapeId >>> 8
+    let ctxBase = contextBaseAddr
+    if ctxBase = 0n then None
+    else
+        let shapeTableBase = Marshal.ReadInt64(ctxBase + 16n)
+        if shapeTableBase = 0L || tableIdx < 0L then None
+        else
+            let shapeBlockSize = 32768L
+            let descAddr = nativeint (shapeTableBase + tableIdx * shapeBlockSize)
+            let propCount = Marshal.ReadInt32(descAddr)
+            let nameHash = hashPropertyNameFNV propertyName
+            let headerSize = 16
+            let propDescSize = 16
+            let maxPB = 2046
+            let mutable blk = descAddr
+            let mutable bj = 0
+            let mutable i = 0
+            let mutable result = None
+            while i < propCount && result.IsNone do
+                if bj >= maxPB then
+                    blk <- nativeint (Marshal.ReadInt64(blk + nativeint (headerSize + maxPB * propDescSize)))
+                    bj <- 0
+                let pd = blk + nativeint (headerSize + bj * propDescSize)
+                let h = Marshal.ReadInt64(pd)
+                if h = nameHash then
+                    let si = int (Marshal.ReadInt32(pd + 8n)) &&& 0xFFFF
+                    result <- Some si
+                bj <- bj + 1
+                i <- i + 1
+            result
+
+/// Read property from native shape table (for runtime-created shapes)
+and getPropertyNative (objPtr: nativeint) (propertyName: string) : JsValue =
+    match lookupSlotNative objPtr propertyName with
+    | Some si -> readSlot objPtr si
     | None -> Undefined()
 
 /// Set property value by name (may transition shape)
@@ -74,21 +132,32 @@ let rec getProperty (objPtr: nativeint) (propertyName: string) : JsValue =
 let setProperty (objPtr: nativeint) (propertyName: string) (value: JsValue) : int64 =
     match getShape objPtr with
     | Some currentShape ->
-        match lookupSlot currentShape propertyName with
-        | Some slotIndex ->
-            // Property exists, just update the slot
-            writeSlot objPtr slotIndex value
+        // Handle __proto__ SET directly to slot 0
+        if propertyName = "__proto__" && currentShape.HasProto then
+            writeSlot objPtr 0 value
             currentShape.Id
-        | None ->
-            // Property doesn't exist, transition shape
-            let newShape = addProperty currentShape propertyName
-            writeShapeId objPtr newShape.Id
-            // Write to the new slot
-            writeSlot objPtr newShape.PropertyIndex value
-            newShape.Id
+        else
+            match lookupSlot currentShape propertyName with
+            | Some slotIndex ->
+                // Property exists, just update the slot
+                writeSlot objPtr slotIndex value
+                currentShape.Id
+            | None ->
+                // Property doesn't exist, transition shape
+                let newShape = addProperty currentShape propertyName
+                writeShapeId objPtr newShape.Id
+                // Write to the new slot
+                writeSlot objPtr newShape.PropertyIndex value
+                newShape.Id
     | None ->
-        // Invalid object, shouldn't happen
-        -1L
+        // Managed registry doesn't know this shape — try native shape table
+        match lookupSlotNative objPtr propertyName with
+        | Some slotIndex ->
+            writeSlot objPtr slotIndex value
+            readShapeId objPtr
+        | None ->
+            // Property doesn't exist in native shape either
+            -1L
 
 /// Calculate object size for a given number of slots
 let objectSize (slotCount: int) =

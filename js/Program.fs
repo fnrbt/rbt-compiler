@@ -65,7 +65,29 @@ let run (code: string) : JsValue =
     let jit = ensureJitInitialized()
     let func = compileWithFunctions jit code
     let result = runWithHeap func
-    JsValue.FromBits(int32 result)
+    eprintfn "  [DEBUG] raw64=0x%016X raw32=0x%08X int32=%d" result (uint32 (int32 result)) (int32 result)
+    let v = JsValue.FromBits(int32 result)
+    // Debug: if result is an array, dump its elements
+    if v.IsArray then
+        let ptr = v.ToPointer()
+        let header = System.Runtime.InteropServices.Marshal.ReadInt32(ptr)
+        let length = header >>> 16
+        eprintfn "  [ARRAY-DEBUG] ptr=0x%X heapTag=%d length=%d" (int64 ptr) (header &&& 0xFF) length
+        for i in 0 .. min (length - 1) 4 do
+            let elemBits = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n + nativeint (i * 4))
+            let elemTag = elemBits &&& 7
+            eprintfn "  [ARRAY-ELEM %d] bits=0x%08X tag=%d" i elemBits elemTag
+            if elemTag = 0 && elemBits <> 0 then
+                // Heap pointer - read heap tag
+                let elemPtr = nativeint (Js.Value.Tagged.heapAbsolute elemBits)
+                let heapTag = System.Runtime.InteropServices.Marshal.ReadByte(elemPtr)
+                let header32 = System.Runtime.InteropServices.Marshal.ReadInt32(elemPtr)
+                let len16 = header32 >>> 16
+                eprintfn "    heapTag=%d headerLen=%d absPtr=0x%X" heapTag len16 (int64 elemPtr)
+                if heapTag = 1uy then  // String
+                    let chars = [| for ci in 0 .. min (len16 - 1) 20 -> char (System.Runtime.InteropServices.Marshal.ReadInt16(elemPtr + 4n + nativeint (ci * 2))) |]
+                    eprintfn "    string=\"%s\"" (System.String(chars))
+    v
 
 let private safeTopLevelDisplay (v: JsValue) : string option =
     let bits = v.Bits
@@ -163,6 +185,15 @@ let runTest (name: string) (code: string) (expected: string option) =
     try
         let result = run code
         let resultStr = valueToString result
+        if resultStr = "" then
+            eprintfn "  [EMPTY-RESULT] bits=0x%08X IsObj=%b IsStr=%b IsFn=%b IsBool=%b IsSmi=%b IsArr=%b" result.Bits result.IsObject result.IsString result.IsFunction result.IsBool (Js.Value.Tagged.isSmi result.Bits) result.IsArray
+            if result.IsString then
+                let ptr = result.ToPointer()
+                let len = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n)
+                eprintfn "  [STRING-DEBUG] ptr=%A strlen=%d" ptr len
+                if len > 0 && len < 100 then
+                    let chars = [| for i in 0..len-1 -> char (System.Runtime.InteropServices.Marshal.ReadByte(ptr + 8n + nativeint i)) |]
+                    eprintfn "  [STRING-CHARS] '%s'" (System.String(chars))
         match expected with
         | Some exp when resultStr = exp ->
             printfn "[PASS] -> %s" resultStr
@@ -390,6 +421,96 @@ let testLevel9() =
         b1.width + b2.height
     """ "50"
 
+    test "Ctor read-back" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a.x
+    """ "5"
+
+    test "Ctor write-then-read" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a.x = 10;
+        a.x
+    """ "10"
+
+    test "Ctor self-assign" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a.x = a.x;
+        a.x
+    """ "5"
+
+    test "Ctor read-to-var-write" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var t = a.x;
+        a.x = t;
+        a.x
+    """ "5"
+
+    test "Ctor alias-assign" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var b = a;
+        a.x = b.x;
+        a.x
+    """ "5"
+
+    test "Ctor bracket-self-assign" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a["x"] = a.x;
+        a.x
+    """ "5"
+
+    test "Self-assign bracket readback" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a.x = a.x;
+        a["x"]
+    """ "5"
+
+    test "Self-assign return value" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var r = (a.x = a.x);
+        r
+    """ "5"
+
+    test "Var then return" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var setv = a.x;
+        setv
+    """ "5"
+
+    test "Var-var chain return" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var ic = a.x;
+        var setv = ic;
+        var r = setv;
+        r
+    """ "5"
+
+    test "Two reads same ctor" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var v1 = a.x;
+        var v2 = a.x;
+        v1 + v2
+    """ "10"
+
+    test "Read-write-read sequence" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        var v1 = a.x;
+        a.x = 99;
+        var v2 = a.x;
+        v1 + v2
+    """ "104"
+
     test "Method-like pattern" """
         function Counter(start) {
             this.value = start;
@@ -399,6 +520,30 @@ let testLevel9() =
         c.value = c.value + 1;
         c.value
     """ "2"
+
+    // Diagnostic: bare double read (no assignment)
+    test "Bare double read" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a.x;
+        a.x
+    """ "5"
+
+    // Diagnostic: three bare reads
+    test "Triple bare read" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        a.x;
+        a.x;
+        a.x
+    """ "5"
+
+    // Diagnostic: what does (a.x, a.x) produce?
+    test "Comma operator reads" """
+        function A(x) { this.x = x; }
+        var a = new A(5);
+        (a.x, a.x)
+    """ "5"
 
     printfn "  Level 9: %d/%d passed" passed total
     (passed, total)
@@ -647,7 +792,7 @@ let testLevel11() =
         add5(10)
     """ "15"
 
-    // Simpler test: just check if object with closures can be returned
+    // Check that object with closures works (call both)
     test "Multiple closures (obj return)" """
         function pair(a, b) {
             function first() { return a; }
@@ -658,8 +803,8 @@ let testLevel11() =
             return p;
         }
         var p = pair(10, 20);
-        p
-    """ "{ fst: function, snd: function }"
+        p.fst() + p.snd()
+    """ "30"
 
     // Test with second closure defined but NOT stored
     test "Two closures no second store" """
@@ -944,6 +1089,9 @@ let testLevel14() =
     test "Array.isArray on number" "Array.isArray(42)" "false"
 
     // push
+    test "Array push simple" "var a = []; a.push(42)" "1"
+    test "Array push typeof" "var a = [1, 2]; typeof a.push" "function"
+    test "Array push return val" "var a = [1, 2]; a.push(3)" "3"
     test "Array push single" "var a = [1, 2]; a.push(3); a.length" "3"
     test "Array push multiple" "var a = [1]; a.push(2, 3, 4); a.length" "4"
     test "Array push returns length" "var a = [1, 2]; a.push(3)" "3"
@@ -2219,6 +2367,15 @@ let testLevel37() =
     // Missing property on object with proto → undefined
     test "missing prop with proto" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(1); a.z" "undefined"
 
+    // Debug: proto method with arg (works - user-defined proto)
+    test "proto method with arg" "function A(x) { this.x = x; } A.prototype = { f: function(k) { return k; } }; var a = new A(5); a.f(42)" "42"
+
+    // Debug: call prelude hasOwnProperty directly on Object.prototype
+    test "direct Object.prototype.hasOwn" "Object.prototype.hasOwnProperty.call({x:1}, 'x')" "true"
+
+    // Debug: simple obj hasOwn via toString check
+    test "toString exists" "var a = {x:1}; typeof a.hasOwnProperty" "function"
+
     // hasOwnProperty: own prop returns true
     test "hasOwn own prop" "function A(x) { this.x = x; } A.prototype = { y: 10 }; var a = new A(5); a.hasOwnProperty('x')" "true"
 
@@ -2984,7 +3141,7 @@ let private mainInner (args: string[]) =
         eprintfn "Parsing %d chars..." code.Length
         let ast = Js.Lang.Parser.parse code
         eprintfn "Parsed %d statements" (List.length ast)
-        let ir = Js.Compile.JsToIR.compileProgramToIR ast
+        let ir = Js.Compile.JsToHL.compileProgramToIR ast
         eprintfn "IR compiled (functions in LetRec within Main)"
         0
     elif args.Length > 1 && args.[0] = "--compile" then

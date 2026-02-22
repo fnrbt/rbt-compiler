@@ -13,7 +13,7 @@ open Js.Lang.Parser
 open Js.Runtime.Builtins
 open Js.Runtime.Context
 open Js.Runtime.BuiltinRegistry
-open Js.Compile.JsToIR
+open Js.Compile.JsToHL
 module HL = Js.IR.HighLang
 module CpsConvert = Js.IR.CpsConvert
 module Linearity = Js.IR.Linearity
@@ -111,18 +111,17 @@ let syncShapeTable () =
                             v
                     (nameHash, kv.Value, nameStr))
                 |> Seq.toList
-            let hasProto = shape.PropertyMap |> Seq.exists (fun kv -> kv.Key = "__proto__")
-            let flags = if hasProto then 1 else 0
+            let flags = if shape.HasProto then 1 else 0
             let propCount = List.length propsWithHash
             if propCount <= MaxPropsPerBlock then
                 // Single block: write all descriptors
-                Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags
+                Js.Runtime.Builtins.writeShapeDescriptor shapeTableBase shape.Id propsWithHash flags shape.SlotCount
             else
                 // Multi-block: write linked chain
                 let mainAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
                 // Write header on main block
                 Marshal.WriteInt32(mainAddr, propCount)
-                let rawSize = 8 + propCount * 4
+                let rawSize = 8 + shape.SlotCount * 4
                 let objSize = (rawSize + 7) &&& ~~~7
                 Marshal.WriteInt32(mainAddr + 4n, objSize)
                 Marshal.WriteInt32(mainAddr + 8n, flags)
@@ -155,8 +154,11 @@ let syncShapeTable () =
                     slotInBlock <- slotInBlock + 1
     // Update ShapeTableBase and ShapeCount in context buffer
     // ShapeCount includes overflow blocks so runtime can allocate new entries after them
+    // Never decrease ShapeCount — JIT code may have allocated native shapes beyond managed ones
     writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
-    writeCtx(int ContextOffsets.ShapeCount) (nativeint totalEntries)
+    let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
+    if totalEntries > currentCount then
+        writeCtx(int ContextOffsets.ShapeCount) (nativeint totalEntries)
 
 // ============================================================================
 // Compiled Function
@@ -331,15 +333,15 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let codeBase = jit.WriteCode(code)
         eprintfn "[code-base] base=0x%X len=%d labels=%d" codeBase code.Length labelOffsets.Count
         // Patch FuncTable entries with absolute function addresses
-        // JsToIR closure funcTable entries
-        let funcTableIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
+        // JsToHL closure funcTable entries
+        let funcTableIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
         for KeyValue(funcName, ftIdx) in funcTableIndices do
             match Map.tryFind funcName labelOffsets with
             | Some byteOffset ->
                 let absAddr = int64 codeBase + int64 byteOffset
                 Js.Runtime.FuncTable.patch ftIdx absAddr
             | None ->
-                eprintfn "WARNING: JsToIR funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
+                eprintfn "WARNING: JsToHL funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
                 eprintfn "  Available labels: %A" (labelOffsets |> Map.toList |> List.map fst)
         // Linearity continuation funcTable entries
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
@@ -1359,7 +1361,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     deferredFunctionNames.Clear()
     lazyCallCount <- 0
 
-    let ftIndices = Js.Compile.JsToIR.getLastFuncTableIndices()
+    let ftIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
     for KeyValue(name, idx) in ftIndices do
         funcNameToFtIdx.[name] <- idx
         ftIdxToName.[idx] <- name
@@ -1539,7 +1541,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                 (name, callees))
             |> Map.ofSeq
 
-        // Pre-seed Linearity FuncTable indices with ALL JsToIR indices so that
+        // Pre-seed Linearity FuncTable indices with ALL JsToHL indices so that
         // MakeClosure uses the same FuncTable entries (both eager + deferred)
         LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
 
@@ -1750,14 +1752,17 @@ let initTypeErrorThrow (jit: JitCompiler) =
     eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
 /// Compile prelude source: parse → rewrite $builtins → compile
-/// Suppresses globalThis var assignments so the F# Shape.registry stays in sync.
+/// Suppresses globalThis var assignments (the runtime populates globalThis
+/// after prelude execution via Prelude.load). Prelude functions access globals
+/// via globalThis at call time — safe because prelude methods are defined but
+/// not called during prelude execution.
 let compilePrelude (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
     let ast = parse source
     let ast = Js.Lang.Ast.rewriteBuiltins ast
-    Js.Compile.JsToIR.suppressGlobalVarAssign <- true
+    Js.Compile.JsToHL.suppressGlobalVarAssign <- true
     let prog = compileProgramToIR ast
-    Js.Compile.JsToIR.suppressGlobalVarAssign <- false
+    Js.Compile.JsToHL.suppressGlobalVarAssign <- false
     syncShapeTable()
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -1774,7 +1779,7 @@ let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncW
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
     let modules = Js.Compile.ModuleLoader.resolveModules entryPath
-    let prog = Js.Compile.JsToIR.compileModuleGraph modules
+    let prog = Js.Compile.JsToHL.compileModuleGraph modules
     syncShapeTable()
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -2175,6 +2180,7 @@ let initHeapState () =
     // Migrate context to heap's context prefix (immediately before heap memory)
     // After this, contextPtr = heap.ContextBase = heapBase - 192
     migrateContextToHeap heap.ContextBase
+    Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
     let allocPtr = heap.FreePtr()
     let heapBase = heap.FromSpaceBase()
     printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X, ContextBase = 0x%X" allocPtr heapBase heap.ContextBase
@@ -2515,7 +2521,7 @@ let demo () =
     try
         // Debug: trace through compilation
         let ast11 = parse source11
-        let prog11 = Js.Compile.JsToIR.compileProgramToIR ast11
+        let prog11 = Js.Compile.JsToHL.compileProgramToIR ast11
         printfn "  Module compiled (functions are in LetRec within Main)"
         printfn "  HL Main (first 1000 chars): %s"
             (HL.prettyPrint prog11.Main |> fun s -> if s.Length > 1000 then s.Substring(0, 1000) + "..." else s)
@@ -2564,7 +2570,7 @@ let demo () =
     let source12b = "function f(x) { return x; } var outer = { inner: { fn: f } }; outer.inner.fn"
     try
         let ast12b = parse source12b
-        let prog12b = Js.Compile.JsToIR.compileProgramToIR ast12b
+        let prog12b = Js.Compile.JsToHL.compileProgramToIR ast12b
         printfn "  Functions: %A" (prog12b.Functions |> List.map (fun f -> f.Name))
 
         // Debug: trace through pipeline

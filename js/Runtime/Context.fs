@@ -113,6 +113,7 @@ type RuntimeContext =
     // Prebuilt TypeError objects (allocated by JS prelude, loaded by throw stub)
     val mutable TypeErrorNullValue: int64       // [232:8] "Cannot read properties of null"
     val mutable TypeErrorUndefinedValue: int64  // [240:8] "Cannot read properties of undefined"
+    val mutable ObjectProtoAddr: int64          // [248:8] Compressed pointer to Object.prototype object
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -157,6 +158,7 @@ module ContextOffsets =
     let ArrayProtoAddr = 224L
     let TypeErrorNullValue = 232L
     let TypeErrorUndefinedValue = 240L
+    let ObjectProtoAddr = 248L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -173,7 +175,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 248
+let ContextSize = 256
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

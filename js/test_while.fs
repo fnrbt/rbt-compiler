@@ -5,7 +5,7 @@ let source = "var sum = 0; var i = 1; while (i < 5) { sum = sum + i; i = i + 1; 
 let ast = parse source
 printfn "AST: %A" ast
 
-let prog = Js.Compile.JsToIR.compileProgramToIR ast
+let prog = Js.Compile.JsToHL.compileProgramToIR ast
 printfn "\nHL Main (first 2000 chars): %s" (Js.IR.HighLang.prettyPrint prog.Main |> fun s -> if s.Length > 2000 then s.Substring(0,2000) + "..." else s)
 
 let cpsProg = Js.IR.Pipeline.compile prog

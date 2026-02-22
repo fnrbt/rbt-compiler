@@ -675,10 +675,12 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
             applyStack terminal curStack
 
         | CpsAppFunIndirect(addr, args, cont) ->
+            // All function values are closure objects (heap-allocated).
+            // Use closure dispatch to extract the code address from the closure.
             let laddr, ctx' = linearizeValue curCtx addr
             let largs, ctx'' = linearizeValues ctx' args
             let tmp = ctx''.Fresh.Fresh "calli"
-            let terminal = LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))
+            let terminal = LClosureCall(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))
             applyStack terminal curStack
 
         | CpsAppClosure(closure, args, cont) ->

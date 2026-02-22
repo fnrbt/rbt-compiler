@@ -1,0 +1,2107 @@
+/// Clean JavaScript AST → HighLang translator
+/// No closure machinery — ClosureConvert.fs handles closures on Core IR.
+/// No name-based dispatch — all names are opaque per CLAUDE.md.
+/// Functions always emit Lambda/LetRec; the closure conversion pass handles captures.
+module Js.Compile.JsToHL
+
+open Js.Lang.Ast
+open Js.Runtime.Context
+module Builtins = Js.Runtime.Builtins
+module NetRuntime = Js.Runtime.NetRuntime
+open Js.IR.Types
+module HL = Js.IR.HighLang
+
+// ============================================================================
+// Global Name Registry
+// ============================================================================
+
+/// Global names defined by the prelude (not captured by closures)
+/// This is the single source of truth — Prelude.isGlobal delegates here
+let isPreludeGlobal (name: string) : bool =
+    match name with
+    | "Array" | "Promise" | "Math" | "Object" | "console" -> true
+    | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" | "Boolean" -> true
+    | "JSON" | "Date" | "isNaN" | "isFinite" -> true
+    | "Error" | "TypeError" | "RangeError" | "SyntaxError" -> true
+    | "ReferenceError" | "URIError" | "EvalError" -> true
+    | "NaN" | "Infinity" -> true
+    | "undefined" | "null" | "true" | "false" -> true
+    | "globalThis" | "self" | "global" -> true
+    | "__compiledCount" -> true
+    | _ -> false
+
+/// Get the full list of global names for prelude registration
+let getGlobalNames () : string list =
+    ["Array"; "Promise"; "Math"; "Object"; "console";
+     "parseInt"; "parseFloat"; "Number"; "String"; "Symbol"; "Function"; "Boolean";
+     "JSON"; "Date"; "isNaN"; "isFinite";
+     "Error"; "TypeError"; "RangeError"; "SyntaxError";
+     "ReferenceError"; "URIError"; "EvalError";
+     "NaN"; "Infinity";
+     "globalThis"; "self"; "global";
+     "__compiledCount";
+     "__ArrayProto"; "__StringProto"; "__NumberProto"; "__BooleanProto";
+     "__ObjectProto"; "__FunctionProto";
+     "__TypeErrorNullObj"; "__TypeErrorUndefinedObj"]
+
+// ============================================================================
+// Special Values (tagged value representation)
+// ============================================================================
+
+module SpecialValues =
+    open Js.Value.Tagged
+    let nullValue () = Tag.Null
+    let undefinedValue () = Tag.Undefined
+    let trueValue () = Tag.True
+    let falseValue () = Tag.False
+
+let private jsUndefined = HL.Const(SpecialValues.undefinedValue())
+
+/// Check if a number can be represented as a Smi (29-bit signed integer with 3-bit tag)
+let canBeSmi (n: float) : bool =
+    n = System.Math.Floor(n) &&
+    n >= -268435456.0 &&
+    n <= 268435455.0
+
+// ============================================================================
+// Declared Name Collection (for free variable detection / var hoisting)
+// ============================================================================
+
+/// Collect all variable/function names declared in statements.
+/// Recurses into blocks, if/for/while/try/switch so that var declarations
+/// (which hoist to function scope in JS) are captured.
+let collectAllDeclaredNames (stmts: Stmt list) : Set<string> =
+    let names = ResizeArray<string>()
+    let rec walk (stmt: Stmt) =
+        match stmt with
+        | SVar(name, _) | SLet(name, _) | SConst(name, _) -> names.Add(name)
+        | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> names.Add(name)
+        | SBlock stmts -> stmts |> List.iter walk
+        | SIf(_, t, e) -> walk t; match e with Some e -> walk e | None -> ()
+        | SWhile(_, body) | SDoWhile(body, _) -> walk body
+        | SFor(init, _, _, body) ->
+            match init with Some i -> walk i | None -> ()
+            walk body
+        | SForIn(varDecl, _, body) | SForOf(varDecl, _, body) ->
+            match varDecl with ForVar n | ForLet n | ForConst n -> names.Add(n)
+            walk body
+        | STry(tryBody, exnVar, catchBody, finallyBody) ->
+            tryBody |> List.iter walk
+            names.Add(exnVar)
+            catchBody |> List.iter walk
+            match finallyBody with Some stmts -> stmts |> List.iter walk | None -> ()
+        | SSwitch(_, cases) ->
+            cases |> List.iter (fun case -> case.Body |> List.iter walk)
+        | SLabel(_, body) -> walk body
+        | SExport(ExportDecl inner) -> walk inner
+        | _ -> ()
+    stmts |> List.iter walk
+    Set.ofSeq names
+
+/// Collect only 'var'-declared names (for hoisting).
+/// In JS, 'var' declarations are hoisted to the top of the enclosing function/program.
+/// 'let'/'const' are NOT hoisted (temporal dead zone).
+let private collectVarHoistNames (stmts: Stmt list) : string list =
+    let names = ResizeArray<string>()
+    let rec walk (stmt: Stmt) =
+        match stmt with
+        | SVar(name, _) -> names.Add(name)
+        | SBlock stmts -> stmts |> List.iter walk
+        | SIf(_, t, e) -> walk t; match e with Some e -> walk e | None -> ()
+        | SWhile(_, body) | SDoWhile(body, _) -> walk body
+        | SFor(init, _, _, body) ->
+            match init with Some i -> walk i | None -> ()
+            walk body
+        | SForIn(varDecl, _, body) | SForOf(varDecl, _, body) ->
+            match varDecl with ForVar n -> names.Add(n) | _ -> ()
+            walk body
+        | STry(tryBody, _, catchBody, finallyBody) ->
+            tryBody |> List.iter walk
+            catchBody |> List.iter walk
+            match finallyBody with Some stmts -> stmts |> List.iter walk | None -> ()
+        | SSwitch(_, cases) ->
+            cases |> List.iter (fun case -> case.Body |> List.iter walk)
+        | SLabel(_, body) -> walk body
+        | _ -> ()
+    stmts |> List.iter walk
+    names |> Seq.distinct |> Seq.toList
+
+// ============================================================================
+// Shape Registry (for IC pre-registration)
+// ============================================================================
+
+type ShapeRegistryAdapter() =
+    member _.GetOrCreate(slots: Map<string, int>) =
+        let propNames =
+            slots |> Map.toList |> List.sortBy snd |> List.map fst
+        Js.Object.Shape.registry.GetOrCreateShape(propNames) |> ignore
+
+    member _.GetOrCreateWithProto(slots: Map<string, int>) =
+        let propNames =
+            slots |> Map.toList |> List.sortBy snd |> List.map fst
+        Js.Object.Shape.registry.GetOrCreateShapeWithProto(propNames) |> ignore
+
+// ============================================================================
+// IC Data Allocator (for inline cache property gets)
+// ============================================================================
+
+/// Allocates polymorphic IC data slots in a chunked bump arena.
+/// Absolute addresses are baked into compiled code, so old chunks can never move.
+type ICDataAllocator() =
+    let slotSize = 72
+    let mutable chunkSlots = 1024
+    let chunks = System.Collections.Generic.List<nativeint>()
+    let allocChunk (slots: int) =
+        let size = slots * slotSize
+        let p = System.Runtime.InteropServices.Marshal.AllocHGlobal(size)
+        for i in 0..size-1 do System.Runtime.InteropServices.Marshal.WriteByte(p + nativeint i, 0uy)
+        chunks.Add(p)
+        p
+    let mutable currentChunk = allocChunk chunkSlots
+    let mutable nextSlot = 0
+
+    /// Allocate an IC data slot, pre-initialized as monomorphic.
+    member _.Allocate() : nativeint =
+        if nextSlot >= chunkSlots then
+            chunkSlots <- chunkSlots * 2
+            currentChunk <- allocChunk chunkSlots
+            nextSlot <- 0
+        let addr = currentChunk + nativeint (nextSlot * slotSize)
+        nextSlot <- nextSlot + 1
+        // Pre-initialize: entryCount=1, state=1 (monomorphic), shapeId=sentinel, byteOffset=8
+        // ShapeId sentinel 0xDEADBEEF: lower byte 0xEF != 2 (object heap tag), so it
+        // can never match a real shape ID.  This prevents false IC hits on arrays/strings
+        // whose offset-4 bytes happen to be 0 (empty array padding, etc).
+        System.Runtime.InteropServices.Marshal.WriteInt32(addr, 1)
+        System.Runtime.InteropServices.Marshal.WriteInt32(addr + 4n, 1)
+        System.Runtime.InteropServices.Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
+        System.Runtime.InteropServices.Marshal.WriteInt32(addr + 16n, 8)
+        addr
+
+    interface System.IDisposable with
+        member _.Dispose() =
+            for c in chunks do
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(c)
+            chunks.Clear()
+
+/// Module-level IC data allocator (lives for the process lifetime)
+let private icDataAllocator = ICDataAllocator()
+
+// ============================================================================
+// Compilation Context (minimal)
+// ============================================================================
+
+type CompileCtx = {
+    FreshCounter: int ref
+    /// All names declared in the current scope (for hoisting detection)
+    DeclaredVars: Set<string>
+    /// Vars from enclosing function scopes (NOT global scope).
+    /// Only these propagate into inner function contexts.
+    FunctionScopeVars: Set<string>
+    /// Known LetRec-bound function names (direct calls)
+    KnownFunctions: Set<string>
+    /// Current loop nesting depth (for break/continue depth)
+    LoopDepth: int
+    /// Label -> (loop depth, optional for-loop increment expr)
+    Labels: Map<string, int * HL.Expr option>
+    /// For-loop increment expression for unlabeled continue
+    ForLoopIncr: HL.Expr option
+    /// Accumulated LetRec bindings (name, params, rest, body)
+    Functions: ResizeArray<string * string list * string option * HL.Expr>
+    /// When true, suppress globalThis assignment for top-level vars
+    SuppressGlobalVarAssign: bool
+    /// Top-level var names that live on globalThis (reads/writes go through IC/obj_set_prop)
+    GlobalVarNames: Set<string>
+    /// Global values from prelude (Array, Math, etc.)
+    Globals: Map<string, int64>
+    /// Pre-computed FuncTable indices for escaping functions
+    FuncTableIndices: System.Collections.Generic.Dictionary<string, int>
+    /// Shape registry for IC pre-registration
+    Shapes: ShapeRegistryAdapter
+    /// In async function context: Some(promiseVar)
+    AsyncPromiseVar: string option
+    /// In generator function context: Some(genStateVar)
+    GeneratorStateVar: string option
+    /// Function parameter counts for rest param handling
+    FunctionParamCounts: System.Collections.Generic.Dictionary<string, int>
+    /// Functions with rest params: funcName -> rest start index
+    RestParamFunctions: System.Collections.Generic.Dictionary<string, int>
+}
+
+let private fresh (ctx: CompileCtx) (prefix: string) =
+    ctx.FreshCounter.Value <- ctx.FreshCounter.Value + 1
+    sprintf "%s_%d" prefix ctx.FreshCounter.Value
+
+/// Get current globals from prelude store
+let private getPreludeGlobals () : Map<string, int64> =
+    getGlobalNames()
+    |> List.choose (fun name ->
+        match Js.Runtime.NetRuntime.tryGetGlobal name with
+        | Some value -> Some (name, value)
+        | None -> None)
+    |> Map.ofList
+
+let private makeCtx () =
+    { FreshCounter = ref 0
+      DeclaredVars = Set.empty
+      FunctionScopeVars = Set.empty
+      KnownFunctions = Set.empty
+      LoopDepth = 0
+      Labels = Map.empty
+      ForLoopIncr = None
+      Functions = ResizeArray()
+      SuppressGlobalVarAssign = false
+      GlobalVarNames = Set.empty
+      Globals = getPreludeGlobals()
+      FuncTableIndices = System.Collections.Generic.Dictionary()
+      Shapes = ShapeRegistryAdapter()
+      AsyncPromiseVar = None
+      GeneratorStateVar = None
+      FunctionParamCounts = System.Collections.Generic.Dictionary()
+      RestParamFunctions = System.Collections.Generic.Dictionary() }
+
+// ============================================================================
+// Heap Allocation Helpers
+// ============================================================================
+
+module HeapTags =
+    let HeapNumber = 0L
+    let String = 1L
+    let Object = 2L
+    let Function = 3L
+    let Array = 4L
+    let mkHeader (tag: int64) (slotCount: int64) : int64 =
+        tag ||| (slotCount <<< 16)
+
+/// Emit IR for string allocation (bump pointer)
+let private emitStringAlloc (ctx: CompileCtx) (str: string) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "strptr"
+    let newPtrTmp = fresh ctx "newptr"
+    let numChars = int64 str.Length
+    let rawSize = 4L + numChars * 2L
+    let size = (rawSize + 7L) &&& ~~~7L
+    let header = HeapTags.mkHeader HeapTags.String numChars
+    let allocStmts = [
+        HL.Set(ptrTmp, HL.AllocPtr)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const header))
+        HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
+    ]
+    let charStmts =
+        str.ToCharArray()
+        |> Array.mapi (fun i ch ->
+            let offset = 4L + int64 i * 2L
+            HL.Set(fresh ctx "_", HL.Store(W16, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const offset]), HL.Const (int64 (uint16 ch)))))
+        |> Array.toList
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), allocStmts @ charStmts)
+
+/// Emit IR for heap number allocation
+let private emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "numptr"
+    let newPtrTmp = fresh ctx "newptr"
+    let size = 16L
+    let valueBits = System.BitConverter.DoubleToInt64Bits(value)
+    let header = HeapTags.mkHeader HeapTags.HeapNumber 0L
+    let stmts = [
+        HL.Set(ptrTmp, HL.AllocPtr)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const header))
+        HL.Set(fresh ctx "_", HL.Store(W64, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const valueBits))
+        HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
+    ]
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
+
+/// Cache for permanent property name strings (allocated once, never GC'd).
+/// Maps property name → heap offset (int64).
+let private permStringCache = System.Collections.Generic.Dictionary<string, int64>()
+
+/// Get or allocate a permanent heap string for a property name.
+/// Returns the heap offset ready for use as an obj_set_prop argument.
+let private getPermanentPropString (prop: string) : int64 =
+    match permStringCache.TryGetValue(prop) with
+    | true, offset ->
+        eprintfn "[getPropStr] cache hit '%s' -> offset=%d (0x%X)" prop offset offset
+        offset
+    | false, _ ->
+        let heap = Js.Runtime.Heap.get()
+        let ptr = heap.AllocPermanentString(prop)
+        let offset = int64 ptr - int64 Js.Value.Tagged.heapBase
+        eprintfn "[getPropStr] alloc '%s' ptr=0x%X heapBase=0x%X offset=%d (0x%X)" prop (int64 ptr) (int64 Js.Value.Tagged.heapBase) offset offset
+        permStringCache.[prop] <- offset
+        offset
+
+/// Emit globalThis assignment for a variable (syncs local → globalThis)
+let private emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
+    let nameOffset = getPermanentPropString name
+    let globalThisOff = NetRuntime.getGlobalThis()
+    let tmp = fresh ctx "gs"
+    [HL.Set(tmp, HL.Builtin("obj_set_prop",
+        [HL.Const globalThisOff; HL.Const nameOffset; HL.Var name]))]
+
+
+/// Emit promise allocation for async functions
+let private emitPromiseAlloc (ctx: CompileCtx) : HL.Expr * HL.Expr list =
+    let ptrTmp = fresh ctx "promptr"
+    let newPtrTmp = fresh ctx "newptr"
+    let size = 24L
+    let headerVal = 2L ||| (4L <<< 16)
+    let stmts = [
+        HL.Set(ptrTmp, HL.AllocPtr)
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const headerVal))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const 0L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const 1L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 12L]), HL.Const 0L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 16L]), HL.Const 0L))
+        HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
+    ]
+    (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
+
+/// Get or allocate a FuncTable index for a function name (SMI-encoded)
+let private getFuncTableSmi (ctx: CompileCtx) (funcName: string) : int64 =
+    let idx =
+        match ctx.FuncTableIndices.TryGetValue(funcName) with
+        | true, i -> i
+        | false, _ ->
+            let i = Js.Runtime.FuncTable.allocSlot()
+            ctx.FuncTableIndices.[funcName] <- i
+            i
+    (int64 idx <<< 3) ||| 1L
+
+/// Emit rest parameter prologue
+let private emitRestParamPrologue (ctx: CompileCtx) (restVarName: string) (skipCount: int) : HL.Expr list =
+    let rawArgc = fresh ctx "rawArgc"
+    let argsBase = fresh ctx "argsBase"
+    let smiUserArgc = fresh ctx "smiUserArgc"
+    let byteOff = fresh ctx "byteOff"
+    let smiIdx = fresh ctx "smiIdx"
+    let argVal = fresh ctx "argVal"
+    let smiMaxOff = fresh ctx "smiMaxOff"
+    let smiSkipDelta = int64 (skipCount * 8)
+    let byteOffStart = int64 (skipCount * 8)
+    let prologue = [
+        HL.Set(rawArgc, HL.Builtin("js_arg_count", []))
+        HL.Set(argsBase, HL.Builtin("js_args_base", []))
+        HL.Set(smiMaxOff, HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var rawArgc; HL.Const 3L]); HL.Const 1L]))
+        HL.Set(smiUserArgc, if smiSkipDelta > 0L then HL.Op(ISub W64, [HL.Var smiMaxOff; HL.Const smiSkipDelta]) else HL.Var smiMaxOff)
+        HL.Set(restVarName, HL.Builtin("arr_alloc", [HL.Var smiUserArgc]))
+        HL.Set(byteOff, HL.Const byteOffStart)
+        HL.Set(smiIdx, HL.Const 1L)
+    ]
+    let loopBody = HL.seqList [
+        HL.Set(argVal, HL.Load(W64, HL.Op(IAdd W64, [HL.Var argsBase; HL.Var byteOff])))
+        HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var restVarName; HL.Var smiIdx; HL.Var argVal]))
+        HL.Set(byteOff, HL.Op(IAdd W64, [HL.Var byteOff; HL.Const 8L]))
+        HL.Set(smiIdx, HL.Op(IAdd W64, [HL.Var smiIdx; HL.Const 8L]))
+    ]
+    let loopCond = HL.JsOp(JsLt, [HL.Var smiIdx; HL.Var smiUserArgc])
+    prologue @ [HL.While(loopCond, loopBody)]
+
+// ============================================================================
+// Condition Truthiness
+// ============================================================================
+
+/// Check if an AST expression produces a tagged boolean
+let private isBooleanExpr (expr: Expr) =
+    match expr with
+    | EBinary(op, _, _) ->
+        match op with
+        | BinOp.Lt | BinOp.Gt | BinOp.Le | BinOp.Ge
+        | BinOp.Eq | BinOp.Ne | BinOp.StrictEq | BinOp.StrictNe
+        | BinOp.In | BinOp.InstanceOf -> true
+        | _ -> false
+    | EUnary(UnaryOp.Not, _) -> true
+    | EBool _ -> true
+    | _ -> false
+
+/// Wrap a condition with !! for proper JS truthiness (if not already boolean)
+let private ensureBoolCond (condExpr: Expr) (c: HL.Expr) =
+    if isBooleanExpr condExpr then c
+    else HL.Builtin("js_not", [HL.Builtin("js_not", [c])])
+
+// ============================================================================
+// Property Access Helpers (ICGet for gets, builtins for sets/creates)
+// ============================================================================
+
+/// Resolve forwarding pointers on an object before property access.
+/// Relocated arrays (from push/splice) leave forwarding markers (tag=7).
+let private emitFollowFwd (ctx: CompileCtx) (obj: HL.Expr) : HL.Expr * HL.Expr list =
+    let resolved = fresh ctx "fwd"
+    (HL.Var resolved, [HL.Set(resolved, HL.Builtin("follow_fwd", [obj]))])
+
+/// Emit property GET using inline cache (ICGet)
+/// Returns (resultExpr, prefixStmts) where resultExpr is the property value
+let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Expr * HL.Expr list =
+    let propHash = Builtins.hashPropertyName prop
+    let icAddr = int64 (icDataAllocator.Allocate())
+    let tmp = fresh ctx "pg"
+    (HL.Var tmp, [HL.Set(tmp, HL.ICGet(obj, propHash, icAddr))])
+
+/// Emit property SET using obj_set_prop builtin
+/// Returns prefixStmts (no result value needed — sets are side effects)
+let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: HL.Expr) : HL.Expr list =
+    let nameOffset = getPermanentPropString prop
+    let tmp = fresh ctx "ps"
+    [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; HL.Const nameOffset; value]))]
+
+/// Emit key-to-string conversion for dynamic property access.
+/// JS semantics: obj[expr] always stringifies the key.
+let private emitKeyToString (ctx: CompileCtx) (key: HL.Expr) : HL.Expr * HL.Expr list =
+    let strKey = fresh ctx "skey"
+    (HL.Var strKey, [HL.Set(strKey, HL.Builtin("to_string", [key]))])
+
+/// Emit dynamic property GET using obj_get_by_name builtin
+let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.Expr * HL.Expr list =
+    let (strKey, keyPre) = emitKeyToString ctx key
+    let tmp = fresh ctx "dgp"
+    (HL.Var tmp, keyPre @ [HL.Set(tmp, HL.Builtin("obj_get_by_name", [obj; strKey]))])
+
+/// Emit dynamic property SET using obj_set_prop builtin
+let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (value: HL.Expr) : HL.Expr list =
+    let (strKey, keyPre) = emitKeyToString ctx key
+    let tmp = fresh ctx "dps"
+    keyPre @ [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; strKey; value]))]
+
+/// Read a global variable from globalThis via IC
+let private emitGlobalVarRead (ctx: CompileCtx) (name: string) : HL.Expr * HL.Expr list =
+    let gtInit = [HL.Set("__globalThis", HL.Const(NetRuntime.getGlobalThis()))]
+    let (v, vpre) = emitPropGet ctx (HL.Var "__globalThis") name
+    (v, gtInit @ vpre)
+
+/// Write a global variable to globalThis via obj_set_prop
+let private emitGlobalVarWrite (ctx: CompileCtx) (name: string) (value: HL.Expr) : HL.Expr list =
+    let gtInit = [HL.Set("__globalThis", HL.Const(NetRuntime.getGlobalThis()))]
+    let nameOffset = getPermanentPropString name
+    let tmp = fresh ctx "gs"
+    gtInit @ [HL.Set(tmp, HL.Builtin("obj_set_prop",
+        [HL.Var "__globalThis"; HL.Const nameOffset; value]))]
+
+/// Emit new empty object using obj_create_default builtin (gets Object.prototype from ctx)
+let private emitNewObject (ctx: CompileCtx) : HL.Expr * HL.Expr list =
+    let tmp = fresh ctx "nobj"
+    (HL.Var tmp, [HL.Set(tmp, HL.Builtin("obj_create_default", [HL.Const 0L]))])
+
+/// Emit new array with elements using arr_alloc + arr_set builtins
+let private emitNewArray (ctx: CompileCtx) (elems: HL.Expr list) : HL.Expr * HL.Expr list =
+    let len = List.length elems
+    let smiLen = (int64 len <<< 3) ||| 1L
+    let arrTmp = fresh ctx "narr"
+    let allocCode = [HL.Set(arrTmp, HL.Builtin("arr_alloc", [HL.Const smiLen]))]
+    let setCode =
+        elems |> List.mapi (fun i elem ->
+            let smiIdx = (int64 i <<< 3) ||| 1L
+            HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var arrTmp; HL.Const smiIdx; elem])))
+    (HL.Var arrTmp, allocCode @ setCode)
+
+// ============================================================================
+// Expression Compilation
+// ============================================================================
+
+/// Compile JS expression to HL IR
+/// Returns (expr, prefix_stmts) where prefix_stmts must execute before expr
+let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
+    match expr with
+    // --- Literals ---
+    | ENumber n ->
+        if canBeSmi n then
+            let smi = (int64 n <<< 3) ||| Js.Value.Tagged.Tag.Smi
+            (HL.Const smi, [])
+        else
+            emitHeapNumberAlloc ctx n
+
+    | EBool true -> (HL.Const(SpecialValues.trueValue()), [])
+    | EBool false -> (HL.Const(SpecialValues.falseValue()), [])
+    | ENull -> (HL.Const(SpecialValues.nullValue()), [])
+    | EUndefined -> (HL.Const(SpecialValues.undefinedValue()), [])
+
+    | EString str -> emitStringAlloc ctx str
+
+    | EThis -> (HL.Var "__this", [])
+
+    // --- Variables ---
+    | EVar name ->
+        match Map.tryFind name ctx.Globals with
+        | Some value -> (HL.Const value, [])
+        | None ->
+            if Set.contains name ctx.GlobalVarNames then
+                // Global variable: always read from globalThis
+                emitGlobalVarRead ctx name
+            elif Set.contains name ctx.DeclaredVars then
+                (HL.Var name, [])
+            else
+                // Free variable: read from globalThis
+                emitGlobalVarRead ctx name
+
+    // --- Binary operators ---
+    | EBinary(op, left, right) -> compileBinaryOp ctx op left right
+
+    // --- Unary operators ---
+    | EUnary(op, operand) -> compileUnaryOp ctx op operand
+
+    // --- Property access ---
+    | EProperty(obj, prop) ->
+        let (o, pre) = compileExpr ctx obj
+        let oTmp = fresh ctx "po"
+        let (v, vpre) = emitPropGet ctx (HL.Var oTmp) prop
+        (v, pre @ [HL.Set(oTmp, o)] @ vpre)
+
+    // --- Index access ---
+    | EIndex(arr, idx) ->
+        let (a, pre1) = compileExpr ctx arr
+        let (i, pre2) = compileExpr ctx idx
+        let aTmp = fresh ctx "ia"
+        let iTmp = fresh ctx "ii"
+        let (v, vpre) = emitPropGetDyn ctx (HL.Var aTmp) (HL.Var iTmp)
+        (v, pre1 @ pre2 @ [HL.Set(aTmp, a); HL.Set(iTmp, i)] @ vpre)
+
+    // --- Assignment ---
+    | EAssign(target, value) -> compileAssign ctx target value
+
+    // --- Compound assignment ---
+    | ECompoundAssign(op, target, value) -> compileCompoundAssign ctx op target value
+
+    // --- Ternary ---
+    | ETernary(cond, thenE, elseE) ->
+        let (c, pre) = compileExpr ctx cond
+        let condE = ensureBoolCond cond c
+        let tmp = fresh ctx "tern"
+        let (t, tpre) = compileExpr ctx thenE
+        let (e, epre) = compileExpr ctx elseE
+        (HL.Var tmp, pre @ [HL.Set(tmp,
+            HL.If(condE,
+                HL.seqList(tpre @ [t]),
+                HL.seqList(epre @ [e])))])
+
+    // --- Function calls ---
+    | ECall(callee, args) -> compileCall ctx callee args
+
+    // --- New ---
+    | ENew(ctor, args) -> compileNew ctx ctor args
+
+    // --- Array literal ---
+    | EArray elems ->
+        let hasSpread = elems |> List.exists (function ESpread _ -> true | _ -> false)
+        if hasSpread then
+            // Build array with spread elements
+            let arrTmp = fresh ctx "arr"
+            let (emptyArr, emptyArrPre) = emitNewArray ctx []
+            let mutable pre = emptyArrPre @ [HL.Set(arrTmp, emptyArr)]
+            for elem in elems do
+                match elem with
+                | ESpread inner ->
+                    let (e, epre) = compileExpr ctx inner
+                    // Spread: iterate inner array and push each element
+                    let srcTmp = fresh ctx "src"
+                    let srcLen = fresh ctx "srclen"
+                    let srcVal = fresh ctx "srcval"
+                    let srcIdx = fresh ctx "srcidx"
+                    let one = HL.Const((1L <<< 3) ||| 1L)
+                    let (lenExpr, lenPre) = emitPropGet ctx (HL.Var srcTmp) "length"
+                    let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var srcTmp) (HL.Var srcIdx)
+                    pre <- pre @ epre @ [
+                        HL.Set(srcTmp, e)
+                    ] @ lenPre @ [
+                        HL.Set(srcLen, lenExpr)
+                        HL.Set(srcIdx, HL.Const((0L <<< 3) ||| 1L))
+                        HL.Loop(HL.seqList [
+                            HL.If(HL.JsOp(JsLt, [HL.Var srcIdx; HL.Var srcLen]),
+                                HL.seqList (valPre @ [
+                                    HL.Set(srcVal, valExpr)
+                                    HL.Set(fresh ctx "_", HL.Builtin("arr_push", [HL.Var arrTmp; HL.Var srcVal]))
+                                    HL.Set(srcIdx, HL.JsOp(JsAdd, [HL.Var srcIdx; one]))
+                                    HL.Continue 0
+                                ]),
+                                HL.Break(0, []))
+                        ])
+                    ]
+                | _ ->
+                    let (e, epre) = compileExpr ctx elem
+                    pre <- pre @ epre @ [HL.Set(fresh ctx "_", HL.Builtin("arr_push", [HL.Var arrTmp; e]))]
+            (HL.Var arrTmp, pre)
+        else
+            let compiledElems = elems |> List.map (compileExpr ctx)
+            let pre = compiledElems |> List.collect snd
+            let elemExprs = compiledElems |> List.map fst
+            let (arr, arrPre) = emitNewArray ctx elemExprs
+            (arr, pre @ arrPre)
+
+    // --- Object literal ---
+    | EObject props -> compileObjectLiteral ctx props
+
+    // --- Function expression ---
+    | EFunction(name, parms, body) -> compileFunctionExpr ctx name parms body false false
+    | EAsyncFunction(name, parms, body) -> compileFunctionExpr ctx name parms body true false
+    | EGeneratorFunction(name, parms, body) -> compileFunctionExpr ctx name parms body false true
+
+    // --- Await ---
+    | EAwait inner ->
+        let (e, pre) = compileExpr ctx inner
+        let asyncPromise = match ctx.AsyncPromiseVar with Some ap -> ap | None -> "__asyncPromise"
+        (HL.Await(e, asyncPromise), pre)
+
+    // --- Yield ---
+    | EYield inner ->
+        let (e, pre) = compileExpr ctx inner
+        let genState = match ctx.GeneratorStateVar with Some gs -> gs | None -> "__genState"
+        (HL.Yield(e, genState), pre)
+
+    | EYieldStar inner ->
+        let (e, pre) = compileExpr ctx inner
+        let genState = match ctx.GeneratorStateVar with Some gs -> gs | None -> "__genState"
+        // yield* delegates to iterable - emit as builtin
+        (HL.Builtin("js_yield_star", [e; HL.Var genState]), pre)
+
+    // --- Template literal ---
+    | ETemplateLiteral(parts, exprs) -> compileTemplateLiteral ctx parts exprs
+
+    // --- Spread ---
+    | ESpread e ->
+        // Spread as standalone expression: just compile the inner value
+        // The spread semantics are handled by the containing context (array/call)
+        compileExpr ctx e
+
+    // --- Comma ---
+    | EComma exprs ->
+        match exprs with
+        | [] -> (jsUndefined, [])
+        | [single] -> compileExpr ctx single
+        | _ ->
+            let allButLast = exprs |> List.take (exprs.Length - 1)
+            let lastExpr = List.last exprs
+            let preParts = allButLast |> List.collect (fun e ->
+                let (v, pre) = compileExpr ctx e
+                pre @ [v])
+            let (last, lastPre) = compileExpr ctx lastExpr
+            (last, preParts @ lastPre)
+
+    // --- Regex ---
+    | ERegex(pattern, flags) ->
+        let (patExpr, pre1) = emitStringAlloc ctx pattern
+        let (flagsExpr, pre2) = emitStringAlloc ctx flags
+        let patTmp = fresh ctx "rpat"
+        let flagsTmp = fresh ctx "rflags"
+        (HL.Builtin("regex_compile", [HL.Var patTmp; HL.Var flagsTmp]),
+         pre1 @ pre2 @ [HL.Set(patTmp, patExpr); HL.Set(flagsTmp, flagsExpr)])
+
+    // --- Builtin call (prelude $ syntax) ---
+    | EBuiltinCall("this_arg", []) ->
+        // $this_arg() → read __this from calling convention
+        (HL.Var "__this", [])
+
+    | EBuiltinCall(name, args) ->
+        let compiledArgs = args |> List.map (compileExpr ctx)
+        let pre = compiledArgs |> List.collect snd
+        let argExprs = compiledArgs |> List.map fst
+        (HL.Builtin(name, argExprs), pre)
+
+// ============================================================================
+// Binary Operator Compilation
+// ============================================================================
+
+and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: Expr) : HL.Expr * HL.Expr list =
+    let compileSimple jsOp =
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        (HL.JsOp(jsOp, [l; r]), lpre @ rpre)
+    let compileBuiltin name =
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        (HL.Builtin(name, [l; r]), lpre @ rpre)
+    match op with
+    // Short-circuit operators
+    | BinOp.And ->
+        let (l, lpre) = compileExpr ctx left
+        let tmp = fresh ctx "and"
+        let (r, rpre) = compileExpr ctx right
+        let boolL = ensureBoolCond left l
+        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.If(boolL, HL.seqList(rpre @ [HL.Set(tmp, r)]), HL.seqList [])])
+    | BinOp.Or ->
+        let (l, lpre) = compileExpr ctx left
+        let tmp = fresh ctx "or"
+        let (r, rpre) = compileExpr ctx right
+        let boolL = ensureBoolCond left l
+        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.If(boolL, HL.seqList [], HL.seqList(rpre @ [HL.Set(tmp, r)]))])
+    | BinOp.NullCoalesce ->
+        let (l, lpre) = compileExpr ctx left
+        let tmp = fresh ctx "nc"
+        let (r, rpre) = compileExpr ctx right
+        // Check: tmp === null || tmp === undefined
+        let isNull = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.nullValue())])
+        let isUndef = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.undefinedValue())])
+        let isNullish = HL.JsOp(JsOr, [isNull; isUndef])
+        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.If(isNullish, HL.seqList(rpre @ [HL.Set(tmp, r)]), HL.seqList [])])
+    // Arithmetic
+    | BinOp.Add -> compileSimple JsAdd
+    | BinOp.Sub -> compileSimple JsSub
+    | BinOp.Mul -> compileSimple JsMul
+    | BinOp.Div -> compileSimple JsDiv
+    | BinOp.Mod -> compileSimple JsMod
+    | BinOp.Exp -> compileBuiltin "math_pow"
+    // Comparisons
+    | BinOp.Lt -> compileSimple JsLt
+    | BinOp.Gt -> compileSimple JsGt
+    | BinOp.Le -> compileSimple JsLe
+    | BinOp.Ge -> compileSimple JsGe
+    | BinOp.Eq -> compileSimple JsEq
+    | BinOp.Ne -> compileSimple JsNe
+    | BinOp.StrictEq -> compileSimple JsStrictEq
+    | BinOp.StrictNe -> compileSimple JsStrictNe
+    // Bitwise — untag Smi, operate, retag
+    | BinOp.BitAnd ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let result = HL.Op(IAnd W64, [untagL; untagR])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+    | BinOp.BitOr ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let result = HL.Op(IOr W64, [untagL; untagR])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+    | BinOp.BitXor ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let result = HL.Op(IXor W64, [untagL; untagR])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+    | BinOp.Shl ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let shifted = HL.Op(IShl W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+    | BinOp.Shr ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+    | BinOp.UShr ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        // Unsigned right shift: mask to 32-bit first
+        let untagL = HL.Op(IAnd W64, [HL.Op(IShr W64, [l; HL.Const 3L]); HL.Const 0xFFFFFFFFL])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+    // In: "prop" in obj → check if property exists (propget != undefined)
+    | BinOp.In ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let objTmp = fresh ctx "inobj"
+        let valTmp = fresh ctx "inval"
+        let resTmp = fresh ctx "inres"
+        let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
+        let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+        let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
+    // InstanceOf: x instanceof Ctor → check __ctor__ tag match
+    | BinOp.InstanceOf ->
+        let (l, lpre) = compileExpr ctx left
+        let (r, rpre) = compileExpr ctx right
+        let objTmp = fresh ctx "iobj"
+        let resTmp = fresh ctx "ires"
+        // Check if left is a heap object (tag bits = 000) and has matching __ctor__
+        let tagCheck = HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 7L])
+        let isHeap = HL.Op(ICmp(W64, Eq), [tagCheck; HL.Const 0L])
+        let ctorVal = fresh ctx "ctor"
+        let (ctorExpr, ctorPre) = emitPropGet ctx (HL.Var objTmp) "__ctor__"
+        // Compare prototype chains — simplified: just check __ctor__ field
+        (HL.Var resTmp, lpre @ rpre @ [
+            HL.Set(objTmp, l)
+            HL.If(isHeap,
+                HL.seqList (ctorPre @ [
+                    HL.Set(ctorVal, ctorExpr)
+                    // Compare with constructor's identity hash
+                    HL.Set(resTmp, HL.If(
+                        HL.Op(ICmp(W64, Ne), [HL.Var ctorVal; HL.Const(SpecialValues.undefinedValue())]),
+                        HL.Const(SpecialValues.trueValue()),
+                        HL.Const(SpecialValues.falseValue())))
+                ]),
+                HL.Set(resTmp, HL.Const(SpecialValues.falseValue())))
+        ])
+
+// ============================================================================
+// Unary Operator Compilation
+// ============================================================================
+
+and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.Expr * HL.Expr list =
+    match op with
+    | Neg ->
+        let (e, pre) = compileExpr ctx operand
+        (HL.JsOp(JsNeg, [e]), pre)
+    | Pos ->
+        let (e, pre) = compileExpr ctx operand
+        (HL.Builtin("to_number", [e]), pre)
+    | Not ->
+        let (e, pre) = compileExpr ctx operand
+        (HL.Builtin("js_not", [e]), pre)
+    | TypeOf ->
+        let (e, pre) = compileExpr ctx operand
+        (HL.Builtin("typeof_to_str", [e]), pre)
+    | BitNot ->
+        let (e, pre) = compileExpr ctx operand
+        // ~x: untag, NOT, mask to 32-bit, retag
+        let untagged = HL.Op(IShr W64, [e; HL.Const 3L])
+        let notted = HL.Op(IXor W64, [untagged; HL.Const -1L])
+        // Sign-extend from 32 bits
+        let masked = HL.Op(IShl W64, [HL.Op(IAnd W64, [notted; HL.Const 0xFFFFFFFFL]); HL.Const 3L])
+        (HL.Op(IOr W64, [masked; HL.Const Js.Value.Tagged.Tag.Smi]), pre)
+    | Void ->
+        let (e, pre) = compileExpr ctx operand
+        (jsUndefined, pre @ [e])
+    | Delete ->
+        match operand with
+        | EProperty(obj, prop) ->
+            let (o, pre) = compileExpr ctx obj
+            let nameOffset = getPermanentPropString prop
+            let tmp = fresh ctx "del"
+            (HL.Const(SpecialValues.trueValue()),
+             pre @ [
+                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; HL.Const nameOffset; HL.Const(SpecialValues.undefinedValue())]))
+             ])
+        | EIndex(obj, idx) ->
+            let (o, pre1) = compileExpr ctx obj
+            let (i, pre2) = compileExpr ctx idx
+            let tmp = fresh ctx "del"
+            (HL.Const(SpecialValues.trueValue()),
+             pre1 @ pre2 @ [
+                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; i; HL.Const(SpecialValues.undefinedValue())]))
+             ])
+        | _ ->
+            let (_, pre) = compileExpr ctx operand
+            (HL.Const(SpecialValues.trueValue()), pre)
+
+    // Pre/Post increment/decrement
+    | PreInc -> compilePrePostIncDec ctx operand true true
+    | PreDec -> compilePrePostIncDec ctx operand true false
+    | PostInc -> compilePrePostIncDec ctx operand false true
+    | PostDec -> compilePrePostIncDec ctx operand false false
+
+/// Compile pre/post increment/decrement
+and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool) (isInc: bool) : HL.Expr * HL.Expr list =
+    let one = HL.Const((1L <<< 3) ||| 1L) // Smi 1
+    let jsOp = if isInc then JsAdd else JsSub
+    match operand with
+    | EVar name when Set.contains name ctx.GlobalVarNames ->
+        // Global variable: read/write through globalThis
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        let (readExpr, readPre) = emitGlobalVarRead ctx name
+        let writePre = emitGlobalVarWrite ctx name (HL.Var newVal)
+        let pre = readPre @ [HL.Set(oldVal, readExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))] @ writePre
+        if isPre then (HL.Var newVal, pre)
+        else (HL.Var oldVal, pre)
+    | EVar name ->
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        let pre = [
+            HL.Set(oldVal, HL.Var name)
+            HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
+            HL.Set(name, HL.Var newVal)
+        ]
+        if isPre then (HL.Var newVal, pre)
+        else (HL.Var oldVal, pre)
+    | EProperty(obj, prop) ->
+        let (o, opre) = compileExpr ctx obj
+        let objTmp = fresh ctx "obj"
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        let (getExpr, getPre) = emitPropGet ctx (HL.Var objTmp) prop
+        let setPre = emitPropSet ctx (HL.Var objTmp) prop (HL.Var newVal)
+        let pre =
+            opre
+            @ [HL.Set(objTmp, o)]
+            @ getPre
+            @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))]
+            @ setPre
+        if isPre then (HL.Var newVal, pre)
+        else (HL.Var oldVal, pre)
+    | EIndex(arr, idx) ->
+        let (a, apre) = compileExpr ctx arr
+        let (i, ipre) = compileExpr ctx idx
+        let arrTmp = fresh ctx "arr"
+        let idxTmp = fresh ctx "idx"
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
+        let setPre = emitPropSetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp) (HL.Var newVal)
+        let pre =
+            apre @ ipre
+            @ [HL.Set(arrTmp, a); HL.Set(idxTmp, i)]
+            @ getPre
+            @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))]
+            @ setPre
+        if isPre then (HL.Var newVal, pre)
+        else (HL.Var oldVal, pre)
+    | _ ->
+        let (e, pre) = compileExpr ctx operand
+        (HL.JsOp(jsOp, [e; one]), pre)
+
+// ============================================================================
+// Assignment Compilation
+// ============================================================================
+
+and private compileAssign (ctx: CompileCtx) (target: Expr) (value: Expr) : HL.Expr * HL.Expr list =
+    match target with
+    | EVar name ->
+        let (v, pre) = compileExpr ctx value
+        if Set.contains name ctx.GlobalVarNames then
+            // Global variable: write through globalThis
+            let tmp = fresh ctx "gsv"
+            (HL.Var tmp, pre @ [HL.Set(tmp, v)] @ emitGlobalVarWrite ctx name (HL.Var tmp))
+        else
+            (HL.Var name, pre @ [HL.Set(name, v)])
+    | EProperty(obj, prop) ->
+        let (o, pre1) = compileExpr ctx obj
+        let (v, pre2) = compileExpr ctx value
+        let oTmp = fresh ctx "so"
+        let tmp = fresh ctx "setv"
+        let setPre = emitPropSet ctx (HL.Var oTmp) prop (HL.Var tmp)
+        (HL.Var tmp, pre1 @ pre2 @ [HL.Set(oTmp, o); HL.Set(tmp, v)] @ setPre)
+    | EIndex(arr, idx) ->
+        let (a, pre1) = compileExpr ctx arr
+        let (i, pre2) = compileExpr ctx idx
+        let (v, pre3) = compileExpr ctx value
+        let tmp = fresh ctx "setv"
+        let aTmp = fresh ctx "sa"
+        let iTmp = fresh ctx "si"
+        let setPre = emitPropSetDyn ctx (HL.Var aTmp) (HL.Var iTmp) (HL.Var tmp)
+        (HL.Var tmp, pre1 @ pre2 @ pre3 @ [HL.Set(aTmp, a); HL.Set(iTmp, i); HL.Set(tmp, v)] @ setPre)
+    | _ ->
+        // Destructuring or other pattern — just compile value
+        compileExpr ctx value
+
+// ============================================================================
+// Compound Assignment
+// ============================================================================
+
+and private compileCompoundAssign (ctx: CompileCtx) (op: CompoundOp) (target: Expr) (value: Expr) : HL.Expr * HL.Expr list =
+    let binOp = compoundToBinOp op
+    match target with
+    | EVar name ->
+        let (rhs, rpre) = compileExpr ctx value
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        if Set.contains name ctx.GlobalVarNames then
+            // Global variable: read/write through globalThis
+            let (readExpr, readPre) = emitGlobalVarRead ctx name
+            let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
+            (HL.Var newVal, rpre @ readPre @ [HL.Set(oldVal, readExpr)] @ opPre @ [HL.Set(newVal, opExpr)] @ emitGlobalVarWrite ctx name (HL.Var newVal))
+        else
+            let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
+            (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var name)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(name, HL.Var newVal)])
+
+    | EProperty(obj, prop) ->
+        let (o, pre1) = compileExpr ctx obj
+        let (v, pre2) = compileExpr ctx value
+        let objTmp = fresh ctx "obj"
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        let (getExpr, getPre) = emitPropGet ctx (HL.Var objTmp) prop
+        let setPre = emitPropSet ctx (HL.Var objTmp) prop (HL.Var newVal)
+        let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) v
+        (HL.Var newVal, pre1 @ pre2 @ [
+            HL.Set(objTmp, o)
+        ] @ getPre @ [
+            HL.Set(oldVal, getExpr)
+        ] @ opPre @ [
+            HL.Set(newVal, opExpr)
+        ] @ setPre)
+
+    | EIndex(arr, idx) ->
+        let (a, pre1) = compileExpr ctx arr
+        let (i, pre2) = compileExpr ctx idx
+        let (v, pre3) = compileExpr ctx value
+        let arrTmp = fresh ctx "arr"
+        let idxTmp = fresh ctx "idx"
+        let oldVal = fresh ctx "old"
+        let newVal = fresh ctx "new"
+        let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
+        let setPre = emitPropSetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp) (HL.Var newVal)
+        let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) v
+        (HL.Var newVal, pre1 @ pre2 @ pre3 @ [
+            HL.Set(arrTmp, a)
+            HL.Set(idxTmp, i)
+        ] @ getPre @ [
+            HL.Set(oldVal, getExpr)
+        ] @ opPre @ [
+            HL.Set(newVal, opExpr)
+        ] @ setPre)
+
+    | _ -> compileExpr ctx value
+
+/// Convert CompoundOp to BinOp
+and private compoundToBinOp (op: CompoundOp) : BinOp =
+    match op with
+    | AddAssign -> BinOp.Add | SubAssign -> BinOp.Sub | MulAssign -> BinOp.Mul
+    | DivAssign -> BinOp.Div | ModAssign -> BinOp.Mod | ExpAssign -> BinOp.Exp
+    | BitAndAssign -> BinOp.BitAnd | BitOrAssign -> BinOp.BitOr | BitXorAssign -> BinOp.BitXor
+    | ShlAssign -> BinOp.Shl | ShrAssign -> BinOp.Shr | UShrAssign -> BinOp.UShr
+    | AndAssign -> BinOp.And | OrAssign -> BinOp.Or | NullCoalesceAssign -> BinOp.NullCoalesce
+
+/// Compile a binary operation on already-compiled HL expressions (no AST re-compilation)
+and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r: HL.Expr) : HL.Expr * HL.Expr list =
+    match op with
+    | BinOp.Add -> (HL.JsOp(JsAdd, [l; r]), [])
+    | BinOp.Sub -> (HL.JsOp(JsSub, [l; r]), [])
+    | BinOp.Mul -> (HL.JsOp(JsMul, [l; r]), [])
+    | BinOp.Div -> (HL.JsOp(JsDiv, [l; r]), [])
+    | BinOp.Mod -> (HL.JsOp(JsMod, [l; r]), [])
+    | BinOp.Exp -> (HL.Builtin("math_pow", [l; r]), [])
+    | BinOp.Lt -> (HL.JsOp(JsLt, [l; r]), [])
+    | BinOp.Gt -> (HL.JsOp(JsGt, [l; r]), [])
+    | BinOp.Le -> (HL.JsOp(JsLe, [l; r]), [])
+    | BinOp.Ge -> (HL.JsOp(JsGe, [l; r]), [])
+    | BinOp.Eq -> (HL.JsOp(JsEq, [l; r]), [])
+    | BinOp.Ne -> (HL.JsOp(JsNe, [l; r]), [])
+    | BinOp.StrictEq -> (HL.JsOp(JsStrictEq, [l; r]), [])
+    | BinOp.StrictNe -> (HL.JsOp(JsStrictNe, [l; r]), [])
+    | BinOp.BitAnd ->
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Op(IAnd W64, [untagL; untagR]); HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.BitOr ->
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Op(IOr W64, [untagL; untagR]); HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.BitXor ->
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Op(IXor W64, [untagL; untagR]); HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.Shl ->
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let shifted = HL.Op(IShl W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.Shr ->
+        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.UShr ->
+        let untagL = HL.Op(IAnd W64, [HL.Op(IShr W64, [l; HL.Const 3L]); HL.Const 0xFFFFFFFFL])
+        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
+        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
+        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.And ->
+        let tmp = fresh ctx "and"
+        (HL.Var tmp, [HL.Set(tmp, l); HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.Set(tmp, r), HL.seqList [])])
+    | BinOp.Or ->
+        let tmp = fresh ctx "or"
+        (HL.Var tmp, [HL.Set(tmp, l); HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.seqList [], HL.Set(tmp, r))])
+    | BinOp.NullCoalesce ->
+        let tmp = fresh ctx "nc"
+        let isNull = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.nullValue())])
+        let isUndef = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.undefinedValue())])
+        let isNullish = HL.JsOp(JsOr, [isNull; isUndef])
+        (HL.Var tmp, [HL.Set(tmp, l); HL.If(isNullish, HL.Set(tmp, r), HL.seqList [])])
+    | BinOp.In ->
+        let objTmp = fresh ctx "inobj"
+        let valTmp = fresh ctx "inval"
+        let resTmp = fresh ctx "inres"
+        let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
+        let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+        let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+        (HL.Var resTmp, [HL.Set(objTmp, r)] @ getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
+    | BinOp.InstanceOf ->
+        // Simplified: check if __ctor__ is defined
+        let objTmp = fresh ctx "iobj"
+        let resTmp = fresh ctx "ires"
+        let ctorVal = fresh ctx "ctor"
+        let tagCheck = HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 7L])
+        let isHeap = HL.Op(ICmp(W64, Eq), [tagCheck; HL.Const 0L])
+        let (ctorExpr, ctorPre) = emitPropGet ctx (HL.Var objTmp) "__ctor__"
+        (HL.Var resTmp, [
+            HL.Set(objTmp, l)
+            HL.If(isHeap,
+                HL.seqList (ctorPre @ [
+                    HL.Set(ctorVal, ctorExpr)
+                    HL.Set(resTmp, HL.If(
+                        HL.Op(ICmp(W64, Ne), [HL.Var ctorVal; HL.Const(SpecialValues.undefinedValue())]),
+                        HL.Const(SpecialValues.trueValue()),
+                        HL.Const(SpecialValues.falseValue())))
+                ]),
+                HL.Set(resTmp, HL.Const(SpecialValues.falseValue())))
+        ])
+
+// ============================================================================
+// Function Call Compilation
+// ============================================================================
+
+and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.Expr * HL.Expr list =
+    match callee with
+    // Method call: obj.method(args) → get method, call with obj as __this
+    | EProperty(obj, methodName) ->
+        let (o, opre) = compileExpr ctx obj
+        let objTmp = fresh ctx "obj"
+        let methodTmp = fresh ctx "method"
+        let compiledArgs = args |> List.map (compileExpr ctx)
+        let argsPre = compiledArgs |> List.collect snd
+        let argExprs = compiledArgs |> List.map fst
+        let resultTmp = fresh ctx "call"
+        let (mExpr, mPre) = emitPropGet ctx (HL.Var objTmp) methodName
+        (HL.Var resultTmp, opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
+            @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
+
+    // Direct call: f(args) → call with undefined as __this
+    | EVar name when Set.contains name ctx.KnownFunctions ->
+        let compiledArgs = args |> List.map (compileExpr ctx)
+        let argsPre = compiledArgs |> List.collect snd
+        let argExprs = compiledArgs |> List.map fst
+        let resultTmp = fresh ctx "call"
+        (HL.Var resultTmp, argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var name, [jsUndefined] @ argExprs))])
+
+    // Index call: obj[expr](args)
+    | EIndex(obj, idx) ->
+        let (o, opre) = compileExpr ctx obj
+        let (i, ipre) = compileExpr ctx idx
+        let objTmp = fresh ctx "obj"
+        let methodTmp = fresh ctx "method"
+        let compiledArgs = args |> List.map (compileExpr ctx)
+        let argsPre = compiledArgs |> List.collect snd
+        let argExprs = compiledArgs |> List.map fst
+        let resultTmp = fresh ctx "call"
+        let (mExpr, mPre) = emitPropGetDyn ctx (HL.Var objTmp) i
+        (HL.Var resultTmp, opre @ ipre @ [
+            HL.Set(objTmp, o)
+        ] @ mPre @ [
+            HL.Set(methodTmp, mExpr)
+        ] @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
+
+    // General call: expr(args) → call with undefined as __this
+    | _ ->
+        let (f, fpre) = compileExpr ctx callee
+        let compiledArgs = args |> List.map (compileExpr ctx)
+        let argsPre = compiledArgs |> List.collect snd
+        let argExprs = compiledArgs |> List.map fst
+        let resultTmp = fresh ctx "call"
+        (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Call(f, [jsUndefined] @ argExprs))])
+
+// ============================================================================
+// New Expression Compilation
+// ============================================================================
+
+and private compileNew (ctx: CompileCtx) (ctor: Expr) (args: Expr list) : HL.Expr * HL.Expr list =
+    let (c, cpre) = compileExpr ctx ctor
+    let compiledArgs = args |> List.map (compileExpr ctx)
+    let argsPre = compiledArgs |> List.collect snd
+    let argExprs = compiledArgs |> List.map fst
+    let ctorTmp = fresh ctx "ctor"
+    let newObjTmp = fresh ctx "newobj"
+    let resultTmp = fresh ctx "newres"
+    let ctorResultTmp = fresh ctx "cres"
+    // 1. Get prototype from constructor
+    let protoTmp = fresh ctx "proto"
+    // 2. Create new object via builtin
+    // 3. Call constructor with this = newObj
+    // 4. If constructor returns an object, use that; otherwise use newObj
+    let (protoExpr, protoPre) = emitPropGet ctx (HL.Var ctorTmp) "prototype"
+    (HL.Var resultTmp, cpre @ argsPre @ [
+        HL.Set(ctorTmp, c)
+    ] @ protoPre @ [
+        HL.Set(protoTmp, protoExpr)
+        HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
+        HL.Set(ctorResultTmp, HL.Call(HL.Var ctorTmp, [HL.Var newObjTmp] @ argExprs))
+        // If constructor returned a heap object (tag=000, non-zero), use it; otherwise use newObj
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var ctorResultTmp; HL.Const 7L]); HL.Const 0L]),
+            HL.If(HL.Op(ICmp(W64, Ne), [HL.Var ctorResultTmp; HL.Const 0L]),
+                HL.Set(resultTmp, HL.Var ctorResultTmp),
+                HL.Set(resultTmp, HL.Var newObjTmp)),
+            HL.Set(resultTmp, HL.Var newObjTmp))
+    ])
+
+// ============================================================================
+// Object Literal Compilation
+// ============================================================================
+
+and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list) : HL.Expr * HL.Expr list =
+    // Pre-register shape for static objects
+    let staticNames = props |> List.choose (fun (k, _) -> match k with PropName n -> Some n | _ -> None)
+    if staticNames.Length = props.Length then
+        let slots = staticNames |> List.mapi (fun i n -> (n, i)) |> Map.ofList
+        ctx.Shapes.GetOrCreate(slots)
+
+    // All objects: create empty object + set properties
+    let objTmp = fresh ctx "obj"
+    let (objExpr, objPre) = emitNewObject ctx
+    let mutable pre = objPre @ [HL.Set(objTmp, objExpr)]
+    for (key, value) in props do
+        let (v, vpre) = compileExpr ctx value
+        pre <- pre @ vpre
+        match key with
+        | PropName name ->
+            pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
+        | PropExpr keyExpr ->
+            let (k, kpre) = compileExpr ctx keyExpr
+            pre <- pre @ kpre @ emitPropSetDyn ctx (HL.Var objTmp) k v
+        | PropSpread ->
+            // Spread: copy all props from value onto obj using for..in pattern
+            let spreadSrc = fresh ctx "spsrc"
+            let spreadKeys = fresh ctx "spkeys"
+            let spreadLen = fresh ctx "splen"
+            let spreadIdx = fresh ctx "spidx"
+            let spreadKey = fresh ctx "spkey"
+            let spreadVal = fresh ctx "spval"
+            let one = HL.Const((1L <<< 3) ||| 1L)
+            let (lenExpr, lenPre) = emitPropGet ctx (HL.Var spreadKeys) "length"
+            let (keyExpr, keyGetPre) = emitPropGetDyn ctx (HL.Var spreadKeys) (HL.Var spreadIdx)
+            let (valExpr, valGetPre) = emitPropGetDyn ctx (HL.Var spreadSrc) (HL.Var spreadKey)
+            let setDynPre = emitPropSetDyn ctx (HL.Var objTmp) (HL.Var spreadKey) (HL.Var spreadVal)
+            pre <- pre @ [
+                HL.Set(spreadSrc, v)
+                HL.Set(spreadKeys, HL.Builtin("obj_keys_enum", [HL.Var spreadSrc]))
+            ] @ lenPre @ [
+                HL.Set(spreadLen, lenExpr)
+                HL.Set(spreadIdx, HL.Const((0L <<< 3) ||| 1L))
+                HL.Loop(HL.seqList [
+                    HL.If(HL.JsOp(JsLt, [HL.Var spreadIdx; HL.Var spreadLen]),
+                        HL.seqList (keyGetPre @ [
+                            HL.Set(spreadKey, keyExpr)
+                        ] @ valGetPre @ [
+                            HL.Set(spreadVal, valExpr)
+                        ] @ setDynPre @ [
+                            HL.Set(spreadIdx, HL.JsOp(JsAdd, [HL.Var spreadIdx; one]))
+                            HL.Continue 0
+                        ]),
+                        HL.Break(0, []))
+                ])
+            ]
+    (HL.Var objTmp, pre)
+
+// ============================================================================
+// Function Expression Compilation
+// ============================================================================
+
+and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: string list) (body: Stmt list) (isAsync: bool) (isGenerator: bool) : HL.Expr * HL.Expr list =
+    // Clean rest params
+    let (cleanParms, restParam) =
+        match parms with
+        | [] -> ([], None)
+        | _ ->
+            let last = List.last parms
+            if last.StartsWith("...") then
+                let restName = last.Substring(3)
+                (parms |> List.take (parms.Length - 1), Some restName)
+            else
+                (parms, None)
+
+    // All JS functions take __this as first parameter
+    let allParams = "__this" :: cleanParms
+
+    // Record param count for the function
+    let funcName = match name with Some n -> n | None -> fresh ctx "anon"
+
+    ctx.FunctionParamCounts.[funcName] <- cleanParms.Length
+    match restParam with
+    | Some _ -> ctx.RestParamFunctions.[funcName] <- cleanParms.Length
+    | None -> ()
+
+    // Collect declared names in function body
+    let bodyDeclared = collectAllDeclaredNames body
+
+    // Create inner context for function body
+    // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
+    // access globals via globalThis rather than capturing them as free variables.
+    // KnownFunctions (LetRec-bound names) ARE included — they're direct-call targets,
+    // not globals, and HLToCore converts them to EFuncAddr (not free variables).
+    let ownVars = Set.union (Set.ofList allParams)
+                    (Set.union bodyDeclared
+                        (match restParam with Some r -> Set.singleton r | None -> Set.empty))
+    let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
+    let innerCtx = { ctx with
+                        DeclaredVars = Set.union innerFuncScope ctx.KnownFunctions
+                        FunctionScopeVars = innerFuncScope
+                        KnownFunctions = Set.empty
+                        LoopDepth = 0
+                        Labels = Map.empty
+                        ForLoopIncr = None
+                        Functions = ResizeArray()
+                        AsyncPromiseVar = if isAsync then Some (fresh ctx "asyncProm") else None
+                        GeneratorStateVar = if isGenerator then Some (fresh ctx "genState") else None }
+
+    // Compile function body
+    let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync isGenerator
+
+    // Wrap inner functions in LetRec if any, with var hoisting outside the LetRec
+    let innerFuncs = List.ofSeq innerCtx.Functions
+    let fullBody =
+        if List.isEmpty innerFuncs then bodyExpr
+        else
+            // Hoist var declarations outside the LetRec so variables exist before
+            // closures capture them
+            let varHoist = collectVarHoistNames body
+                           |> List.map (fun name -> HL.Set(name, jsUndefined))
+            if varHoist.IsEmpty then HL.LetRec(innerFuncs |> List.rev, bodyExpr)
+            else HL.seqList(varHoist @ [HL.LetRec(innerFuncs |> List.rev, bodyExpr)])
+
+    // Add to parent Functions as LetRec binding
+    ctx.Functions.Add((funcName, allParams, restParam, fullBody))
+
+    // Return a reference to the function
+    (HL.Var funcName, [])
+
+/// Compile function body statements
+and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: string option) (normalParamCount: int) (isAsync: bool) (isGenerator: bool) : HL.Expr =
+    // Prologue: rest param handling
+    let restPrologue =
+        match restParam with
+        | Some restName ->
+            // Skip count: normal params (not __this, since that comes from this slot)
+            emitRestParamPrologue ctx restName normalParamCount
+        | None -> []
+
+    // Async: allocate promise
+    let asyncPrologue =
+        if isAsync then
+            match ctx.AsyncPromiseVar with
+            | Some promVar ->
+                let (promExpr, promPre) = emitPromiseAlloc ctx
+                promPre @ [HL.Set(promVar, promExpr)]
+            | None -> []
+        else []
+
+    // Generator: initialize state
+    let genPrologue =
+        if isGenerator then
+            match ctx.GeneratorStateVar with
+            | Some gsVar -> [HL.Set(gsVar, HL.Const 0L)]
+            | None -> []
+        else []
+
+    // Separate function declarations from other statements
+    let (funcStmts, mainStmts) =
+        body |> List.partition (function
+            | SFunction _ | SAsyncFunction _ | SGeneratorFunction _ -> true
+            | _ -> false)
+
+    // Collect function names for inner KnownFunctions
+    let innerFuncNames =
+        funcStmts |> List.choose (function
+            | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> Some name
+            | _ -> None)
+        |> Set.ofList
+
+    let ctx = { ctx with KnownFunctions = Set.union ctx.KnownFunctions innerFuncNames }
+
+    // Compile inner function declarations
+    let funcInitCode = funcStmts |> List.map (compileStmt ctx)
+
+    // Compile main statements
+    let mainCode = mainStmts |> List.map (compileStmt ctx)
+
+    // JS functions without explicit return should return undefined
+    HL.seqList (restPrologue @ asyncPrologue @ genPrologue @ funcInitCode @ mainCode @ [HL.Return [jsUndefined]])
+
+// ============================================================================
+// Template Literal Compilation
+// ============================================================================
+
+and private compileTemplateLiteral (ctx: CompileCtx) (parts: string list) (exprs: Expr list) : HL.Expr * HL.Expr list =
+    // Build string concatenation: part0 + expr0 + part1 + expr1 + ...
+    let mutable result: HL.Expr option = None
+    let mutable allPre = []
+
+    for i in 0 .. parts.Length - 1 do
+        if parts.[i].Length > 0 then
+            let (partStr, partPre) = emitStringAlloc ctx parts.[i]
+            allPre <- allPre @ partPre
+            result <- Some (match result with
+                           | None -> partStr
+                           | Some prev -> HL.JsOp(JsAdd, [prev; partStr]))
+
+        if i < exprs.Length then
+            let (e, epre) = compileExpr ctx exprs.[i]
+            allPre <- allPre @ epre
+            // Convert expression to string via builtin
+            let asStr = HL.Builtin("to_string", [e])
+            result <- Some (match result with
+                           | None -> asStr
+                           | Some prev -> HL.JsOp(JsAdd, [prev; asStr]))
+
+    match result with
+    | Some r -> (r, allPre)
+    | None ->
+        let (empty, emptyPre) = emitStringAlloc ctx ""
+        (empty, emptyPre)
+
+// ============================================================================
+// Statement Compilation
+// ============================================================================
+
+/// Compile JS statement to HL IR
+and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
+    match stmt with
+    // --- Variable declarations ---
+    | SVar(name, init) ->
+        if Set.contains name ctx.GlobalVarNames then
+            // Global variable: write directly to globalThis
+            match init with
+            | Some expr ->
+                let (v, pre) = compileExpr ctx expr
+                let tmp = fresh ctx "gvi"
+                HL.seqList (pre @ [HL.Set(tmp, v)] @ emitGlobalVarWrite ctx name (HL.Var tmp))
+            | None ->
+                HL.seqList (emitGlobalVarWrite ctx name jsUndefined)
+        else
+            match init with
+            | Some expr ->
+                let (v, pre) = compileExpr ctx expr
+                HL.seqList (pre @ [HL.Set(name, v)])
+            | None ->
+                HL.Set(name, jsUndefined)
+
+    | SLet(name, init) ->
+        match init with
+        | Some expr ->
+            let (v, pre) = compileExpr ctx expr
+            HL.seqList (pre @ [HL.Set(name, v)])
+        | None ->
+            HL.Set(name, jsUndefined)
+
+    | SConst(name, expr) ->
+        let (v, pre) = compileExpr ctx expr
+        HL.seqList (pre @ [HL.Set(name, v)])
+
+    // --- Expression statement ---
+    | SExpr expr ->
+        let (v, pre) = compileExpr ctx expr
+        HL.seqList (pre @ [v])
+
+    // --- Block ---
+    | SBlock stmts ->
+        let compiled = stmts |> List.map (compileStmt ctx)
+        HL.seqList compiled
+
+    // --- If ---
+    | SIf(cond, thenBr, elseBr) ->
+        let (c, pre) = compileExpr ctx cond
+        let condE = ensureBoolCond cond c
+        let thenCode = compileStmt ctx thenBr
+        let elseCode = match elseBr with Some e -> compileStmt ctx e | None -> HL.seqList []
+        HL.seqList (pre @ [HL.If(condE, thenCode, elseCode)])
+
+    // --- While ---
+    | SWhile(cond, body) ->
+        let savedLoopDepth = ctx.LoopDepth
+        let savedForLoopIncr = ctx.ForLoopIncr
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
+        let (c, cpre) = compileExpr ctx cond
+        let condE = ensureBoolCond cond c
+        let bodyCode = compileStmt ctx body
+        let result = HL.Loop(HL.If(condE, HL.Seq(bodyCode, HL.Continue 0), HL.Break(0, [])))
+        // If cond has prefix stmts, they need to run each iteration
+        if cpre.IsEmpty then result
+        else HL.Loop(HL.seqList(cpre @ [HL.If(condE, HL.Seq(bodyCode, HL.Continue 0), HL.Break(0, []))]))
+
+    // --- Do-While ---
+    | SDoWhile(body, cond) ->
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
+        let bodyCode = compileStmt ctx body
+        let (c, cpre) = compileExpr ctx cond
+        let condE = ensureBoolCond cond c
+        HL.Loop(HL.seqList([bodyCode] @ cpre @ [HL.If(condE, HL.Continue 0, HL.Break(0, []))]))
+
+    // --- For ---
+    | SFor(init, cond, incr, body) ->
+        let initCode = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
+        let incrExpr = match incr with
+                       | Some e ->
+                           let (v, pre) = compileExpr ctx e
+                           Some (HL.seqList (pre @ [v]))
+                       | None -> None
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = incrExpr }
+        let bodyCode = compileStmt ctx body
+        let condCheck =
+            match cond with
+            | Some c ->
+                let (cv, cpre) = compileExpr ctx c
+                let condE = ensureBoolCond c cv
+                HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
+            | None -> HL.seqList []
+        let incrCode = match incrExpr with Some e -> e | None -> HL.seqList []
+        HL.Seq(initCode, HL.Loop(HL.seqList [condCheck; bodyCode; incrCode; HL.Continue 0]))
+
+    // --- For-In ---
+    | SForIn(varDecl, obj, body) ->
+        let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        let (o, opre) = compileExpr ctx obj
+        let iterTmp = fresh ctx "iter"
+        let lenTmp = fresh ctx "len"
+        let idxTmp = fresh ctx "idx"
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
+        let bodyCode = compileStmt ctx body
+        let one = HL.Const((1L <<< 3) ||| 1L)
+        let (lenExpr, lenPre) = emitPropGet ctx (HL.Var iterTmp) "length"
+        let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var iterTmp) (HL.Var idxTmp)
+        HL.seqList (opre @ [
+            HL.Set(iterTmp, HL.Builtin("obj_keys_enum", [o]))
+        ] @ lenPre @ [
+            HL.Set(lenTmp, lenExpr)
+            HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
+            HL.Loop(HL.seqList [
+                HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
+                    HL.seqList (valPre @ [
+                        HL.Set(varName, valExpr)
+                        bodyCode
+                        HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
+                        HL.Continue 0
+                    ]),
+                    HL.Break(0, []))
+            ])
+        ])
+
+    // --- For-Of ---
+    | SForOf(varDecl, iterable, body) ->
+        let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        let (iter, ipre) = compileExpr ctx iterable
+        let arrTmp = fresh ctx "arr"
+        let lenTmp = fresh ctx "len"
+        let idxTmp = fresh ctx "idx"
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
+        let bodyCode = compileStmt ctx body
+        let one = HL.Const((1L <<< 3) ||| 1L)
+        let (lenExpr, lenPre) = emitPropGet ctx (HL.Var arrTmp) "length"
+        let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
+        // For..of iterates array-like — just index from 0 to length
+        HL.seqList (ipre @ [
+            HL.Set(arrTmp, iter)
+        ] @ lenPre @ [
+            HL.Set(lenTmp, lenExpr)
+            HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
+            HL.Loop(HL.seqList [
+                HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
+                    HL.seqList (valPre @ [
+                        HL.Set(varName, valExpr)
+                        bodyCode
+                        HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
+                        HL.Continue 0
+                    ]),
+                    HL.Break(0, []))
+            ])
+        ])
+
+    // --- Switch ---
+    | SSwitch(expr, cases) ->
+        let (e, pre) = compileExpr ctx expr
+        let switchTmp = fresh ctx "switch"
+        let savedLoopDepth = ctx.LoopDepth
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+        // Compile switch as Block + if-chain with fall-through
+        let mutable result = HL.seqList []
+        let mutable defaultBody = HL.seqList []
+        let mutable hasDefault = false
+
+        // Build if-chain: each case tests, on match jumps into body
+        // Fall-through: once matched, execute remaining cases until break
+        let matchedFlag = fresh ctx "matched"
+        let mutable bodyParts = []
+        for case in cases do
+            let caseBody = case.Body |> List.map (compileStmt ctx) |> HL.seqList
+            match case.Test with
+            | Some test ->
+                let (t, tpre) = compileExpr ctx test
+                let check = HL.seqList(tpre @ [
+                    HL.If(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
+                        HL.Set(matchedFlag, HL.Const(SpecialValues.trueValue())),
+                        HL.seqList [])
+                ])
+                bodyParts <- bodyParts @ [(check, caseBody)]
+            | None ->
+                hasDefault <- true
+                defaultBody <- caseBody
+
+        // Emit: set matched=false, for each case: check || test, if matched run body
+        let defaultPart =
+            if hasDefault then
+                [HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.falseValue())]),
+                    defaultBody, HL.seqList [])]
+            else []
+        let caseParts =
+            bodyParts |> List.collect (fun (check, body) ->
+                [check; HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.trueValue())]),
+                    body, HL.seqList [])])
+        let switchBody = HL.seqList ([HL.Set(matchedFlag, HL.Const(SpecialValues.falseValue()))] @ caseParts @ defaultPart)
+
+        HL.seqList (pre @ [HL.Set(switchTmp, e); HL.Block(switchBody)])
+
+    // --- Function declarations ---
+    | SFunction(name, parms, body) ->
+        compileFunctionDecl ctx name parms body false false
+
+    | SAsyncFunction(name, parms, body) ->
+        compileFunctionDecl ctx name parms body true false
+
+    | SGeneratorFunction(name, parms, body) ->
+        compileFunctionDecl ctx name parms body false true
+
+    // --- Return ---
+    | SReturn(Some expr) ->
+        let (v, pre) = compileExpr ctx expr
+        match ctx.AsyncPromiseVar with
+        | Some promVar ->
+            // Async function: resolve promise and return
+            HL.seqList(pre @ [
+                HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var promVar; v]))
+                HL.Return [HL.Var promVar]
+            ])
+        | None ->
+            HL.seqList (pre @ [HL.Return [v]])
+
+    | SReturn None ->
+        match ctx.AsyncPromiseVar with
+        | Some promVar ->
+            HL.seqList [
+                HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var promVar; jsUndefined]))
+                HL.Return [HL.Var promVar]
+            ]
+        | None ->
+            HL.Return [jsUndefined]
+
+    // --- Break/Continue ---
+    | SBreak labelOpt ->
+        match labelOpt with
+        | Some label ->
+            match Map.tryFind label ctx.Labels with
+            | Some (labelDepth, _) ->
+                let depth = ctx.LoopDepth - labelDepth
+                HL.Break(depth, [])
+            | None -> HL.Break(0, [])
+        | None -> HL.Break(0, [])
+
+    | SContinue labelOpt ->
+        match labelOpt with
+        | Some label ->
+            match Map.tryFind label ctx.Labels with
+            | Some (labelDepth, incrOpt) ->
+                let depth = ctx.LoopDepth - labelDepth - 1
+                match incrOpt with
+                | Some incr -> HL.Seq(incr, HL.Continue depth)
+                | None -> HL.Continue depth
+            | None ->
+                match ctx.ForLoopIncr with
+                | Some incr -> HL.Seq(incr, HL.Continue 0)
+                | None -> HL.Continue 0
+        | None ->
+            match ctx.ForLoopIncr with
+            | Some incr -> HL.Seq(incr, HL.Continue 0)
+            | None -> HL.Continue 0
+
+    // --- Throw ---
+    | SThrow expr ->
+        let (v, pre) = compileExpr ctx expr
+        HL.seqList (pre @ [HL.Throw(0, [v])])
+
+    // --- Try/Catch/Finally ---
+    | STry(tryBody, exnVar, catchBody, finallyBody) ->
+        let tryCode = tryBody |> List.map (compileStmt ctx) |> HL.seqList
+        let catchCode = catchBody |> List.map (compileStmt ctx) |> HL.seqList
+        // The exnVar is bound by the Try handler tuple: (tag, [bindings], handler)
+        let tryExpr = HL.Try(tryCode, [(0, [exnVar], catchCode)], None)
+        match finallyBody with
+        | Some finallyStmts ->
+            let finallyCode = finallyStmts |> List.map (compileStmt ctx) |> HL.seqList
+            HL.Seq(tryExpr, finallyCode)
+        | None -> tryExpr
+
+    // --- Label ---
+    | SLabel(label, inner) ->
+        match inner with
+        | SWhile _ | SDoWhile _ | SFor _ | SForIn _ | SForOf _ ->
+            // Labeled loop: record label at current loop depth
+            let savedLabels = ctx.Labels
+            let ctx = { ctx with Labels = Map.add label (ctx.LoopDepth, ctx.ForLoopIncr) ctx.Labels }
+            let result = compileStmt ctx inner
+            result
+        | _ ->
+            // Non-loop label: use Block
+            let savedLabels = ctx.Labels
+            let ctx = { ctx with Labels = Map.add label (ctx.LoopDepth, None) ctx.Labels; LoopDepth = ctx.LoopDepth + 1 }
+            let result = compileStmt ctx inner
+            HL.Block(result)
+
+    // --- Empty ---
+    | SEmpty -> HL.seqList []
+
+    // --- Import/Export (handled at module level) ---
+    | SImport _ -> HL.seqList []
+    | SExport(ExportDecl inner) -> compileStmt ctx inner
+    | SExport _ -> HL.seqList []
+    | SExportDefault expr ->
+        let (v, pre) = compileExpr ctx expr
+        HL.seqList (pre @ [HL.Set("default", v)])
+
+/// Compile a function declaration as a LetRec binding
+and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string list) (body: Stmt list) (isAsync: bool) (isGenerator: bool) : HL.Expr =
+    // Clean rest params
+    let (cleanParms, restParam) =
+        match parms with
+        | [] -> ([], None)
+        | _ ->
+            let last = List.last parms
+            if last.StartsWith("...") then
+                let restName = last.Substring(3)
+                (parms |> List.take (parms.Length - 1), Some restName)
+            else
+                (parms, None)
+
+    let allParams = "__this" :: cleanParms
+
+    ctx.FunctionParamCounts.[name] <- cleanParms.Length
+    match restParam with
+    | Some _ -> ctx.RestParamFunctions.[name] <- cleanParms.Length
+    | None -> ()
+
+    // Collect declared names in function body
+    let bodyDeclared = collectAllDeclaredNames body
+
+    // Create inner context
+    // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
+    // access globals via globalThis rather than capturing them as free variables.
+    // KnownFunctions (LetRec-bound names) ARE included — they're direct-call targets,
+    // not globals, and HLToCore converts them to EFuncAddr (not free variables).
+    let ownVars = Set.union (Set.ofList allParams)
+                    (Set.union bodyDeclared
+                        (match restParam with Some r -> Set.singleton r | None -> Set.empty))
+    let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
+    let innerCtx = { ctx with
+                        DeclaredVars = Set.union innerFuncScope ctx.KnownFunctions
+                        FunctionScopeVars = innerFuncScope
+                        KnownFunctions = Set.empty
+                        LoopDepth = 0
+                        Labels = Map.empty
+                        ForLoopIncr = None
+                        Functions = ResizeArray()
+                        AsyncPromiseVar = if isAsync then Some (fresh ctx "asyncProm") else None
+                        GeneratorStateVar = if isGenerator then Some (fresh ctx "genState") else None }
+
+    // Compile function body
+    let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync isGenerator
+
+    // Wrap inner functions in LetRec if any, with var hoisting outside the LetRec
+    let innerFuncs = List.ofSeq innerCtx.Functions
+    let fullBody =
+        if List.isEmpty innerFuncs then bodyExpr
+        else
+            let varHoist = collectVarHoistNames body
+                           |> List.map (fun name -> HL.Set(name, jsUndefined))
+            if varHoist.IsEmpty then HL.LetRec(innerFuncs |> List.rev, bodyExpr)
+            else HL.seqList(varHoist @ [HL.LetRec(innerFuncs |> List.rev, bodyExpr)])
+
+    // Add to parent's Functions list
+    ctx.Functions.Add((name, allParams, restParam, fullBody))
+
+    // Function declarations in JS evaluate to undefined
+    HL.seqList []
+
+// ============================================================================
+// Shape Pre-registration
+// ============================================================================
+
+/// Pre-register shapes from all object literals in the program
+let rec private preRegisterShapesExpr (shapes: ShapeRegistryAdapter) (expr: Expr) : unit =
+    match expr with
+    | EObject props ->
+        let hasComputed = props |> List.exists (fun (k, _) -> match k with PropExpr _ -> true | _ -> false)
+        let hasSpread = props |> List.exists (fun (k, _) -> match k with PropSpread -> true | _ -> false)
+        if not hasComputed && not hasSpread then
+            let layout = props |> List.mapi (fun i (k, _) ->
+                (match k with PropName n -> n | PropExpr _ | PropSpread -> ""), i) |> Map.ofList
+            shapes.GetOrCreate(layout)
+        props |> List.iter (fun (k, v) ->
+            match k with PropExpr e -> preRegisterShapesExpr shapes e | _ -> ()
+            preRegisterShapesExpr shapes v)
+    | EArray elems -> elems |> List.iter (preRegisterShapesExpr shapes)
+    | EBinary(_, l, r) -> preRegisterShapesExpr shapes l; preRegisterShapesExpr shapes r
+    | EUnary(_, e) -> preRegisterShapesExpr shapes e
+    | ECall(callee, args) ->
+        preRegisterShapesExpr shapes callee
+        args |> List.iter (preRegisterShapesExpr shapes)
+    | EProperty(e, _) -> preRegisterShapesExpr shapes e
+    | EAssign(l, r) -> preRegisterShapesExpr shapes l; preRegisterShapesExpr shapes r
+    | ECompoundAssign(_, l, r) -> preRegisterShapesExpr shapes l; preRegisterShapesExpr shapes r
+    | ETernary(c, t, e) ->
+        preRegisterShapesExpr shapes c; preRegisterShapesExpr shapes t; preRegisterShapesExpr shapes e
+    | EIndex(a, i) -> preRegisterShapesExpr shapes a; preRegisterShapesExpr shapes i
+    | ENew(c, args) -> preRegisterShapesExpr shapes c; args |> List.iter (preRegisterShapesExpr shapes)
+    | EFunction(_, _, body) | EAsyncFunction(_, _, body) | EGeneratorFunction(_, _, body) ->
+        body |> List.iter (preRegisterShapesStmt shapes)
+    | ETemplateLiteral(_, exprs) -> exprs |> List.iter (preRegisterShapesExpr shapes)
+    | ESpread e -> preRegisterShapesExpr shapes e
+    | EComma exprs -> exprs |> List.iter (preRegisterShapesExpr shapes)
+    | _ -> ()
+
+and private preRegisterShapesStmt (shapes: ShapeRegistryAdapter) (stmt: Stmt) : unit =
+    match stmt with
+    | SVar(_, Some e) | SLet(_, Some e) | SConst(_, e) -> preRegisterShapesExpr shapes e
+    | SVar(_, None) | SLet(_, None) -> ()
+    | SExpr e -> preRegisterShapesExpr shapes e
+    | SBlock stmts -> stmts |> List.iter (preRegisterShapesStmt shapes)
+    | SIf(c, t, e) ->
+        preRegisterShapesExpr shapes c
+        preRegisterShapesStmt shapes t
+        e |> Option.iter (preRegisterShapesStmt shapes)
+    | SWhile(c, b) -> preRegisterShapesExpr shapes c; preRegisterShapesStmt shapes b
+    | SDoWhile(b, c) -> preRegisterShapesExpr shapes c; preRegisterShapesStmt shapes b
+    | SFor(init, cond, incr, body) ->
+        init |> Option.iter (preRegisterShapesStmt shapes)
+        cond |> Option.iter (preRegisterShapesExpr shapes)
+        incr |> Option.iter (preRegisterShapesExpr shapes)
+        preRegisterShapesStmt shapes body
+    | SReturn(Some e) -> preRegisterShapesExpr shapes e
+    | SReturn None -> ()
+    | SFunction(_, _, body) | SAsyncFunction(_, _, body) | SGeneratorFunction(_, _, body) ->
+        body |> List.iter (preRegisterShapesStmt shapes)
+    | SThrow e -> preRegisterShapesExpr shapes e
+    | STry(tryBody, _, catchBody, finallyBody) ->
+        tryBody |> List.iter (preRegisterShapesStmt shapes)
+        catchBody |> List.iter (preRegisterShapesStmt shapes)
+        finallyBody |> Option.iter (List.iter (preRegisterShapesStmt shapes))
+    | SSwitch(expr, cases) ->
+        preRegisterShapesExpr shapes expr
+        for case in cases do
+            case.Test |> Option.iter (preRegisterShapesExpr shapes)
+            case.Body |> List.iter (preRegisterShapesStmt shapes)
+    | SForIn(_, obj, body) -> preRegisterShapesExpr shapes obj; preRegisterShapesStmt shapes body
+    | SForOf(_, iterable, body) -> preRegisterShapesExpr shapes iterable; preRegisterShapesStmt shapes body
+    | SBreak _ | SContinue _ | SEmpty -> ()
+    | SLabel(_, inner) -> preRegisterShapesStmt shapes inner
+    | SExport(ExportDecl inner) -> preRegisterShapesStmt shapes inner
+    | SExport _ -> ()
+    | SExportDefault e -> preRegisterShapesExpr shapes e
+    | SImport _ -> ()
+
+// ============================================================================
+// Program Compilation (Entry Points)
+// ============================================================================
+
+/// Last compilation's function name → FuncTable index mapping
+let mutable private lastFuncTableIndices: Map<string, int> = Map.empty
+
+/// Get the FuncTable indices from the last compileProgramToIR call
+let getLastFuncTableIndices () = lastFuncTableIndices
+
+/// When true, suppress emitting obj_set_prop(globalThis, ...) for top-level vars
+let mutable suppressGlobalVarAssign = false
+
+/// Compile JS program to IR Module (functions + main)
+let compileProgramToIR (program: Program) : HL.Module =
+    let ctx = makeCtx ()
+
+    // Pre-register shapes from all object literals
+    let shapes = ShapeRegistryAdapter()
+    program |> List.iter (preRegisterShapesStmt shapes)
+
+    // Flatten top-level SBlocks that start with SFunction
+    let program =
+        program |> List.collect (function
+            | SBlock(stmts) when (match stmts with SFunction _ :: _ -> true | _ -> false) -> stmts
+            | s -> [s])
+
+    // Separate function declarations from other statements
+    let (funcStmts, mainStmts) =
+        program |> List.partition (function
+            | SFunction _ | SAsyncFunction _ | SGeneratorFunction _ -> true
+            | _ -> false)
+
+    // Collect all function names
+    let funcNames =
+        funcStmts |> List.choose (function
+            | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> Some name
+            | _ -> None)
+        |> Set.ofList
+
+    // Collect all declared names in the top-level scope
+    let declaredVars = collectAllDeclaredNames program
+
+    // Collect top-level var names that live on globalThis
+    let globalVarNames =
+        if suppressGlobalVarAssign then Set.empty
+        else
+            mainStmts |> List.collect (function
+                | SVar(name, _) -> [name]
+                | SBlock(stmts) ->
+                    stmts |> List.choose (function SVar(n, _) -> Some n | _ -> None)
+                | _ -> [])
+            |> Set.ofList
+
+    // Initialize context
+    let ctx = { ctx with KnownFunctions = funcNames; DeclaredVars = declaredVars; SuppressGlobalVarAssign = suppressGlobalVarAssign; GlobalVarNames = globalVarNames }
+
+    // Compile function declarations
+    let funcInitCode = funcStmts |> List.map (compileStmt ctx)
+
+    // Emit globalThis assignment for top-level functions
+    let globalFuncNames =
+        if suppressGlobalVarAssign then []
+        else funcNames |> Set.toList
+    let globalSets =
+        if globalFuncNames.IsEmpty then []
+        else
+            globalFuncNames |> List.collect (fun name -> emitGlobalVarSet ctx name)
+
+    // Compile main code
+    // Global vars now write directly to globalThis via the SVar handler,
+    // so no separate emitGlobalVarSet is needed.
+    let compileMainStmt stmt = compileStmt ctx stmt
+
+    let compileMainStmts stmts =
+        match List.rev stmts with
+        | [] -> HL.seqList []
+        | lastStmt :: restRev ->
+            let rest = List.rev restRev
+            let restCompiled = rest |> List.map compileMainStmt
+            let lastCompiled =
+                match lastStmt with
+                | SExpr expr ->
+                    let (e, pre) = compileExpr ctx expr
+                    HL.seqList(pre @ [HL.Return [e]])
+                | other -> compileMainStmt other
+            HL.seqList(restCompiled @ [lastCompiled])
+
+    // Set __this to globalThis for top-level 'this' references
+    let globalThisInit = [HL.Set("__this", HL.Const(NetRuntime.getGlobalThis()))]
+
+    // Build main body
+    let mainBody = HL.seqList (globalThisInit @ funcInitCode @ globalSets @ [compileMainStmts mainStmts])
+
+    let funcs = List.ofSeq ctx.Functions |> List.rev
+
+    // Save FuncTable indices for post-JIT patching
+    let ftIndices = System.Collections.Generic.Dictionary<string, int>()
+    for kv in ctx.FuncTableIndices do
+        ftIndices.[kv.Key] <- kv.Value
+    lastFuncTableIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
+
+    // Hoist var declarations OUTSIDE the LetRec so variables exist before
+    // closures capture them. This is essential for JS var hoisting semantics:
+    // variables are initialized to undefined at the start of the scope.
+    let varHoistNames = collectVarHoistNames mainStmts
+    let varHoistCode = varHoistNames |> List.collect (fun name ->
+        if Set.contains name globalVarNames then
+            emitGlobalVarWrite ctx name jsUndefined
+        else
+            [HL.Set(name, jsUndefined)])
+
+    let mainWithFuncs =
+        if List.isEmpty funcs then mainBody
+        else
+            let letRec = HL.LetRec(funcs, mainBody)
+            if varHoistCode.IsEmpty then letRec
+            else HL.seqList(varHoistCode @ [letRec])
+    { HL.Main = mainWithFuncs }
+
+/// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
+let compileProgram (program: Program) : HL.Expr =
+    let ctx = makeCtx ()
+    let declaredVars = collectAllDeclaredNames program
+    let ctx = { ctx with DeclaredVars = declaredVars }
+    let compileWithReturn stmts =
+        match List.rev stmts with
+        | [] -> HL.seqList []
+        | lastStmt :: restRev ->
+            let rest = List.rev restRev
+            let restCompiled = rest |> List.map (compileStmt ctx)
+            let lastCompiled =
+                match lastStmt with
+                | SExpr expr ->
+                    let (e, pre) = compileExpr ctx expr
+                    HL.seqList(pre @ [HL.Return [e]])
+                | other -> compileStmt ctx other
+            HL.seqList(restCompiled @ [lastCompiled])
+    compileWithReturn program
+
+/// Compile to expression (legacy API)
+let compileToExpr (program: Program) : HL.Expr =
+    compileProgram program
+
+/// Compile to full Module
+let compileToModule (program: Program) : HL.Module =
+    compileProgramToIR program
+
+// ============================================================================
+// Module Graph Compilation
+// ============================================================================
+
+/// Mangle variable names in a statement for module scoping
+let private mangleStmtNames (idx: int) (stmt: Stmt) : Stmt =
+    match stmt with
+    | SFunction(name, ps, body) -> SFunction(sprintf "__m%d_%s" idx name, ps, body)
+    | SAsyncFunction(name, ps, body) -> SAsyncFunction(sprintf "__m%d_%s" idx name, ps, body)
+    | SGeneratorFunction(name, ps, body) -> SGeneratorFunction(sprintf "__m%d_%s" idx name, ps, body)
+    | SVar(name, init) -> SVar(sprintf "__m%d_%s" idx name, init)
+    | SLet(name, init) -> SLet(sprintf "__m%d_%s" idx name, init)
+    | SConst(name, init) -> SConst(sprintf "__m%d_%s" idx name, init)
+    | other -> other
+
+/// Compile a module graph (from ModuleLoader) to a single HL.Module
+let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : HL.Module =
+    let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList
+
+    let mangle (modIdx: int) (name: string) =
+        if modIdx = modules.Length - 1 then name
+        else sprintf "__m%d_%s" modIdx name
+
+    let exportMap =
+        modules |> List.collect (fun m ->
+            let idx = moduleIndex.[m.Path]
+            m.Exports |> Map.toList |> List.map (fun (exported, internalName) ->
+                ((m.Path, exported), mangle idx internalName)))
+        |> Map.ofList
+
+    let allStmts =
+        modules |> List.collect (fun m ->
+            let idx = moduleIndex.[m.Path]
+            let isEntry = idx = modules.Length - 1
+
+            let importBindings =
+                m.Imports |> List.collect (fun (depPath, clause) ->
+                    match clause with
+                    | ImportNamed specs ->
+                        specs |> List.map (fun (imported, local) ->
+                            let resolvedName =
+                                match Map.tryFind (depPath, imported) exportMap with
+                                | Some n -> n
+                                | None -> failwithf "Module '%s' does not export '%s'" depPath imported
+                            let localName = if isEntry then local else mangle idx local
+                            SVar(localName, Some (EVar resolvedName)))
+                    | ImportDefault local ->
+                        let resolvedName =
+                            match Map.tryFind (depPath, "default") exportMap with
+                            | Some n -> n
+                            | None -> failwithf "Module '%s' has no default export" depPath
+                        let localName = if isEntry then local else mangle idx local
+                        [SVar(localName, Some (EVar resolvedName))]
+                    | ImportNamespace local ->
+                        let depMod = modules |> List.find (fun dm -> dm.Path = depPath)
+                        let props =
+                            depMod.Exports |> Map.toList |> List.map (fun (exported, _) ->
+                                let resolvedName = Map.find (depPath, exported) exportMap
+                                (PropName exported, EVar resolvedName))
+                        let localName = if isEntry then local else mangle idx local
+                        [SVar(localName, Some (EObject props))]
+                    | ImportSideEffect -> [])
+
+            let bodyStmts =
+                m.Ast |> List.choose (fun stmt ->
+                    match stmt with
+                    | SImport _ -> None
+                    | SExport(ExportDecl decl) ->
+                        if isEntry then Some decl
+                        else Some (mangleStmtNames idx decl)
+                    | SExport(ExportNames _) -> None
+                    | SExport(ExportFrom _) -> None
+                    | SExport(ExportAllFrom _) -> None
+                    | SExportDefault expr ->
+                        let name = mangle idx "default"
+                        Some (SVar(name, Some expr))
+                    | other ->
+                        if isEntry then Some other
+                        else Some (mangleStmtNames idx other))
+
+            importBindings @ bodyStmts)
+
+    compileProgramToIR allStmts

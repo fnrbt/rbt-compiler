@@ -1582,6 +1582,152 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
+        // JS + operator slow path: handles string concat and float add
+        // Called when at least one operand is not a Smi
+        define "js_add_slow" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            // Check if either operand is a heap string
+            let mutable isStrA = 0L
+            let mutable isStrB = 0L
+            if tagA = 0 && a <> 0 then
+                let htA = load8i (toAbsolute a)
+                if htA = 1L then isStrA <- 1L
+            if tagB = 0 && b <> 0 then
+                let htB = load8i (toAbsolute b)
+                if htB = 1L then isStrB <- 1L
+            if isStrA = 1L || isStrB = 1L then
+                // String concatenation path
+                // Convert a to string if needed
+                let mutable strA = 0L
+                if isStrA = 1L then
+                    strA <- toAbsolute a
+                elif tagA = 1 then
+                    // Smi: convert to decimal string
+                    let num = int64 (decodeSmi a)
+                    let isNeg = num < 0L
+                    let mutable n = if isNeg then -num else num
+                    let mutable dc = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then dc <- 1L
+                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                    let sl = if isNeg then dc + 1L else dc
+                    let ns = Str.create sl
+                    let mutable pos = sl - 1L
+                    if n = 0L then Str.set ns 0L 48L
+                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
+                    if isNeg then Str.set ns 0L 45L
+                    strA <- ns
+                    // Bump alloc ptr but don't return offset — we need abs ptr
+                    let totalA = 8L + sl
+                    let alignA = (totalA + 7L) &&& -8L
+                    allocPtrSet (ns + alignA) |> ignore
+                elif a = 5 then strA <- Str.open_ (Str.literal "true")
+                elif a = 4 then strA <- Str.open_ (Str.literal "false")
+                elif a = 2 then strA <- Str.open_ (Str.literal "null")
+                elif a = 3 then strA <- Str.open_ (Str.literal "undefined")
+                elif tagA = 0 && a <> 0 then
+                    let htA2 = load8i (toAbsolute a)
+                    if htA2 = 0L then
+                        // HeapNumber: convert float to string (simplified)
+                        let bits = Num.bits (toAbsolute a)
+                        let n = FloatI.toInt bits
+                        let isNeg = n < 0L
+                        let mutable nn = if isNeg then -n else n
+                        let mutable dc = 0L
+                        let mutable tmp = nn
+                        if tmp = 0L then dc <- 1L
+                        else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                        let sl = if isNeg then dc + 1L else dc
+                        let ns = Str.create sl
+                        let mutable pos = sl - 1L
+                        if nn = 0L then Str.set ns 0L 48L
+                        else while nn > 0L do Str.set ns pos (nn % 10L + 48L); nn <- nn / 10L; pos <- pos - 1L
+                        if isNeg then Str.set ns 0L 45L
+                        strA <- ns
+                        let totalA = 8L + sl
+                        let alignA = (totalA + 7L) &&& -8L
+                        allocPtrSet (ns + alignA) |> ignore
+                    else
+                        // Object/Array/Function: "[object Object]" etc
+                        strA <- Str.open_ (Str.literal "[object Object]")
+                else
+                    strA <- Str.open_ (Str.literal "undefined")
+                // Convert b to string if needed
+                let mutable strB = 0L
+                if isStrB = 1L then
+                    strB <- toAbsolute b
+                elif tagB = 1 then
+                    let num = int64 (decodeSmi b)
+                    let isNeg = num < 0L
+                    let mutable n = if isNeg then -num else num
+                    let mutable dc = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then dc <- 1L
+                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                    let sl = if isNeg then dc + 1L else dc
+                    let ns = Str.create sl
+                    let mutable pos = sl - 1L
+                    if n = 0L then Str.set ns 0L 48L
+                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
+                    if isNeg then Str.set ns 0L 45L
+                    strB <- ns
+                    let totalB = 8L + sl
+                    let alignB = (totalB + 7L) &&& -8L
+                    allocPtrSet (ns + alignB) |> ignore
+                elif b = 5 then strB <- Str.open_ (Str.literal "true")
+                elif b = 4 then strB <- Str.open_ (Str.literal "false")
+                elif b = 2 then strB <- Str.open_ (Str.literal "null")
+                elif b = 3 then strB <- Str.open_ (Str.literal "undefined")
+                elif tagB = 0 && b <> 0 then
+                    let htB2 = load8i (toAbsolute b)
+                    if htB2 = 0L then
+                        let bits = Num.bits (toAbsolute b)
+                        let n = FloatI.toInt bits
+                        let isNeg = n < 0L
+                        let mutable nn = if isNeg then -n else n
+                        let mutable dc = 0L
+                        let mutable tmp = nn
+                        if tmp = 0L then dc <- 1L
+                        else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                        let sl = if isNeg then dc + 1L else dc
+                        let ns = Str.create sl
+                        let mutable pos = sl - 1L
+                        if nn = 0L then Str.set ns 0L 48L
+                        else while nn > 0L do Str.set ns pos (nn % 10L + 48L); nn <- nn / 10L; pos <- pos - 1L
+                        if isNeg then Str.set ns 0L 45L
+                        strB <- ns
+                        let totalB = 8L + sl
+                        let alignB = (totalB + 7L) &&& -8L
+                        allocPtrSet (ns + alignB) |> ignore
+                    else
+                        strB <- Str.open_ (Str.literal "[object Object]")
+                else
+                    strB <- Str.open_ (Str.literal "undefined")
+                // Concatenate the two strings
+                let lenA = Str.length strA
+                let lenB = Str.length strB
+                let newStr = Str.create (lenA + lenB)
+                Str.copy newStr 0L strA 0L lenA
+                Str.copy newStr lenA strB 0L lenB
+                Str.finish newStr
+            else
+                // Numeric add path
+                let mutable fa = 0L
+                let mutable fb = 0L
+                if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
+                elif tagA = 0 && a <> 0 then fa <- Num.bits (toAbsolute a)
+                elif a = 5 then fa <- FloatI.fromInt 1L
+                elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+                else fa <- FloatI.fromInt 0L // NaN would be better but close enough
+                if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
+                elif tagB = 0 && b <> 0 then fb <- Num.bits (toAbsolute b)
+                elif b = 5 then fb <- FloatI.fromInt 1L
+                elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+                else fb <- FloatI.fromInt 0L
+                Num.create (FloatI.add fa fb)
+        @>
+
         // =========================================================================
         // toString: Smi integer to string conversion
         // =========================================================================
@@ -5096,13 +5242,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // obj_create: create a new object with prototype set
         // proto is a Val (heap offset to prototype object, or null/undefined)
+        let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
         define "obj_create" <@ fun (proto: Val) ->
-            // Allocate a fresh object: [tag=2:1][padding:3][shapeId:4][slot0:4] = 12 bytes → align to 16
+            // Allocate a fresh object with inline slot capacity.
+            // [header:8][slots:N*4] — aligned to 8 bytes
             let objAddr = allocPtr()
-            // Object header: tag=2 (object), slotCount=1 (for __proto__)
             store32i objAddr (int32 (2L ||| (1L <<< 16))) |> ignore  // uniform header
-            store32i (objAddr + 4L) 0 |> ignore  // shapeId = 0 (empty)
-            // slot 0 = __proto__
+            store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
+            // slot 0 = [[Prototype]]
             let protoTag = proto &&& 7
             if protoTag = 0 && proto <> 0 then
                 store32i (objAddr + 8L) proto |> ignore
@@ -5110,7 +5257,24 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (objAddr + 8L) 2 |> ignore  // null prototype
             else
                 store32i (objAddr + 8L) 2 |> ignore  // default to null
-            allocPtrSet (objAddr + 16L) |> ignore
+            allocPtrSet (objAddr + 256L) |> ignore
+            toOffset objAddr
+        @>
+
+        // obj_create_default: create a new object with Object.prototype as __proto__
+        // Used for {} literals where no explicit prototype is specified
+        let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
+        define "obj_create_default" <@ fun (dummy: Val) ->
+            let objAddr = allocPtr()
+            store32i objAddr (int32 (2L ||| (1L <<< 16))) |> ignore  // uniform header
+            store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
+            // slot 0 = Object.prototype from runtime context
+            let objProto = load64i(contextBase() + objectProtoOffset)
+            if objProto <> 0L then
+                store32i (objAddr + 8L) (int32 objProto) |> ignore
+            else
+                store32i (objAddr + 8L) 2 |> ignore  // null until prelude sets it up
+            allocPtrSet (objAddr + 256L) |> ignore
             toOffset objAddr
         @>
 

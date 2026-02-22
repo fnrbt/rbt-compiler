@@ -77,6 +77,7 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
     let core = HLToCore.convert m
+    let core = ClosureConvert.convert core
     let cfg = CoreToCFG.convert core
 
     // Compile each function (may be empty when functions come through Main via LetRec)

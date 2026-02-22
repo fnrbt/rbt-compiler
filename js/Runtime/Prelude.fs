@@ -5,7 +5,7 @@ module Js.Runtime.Prelude
 open System
 open System.IO
 open Js.Lang.Parser
-open Js.Compile.JsToIR
+open Js.Compile.JsToHL
 open Js.Compile.Compile
 open Js.Runtime.NetRuntime
 
@@ -266,6 +266,13 @@ __StringProto.lastIndexOf = function(search) { return $method_str_lastIndexOf($t
 __StringProto.toUpperCase = function() { return $method_str_toUpperCase($this_arg()); };
 __StringProto.toLowerCase = function() { return $method_str_toLowerCase($this_arg()); };
 __StringProto.trim = function() { return $method_str_trim($this_arg()); };
+__StringProto.trimStart = function() { return $method_str_trimStart($this_arg()); };
+__StringProto.trimEnd = function() { return $method_str_trimEnd($this_arg()); };
+__StringProto.substr = function(start, length) {
+    var self = $this_arg();
+    if (length === undefined) length = self.length - start;
+    return $method_str_substr(self, start, length);
+};
 __StringProto.startsWith = function(prefix) { return $method_str_startsWith($this_arg(), prefix); };
 __StringProto.endsWith = function(suffix) { return $method_str_endsWith($this_arg(), suffix); };
 __StringProto.includes = function(search) { return $method_str_includes($this_arg(), search); };
@@ -288,6 +295,35 @@ var String = {
     fromCharCode: function(code) { return $str_fromCharCode(code); },
     fromCodePoint: function(code) { return $str_fromCharCode(code); },
     prototype: __StringProto
+};
+
+var __ObjectProto = {
+    hasOwnProperty: function(key) {
+        var self = $this_arg();
+        return $obj_get_prop_flags(self, key) !== -1;
+    },
+    toString: function() {
+        var self = $this_arg();
+        return $obj_tostring_tag(self);
+    },
+    propertyIsEnumerable: function(key) {
+        var self = $this_arg();
+        var flags = $obj_get_prop_flags(self, key);
+        if (flags === -1) return false;
+        return (flags & 2) !== 0;
+    },
+    isPrototypeOf: function(obj) {
+        var self = $this_arg();
+        var proto = Object.getPrototypeOf(obj);
+        while (proto !== null && proto !== undefined) {
+            if (proto === self) return true;
+            proto = Object.getPrototypeOf(proto);
+        }
+        return false;
+    },
+    valueOf: function() {
+        return $this_arg();
+    }
 };
 
 var Object = {
@@ -335,34 +371,7 @@ var Object = {
     seal: function(obj) { return obj; },
     isFrozen: function(obj) { return false; },
     isSealed: function(obj) { return false; },
-    prototype: {
-        hasOwnProperty: function(key) {
-            var self = $this_arg();
-            return $obj_get_prop_flags(self, key) !== -1;
-        },
-        toString: function() {
-            var self = $this_arg();
-            return $obj_tostring_tag(self);
-        },
-        propertyIsEnumerable: function(key) {
-            var self = $this_arg();
-            var flags = $obj_get_prop_flags(self, key);
-            if (flags === -1) return false;
-            return (flags & 2) !== 0;
-        },
-        isPrototypeOf: function(obj) {
-            var self = $this_arg();
-            var proto = Object.getPrototypeOf(obj);
-            while (proto !== null && proto !== undefined) {
-                if (proto === self) return true;
-                proto = Object.getPrototypeOf(proto);
-            }
-            return false;
-        },
-        valueOf: function() {
-            return $this_arg();
-        }
-    }
+    prototype: __ObjectProto
 };
 
 var __FunctionProto = {
@@ -654,6 +663,7 @@ var __globals = {
     __NumberProto: __NumberProto,
     __BooleanProto: __BooleanProto,
     __ArrayProto: __ArrayProto,
+    __ObjectProto: __ObjectProto,
     __compiledCount: __compiledCount,
     __TypeErrorNullObj: __TypeErrorNullObj,
     __TypeErrorUndefinedObj: __TypeErrorUndefinedObj
@@ -706,7 +716,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
             int64 value.Bits
 
         // Extract and register each global object
-        let globalNames = Js.Compile.JsToIR.getGlobalNames()
+        let globalNames = Js.Compile.JsToHL.getGlobalNames()
         let mutable registered = 0
         for name in globalNames do
             let value = getGlobalProp name
@@ -760,6 +770,10 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         if int32 arrProtoValue <> Js.Value.Tagged.jsUndefined && (arrProtoValue &&& 7L) = 0L then
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ArrayProtoAddr) arrProtoValue
 
+        let objProtoValue = getGlobalProp "__ObjectProto"
+        if int32 objProtoValue <> Js.Value.Tagged.jsUndefined && (objProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr) objProtoValue
+
         // Prebuilt TypeError objects used by native throw trampoline.
         let typeErrorNullValue = getGlobalProp "__TypeErrorNullObj"
         if int32 typeErrorNullValue <> Js.Value.Tagged.jsUndefined && (typeErrorNullValue &&& 7L) = 0L then
@@ -795,9 +809,9 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         printfn "  Prelude failed to return globals object (tag=%d)" tag
 
 /// Check if a name is a global (defined by prelude)
-/// Delegates to JsToIR.isPreludeGlobal — single source of truth
-let isGlobal = Js.Compile.JsToIR.isPreludeGlobal
+/// Delegates to JsToHL.isPreludeGlobal — single source of truth
+let isGlobal = Js.Compile.JsToHL.isPreludeGlobal
 
 /// Get the full list of global names defined by the prelude
-/// Delegates to JsToIR.getGlobalNames — single source of truth
-let getGlobalNames = Js.Compile.JsToIR.getGlobalNames
+/// Delegates to JsToHL.getGlobalNames — single source of truth
+let getGlobalNames = Js.Compile.JsToHL.getGlobalNames

@@ -29,6 +29,8 @@ type Shape = {
     PropertyMap: Dictionary<string, int>
     /// Total number of slots needed for this shape
     SlotCount: int
+    /// True if slot 0 is reserved for [[Prototype]] (not in PropertyMap)
+    HasProto: bool
 }
 
 /// Shape registry manages shape allocation and transitions
@@ -53,11 +55,31 @@ type ShapeRegistry() =
             Transitions = Dictionary()
             PropertyMap = Dictionary()
             SlotCount = 0
+            HasProto = false
+        }
+        shapes.[shapeId] <- shape
+        shape
+
+    /// Proto base shape: slot 0 reserved for [[Prototype]], no named properties
+    /// All proto-having objects transition from this shape
+    let protoBaseShape =
+        let shapeId = (nextCounter <<< 8) ||| heapTagObject
+        nextCounter <- nextCounter + 1L
+        let shape = {
+            Id = shapeId
+            Parent = None
+            PropertyName = None
+            PropertyIndex = -1
+            Transitions = Dictionary()
+            PropertyMap = Dictionary()
+            SlotCount = 1  // slot 0 reserved for proto
+            HasProto = true
         }
         shapes.[shapeId] <- shape
         shape
 
     member _.EmptyShape = emptyShape
+    member _.ProtoBaseShape = protoBaseShape
 
     member _.GetShape(id: int64) =
         match shapes.TryGetValue(id) with
@@ -92,6 +114,7 @@ type ShapeRegistry() =
                     Transitions = Dictionary()
                     PropertyMap = newPropertyMap
                     SlotCount = fromShape.SlotCount + 1
+                    HasProto = fromShape.HasProto
                 }
 
                 shapes.[newShape.Id] <- newShape
@@ -112,6 +135,14 @@ type ShapeRegistry() =
     /// Useful for reconstructing shapes from property lists
     member this.GetOrCreateShape(propertyNames: string list) : Shape =
         let mutable current = emptyShape
+        for name in propertyNames do
+            current <- this.Transition(current, name)
+        current
+
+    /// Get shape by walking transition chain from protoBaseShape
+    /// Slot 0 is reserved for [[Prototype]], user properties start at slot 1
+    member this.GetOrCreateShapeWithProto(propertyNames: string list) : Shape =
+        let mutable current = protoBaseShape
         for name in propertyNames do
             current <- this.Transition(current, name)
         current
