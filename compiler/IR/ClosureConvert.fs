@@ -33,6 +33,11 @@ type private FreshGen() =
     member _.Fresh(prefix: string) : C.Var =
         counter <- counter + 1
         sprintf "%s%s%d" prefix ccPrefix counter
+    /// Generate a capturable variable (no __cc$ marker, so isSourceVar returns true).
+    /// Used for materialized sibling closure vars that nested closures need to capture.
+    member _.FreshCapturable(prefix: string) : C.Var =
+        counter <- counter + 1
+        sprintf "%s$sib%d" prefix counter
 
 // ============================================================================
 // Free variable analysis
@@ -412,6 +417,70 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     | C.SJsArraySet(arr, idx, v) -> C.SJsArraySet(rewriteExpr ctx arr, rewriteExpr ctx idx, rewriteExpr ctx v)
     | C.SStoreBox(b, v) -> C.SStoreBox(rewriteExpr ctx b, rewriteExpr ctx v)
 
+// ============================================================================
+// Pre-replacement of EFuncAddr → EVar for outer sibling closures
+// ============================================================================
+
+/// Replace EFuncAddr(name) → EVar(closVar) for names in the map.
+/// Also converts ECall(EFuncAddr(name), args) → EClosureCall(EVar(closVar), args).
+let rec private preSibExpr (m: Map<string, C.Var>) (e: C.Expr) : C.Expr =
+    match e with
+    | C.EFuncAddr name ->
+        match Map.tryFind name m with Some v -> C.EVar v | None -> e
+    | C.ECall(C.EFuncAddr name, args) when Map.containsKey name m ->
+        C.EClosureCall(C.EVar(Map.find name m), List.map (preSibExpr m) args)
+    | C.ECall(f, args) -> C.ECall(preSibExpr m f, List.map (preSibExpr m) args)
+    | C.EClosureCall(f, args) -> C.EClosureCall(preSibExpr m f, List.map (preSibExpr m) args)
+    | C.EPrim(op, args) -> C.EPrim(op, List.map (preSibExpr m) args)
+    | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map (preSibExpr m) args)
+    | C.EBuiltin(n, args) -> C.EBuiltin(n, List.map (preSibExpr m) args)
+    | C.EIntrinsic(i, args) -> C.EIntrinsic(i, List.map (preSibExpr m) args)
+    | C.EJsNewArray elems -> C.EJsNewArray(List.map (preSibExpr m) elems)
+    | C.EJsNewObject props -> C.EJsNewObject(List.map (fun (k, v) -> (k, preSibExpr m v)) props)
+    | C.ELoad(w, p) -> C.ELoad(w, preSibExpr m p)
+    | C.EJsPropGet(o, p) -> C.EJsPropGet(preSibExpr m o, p)
+    | C.EJsPropGetDyn(o, k) -> C.EJsPropGetDyn(preSibExpr m o, preSibExpr m k)
+    | C.EJsArrayGet(a, i) -> C.EJsArrayGet(preSibExpr m a, preSibExpr m i)
+    | C.EICGet(o, h, ic) -> C.EICGet(preSibExpr m o, h, ic)
+    | C.EAllocBox e -> C.EAllocBox(preSibExpr m e)
+    | C.ELoadBox e -> C.ELoadBox(preSibExpr m e)
+    | C.EMakeClosure(n, c) -> C.EMakeClosure(n, List.map (preSibExpr m) c)
+    | _ -> e
+
+let private preSibStmt (m: Map<string, C.Var>) (s: C.Stmt) : C.Stmt =
+    let r = preSibExpr m
+    match s with
+    | C.SLet(v, e) -> C.SLet(v, r e)
+    | C.SSet(v, e) -> C.SSet(v, r e)
+    | C.SDo e -> C.SDo(r e)
+    | C.SStore(w, p, v) -> C.SStore(w, r p, r v)
+    | C.SJsPropSet(o, p, v) -> C.SJsPropSet(r o, p, r v)
+    | C.SJsPropSetDyn(o, k, v) -> C.SJsPropSetDyn(r o, r k, r v)
+    | C.SJsArraySet(a, i, v) -> C.SJsArraySet(r a, r i, r v)
+    | C.SStoreBox(b, v) -> C.SStoreBox(r b, r v)
+
+let rec private preSibTerm (m: Map<string, C.Var>) (t: C.Term) : C.Term =
+    if Map.isEmpty m then t
+    else
+    let re = preSibExpr m
+    let rt = preSibTerm m
+    match t with
+    | C.THalt e -> C.THalt(re e)
+    | C.TSeq(stmts, term) -> C.TSeq(List.map (preSibStmt m) stmts, rt term)
+    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rt t1, rt t2)
+    | C.TIf(c, th, el) -> C.TIf(re c, rt th, rt el)
+    | C.TBlock b -> C.TBlock(rt b)
+    | C.TLoop b -> C.TLoop(rt b)
+    | C.TBreak(n, vs) -> C.TBreak(n, List.map re vs)
+    | C.TContinue(n, vs) -> C.TContinue(n, List.map re vs)
+    | C.TReturn vs -> C.TReturn(List.map re vs)
+    | C.TThrow(tag, vs) -> C.TThrow(tag, List.map re vs)
+    | C.TLetRec(funs, body) ->
+        C.TLetRec(funs |> List.map (fun f -> { f with Body = rt f.Body }), rt body)
+    | C.TTry(body, exn, handler) -> C.TTry(rt body, exn, rt handler)
+    | C.TAwait(e, ap, r, k) -> C.TAwait(re e, ap, r, rt k)
+    | C.TYield(e, gs, r, k) -> C.TYield(re e, gs, r, rt k)
+
 let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     match t with
     | C.THalt e -> C.THalt(rewriteExpr ctx e)
@@ -430,7 +499,36 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         C.TTry(rewriteTerm ctx body, exnVar, rewriteTerm ctx handler)
     | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
     | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
-    | C.TLetRec(funs, body) -> convertLetRec ctx funs body
+    | C.TLetRec(funs, body) ->
+        if Map.isEmpty ctx.EscapingSiblingCaptures then
+            convertLetRec ctx funs body
+        else
+            // Outer escaping siblings exist. Nested closures may reference them via
+            // EFuncAddr, but those functions are closure-converted and need __env.
+            // Materialize outer sibling closures as local bindings and pre-replace
+            // EFuncAddr references so free-var analysis can track them properly.
+            let siblingInfo =
+                ctx.EscapingSiblingCaptures |> Map.toList |> List.map (fun (name, captures) ->
+                    let closVar = ctx.Gen.FreshCapturable(name + "_sib")
+                    let captureExprs = captures |> List.map (resolveForCapture ctx)
+                    (name, closVar, C.SLet(closVar, C.EMakeClosure(name, captureExprs))))
+            let nameToVar =
+                siblingInfo |> List.fold (fun acc (name, closVar, _) ->
+                    Map.add name closVar acc) Map.empty
+            let stmts = siblingInfo |> List.map (fun (_, _, stmt) -> stmt)
+            // Pre-replace EFuncAddr(sibling) → EVar(closVar) in nested function bodies
+            let funs' = funs |> List.map (fun f ->
+                { f with Body = preSibTerm nameToVar f.Body })
+            let body' = preSibTerm nameToVar body
+            let newClosureVars =
+                siblingInfo |> List.fold (fun acc (name, closVar, _) ->
+                    Map.add name closVar acc) ctx.ClosureVars
+            let newCtx = {
+                ctx with
+                    ClosureVars = newClosureVars
+                    EscapingSiblingCaptures = Map.empty
+            }
+            C.TSeq(stmts, convertLetRec newCtx funs' body')
 
 /// Handle a TLetRec node.
 ///
@@ -572,10 +670,10 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
         }
 
         // Rewrite "other" function bodies (non-escaping + escaping-no-capture)
+        // Use allBoxedVars (not filtered by fv) because non-escaping functions may create
+        // inline closures for escaping siblings that need boxed var pointers as captures.
         let rwOther = otherFuns |> List.map (fun f ->
-            let fv = Map.find f.Name freeVarsMap
-            let relevantBoxedVars = allBoxedVars |> Map.filter (fun k _ -> Set.contains k fv)
-            { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false } f.Body })
+            { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false } f.Body })
 
         // Shared env layout for all escaping functions in the group
         let sharedEnvVars =
