@@ -544,6 +544,135 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             ])
         ]
         normOne "na" Reg.RAX "nb_chk" @ normOne "nb" Reg.RCX nextLabel
+    // Helper: relational operator with Smi, string (lexicographic), and float paths
+    let jsRelational a b smiCC strCC strLenCC floatCC =
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(andImm32 Reg.RDX 1)
+            LabelBlock [
+                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
+                ("smi_chkB", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "float", "smi")
+                ])
+                ("smi", seqList [
+                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+                    Instr(smiCC Reg.RAX)
+                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                    Instr(X64.addImm32 Reg.RAX 4)
+                    Goto "done"
+                ])
+                // String check: if A is heap string, check if B is too
+                ("float", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "chk_a_str", "float_a_smi")
+                ])
+                ("chk_a_str", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                ])
+                ("chk_a_str2", Br(Cond.CNotZero(Reg.RDX), "float_a_heap", "chk_b_str"))
+                ("chk_b_str", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("chk_b_heap", Br(Cond.CNotZero(Reg.RDX), "float_a_heap", "chk_b_str_tag"))
+                ("chk_b_str_tag", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                ])
+                ("chk_b_str2", Br(Cond.CNotZero(Reg.RDX), "float_a_heap", "str_cmp"))
+                // Both strings: lexicographic comparison
+                ("str_cmp", seqList [
+                    Instr(X64.addRegReg Reg.RAX Reg.R14)
+                    Instr(X64.addRegReg Reg.RCX Reg.R14)
+                    Instr(movRegMem Reg.R8 Reg.RAX)
+                    Instr(X64.shrImm Reg.R8 16)
+                    Instr(andImm32 Reg.R8 0xFFFF)
+                    Instr(movRegMem Reg.R9 Reg.RCX)
+                    Instr(X64.shrImm Reg.R9 16)
+                    Instr(andImm32 Reg.R9 0xFFFF)
+                    Instr(X64.movRegReg Reg.RDX Reg.R8)
+                ])
+                ("str_min", Br(Cond.CBelow(Reg.R9, Reg.RDX), "str_use_b", "str_loop_init"))
+                ("str_use_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.R9)
+                    Goto "str_loop_init"
+                ])
+                ("str_loop_init", seqList [
+                    Instr(X64.addImm32 Reg.RAX 4)
+                    Instr(X64.addImm32 Reg.RCX 4)
+                ])
+                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "str_len_cmp", "str_loop_body"))
+                ("str_loop_body", seqList [
+                    Instr(movzxRegMemWord Reg.R10 Reg.RAX)
+                    Instr(movzxRegMemWord Reg.R11 Reg.RCX)
+                ])
+                ("str_char_eq", Br(Cond.CEqual(Reg.R10, Reg.R11), "str_next", "str_diff"))
+                ("str_diff", seqList [
+                    Instr(X64.cmpRegReg Reg.R10 Reg.R11)
+                    Instr(strCC Reg.RAX)
+                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                    Instr(X64.addImm32 Reg.RAX 4)
+                    Goto "done"
+                ])
+                ("str_next", seqList [
+                    Instr(X64.addImm32 Reg.RAX 2)
+                    Instr(X64.addImm32 Reg.RCX 2)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Goto "str_loop_test"
+                ])
+                ("str_len_cmp", seqList [
+                    Instr(X64.cmpRegReg Reg.R8 Reg.R9)
+                    Instr(strLenCC Reg.RAX)
+                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                    Instr(X64.addImm32 Reg.RAX 4)
+                    Goto "done"
+                ])
+                // Numeric float paths
+                ("float_a_smi", seqList [
+                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
+                    Goto "float_cvtB"
+                ])
+                ("float_a_heap", seqList [
+                    Instr(X64.addRegReg Reg.RAX Reg.R14)
+                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
+                    Goto "float_cvtB"
+                ])
+                ("float_cvtB", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
+                ])
+                ("float_b_smi", seqList [
+                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
+                    Goto "float_op"
+                ])
+                ("float_b_heap", seqList [
+                    Instr(X64.addRegReg Reg.RCX Reg.R14)
+                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
+                    Goto "float_op"
+                ])
+                ("float_op", seqList [
+                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
+                    Instr(floatCC Reg.RAX)
+                    Instr(movzxRegByte Reg.RAX Reg.RAX)
+                    Instr(X64.addImm32 Reg.RAX 4)
+                    Goto "done"
+                ])
+                ("done", Nil)
+            ]
+        ]
     match primop, args with
     // Sized arithmetic operations
     | LowOp(IAdd W32), [a; b] ->
@@ -1786,249 +1915,13 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             ]
         ]
 
-    | LowJsOp(JsLt), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
-            LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
-                ("smi_chkB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-                    Instr(setl Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(setb Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("done", Nil)
-            ]
-        ]
+    | LowJsOp(JsLt), [a; b] -> jsRelational a b setl setb setb setb
 
-    | LowJsOp(JsLe), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
-            LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
-                ("smi_chkB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-                    Instr(setle Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(setbe Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("done", Nil)
-            ]
-        ]
+    | LowJsOp(JsLe), [a; b] -> jsRelational a b setle setb setbe setbe
 
-    | LowJsOp(JsGt), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
-            LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
-                ("smi_chkB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-                    Instr(setg Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(seta Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("done", Nil)
-            ]
-        ]
+    | LowJsOp(JsGt), [a; b] -> jsRelational a b setg seta seta seta
 
-    | LowJsOp(JsGe), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.RAX
-            loadAtomTo ctx b Reg.RCX
-            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
-            LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "float", "smi_chkB"))
-                ("smi_chkB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-                    Instr(setge Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(setae Reg.RAX)
-                    Instr(movzxRegByte Reg.RAX Reg.RAX)
-                    Instr(X64.addImm32 Reg.RAX 4)
-                    Goto "done"
-                ])
-                ("done", Nil)
-            ]
-        ]
+    | LowJsOp(JsGe), [a; b] -> jsRelational a b setge seta setae setae
 
     | LowJsOp(JsNeg), [a] ->
         // Negate: Smi fast path (2 - x) and HeapNumber float path (0.0 - x)
