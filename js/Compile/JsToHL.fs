@@ -1331,17 +1331,16 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync isGenerator
 
     // Always hoist var declarations to the top of the function body.
-    // Same fix as compileFunctionDecl — prevents SLet/SSet scope leak in HLToCore.
+    // Use HL.Let (not HL.Set) so HLToCore always emits SLet for these,
+    // even if the same name exists in an outer scope. This prevents
+    // inner function locals from being confused with outer variables.
     let innerFuncs = List.ofSeq innerCtx.Functions
-    let varHoist = collectVarHoistNames body
-                   |> List.map (fun name -> HL.Set(name, jsUndefined))
+    let varHoistNames = collectVarHoistNames body
+    let innerBody =
+        if List.isEmpty innerFuncs then bodyExpr
+        else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
     let fullBody =
-        if List.isEmpty innerFuncs then
-            if varHoist.IsEmpty then bodyExpr
-            else HL.seqList(varHoist @ [bodyExpr])
-        else
-            if varHoist.IsEmpty then HL.LetRec(innerFuncs |> List.rev, bodyExpr)
-            else HL.seqList(varHoist @ [HL.LetRec(innerFuncs |> List.rev, bodyExpr)])
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames innerBody
 
     // Add to parent Functions as LetRec binding
     ctx.Functions.Add((funcName, allParams, restParam, fullBody))
@@ -1789,20 +1788,16 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
     let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync isGenerator
 
     // Always hoist var declarations to the top of the function body.
-    // This is required for correctness: HLToCore tracks declarations linearly,
-    // so a `var x` in one if-branch would leak its SLet→SSet status into
-    // sibling else-branches, causing SSet to an undeclared variable.
-    // Hoisting ensures all var names get SLet at the top, then SSet in branches.
+    // Use HL.Let (not HL.Set) so HLToCore always emits SLet for these,
+    // even if the same name exists in an outer scope. This prevents
+    // inner function locals from being confused with outer variables.
     let innerFuncs = List.ofSeq innerCtx.Functions
-    let varHoist = collectVarHoistNames body
-                   |> List.map (fun name -> HL.Set(name, jsUndefined))
+    let varHoistNames = collectVarHoistNames body
+    let innerBody =
+        if List.isEmpty innerFuncs then bodyExpr
+        else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
     let fullBody =
-        if List.isEmpty innerFuncs then
-            if varHoist.IsEmpty then bodyExpr
-            else HL.seqList(varHoist @ [bodyExpr])
-        else
-            if varHoist.IsEmpty then HL.LetRec(innerFuncs |> List.rev, bodyExpr)
-            else HL.seqList(varHoist @ [HL.LetRec(innerFuncs |> List.rev, bodyExpr)])
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames innerBody
 
     // Add to parent's Functions list
     ctx.Functions.Add((name, allParams, restParam, fullBody))

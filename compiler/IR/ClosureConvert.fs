@@ -336,6 +336,12 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
     // EFuncAddr in non-call position — rewrite to closure variable when escaping
     | C.EFuncAddr name ->
+        // Self-reference in value position: __env IS the closure for the current function.
+        // Without this, EFuncAddr returns a raw code address that segfaults when called
+        // via EClosureCall (e.g., passing `next` to a callback: `fn(next)`).
+        if ctx.CurrentFunc = Some name && ctx.IsEscaping then
+            C.EVar envIdent
+        else
         match Map.tryFind name ctx.ClosureVars with
         | Some closVar -> C.EVar closVar
         | None ->
@@ -552,6 +558,25 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             let fv = Map.find name freeVarsMap
             eprintfn "[CC]   %s free(%d): %s  params: %s" name (Set.count fv) (fv |> Set.toList |> List.map id |> String.concat ", ") ((funs |> List.find (fun f -> f.Name = name)).Params |> List.map id |> String.concat ", ")
 
+    // Promote non-escaping functions that mutate their own captured (free) variables
+    // or have nested functions that do. Without this, CoreToCFG would pass the captured
+    // variables by value, breaking shared mutable state across function boundaries.
+    // Example: IIFE capturing `count` where a nested callback does `count = count - 1`.
+    let crossBoundaryPromoted =
+        funs |> List.fold (fun acc f ->
+            if Set.contains f.Name initialEscaping then acc
+            else
+                let fv = Map.find f.Name freeVarsMap
+                let bodyMuts = mutatedVarsTerm f.Body
+                if Set.isEmpty (Set.intersect fv bodyMuts) then acc
+                else Set.add f.Name acc
+        ) Set.empty
+    let initialEscaping =
+        if Set.isEmpty crossBoundaryPromoted then initialEscaping
+        else
+            eprintfn "[CC] Promoting due to cross-boundary mutation: %s" (crossBoundaryPromoted |> Set.toList |> String.concat ", ")
+            Set.union initialEscaping crossBoundaryPromoted
+
     // Compute which free vars need boxing (captured by escaping functions AND mutated).
     // Iterate to fixed point: promoting a non-escaping function to escaping may introduce
     // new boxed variables, which may require promoting more functions.
@@ -696,8 +721,8 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
         let body' = rewriteTerm contCtx body
 
         let boxAllocStmts =
-            newBoxedVars |> Map.toList |> List.map (fun (_, boxName) ->
-                C.SLet(boxName, C.EAllocBox(C.EUndefined)))
+            newBoxedVars |> Map.toList |> List.map (fun (origVar, boxName) ->
+                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
 
         // Create closures — all use shared capture list (union of group free vars)
         let sharedCaptureExprs = sharedCaptureList |> List.map (resolveForCapture contCtx)

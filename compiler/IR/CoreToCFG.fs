@@ -483,7 +483,24 @@ type ConvertCtx = {
     LambdaLifted: Map<string, string list>
     /// When set, we're inside a LetRec function body — Return redirects here
     LetRecReturn: LetRecReturnInfo option
+    /// Renamed extracted functions: original name → unique name (prevents label collisions
+    /// when multiple LetRec scopes define functions with the same name, e.g. inner "get")
+    FuncRenames: Map<string, string>
+    /// Track all function names already used as code labels to detect collisions
+    UsedFuncNames: System.Collections.Generic.HashSet<string>
 }
+
+/// Resolve a function name through the rename map
+let private resolveFunc (ctx: ConvertCtx) (name: string) =
+    match Map.tryFind name ctx.FuncRenames with Some n -> n | None -> name
+
+/// Get a unique label name for an extracted function, renaming only on collision
+let private uniqueFuncLabel (ctx: ConvertCtx) (name: string) : string =
+    if ctx.UsedFuncNames.Add(name) then name  // first use — no collision
+    else  // collision — generate unique name
+        let unique = ctx.Gen.FreshVar(name + "$u")
+        ctx.UsedFuncNames.Add(unique) |> ignore
+        unique
 
 // ============================================================================
 // Core.Expr → CfgIR.Atom
@@ -549,7 +566,7 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
         let ps = props |> List.map (fun (k, v) -> (k, exprToAtom ctx v))
         bb.Emit(SLet([r], EJsNewObject ps))
     | C.EFuncAddr name ->
-        bb.Emit(SLet([r], EFuncAddr name))
+        bb.Emit(SLet([r], EFuncAddr(resolveFunc ctx name)))
     | C.EICGet(obj, h, ic) ->
         let o = exprToAtom ctx obj
         bb.Emit(SLet([r], EICGet(o, h, ic)))
@@ -566,14 +583,15 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
             bb.FinishAndStartBlock(TGoto info.EntryBlock, contBlock)
             bb.Emit(SLet([r], EAtom(AVar info.RetValVar)))
         | None ->
+            let resolvedFunc = resolveFunc ctx func
             let argAtoms = args |> List.map (exprToAtom ctx)
             // Lambda-lifted functions get their captures appended as extra args
             match Map.tryFind func ctx.LambdaLifted with
             | Some captures ->
                 let captureAtoms = captures |> List.map (fun c -> AVar c)
-                bb.Emit(SCall(r, func, argAtoms @ captureAtoms))
+                bb.Emit(SCall(r, resolvedFunc, argAtoms @ captureAtoms))
             | None ->
-                bb.Emit(SCall(r, func, argAtoms))
+                bb.Emit(SCall(r, resolvedFunc, argAtoms))
     | C.ECall(addr, args) ->
         let a = exprToAtom ctx addr
         let argAtoms = args |> List.map (exprToAtom ctx)
@@ -590,7 +608,7 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
         bb.Emit(SIntrinsic(r, intr, argAtoms))
     | C.EMakeClosure(f, caps) ->
         let capAtoms = caps |> List.map (exprToAtom ctx)
-        bb.Emit(SLet([r], EMakeClosure(f, capAtoms)))
+        bb.Emit(SLet([r], EMakeClosure(resolveFunc ctx f, capAtoms)))
     | C.EEnvGet slot ->
         bb.Emit(SLet([r], EEnvGet slot))
     | C.EAllocBox e ->
@@ -792,8 +810,17 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let ext = initialExtractable |> List.filter (fun f -> not (Set.contains f.Name capNames))
                 let cap = funs |> List.filter (fun f -> Set.contains f.Name capNames)
                 ext, cap
-        // Extract functions with no free variables as separate CoreFunDef
+        // Extract functions with no free variables as separate CoreFunDef.
+        // Use unique names to prevent label collisions when multiple LetRec
+        // scopes define functions with the same name (e.g., inner "get").
+        let extractRenames =
+            extractable |> List.fold (fun acc (f: C.FunDef) ->
+                let unique = uniqueFuncLabel ctx f.Name
+                if unique = f.Name then acc  // no collision, no rename needed
+                else Map.add f.Name unique acc) Map.empty
+        let extractCtxRenames = Map.foldBack Map.add extractRenames ctx.FuncRenames
         for f in extractable do
+            let uniqueName = match Map.tryFind f.Name extractRenames with Some n -> n | None -> f.Name
             let innerBb = BlockBuilder(ctx.Gen)
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
@@ -805,11 +832,13 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 LetRecBindings = Map.empty
                 LambdaLifted = Map.empty
                 LetRecReturn = None
+                FuncRenames = extractCtxRenames
+                UsedFuncNames = ctx.UsedFuncNames
             }
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             ctx.ExtraFunctions.Add({
-                Name = f.Name
+                Name = uniqueName
                 Params = f.Params
                 Blocks = innerBb.GetBlocks()
                 Entry = entryId
@@ -860,12 +889,21 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     lifted, kept
 
         // Lambda-lifted functions: extract as standalone with captures as extra params
+        let lambdaLiftedRenames =
+            lambdaLifted |> List.fold (fun acc (f: C.FunDef) ->
+                let unique = uniqueFuncLabel ctx f.Name
+                if unique = f.Name then acc
+                else Map.add f.Name unique acc) Map.empty
         let lambdaLiftedMap =
             lambdaLifted |> List.map (fun f ->
                 let captures = Map.find f.Name freeVarsMap |> Set.toList
                 (f.Name, captures)) |> Map.ofList
 
+        // Merge all renames so far
+        let allRenames = Map.foldBack Map.add lambdaLiftedRenames extractCtxRenames
+
         for f in lambdaLifted do
+            let uniqueName = match Map.tryFind f.Name lambdaLiftedRenames with Some n -> n | None -> f.Name
             let captures = Map.find f.Name lambdaLiftedMap
             let renamedBody = prefixLocalVars ctx.Gen f.Body
             let innerBb = BlockBuilder(ctx.Gen)
@@ -879,17 +917,27 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 LetRecBindings = Map.empty
                 LambdaLifted = lambdaLiftedMap
                 LetRecReturn = None
+                FuncRenames = allRenames
+                UsedFuncNames = ctx.UsedFuncNames
             }
             let result = convertTerm innerCtx renamedBody
             let _ = innerBb.Finish(THalt result)
             ctx.ExtraFunctions.Add({
-                Name = f.Name
+                Name = uniqueName
                 Params = f.Params @ captures
                 Blocks = innerBb.GetBlocks()
                 Entry = entryId
             })
 
+        let capExtRenames =
+            capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
+                let unique = uniqueFuncLabel ctx f.Name
+                if unique = f.Name then acc
+                else Map.add f.Name unique acc) Map.empty
+        let allRenames = Map.foldBack Map.add capExtRenames allRenames
+
         for f in capturableExtractable do
+            let uniqueName = match Map.tryFind f.Name capExtRenames with Some n -> n | None -> f.Name
             let innerBb = BlockBuilder(ctx.Gen)
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
@@ -901,19 +949,23 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 LetRecBindings = Map.empty
                 LambdaLifted = Map.empty
                 LetRecReturn = None
+                FuncRenames = allRenames
+                UsedFuncNames = ctx.UsedFuncNames
             }
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             ctx.ExtraFunctions.Add({
-                Name = f.Name
+                Name = uniqueName
                 Params = f.Params
                 Blocks = innerBb.GetBlocks()
                 Entry = entryId
             })
 
         // Handle remaining capturable functions with inline dispatch
-        let ctx = if lambdaLiftedMap.IsEmpty then ctx
-                  else { ctx with LambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted }
+        let ctx = { ctx with
+                        LambdaLifted = if lambdaLiftedMap.IsEmpty then ctx.LambdaLifted
+                                       else Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
+                        FuncRenames = allRenames }
         if capturableInline.IsEmpty then
             convertTerm ctx body
         else
@@ -1067,6 +1119,8 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
         LetRecBindings = Map.empty
         LambdaLifted = Map.empty
         LetRecReturn = None
+        FuncRenames = Map.empty
+        UsedFuncNames = System.Collections.Generic.HashSet<string>()
     }
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
@@ -1088,6 +1142,8 @@ let convert (m: C.Module) : CoreModule =
         LetRecBindings = Map.empty
         LambdaLifted = Map.empty
         LetRecReturn = None
+        FuncRenames = Map.empty
+        UsedFuncNames = System.Collections.Generic.HashSet<string>()
     }
     let mainResult = convertTerm ctx m.Main
     let _ = bb.Finish(THalt mainResult)
