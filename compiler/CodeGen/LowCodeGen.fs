@@ -591,7 +591,12 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 ("chk_b_str2", Br(Cond.CNotZero(Reg.RDX), "float_a_heap", "str_cmp"))
                 // Both strings: lexicographic comparison
+                // Save allocatable registers used as scratch (R8-R11)
                 ("str_cmp", seqList [
+                    Instr(X64.push Reg.R8)
+                    Instr(X64.push Reg.R9)
+                    Instr(X64.push Reg.R10)
+                    Instr(X64.push Reg.R11)
                     Instr(X64.addRegReg Reg.RAX Reg.R14)
                     Instr(X64.addRegReg Reg.RCX Reg.R14)
                     Instr(movRegMem Reg.R8 Reg.RAX)
@@ -622,6 +627,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(strCC Reg.RAX)
                     Instr(movzxRegByte Reg.RAX Reg.RAX)
                     Instr(X64.addImm32 Reg.RAX 4)
+                    Instr(X64.pop Reg.R11)
+                    Instr(X64.pop Reg.R10)
+                    Instr(X64.pop Reg.R9)
+                    Instr(X64.pop Reg.R8)
                     Goto "done"
                 ])
                 ("str_next", seqList [
@@ -635,6 +644,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(strLenCC Reg.RAX)
                     Instr(movzxRegByte Reg.RAX Reg.RAX)
                     Instr(X64.addImm32 Reg.RAX 4)
+                    Instr(X64.pop Reg.R11)
+                    Instr(X64.pop Reg.R10)
+                    Instr(X64.pop Reg.R9)
+                    Instr(X64.pop Reg.R8)
                     Goto "done"
                 ])
                 // Numeric float paths
@@ -1574,7 +1587,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("b_str_chk", Br(Cond.CNotZero(Reg.RDX), "false", "str_compare"))
                 // Both are strings. Compare content.
                 // RAX = offset a (tag 0), RCX = offset b (tag 0)
+                // Save allocatable registers used as scratch (R8, R9)
                 ("str_compare", seqList [
+                    Instr(X64.push Reg.R8)
+                    Instr(X64.push Reg.R9)
                     Instr(X64.addRegReg Reg.RAX Reg.R14)  // abs ptr a
                     Instr(X64.addRegReg Reg.RCX Reg.R14)  // abs ptr b
                     // Read lengths from headers (bits 16-31 of 32-bit header)
@@ -1586,24 +1602,35 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(andImm32 Reg.R8 0xFFFF)          // length b
                     Instr(X64.cmpRegReg Reg.RDX Reg.R8)
                 ])
-                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "false", "str_loop_init"))
+                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "str_exit_false", "str_loop_init"))
                 // Same length (RDX). Point to first char (offset 4).
                 ("str_loop_init", seqList [
                     Instr(X64.addImm32 Reg.RAX 4)
                     Instr(X64.addImm32 Reg.RCX 4)
                 ])
-                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "true", "str_cmp_char"))
+                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "str_exit_true", "str_cmp_char"))
                 ("str_cmp_char", seqList [
                     Instr(movzxRegMemWord Reg.R8 Reg.RAX)  // char a
                     Instr(movzxRegMemWord Reg.R9 Reg.RCX)  // char b
                     Instr(X64.cmpRegReg Reg.R8 Reg.R9)
                 ])
-                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "false", "str_next"))
+                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "str_exit_false", "str_next"))
                 ("str_next", seqList [
                     Instr(X64.addImm32 Reg.RAX 2)
                     Instr(X64.addImm32 Reg.RCX 2)
                     Instr(X64.subImm32 Reg.RDX 1)
                     Goto "str_loop_test"
+                ])
+                // String comparison exit paths (restore R8/R9 before shared labels)
+                ("str_exit_true", seqList [
+                    Instr(X64.pop Reg.R9)
+                    Instr(X64.pop Reg.R8)
+                    Goto "true"
+                ])
+                ("str_exit_false", seqList [
+                    Instr(X64.pop Reg.R9)
+                    Instr(X64.pop Reg.R8)
+                    Goto "false"
                 ])
                 // Numeric float comparison path
                 ("float", seqList [
@@ -1706,7 +1733,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 ("b_str_chk", Br(Cond.CNotZero(Reg.RDX), "true", "str_compare"))
                 // String content comparison (inverted result)
+                // Save allocatable registers used as scratch (R8, R9)
                 ("str_compare", seqList [
+                    Instr(X64.push Reg.R8)
+                    Instr(X64.push Reg.R9)
                     Instr(X64.addRegReg Reg.RAX Reg.R14)
                     Instr(X64.addRegReg Reg.RCX Reg.R14)
                     Instr(movRegMem Reg.RDX Reg.RAX)
@@ -1717,23 +1747,34 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(andImm32 Reg.R8 0xFFFF)
                     Instr(X64.cmpRegReg Reg.RDX Reg.R8)
                 ])
-                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "true", "str_loop_init"))
+                ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "str_exit_true", "str_loop_init"))
                 ("str_loop_init", seqList [
                     Instr(X64.addImm32 Reg.RAX 4)
                     Instr(X64.addImm32 Reg.RCX 4)
                 ])
-                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "false", "str_cmp_char"))
+                ("str_loop_test", Br(Cond.CZero(Reg.RDX), "str_exit_false", "str_cmp_char"))
                 ("str_cmp_char", seqList [
                     Instr(movzxRegMemWord Reg.R8 Reg.RAX)
                     Instr(movzxRegMemWord Reg.R9 Reg.RCX)
                     Instr(X64.cmpRegReg Reg.R8 Reg.R9)
                 ])
-                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "true", "str_next"))
+                ("str_char_cmp", Br(Cond.CNotEqual(Reg.R8, Reg.R9), "str_exit_true", "str_next"))
                 ("str_next", seqList [
                     Instr(X64.addImm32 Reg.RAX 2)
                     Instr(X64.addImm32 Reg.RCX 2)
                     Instr(X64.subImm32 Reg.RDX 1)
                     Goto "str_loop_test"
+                ])
+                // String comparison exit paths (restore R8/R9 before shared labels)
+                ("str_exit_true", seqList [
+                    Instr(X64.pop Reg.R9)
+                    Instr(X64.pop Reg.R8)
+                    Goto "true"
+                ])
+                ("str_exit_false", seqList [
+                    Instr(X64.pop Reg.R9)
+                    Instr(X64.pop Reg.R8)
+                    Goto "false"
                 ])
                 // Numeric float comparison
                 ("float", seqList [
