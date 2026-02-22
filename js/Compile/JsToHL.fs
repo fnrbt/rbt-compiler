@@ -1330,15 +1330,16 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // Compile function body
     let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync isGenerator
 
-    // Wrap inner functions in LetRec if any, with var hoisting outside the LetRec
+    // Always hoist var declarations to the top of the function body.
+    // Same fix as compileFunctionDecl — prevents SLet/SSet scope leak in HLToCore.
     let innerFuncs = List.ofSeq innerCtx.Functions
+    let varHoist = collectVarHoistNames body
+                   |> List.map (fun name -> HL.Set(name, jsUndefined))
     let fullBody =
-        if List.isEmpty innerFuncs then bodyExpr
+        if List.isEmpty innerFuncs then
+            if varHoist.IsEmpty then bodyExpr
+            else HL.seqList(varHoist @ [bodyExpr])
         else
-            // Hoist var declarations outside the LetRec so variables exist before
-            // closures capture them
-            let varHoist = collectVarHoistNames body
-                           |> List.map (fun name -> HL.Set(name, jsUndefined))
             if varHoist.IsEmpty then HL.LetRec(innerFuncs |> List.rev, bodyExpr)
             else HL.seqList(varHoist @ [HL.LetRec(innerFuncs |> List.rev, bodyExpr)])
 
@@ -1787,13 +1788,19 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
     // Compile function body
     let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync isGenerator
 
-    // Wrap inner functions in LetRec if any, with var hoisting outside the LetRec
+    // Always hoist var declarations to the top of the function body.
+    // This is required for correctness: HLToCore tracks declarations linearly,
+    // so a `var x` in one if-branch would leak its SLet→SSet status into
+    // sibling else-branches, causing SSet to an undeclared variable.
+    // Hoisting ensures all var names get SLet at the top, then SSet in branches.
     let innerFuncs = List.ofSeq innerCtx.Functions
+    let varHoist = collectVarHoistNames body
+                   |> List.map (fun name -> HL.Set(name, jsUndefined))
     let fullBody =
-        if List.isEmpty innerFuncs then bodyExpr
+        if List.isEmpty innerFuncs then
+            if varHoist.IsEmpty then bodyExpr
+            else HL.seqList(varHoist @ [bodyExpr])
         else
-            let varHoist = collectVarHoistNames body
-                           |> List.map (fun name -> HL.Set(name, jsUndefined))
             if varHoist.IsEmpty then HL.LetRec(innerFuncs |> List.rev, bodyExpr)
             else HL.seqList(varHoist @ [HL.LetRec(innerFuncs |> List.rev, bodyExpr)])
 
@@ -1993,7 +2000,9 @@ let compileProgramToIR (program: Program) : HL.Module =
             [HL.Set(name, jsUndefined)])
 
     let mainWithFuncs =
-        if List.isEmpty funcs then mainBody
+        if List.isEmpty funcs then
+            if varHoistCode.IsEmpty then mainBody
+            else HL.seqList(varHoistCode @ [mainBody])
         else
             let letRec = HL.LetRec(funcs, mainBody)
             if varHoistCode.IsEmpty then letRec

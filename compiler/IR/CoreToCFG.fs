@@ -917,14 +917,22 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         if capturableInline.IsEmpty then
             convertTerm ctx body
         else
+            // Generate fresh names for inline dispatch parameters to avoid
+            // collisions with hoisted variables in the enclosing function.
+            // E.g. function push(val) { ... } where the enclosing function
+            // also has var val — both produce SSet("val", ...) in the CFG.
+            let paramRenameMap = System.Collections.Generic.Dictionary<string, Map<string, string>>()
             let bindingInfos =
                 capturableInline |> List.map (fun f ->
+                    let freshParams = f.Params |> List.map (fun p -> bb.FreshVar(f.Name + "_p_" + p))
+                    let renameMap = List.zip f.Params freshParams |> Map.ofList
+                    paramRenameMap.[f.Name] <- renameMap
                     let info = {
                         EntryBlock = bb.NewBlock()
                         DispatchBlock = bb.NewBlock()
                         RetAddrVar = bb.FreshVar(f.Name + "_ra")
                         RetValVar = bb.FreshVar(f.Name + "_rv")
-                        Params = f.Params
+                        Params = freshParams
                         CallSites = ResizeArray()
                     }
                     (f.Name, info))
@@ -937,13 +945,20 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
 
             // Emit each binding body — TReturn inside redirects to dispatch block
-            // Rename local variables in each body to avoid collisions between
-            // inline dispatch functions sharing the same CFG.
+            // Rename local variables AND parameters in each body to avoid collisions
+            // between inline dispatch functions sharing the same CFG, and between
+            // inline function parameters and enclosing function variables.
             for f in capturableInline do
                 let info = Map.find f.Name bindingMap
                 let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
                 bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
-                let renamedBody = prefixLocalVars ctx.Gen f.Body
+                // Rename both parameters and SLet-defined locals in the body
+                let paramRename = paramRenameMap.[f.Name]
+                let localVars = collectSLetVarsTerm f.Body
+                let localRename = localVars |> Set.fold (fun acc v ->
+                    if Map.containsKey v paramRename then acc  // param already renamed
+                    else Map.add v (ctx.Gen.FreshVar(v)) acc) paramRename
+                let renamedBody = if Map.isEmpty localRename then f.Body else renameTerm localRename f.Body
                 let result = convertTerm bodyCtx renamedBody
                 bb.Emit(SSet(info.RetValVar, result))
                 bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
