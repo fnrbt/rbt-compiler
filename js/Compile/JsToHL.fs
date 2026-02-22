@@ -521,7 +521,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         | Some value -> (HL.Const value, [])
         | None ->
             if Set.contains name ctx.GlobalVarNames then
-                // Global variable: always read from globalThis
+                // Global variable: read from globalThis
                 emitGlobalVarRead ctx name
             elif Set.contains name ctx.DeclaredVars then
                 (HL.Var name, [])
@@ -1318,6 +1318,7 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
                         DeclaredVars = Set.union innerFuncScope ctx.KnownFunctions
                         FunctionScopeVars = innerFuncScope
                         KnownFunctions = Set.empty
+                        GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
                         Labels = Map.empty
                         ForLoopIncr = None
@@ -1773,6 +1774,7 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
                         DeclaredVars = Set.union innerFuncScope ctx.KnownFunctions
                         FunctionScopeVars = innerFuncScope
                         KnownFunctions = Set.empty
+                        GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
                         Labels = Map.empty
                         ForLoopIncr = None
