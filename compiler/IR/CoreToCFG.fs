@@ -85,7 +85,8 @@ let private freeVarsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> * Set<stri
     | C.SLet(v, e) ->
         (freeVarsExpr e acc, Set.singleton v)
     | C.SSet(v, e) ->
-        (freeVarsExpr e acc, Set.singleton v)
+        // SSet mutates an existing variable — v is a reference (free var), not a new definition
+        (freeVarsExpr e (Set.add v acc), Set.empty)
     | C.SDo e -> (freeVarsExpr e acc, Set.empty)
     | C.SStore(_, ptr, v) -> (freeVarsExpr v (freeVarsExpr ptr acc), Set.empty)
     | C.SJsPropSet(obj, _, v) -> (freeVarsExpr v (freeVarsExpr obj acc), Set.empty)
@@ -101,7 +102,7 @@ let rec private definedVarsTerm (t: C.Term) : Set<string> =
         let mutable defs = Set.empty
         for s in stmts do
             match s with
-            | C.SLet(v, _) | C.SSet(v, _) -> defs <- Set.add v defs
+            | C.SLet(v, _) -> defs <- Set.add v defs
             | _ -> ()
         Set.union defs (definedVarsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
@@ -192,6 +193,102 @@ let private funDefFreeVars (funs: C.FunDef list) : Map<string, Set<string>> =
         let fv = Set.difference fv bodyDefined
         (f.Name, fv))
     |> Map.ofList
+
+// ============================================================================
+// Variable renaming for inline dispatch bodies
+// ============================================================================
+
+/// Collect all SLet-defined variable names in a Core.Term
+let rec private collectSLetVarsTerm (t: C.Term) : Set<string> =
+    match t with
+    | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ -> Set.empty
+    | C.TSeq(stmts, term) ->
+        let defs =
+            stmts |> List.fold (fun a s ->
+                match s with
+                | C.SLet(v, _) -> Set.add v a
+                | _ -> a) Set.empty
+        Set.union defs (collectSLetVarsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (collectSLetVarsTerm t1) (collectSLetVarsTerm t2)
+    | C.TIf(_, thn, els) -> Set.union (collectSLetVarsTerm thn) (collectSLetVarsTerm els)
+    | C.TBlock body | C.TLoop body -> collectSLetVarsTerm body
+    | C.TLetRec(funs, body) ->
+        let funDefs = funs |> List.fold (fun a f -> Set.union a (collectSLetVarsTerm f.Body)) Set.empty
+        Set.union funDefs (collectSLetVarsTerm body)
+    | C.TTry(body, _, handler) -> Set.union (collectSLetVarsTerm body) (collectSLetVarsTerm handler)
+    | C.TAwait(_, _, rv, cont) | C.TYield(_, _, rv, cont) ->
+        Set.add rv (collectSLetVarsTerm cont)
+
+/// Rename variables in a Core.Expr according to a renaming map
+let rec private renameExpr (m: Map<string, string>) (e: C.Expr) : C.Expr =
+    let re = renameExpr m
+    match e with
+    | C.EVar v -> C.EVar(Map.tryFind v m |> Option.defaultValue v)
+    | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+    | C.EFuncAddr _ | C.EEnvGet _ -> e
+    | C.EPrim(op, args) -> C.EPrim(op, List.map re args)
+    | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map re args)
+    | C.ELoad(w, ptr) -> C.ELoad(w, re ptr)
+    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
+    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
+    | C.EJsArrayGet(arr, idx) -> C.EJsArrayGet(re arr, re idx)
+    | C.EJsNewArray elems -> C.EJsNewArray(List.map re elems)
+    | C.EJsNewObject props -> C.EJsNewObject(props |> List.map (fun (k, v) -> (k, re v)))
+    | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
+    | C.ECall(f, args) -> C.ECall(re f, List.map re args)
+    | C.EClosureCall(f, args) -> C.EClosureCall(re f, List.map re args)
+    | C.EBuiltin(name, args) -> C.EBuiltin(name, List.map re args)
+    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, List.map re args)
+    | C.EMakeClosure(f, caps) -> C.EMakeClosure(f, List.map re caps)
+    | C.EAllocBox v -> C.EAllocBox(re v)
+    | C.ELoadBox v -> C.ELoadBox(re v)
+
+/// Rename variables in a Core.Stmt
+let private renameStmt (m: Map<string, string>) (s: C.Stmt) : C.Stmt =
+    let re = renameExpr m
+    let rv v = Map.tryFind v m |> Option.defaultValue v
+    match s with
+    | C.SLet(v, e) -> C.SLet(rv v, re e)
+    | C.SSet(v, e) -> C.SSet(rv v, re e)
+    | C.SDo e -> C.SDo(re e)
+    | C.SStore(w, p, v) -> C.SStore(w, re p, re v)
+    | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(re obj, prop, re v)
+    | C.SJsPropSetDyn(obj, key, v) -> C.SJsPropSetDyn(re obj, re key, re v)
+    | C.SJsArraySet(arr, idx, v) -> C.SJsArraySet(re arr, re idx, re v)
+    | C.SStoreBox(b, v) -> C.SStoreBox(re b, re v)
+
+/// Rename variables in a Core.Term
+let rec private renameTerm (m: Map<string, string>) (t: C.Term) : C.Term =
+    let re = renameExpr m
+    let rt = renameTerm m
+    let rv v = Map.tryFind v m |> Option.defaultValue v
+    match t with
+    | C.THalt e -> C.THalt(re e)
+    | C.TSeq(stmts, term) -> C.TSeq(List.map (renameStmt m) stmts, rt term)
+    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rt t1, rt t2)
+    | C.TIf(cond, thn, els) -> C.TIf(re cond, rt thn, rt els)
+    | C.TBlock body -> C.TBlock(rt body)
+    | C.TLoop body -> C.TLoop(rt body)
+    | C.TBreak(d, vs) -> C.TBreak(d, List.map re vs)
+    | C.TContinue(d, vs) -> C.TContinue(d, List.map re vs)
+    | C.TReturn vs -> C.TReturn(List.map re vs)
+    | C.TLetRec(funs, body) ->
+        let funs' = funs |> List.map (fun f ->
+            { f with C.FunDef.Body = rt f.Body })
+        C.TLetRec(funs', rt body)
+    | C.TTry(body, exnVar, handler) -> C.TTry(rt body, rv exnVar, renameTerm (Map.add exnVar (rv exnVar) m) handler)
+    | C.TThrow(tag, payload) -> C.TThrow(tag, List.map re payload)
+    | C.TAwait(e, ap, rv2, cont) -> C.TAwait(re e, ap, rv rv2, renameTerm (Map.add rv2 (rv rv2) m) cont)
+    | C.TYield(e, gs, rv2, cont) -> C.TYield(re e, gs, rv rv2, renameTerm (Map.add rv2 (rv rv2) m) cont)
+
+/// Prefix all locally-defined variables in a function body to avoid name collisions
+/// when multiple inline dispatch bodies share the same CFG.
+let private prefixLocalVars (gen: FreshGen) (body: C.Term) : C.Term =
+    let locals = collectSLetVarsTerm body
+    if Set.isEmpty locals then body
+    else
+        let m = locals |> Set.fold (fun acc v -> Map.add v (gen.FreshVar(v)) acc) Map.empty
+        renameTerm m body
 
 /// Collect all EFuncAddr name references in a Core.Expr
 let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
@@ -382,6 +479,8 @@ type ConvertCtx = {
     TryStack: TryInfo list
     ExtraFunctions: ResizeArray<CoreFunDef>
     LetRecBindings: Map<string, LetRecBinding>
+    /// Lambda-lifted functions: name → list of extra capture params to pass at call sites
+    LambdaLifted: Map<string, string list>
     /// When set, we're inside a LetRec function body — Return redirects here
     LetRecReturn: LetRecReturnInfo option
 }
@@ -468,7 +567,13 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
             bb.Emit(SLet([r], EAtom(AVar info.RetValVar)))
         | None ->
             let argAtoms = args |> List.map (exprToAtom ctx)
-            bb.Emit(SCall(r, func, argAtoms))
+            // Lambda-lifted functions get their captures appended as extra args
+            match Map.tryFind func ctx.LambdaLifted with
+            | Some captures ->
+                let captureAtoms = captures |> List.map (fun c -> AVar c)
+                bb.Emit(SCall(r, func, argAtoms @ captureAtoms))
+            | None ->
+                bb.Emit(SCall(r, func, argAtoms))
     | C.ECall(addr, args) ->
         let a = exprToAtom ctx addr
         let argAtoms = args |> List.map (exprToAtom ctx)
@@ -665,16 +770,28 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // Promote extractable → capturable if they call capturable siblings by label.
         // EFuncAddr references aren't counted as free vars, but extracted functions
         // can't do inline dispatch to capturable siblings (they lack LetRecBindings).
-        let capturableNames = initialCapturable |> List.map (fun f -> f.Name) |> Set.ofList
+        // Must iterate to fixpoint: if A calls B and B calls C (capturable), then
+        // promoting B to capturable means A must also be promoted.
         let extractable, capturable =
-            if capturableNames.IsEmpty then
+            if initialCapturable.IsEmpty then
                 initialExtractable, initialCapturable
             else
-                let promoted, kept =
-                    initialExtractable |> List.partition (fun f ->
-                        let addrs = collectFuncAddrsTerm f.Body Set.empty
-                        not (Set.isEmpty (Set.intersect addrs capturableNames)))
-                kept, initialCapturable @ promoted
+                // Pre-compute func addr references for each function body
+                let funcAddrsMap =
+                    funs |> List.map (fun f -> (f.Name, collectFuncAddrsTerm f.Body Set.empty)) |> Map.ofList
+                let mutable capNames = initialCapturable |> List.map (fun f -> f.Name) |> Set.ofList
+                let mutable changed = true
+                while changed do
+                    changed <- false
+                    for f in funs do
+                        if not (Set.contains f.Name capNames) then
+                            let addrs = Map.find f.Name funcAddrsMap
+                            if not (Set.isEmpty (Set.intersect addrs capNames)) then
+                                capNames <- Set.add f.Name capNames
+                                changed <- true
+                let ext = initialExtractable |> List.filter (fun f -> not (Set.contains f.Name capNames))
+                let cap = funs |> List.filter (fun f -> Set.contains f.Name capNames)
+                ext, cap
         // Extract functions with no free variables as separate CoreFunDef
         for f in extractable do
             let innerBb = BlockBuilder(ctx.Gen)
@@ -686,6 +803,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 TryStack = []
                 ExtraFunctions = ctx.ExtraFunctions
                 LetRecBindings = Map.empty
+                LambdaLifted = Map.empty
                 LetRecReturn = None
             }
             let result = convertTerm innerCtx f.Body
@@ -702,8 +820,74 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // reached indirectly (e.g. through preassigned function-table slots).
         let directCallNames =
             funs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) (collectDirectCallsTerm body Set.empty)
-        let capturableExtractable, capturableInline =
+        let capturableExtractable, capturableInlineRaw =
             capturable |> List.partition (fun f -> not (Set.contains f.Name directCallNames))
+
+        // Detect cycles among capturableInline functions.
+        // Inline dispatch uses a single retAddr per function, so re-entrant calls
+        // (mutual recursion) would corrupt the return address. Lambda-lift cyclic
+        // functions instead: pass captures as extra params, emit as standalone functions.
+        let lambdaLifted, capturableInline =
+            if capturableInlineRaw.Length <= 1 then
+                [], capturableInlineRaw
+            else
+                let inlineNames = capturableInlineRaw |> List.map (fun f -> f.Name) |> Set.ofList
+                // Build call graph: which inline functions does each inline function call?
+                let callGraph =
+                    capturableInlineRaw |> List.map (fun f ->
+                        let callees = collectFuncAddrsTerm f.Body Set.empty |> Set.intersect inlineNames
+                        (f.Name, callees)) |> Map.ofList
+                // Find functions that can reach themselves transitively
+                let rec reachable (visited: Set<string>) (node: string) : Set<string> =
+                    if Set.contains node visited then visited
+                    else
+                        let visited = Set.add node visited
+                        match Map.tryFind node callGraph with
+                        | Some callees -> Set.fold reachable visited callees
+                        | None -> visited
+                let cyclic =
+                    inlineNames |> Set.filter (fun name ->
+                        let reached = reachable Set.empty name
+                        // Check if any callee can reach back to us
+                        match Map.tryFind name callGraph with
+                        | Some callees -> callees |> Set.exists (fun c -> Set.contains name (reachable Set.empty c))
+                        | None -> false)
+                if Set.isEmpty cyclic then
+                    [], capturableInlineRaw
+                else
+                    let lifted = capturableInlineRaw |> List.filter (fun f -> Set.contains f.Name cyclic)
+                    let kept = capturableInlineRaw |> List.filter (fun f -> not (Set.contains f.Name cyclic))
+                    lifted, kept
+
+        // Lambda-lifted functions: extract as standalone with captures as extra params
+        let lambdaLiftedMap =
+            lambdaLifted |> List.map (fun f ->
+                let captures = Map.find f.Name freeVarsMap |> Set.toList
+                (f.Name, captures)) |> Map.ofList
+
+        for f in lambdaLifted do
+            let captures = Map.find f.Name lambdaLiftedMap
+            let renamedBody = prefixLocalVars ctx.Gen f.Body
+            let innerBb = BlockBuilder(ctx.Gen)
+            let entryId = innerBb.CurrentBlockId
+            let innerCtx = {
+                Gen = ctx.Gen
+                Builder = innerBb
+                CtrlStack = []
+                TryStack = []
+                ExtraFunctions = ctx.ExtraFunctions
+                LetRecBindings = Map.empty
+                LambdaLifted = lambdaLiftedMap
+                LetRecReturn = None
+            }
+            let result = convertTerm innerCtx renamedBody
+            let _ = innerBb.Finish(THalt result)
+            ctx.ExtraFunctions.Add({
+                Name = f.Name
+                Params = f.Params @ captures
+                Blocks = innerBb.GetBlocks()
+                Entry = entryId
+            })
 
         for f in capturableExtractable do
             let innerBb = BlockBuilder(ctx.Gen)
@@ -715,6 +899,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 TryStack = []
                 ExtraFunctions = ctx.ExtraFunctions
                 LetRecBindings = Map.empty
+                LambdaLifted = Map.empty
                 LetRecReturn = None
             }
             let result = convertTerm innerCtx f.Body
@@ -727,6 +912,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             })
 
         // Handle remaining capturable functions with inline dispatch
+        let ctx = if lambdaLiftedMap.IsEmpty then ctx
+                  else { ctx with LambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted }
         if capturableInline.IsEmpty then
             convertTerm ctx body
         else
@@ -742,18 +929,22 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     }
                     (f.Name, info))
             let bindingMap = bindingInfos |> Map.ofList
-            let innerCtx = { ctx with LetRecBindings = Map.foldBack Map.add bindingMap ctx.LetRecBindings }
+            let mergedLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
+            let innerCtx = { ctx with LetRecBindings = Map.foldBack Map.add bindingMap ctx.LetRecBindings; LambdaLifted = mergedLifted }
 
             // Jump past binding bodies
             let mainBlock = bb.NewBlock()
             bb.FinishAndStartBlock(TGoto mainBlock, bb.NewBlock())
 
             // Emit each binding body — TReturn inside redirects to dispatch block
+            // Rename local variables in each body to avoid collisions between
+            // inline dispatch functions sharing the same CFG.
             for f in capturableInline do
                 let info = Map.find f.Name bindingMap
                 let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
                 bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
-                let result = convertTerm bodyCtx f.Body
+                let renamedBody = prefixLocalVars ctx.Gen f.Body
+                let result = convertTerm bodyCtx renamedBody
                 bb.Emit(SSet(info.RetValVar, result))
                 bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
 
@@ -859,6 +1050,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
         TryStack = []
         ExtraFunctions = extras
         LetRecBindings = Map.empty
+        LambdaLifted = Map.empty
         LetRecReturn = None
     }
     let result = convertTerm ctx f.Body
@@ -879,6 +1071,7 @@ let convert (m: C.Module) : CoreModule =
         TryStack = []
         ExtraFunctions = extras
         LetRecBindings = Map.empty
+        LambdaLifted = Map.empty
         LetRecReturn = None
     }
     let mainResult = convertTerm ctx m.Main

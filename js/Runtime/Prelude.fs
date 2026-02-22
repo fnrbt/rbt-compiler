@@ -207,21 +207,19 @@ var __BooleanProto = {
     valueOf: function() { return $this_arg(); }
 };
 
-var Number = {
-    __call__: function(x) { if (x === undefined) return 0; return $to_number(x); },
-    isNaN: function(x) { return $number_isNaN(x); },
-    isFinite: function(x) { return $number_isFinite(x); },
-    isInteger: function(x) { return $number_isInteger(x); },
-    parseInt: function(s, radix) { return radix === undefined ? $parseInt(s) : $parseInt_radix(s, radix); },
-    parseFloat: function(s) { return $to_number(s); },
-    MAX_SAFE_INTEGER: 9007199254740991,
-    MIN_SAFE_INTEGER: -9007199254740991,
-    EPSILON: 0,
-    NaN: 0,
-    POSITIVE_INFINITY: 0,
-    NEGATIVE_INFINITY: 0,
-    prototype: __NumberProto
-};
+var Number = function(x) { if (x === undefined) return 0; return $to_number(x); };
+Number.isNaN = function(x) { return $number_isNaN(x); };
+Number.isFinite = function(x) { return $number_isFinite(x); };
+Number.isInteger = function(x) { return $number_isInteger(x); };
+Number.parseInt = function(s, radix) { return radix === undefined ? $parseInt(s) : $parseInt_radix(s, radix); };
+Number.parseFloat = function(s) { return $to_number(s); };
+Number.MAX_SAFE_INTEGER = 9007199254740991;
+Number.MIN_SAFE_INTEGER = -9007199254740991;
+Number.EPSILON = 0;
+Number.NaN = 0;
+Number.POSITIVE_INFINITY = 0;
+Number.NEGATIVE_INFINITY = 0;
+Number.prototype = __NumberProto;
 
 var Boolean = function(x) { if (x) return true; return false; };
 Boolean.prototype = __BooleanProto;
