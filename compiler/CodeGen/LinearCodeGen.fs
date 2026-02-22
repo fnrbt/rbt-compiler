@@ -365,8 +365,10 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr(X64.shrImm Reg.RAX 3)           // untag a
-            Instr(X64.shrImm Reg.RCX 3)           // untag b
+            Instr(X64.movsxd Reg.RAX)
+            Instr(X64.sarImm Reg.RAX 3)           // untag a
+            Instr(X64.movsxd Reg.RCX)
+            Instr(X64.sarImm Reg.RCX 3)           // untag b
             Instr(X64.imulRegReg Reg.RAX Reg.RCX) // multiply
             Instr(X64.shlImm Reg.RAX 3)           // shift left
             Instr(X64.orImm32 Reg.RAX 1)          // add tag
@@ -378,8 +380,10 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr(X64.shrImm Reg.RAX 3)      // untag a
-            Instr(X64.shrImm Reg.RCX 3)      // untag b
+            Instr(X64.movsxd Reg.RAX)
+            Instr(X64.sarImm Reg.RAX 3)      // untag a
+            Instr(X64.movsxd Reg.RCX)
+            Instr(X64.sarImm Reg.RCX 3)      // untag b
         ]
         let did = ctx.NextLabelId
         ctx.NextLabelId <- ctx.NextLabelId + 1
@@ -402,8 +406,10 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr(X64.shrImm Reg.RAX 3)      // untag a
-            Instr(X64.shrImm Reg.RCX 3)      // untag b
+            Instr(X64.movsxd Reg.RAX)
+            Instr(X64.sarImm Reg.RAX 3)      // untag a
+            Instr(X64.movsxd Reg.RCX)
+            Instr(X64.sarImm Reg.RCX 3)      // untag b
         ]
         let mid = ctx.NextLabelId
         ctx.NextLabelId <- ctx.NextLabelId + 1

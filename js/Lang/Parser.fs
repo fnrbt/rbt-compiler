@@ -1527,9 +1527,9 @@ and private parseClassDecl state =
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EVar "super", args) ->
-                    // super(args) -> Parent(args) — called within child constructor,
-                    // the compiler's ThisFunctions mechanism will pass __this automatically
-                    ECall(EVar parent, args)
+                    // super(args) -> Parent.call(this, args)
+                    // Uses .call() to pass current 'this' to parent constructor
+                    ECall(EProperty(EVar parent, "call"), EThis :: args)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
                 | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)

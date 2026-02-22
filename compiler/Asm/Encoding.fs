@@ -152,6 +152,15 @@ module X64 =
             bb.WriteByte(0x39uy)
             bb.WriteByte(modrm 0b11 (Reg.low3 b) (Reg.low3 a)))
 
+    /// CMP r32, r32 (32-bit compare, uses bit 31 as sign bit)
+    let cmpRegReg32 (a: Reg) (b: Reg) =
+        bytes (fun bb ->
+            let needsRex = Reg.rexBit a = 1 || Reg.rexBit b = 1
+            if needsRex then
+                bb.WriteByte(rex 0 (Reg.rexBit b) 0 (Reg.rexBit a))
+            bb.WriteByte(0x39uy)
+            bb.WriteByte(modrm 0b11 (Reg.low3 b) (Reg.low3 a)))
+
     /// TEST r64, r64
     let testRegReg (a: Reg) (b: Reg) =
         bytes (fun bb ->
@@ -200,6 +209,14 @@ module X64 =
             b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
             b.WriteByte(0xC1uy)
             b.WriteByte(modrm 0b11 5 (Reg.low3 dst))  // /5 = SHR
+            b.WriteByte(byte imm))
+
+    /// SAR r64, imm8 (arithmetic shift right by immediate)
+    let sarImm (dst: Reg) (imm: int) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+            b.WriteByte(0xC1uy)
+            b.WriteByte(modrm 0b11 7 (Reg.low3 dst))  // /7 = SAR
             b.WriteByte(byte imm))
 
     /// SHL r64, imm8 (shift left by immediate)
@@ -257,6 +274,21 @@ module X64 =
             b.WriteByte(0x0Fuy)
             b.WriteByte(0x4Duy)
             b.WriteByte(modrm 0b11 (Reg.low3 dst) (Reg.low3 src)))
+
+    /// MOV r32, r32 (zero-extends to 64-bit, clearing upper 32 bits)
+    let truncate32 (r: Reg) =
+        let rbit = Reg.rexBit r
+        bytes (fun b ->
+            if rbit = 1 then b.WriteByte(rex 0 rbit 0 rbit)
+            b.WriteByte(0x89uy)
+            b.WriteByte(modrm 0b11 (Reg.low3 r) (Reg.low3 r)))
+
+    /// MOVSXD r64, r32 (sign-extend 32-bit to 64-bit)
+    let movsxd (r: Reg) =
+        bytes (fun b ->
+            b.WriteByte(rex 1 (Reg.rexBit r) 0 (Reg.rexBit r))
+            b.WriteByte(0x63uy)
+            b.WriteByte(modrm 0b11 (Reg.low3 r) (Reg.low3 r)))
 
 /// Code buffer for building functions
 type CodeBuffer() =

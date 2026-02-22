@@ -559,7 +559,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float", "smi")
                 ])
                 ("smi", seqList [
-                    Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
+                    // 32-bit CMP so signed conditions use bit 31 as sign
+                    Instr(X64.cmpRegReg32 Reg.RAX Reg.RCX)
                     Instr(smiCC Reg.RAX)
                     Instr(movzxRegByte Reg.RAX Reg.RAX)
                     Instr(X64.addImm32 Reg.RAX 4)
@@ -652,7 +653,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 // Numeric float paths
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto "float_cvtB"
                 ])
@@ -667,7 +669,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto "float_op"
                 ])
@@ -1109,6 +1112,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     // Both Smi: add tagged values, subtract tag
                     Instr(X64.addRegReg Reg.RAX Reg.RCX)
                     Instr(X64.subImm32 Reg.RAX 1)
+                    Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
                 ("slow", seqList [
@@ -1157,6 +1161,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("smi", seqList [
                     Instr(subRegReg Reg.RAX Reg.RCX)
                     Instr(X64.addImm32 Reg.RAX 1)
+                    Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
                 ("float", seqList [
@@ -1165,7 +1170,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
                 ])
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto ("float_cvtB")
                 ])
@@ -1180,7 +1186,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto ("float_op")
                 ])
@@ -1221,11 +1228,14 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 ("smi", seqList [
                     // Smi mul: untag both, multiply, retag
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(X64.imulRegReg Reg.RAX Reg.RCX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImm32 Reg.RAX 1)
+                    Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
                 ("float", seqList [
@@ -1234,7 +1244,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
                 ])
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto ("float_cvtB")
                 ])
@@ -1249,7 +1260,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto ("float_op")
                 ])
@@ -1293,8 +1305,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 // Both Smi: untag and do integer division
                 ("smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Br(Cond.CZero(Reg.RCX), "zero", "do_div")
                 ])
                 // --- div-by-zero handling (Smi path) ---
@@ -1353,6 +1367,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.pop Reg.RCX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImm32 Reg.RAX 1)
+                    Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
                 ("do_div_frac", seqList [
@@ -1379,7 +1394,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
                 ])
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto ("float_cvtB")
                 ])
@@ -1395,7 +1411,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto ("float_op")
                 ])
@@ -1442,8 +1459,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 // Both Smi: untag and do integer modulo
                 ("smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Br(Cond.CZero(Reg.RCX), "zero", "ok")
                 ])
                 ("zero", seqList [
@@ -1463,6 +1482,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.movRegReg Reg.RAX Reg.RDX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImm32 Reg.RAX 1)
+                    Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
                 // --- HeapNumber float path ---
@@ -1473,7 +1493,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
                 ])
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto ("float_cvtB")
                 ])
@@ -1489,7 +1510,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto ("float_op")
                 ])
@@ -1538,6 +1560,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
+            // Truncate to 32-bit so negative Smi literals (sign-extended) match
+            // computed values (zero-extended after truncate32 in arithmetic paths)
+            Instr(X64.truncate32 Reg.RAX)
+            Instr(X64.truncate32 Reg.RCX)
             LabelBlock [
                 // 1. Bit-equal fast path
                 ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "true", "not_bit_eq"))
@@ -1639,7 +1665,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
                 ])
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto ("float_cvtB")
                 ])
@@ -1654,7 +1681,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto ("float_op")
                 ])
@@ -1690,6 +1718,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
+            Instr(X64.truncate32 Reg.RAX)
+            Instr(X64.truncate32 Reg.RCX)
             LabelBlock [
                 // 1. Bit-equal → false (same value)
                 ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "false", "not_bit_eq"))
@@ -1783,7 +1813,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
                 ])
                 ("float_a_smi", seqList [
-                    Instr(X64.shrImm Reg.RAX 3)
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.sarImm Reg.RAX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
                     Goto ("float_cvtB")
                 ])
@@ -1798,7 +1829,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
                 ])
                 ("float_b_smi", seqList [
-                    Instr(X64.shrImm Reg.RCX 3)
+                    Instr(X64.movsxd Reg.RCX)
+                    Instr(X64.sarImm Reg.RCX 3)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
                     Goto ("float_op")
                 ])
@@ -1975,6 +2007,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("smi", seqList [
                     Instr(X64.movImm64 Reg.RAX 2UL)
                     Instr(subRegReg Reg.RAX Reg.RCX)
+                    Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
                 ("float", seqList [

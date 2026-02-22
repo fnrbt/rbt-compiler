@@ -1026,11 +1026,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Op(IOr W64, [shifted; HL.Lit (HL.LInt 1L)]), retTy, env')
 
     // decodeSmi: (v: int32) -> int32 = v >>> 3 (arithmetic right shift)
-    // Use W64 for consistent sign preservation
+    // The 32-bit Smi is zero-extended in a 64-bit register, so we must
+    // sign-extend to 64-bit first, then arithmetic shift right by 3.
     | Call(None, mi, [arg]) when mi.Name = "decodeSmi" ->
         let (argImp, _argTy, env') = compileExpr env arg
         let retTy = typeToTracked mi.ReturnType
-        (HL.Op(IShr W64, [argImp; HL.Lit (HL.LInt 3L)]), retTy, env')
+        let signExt = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
+        let signExt = HL.Op(IShr W64, [signExt; HL.Lit (HL.LInt 32L)])
+        (HL.Op(IShr W64, [signExt; HL.Lit (HL.LInt 3L)]), retTy, env')
 
     // toAbsolute: (offset: int32) -> int64 = offset + heapBase
     // 32-bit value zero-extends in register, then 64-bit add with HeapBase

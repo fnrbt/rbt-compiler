@@ -121,6 +121,19 @@ __ArrayProto.some = function(fn) {
     return false;
 };
 __ArrayProto.fill = function(value) { return $method_arr_fill($this_arg(), value); };
+__ArrayProto.flat = function() {
+    var self = $this_arg();
+    var result = [];
+    for (var fi = 0; fi < self.length; fi++) {
+        var item = self[fi];
+        if ($arr_is_array(item)) {
+            for (var fj = 0; fj < item.length; fj++) { result.push(item[fj]); }
+        } else {
+            result.push(item);
+        }
+    }
+    return result;
+};
 
 var Array = {
     __call__: function(n) {

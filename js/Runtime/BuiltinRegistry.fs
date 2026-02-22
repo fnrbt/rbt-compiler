@@ -1305,7 +1305,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_str_substr" <@ fun (str: Val) (startIdx: int32) (lengthArg: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable start = int64 ((startIdx - 1) / 8)  // signed Smi decode
+            let mutable start = int64 (decodeSmi startIdx)
             let reqLen = int64 (decodeSmi lengthArg)
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
@@ -1321,8 +1321,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_str_slice" <@ fun (str: Val) (startIdx: int32) (endIdx: int32) ->
             let s = Str.open_ str
             let len = Str.length s
-            let mutable start = int64 ((startIdx - 1) / 8)
-            let mutable end_ = int64 ((endIdx - 1) / 8)
+            let mutable start = int64 (decodeSmi startIdx)
+            let mutable end_ = int64 (decodeSmi endIdx)
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
             if start > len then start <- len
