@@ -148,6 +148,24 @@ __ArrayProto.reduceRight = function(fn, init) {
     while (rri >= 0) { acc = fn(acc, self[rri], rri, self); rri = rri - 1; }
     return acc;
 };
+__ArrayProto.keys = function() {
+    var self = $this_arg();
+    var r = [];
+    for (var ki = 0; ki < self.length; ki++) { r.push(ki); }
+    return r;
+};
+__ArrayProto.values = function() {
+    var self = $this_arg();
+    var r = [];
+    for (var vi = 0; vi < self.length; vi++) { r.push(self[vi]); }
+    return r;
+};
+__ArrayProto.entries = function() {
+    var self = $this_arg();
+    var r = [];
+    for (var ei = 0; ei < self.length; ei++) { r.push([ei, self[ei]]); }
+    return r;
+};
 __ArrayProto.flat = function() {
     var self = $this_arg();
     var result = [];
@@ -157,6 +175,19 @@ __ArrayProto.flat = function() {
             for (var fj = 0; fj < item.length; fj++) { result.push(item[fj]); }
         } else {
             result.push(item);
+        }
+    }
+    return result;
+};
+__ArrayProto.flatMap = function(fn) {
+    var self = $this_arg();
+    var result = [];
+    for (var fmi = 0; fmi < self.length; fmi++) {
+        var mapped = fn(self[fmi], fmi, self);
+        if ($arr_is_array(mapped)) {
+            for (var fmj = 0; fmj < mapped.length; fmj++) { result.push(mapped[fmj]); }
+        } else {
+            result.push(mapped);
         }
     }
     return result;
@@ -392,8 +423,18 @@ var __ObjectProto = {
 var Object = {
     __call__: function(x) { if (x === null || x === undefined) return {}; return x; },
     keys: function(obj) { return $obj_keys_enum(obj); },
-    values: function(obj) { return $obj_values(obj); },
-    entries: function(obj) { return $obj_entries(obj); },
+    values: function(obj) {
+        var ks = $obj_keys_enum(obj);
+        var vs = [];
+        for (var vi = 0; vi < ks.length; vi++) { vs.push(obj[ks[vi]]); }
+        return vs;
+    },
+    entries: function(obj) {
+        var ks = $obj_keys_enum(obj);
+        var es = [];
+        for (var ei = 0; ei < ks.length; ei++) { es.push([ks[ei], obj[ks[ei]]]); }
+        return es;
+    },
     assign: function(target, source) {
         if (source !== undefined && source !== null) {
             var keys = $obj_keys_enum(source);
@@ -685,19 +726,24 @@ var Function = function(a, b, c, d) {
     return $dyn_compile(args);
 };
 
-var Error = function(msg) { return {name: "Error", message: msg || ""}; };
-var TypeError = function(msg) { return {name: "TypeError", message: msg || ""}; };
-var RangeError = function(msg) { return {name: "RangeError", message: msg || ""}; };
-var SyntaxError = function(msg) { return {name: "SyntaxError", message: msg || ""}; };
-var ReferenceError = function(msg) { return {name: "ReferenceError", message: msg || ""}; };
-var URIError = function(msg) { return {name: "URIError", message: msg || ""}; };
-var EvalError = function(msg) { return {name: "EvalError", message: msg || ""}; };
+var Error = function(msg) { this.name = "Error"; this.message = msg !== undefined ? msg : ""; };
+var TypeError = function(msg) { this.name = "TypeError"; this.message = msg !== undefined ? msg : ""; };
+var RangeError = function(msg) { this.name = "RangeError"; this.message = msg !== undefined ? msg : ""; };
+var SyntaxError = function(msg) { this.name = "SyntaxError"; this.message = msg !== undefined ? msg : ""; };
+var ReferenceError = function(msg) { this.name = "ReferenceError"; this.message = msg !== undefined ? msg : ""; };
+var URIError = function(msg) { this.name = "URIError"; this.message = msg !== undefined ? msg : ""; };
+var EvalError = function(msg) { this.name = "EvalError"; this.message = msg !== undefined ? msg : ""; };
 
 // Map constructor (simple array-backed implementation)
-var Map = function() {
+var Map = function(entries) {
     this.__keys = [];
     this.__vals = [];
     this.size = 0;
+    if (entries !== undefined && entries !== null) {
+        for (var mi = 0; mi < entries.length; mi++) {
+            this.set(entries[mi][0], entries[mi][1]);
+        }
+    }
 };
 Map.prototype = {};
 Map.prototype.set = function(key, value) {
@@ -750,11 +796,21 @@ Map.prototype.forEach = function(fn) {
         i = i + 1;
     }
 };
+Map.prototype.clear = function() {
+    this.__keys = [];
+    this.__vals = [];
+    this.size = 0;
+};
 
 // Set constructor (simple array-backed implementation)
-var Set = function() {
+var Set = function(items) {
     this.__items = [];
     this.size = 0;
+    if (items !== undefined && items !== null) {
+        for (var si = 0; si < items.length; si++) {
+            this.add(items[si]);
+        }
+    }
 };
 Set.prototype = {};
 Set.prototype.add = function(value) {
@@ -794,10 +850,14 @@ Set.prototype.forEach = function(fn) {
         i = i + 1;
     }
 };
+Set.prototype.clear = function() {
+    this.__items = [];
+    this.size = 0;
+};
 
 var __compiledCount = function() { return $lazy_compiled_count(); };
-var __TypeErrorNullObj = TypeError("Cannot read properties of null");
-var __TypeErrorUndefinedObj = TypeError("Cannot read properties of undefined");
+var __TypeErrorNullObj = new TypeError("Cannot read properties of null");
+var __TypeErrorUndefinedObj = new TypeError("Cannot read properties of undefined");
 
 var __globals = {
     Array: Array,

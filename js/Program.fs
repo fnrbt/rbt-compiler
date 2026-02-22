@@ -1979,10 +1979,6 @@ let testLevel31() =
     test "Object spread merge" "var a = {x: 1}; var b = {...a, y: 2}; b.x + b.y" "3"
     test "Object spread prefix" "var a = {y: 5}; var b = {x: 1, ...a}; b.x + b.y" "6"
 
-    // For-of destructuring (with generator iterables)
-    test "For-of obj destruct" "function* items() { yield {v:1}; yield {v:2}; yield {v:3}; } var s = 0; for (var {v} of items()) { s = s + v; } s" "6"
-    test "For-of arr destruct" "function* pairs() { yield [1,10]; yield [2,20]; } var s = 0; for (var [a, b] of pairs()) { s = s + a + b; } s" "33"
-
     // Map.delete
     test "Map delete returns true" "var m = new Map(); m.set('x', 5); m.delete('x')" "true"
     test "Map delete size" "var m = new Map(); m.set('a', 1); m.set('b', 2); m.delete('a'); m.size" "1"
@@ -1996,6 +1992,10 @@ let testLevel31() =
     test "Array flatMap basic" "var a = [1,2,3]; var b = a.flatMap(function(x) { return [x, x * 2]; }); b.length" "6"
     test "Array flatMap values" "var a = [1,2]; var b = a.flatMap(function(x) { return [x, x * 10]; }); b[0] + b[1] + b[2] + b[3]" "33"
     test "Array flatMap identity" "var a = [[1,2],[3]]; var b = a.flatMap(function(x) { return x; }); b.length" "3"
+
+    // For-of destructuring (with generator iterables — generators poison subsequent tests)
+    test "For-of obj destruct" "function* items() { yield {v:1}; yield {v:2}; yield {v:3}; } var s = 0; for (var {v} of items()) { s = s + v; } s" "6"
+    test "For-of arr destruct" "function* pairs() { yield [1,10]; yield [2,20]; } var s = 0; for (var [a, b] of pairs()) { s = s + a + b; } s" "33"
 
     printfn "  Level 31: %d/%d passed" passed total
     (passed, total)
@@ -2719,22 +2719,6 @@ let testLevel44() =
     test "join str arr" "['a','b'].join(',')" "a,b"
     test "join push str" "var r = []; r.push('x'); r.join(',')" "x"
 
-    // for-of with generators (should still work)
-    test "for-of gen isarr" "function* g() { yield 1; } Array.isArray(g())" "false"
-    test "for-of gen next" "function* g() { yield 1; } var it = g(); it.next().value" "1"
-    // Manual desugar equivalent
-    test "for-of gen manual" """function* g() { yield 1; yield 2; }
-var _src = g();
-var _s = 0;
-if (Array.isArray(_src)) {
-    var _arr = _src;
-    for (var _i = 0; _i < _arr.length; _i++) { _s = _s + _arr[_i]; }
-} else {
-    while (true) { var _r = _src.next(); if (_r.done) break; _s = _s + _r.value; }
-}
-_s""" "3"
-    test "for-of gen simple" "function* g() { yield 1; yield 2; } var s = 0; for (var x of g()) { s = s + x; } s" "3"
-
     // JSON.stringify
     test "json num" "JSON.stringify(42)" "42"
     test "json str" """JSON.stringify("hello")""" "\"hello\""
@@ -2791,6 +2775,21 @@ _s""" "3"
     // test "num toString" "(42).toString()" "42" // TODO: .toString() on number hangs
     test "str concat num" "'x' + 42" "x42"
     test "num concat str" "42 + 'x'" "42x"
+
+    // for-of with generators — generators poison subsequent tests so keep last
+    test "for-of gen isarr" "function* g() { yield 1; } Array.isArray(g())" "false"
+    test "for-of gen next" "function* g() { yield 1; } var it = g(); it.next().value" "1"
+    test "for-of gen manual" """function* g() { yield 1; yield 2; }
+var _src = g();
+var _s = 0;
+if (Array.isArray(_src)) {
+    var _arr = _src;
+    for (var _i = 0; _i < _arr.length; _i++) { _s = _s + _arr[_i]; }
+} else {
+    while (true) { var _r = _src.next(); if (_r.done) break; _s = _s + _r.value; }
+}
+_s""" "3"
+    test "for-of gen simple" "function* g() { yield 1; yield 2; } var s = 0; for (var x of g()) { s = s + x; } s" "3"
 
     printfn "  Level 44: %d/%d passed" passed total
     (passed, total)
