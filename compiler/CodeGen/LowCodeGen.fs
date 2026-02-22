@@ -2745,6 +2745,9 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ("ic_miss", seqList (
                         [
                             Instr(X64.pop Reg.RCX)
+                            // Sync R12 (alloc ptr) to context before slow path call —
+                            // the slow path may allocate (e.g. prototype auto-creation)
+                            storeContextField 0 allocPtrReg
                             Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
                             Instr(X64.push Reg.RAX)
                             Instr(X64.movImm64 Reg.RAX (uint64 propHash))
@@ -2755,6 +2758,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(X64.addImm32 Reg.RSP 24)
                             Instr(X64.movRegReg Reg.RCX Reg.RAX)
                         ] @ restoreInstrs @ [
+                            // Reload R12 from context — slow path may have bumped AllocPtr
+                            loadContextField allocPtrReg 0
                             Instr(X64.movRegReg Reg.RAX Reg.RCX)
                             storeTo ctx loc
                             Goto "ic_done"
@@ -2890,6 +2895,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Goto "pic_done" ]))
                     ("pic_miss", seqList (
                         [ Instr(X64.pop Reg.RCX)
+                          // Sync R12 (alloc ptr) to context before slow path call
+                          storeContextField 0 allocPtrReg
                           Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr)); Instr(X64.push Reg.RAX)
                           Instr(X64.movImm64 Reg.RAX (uint64 propHash)); Instr(X64.push Reg.RAX)
                           Instr(X64.push Reg.RCX)
@@ -2899,6 +2906,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                           Instr(X64.addImm32 Reg.RSP 24)
                           Instr(X64.movRegReg Reg.RCX Reg.RAX)
                         ] @ picRestoreInstrs @ [
+                            // Reload R12 from context — slow path may have bumped AllocPtr
+                            loadContextField allocPtrReg 0
                             Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
                             Goto "pic_done" ]))
                     ("pic_done", compile ctx builtins body)
