@@ -172,6 +172,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let companionObjSize1 = (8L + companionSlots1 * 4L + 7L) &&& ~~~7L
 
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
+    let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
+    let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -328,6 +330,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let ownPropCount = int64 (load32i(shapeDescAddr + propCountOffset))
             let mutable ownFound = -1L
             let mutable ownByteOff = 0L
+            let mutable ownIsGetter = 0L
             let mutable oblk = shapeDescAddr
             let mutable oIdx = 0L
             let mutable oJ = 0L
@@ -337,19 +340,30 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     oJ <- 0L
                 let da = oblk + shapeHeaderSize + oJ * propDescSize
                 if load64i(da + descNameHashOffset) = propHash then
-                    let si = (int64 (load32i(da + descSlotIndexOffset))) &&& 0xFFFFL
+                    let rawSI = int64 (load32i(da + descSlotIndexOffset))
+                    let si = rawSI &&& 0xFFFFL
+                    let propFlags = (rawSI >>> 16) &&& 0xFFL
                     ownByteOff <- 8L + si * 4L
                     ownFound <- int64 (load32i(ptr + ownByteOff))
+                    if (propFlags &&& 8L) <> 0L then  // bit 3 = GETTER flag
+                        ownIsGetter <- 1L
                 else
                     oJ <- oJ + 1L
                     oIdx <- oIdx + 1L
 
             if ownFound >= 0L then
-                // Cache as own-property IC hit
-                store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                store32i(icDataAddr + icByteOffsetOffset) (int32 ownByteOff) |> ignore
-                store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                ownFound
+                if ownIsGetter <> 0L then
+                    // Getter property: store fn+this in context, return sentinel
+                    store64i(ctxAddr + accessorGetterFnOffset) ownFound |> ignore
+                    store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                    // DON'T cache IC for getter properties
+                    0x7L  // accessor sentinel (tag 7, Reserved2)
+                else
+                    // Cache as own-property IC hit
+                    store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
+                    store32i(icDataAddr + icByteOffsetOffset) (int32 ownByteOff) |> ignore
+                    store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
+                    ownFound
             else
                 // Walk prototype chain iteratively (N levels deep)
                 let mutable protoResult = 3L  // undefined
@@ -375,6 +389,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             let nextPC = int64 (load32i(nextDescA + propCountOffset))
                             // Scan this proto's properties (inner iterative loop)
                             let mutable pf = -1L
+                            let mutable pfIsGetter = 0L
                             let mutable pb = nextDescA
                             let mutable pj = 0L
                             let mutable pi = 0L
@@ -384,26 +399,37 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     pj <- 0L
                                 let pd = pb + shapeHeaderSize + pj * propDescSize
                                 if load64i(pd + descNameHashOffset) = propHash then
-                                    let si = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                                    let rawSI2 = int64 (load32i(pd + descSlotIndexOffset))
+                                    let si = rawSI2 &&& 0xFFFFL
+                                    let pFlags = (rawSI2 >>> 16) &&& 0xFFL
                                     pf <- int64 (load32i(nextAbs + 8L + si * 4L))
+                                    if (pFlags &&& 8L) <> 0L then  // bit 3 = GETTER flag
+                                        pfIsGetter <- 1L
                                 else
                                     pj <- pj + 1L
                                     pi <- pi + 1L
                             if pf >= 0L then
-                                // Found on this proto — cache with validity cell
-                                let mutable cellIdx = int64 (load32i(nextDescA + validityCellIdxFieldOffset))
-                                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                let cellVal = int64 (load32i(vcBase + cellIdx))
-                                if cellVal <= 0L then
-                                    cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
-                                    store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
-                                    store32i(vcBase + cellIdx) 1 |> ignore
-                                    store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
-                                store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                                store32i(icDataAddr + icByteOffsetOffset) (int32 pf) |> ignore
-                                store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx) |> ignore
-                                protoResult <- pf
-                                walking <- 0L
+                                if pfIsGetter <> 0L then
+                                    // Getter on prototype: fn=pf, this=original obj
+                                    store64i(ctxAddr + accessorGetterFnOffset) pf |> ignore
+                                    store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                    protoResult <- 0x7L  // accessor sentinel (tag 7, Reserved2)
+                                    walking <- 0L
+                                else
+                                    // Found on this proto — cache with validity cell
+                                    let mutable cellIdx = int64 (load32i(nextDescA + validityCellIdxFieldOffset))
+                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                    let cellVal = int64 (load32i(vcBase + cellIdx))
+                                    if cellVal <= 0L then
+                                        cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
+                                        store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
+                                        store32i(vcBase + cellIdx) 1 |> ignore
+                                        store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
+                                    store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
+                                    store32i(icDataAddr + icByteOffsetOffset) (int32 pf) |> ignore
+                                    store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx) |> ignore
+                                    protoResult <- pf
+                                    walking <- 0L
                             else
                                 // Not found — advance to next proto level
                                 curAbs <- nextAbs

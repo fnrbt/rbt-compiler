@@ -121,6 +121,33 @@ __ArrayProto.some = function(fn) {
     return false;
 };
 __ArrayProto.fill = function(value) { return $method_arr_fill($this_arg(), value); };
+__ArrayProto.at = function(idx) {
+    var self = $this_arg();
+    if (idx < 0) idx = self.length + idx;
+    return self[idx];
+};
+__ArrayProto.findLast = function(fn) {
+    var self = $this_arg();
+    for (var fli = self.length - 1; fli >= 0; fli--) {
+        if (fn(self[fli], fli, self)) return self[fli];
+    }
+    return undefined;
+};
+__ArrayProto.findLastIndex = function(fn) {
+    var self = $this_arg();
+    for (var flii = self.length - 1; flii >= 0; flii--) {
+        if (fn(self[flii], flii, self)) return flii;
+    }
+    return -1;
+};
+__ArrayProto.reduceRight = function(fn, init) {
+    var self = $this_arg();
+    var acc = init;
+    var rri = self.length - 1;
+    if (acc === undefined) { acc = self[rri]; rri = rri - 1; }
+    while (rri >= 0) { acc = fn(acc, self[rri], rri, self); rri = rri - 1; }
+    return acc;
+};
 __ArrayProto.flat = function() {
     var self = $this_arg();
     var result = [];
@@ -163,14 +190,14 @@ var Array = {
 };
 
 var Math = {
-    PI: 3,
-    E: 3,
-    LN2: 1,
-    LN10: 2,
-    LOG2E: 1,
-    LOG10E: 0,
-    SQRT2: 1,
-    SQRT1_2: 1,
+    PI: 3.141592653589793,
+    E: 2.718281828459045,
+    LN2: 0.6931471805599453,
+    LN10: 2.302585092994046,
+    LOG2E: 1.4426950408889634,
+    LOG10E: 0.4342944819032518,
+    SQRT2: 1.4142135623730951,
+    SQRT1_2: 0.7071067811865476,
     abs: function(x) { return $math_abs(x); },
     floor: function(x) { return $math_floor(x); },
     ceil: function(x) { return $math_ceil(x); },
@@ -310,8 +337,21 @@ __StringProto.padEnd = function(targetLen, fillStr) {
 };
 __StringProto.match = function(re) { return $str_match_re($this_arg(), re); };
 __StringProto.search = function(re) { return $str_search_re($this_arg(), re); };
+__StringProto.at = function(idx) {
+    var self = $this_arg();
+    if (idx < 0) idx = self.length + idx;
+    return self.charAt(idx);
+};
+__StringProto.concat = function() {
+    var self = $this_arg();
+    for (var sci = 0; sci < arguments.length; sci++) {
+        self = self + arguments[sci];
+    }
+    return self;
+};
 __StringProto.toString = function() { return $this_arg(); };
 __StringProto.valueOf = function() { return $this_arg(); };
+__StringProto.codePointAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
 
 var String = {
     __call__: function(x) { return $to_string(x); },
@@ -653,6 +693,108 @@ var ReferenceError = function(msg) { return {name: "ReferenceError", message: ms
 var URIError = function(msg) { return {name: "URIError", message: msg || ""}; };
 var EvalError = function(msg) { return {name: "EvalError", message: msg || ""}; };
 
+// Map constructor (simple array-backed implementation)
+var Map = function() {
+    this.__keys = [];
+    this.__vals = [];
+    this.size = 0;
+};
+Map.prototype = {};
+Map.prototype.set = function(key, value) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) {
+            this.__vals[i] = value;
+            return this;
+        }
+        i = i + 1;
+    }
+    this.__keys.push(key);
+    this.__vals.push(value);
+    this.size = this.__keys.length;
+    return this;
+};
+Map.prototype.get = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) return this.__vals[i];
+        i = i + 1;
+    }
+    return undefined;
+};
+Map.prototype.has = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) return true;
+        i = i + 1;
+    }
+    return false;
+};
+Map.prototype.delete = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) {
+            this.__keys.splice(i, 1);
+            this.__vals.splice(i, 1);
+            this.size = this.__keys.length;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+};
+Map.prototype.forEach = function(fn) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        fn(this.__vals[i], this.__keys[i], this);
+        i = i + 1;
+    }
+};
+
+// Set constructor (simple array-backed implementation)
+var Set = function() {
+    this.__items = [];
+    this.size = 0;
+};
+Set.prototype = {};
+Set.prototype.add = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+        if (this.__items[i] === value) return this;
+        i = i + 1;
+    }
+    this.__items.push(value);
+    this.size = this.__items.length;
+    return this;
+};
+Set.prototype.has = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+        if (this.__items[i] === value) return true;
+        i = i + 1;
+    }
+    return false;
+};
+Set.prototype.delete = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+        if (this.__items[i] === value) {
+            this.__items.splice(i, 1);
+            this.size = this.__items.length;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+};
+Set.prototype.forEach = function(fn) {
+    var i = 0;
+    while (i < this.__items.length) {
+        fn(this.__items[i], this.__items[i], this);
+        i = i + 1;
+    }
+};
+
 var __compiledCount = function() { return $lazy_compiled_count(); };
 var __TypeErrorNullObj = TypeError("Cannot read properties of null");
 var __TypeErrorUndefinedObj = TypeError("Cannot read properties of undefined");
@@ -670,6 +812,8 @@ var __globals = {
     Date: Date,
     Promise: Promise,
     Function: Function,
+    Map: Map,
+    Set: Set,
     Error: Error,
     TypeError: TypeError,
     RangeError: RangeError,

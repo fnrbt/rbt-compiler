@@ -92,7 +92,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 256
+let contextSize = 272
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -182,6 +182,11 @@ let setTypeErrorThrow (addr: int64) = typeErrorThrowAddr <- addr
 
 /// Get the TypeError throw stub address
 let getTypeErrorThrow () = typeErrorThrowAddr
+
+/// fn_apply builtin address (for calling getter functions from IC accessor path)
+let mutable private fnApplyAddr : int64 = 0L
+let setFnApply (addr: int64) = fnApplyAddr <- addr
+let getFnApply () = fnApplyAddr
 
 /// Whether to use polymorphic IC (default: true)
 /// DISABLED for debugging Math.min crash
@@ -2775,8 +2780,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             storeTo ctx loc
                             Goto "ic_done"
                         ]))
-                    ("ic_miss", seqList (
-                        [
+                    ("ic_miss", seqList [
                             Instr(X64.pop Reg.RCX)
                             // Sync R12 (alloc ptr) to context before slow path call —
                             // the slow path may allocate (e.g. prototype auto-creation)
@@ -2789,6 +2793,35 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)
+                            // Check for accessor sentinel (value == 0x7, tag 7 Reserved2)
+                            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                            Instr(andImm32 Reg.RDX 7)
+                            Instr(X64.subImm32 Reg.RDX 7)
+                        ])
+                    ("ic_sentinel_chk", Br(Cond.CZero Reg.RDX, "ic_accessor", "ic_miss_normal"))
+                    ("ic_accessor", seqList (
+                        [
+                            // Accessor property: call the getter function
+                            // Read getter fn + this from context
+                            loadContextField Reg.RAX 256   // AccessorGetterFn offset
+                            loadContextField Reg.RCX 264   // AccessorThisObj offset
+                            Instr(X64.movImm64 Reg.RDX 3UL)  // undefined (no args array)
+                            Instr(X64.push Reg.RDX)        // push argsArray
+                            Instr(X64.push Reg.RCX)        // push thisArg
+                            Instr(X64.push Reg.RAX)        // push fn
+                            if fnApplyAddr <> 0L then CallAddr fnApplyAddr
+                            else Instr(X64.movImm64 Reg.RAX 3UL)  // fallback: undefined
+                            Instr(X64.addImm32 Reg.RSP 24)
+                            // RAX = getter return value
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ restoreInstrs @ [
+                            loadContextField allocPtrReg 0
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                            storeTo ctx loc
+                            Goto "ic_done"
+                        ]))
+                    ("ic_miss_normal", seqList (
+                        [
                             Instr(X64.movRegReg Reg.RCX Reg.RAX)
                         ] @ restoreInstrs @ [
                             // Reload R12 from context — slow path may have bumped AllocPtr

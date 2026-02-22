@@ -114,6 +114,9 @@ type RuntimeContext =
     val mutable TypeErrorNullValue: int64       // [232:8] "Cannot read properties of null"
     val mutable TypeErrorUndefinedValue: int64  // [240:8] "Cannot read properties of undefined"
     val mutable ObjectProtoAddr: int64          // [248:8] Compressed pointer to Object.prototype object
+    // Accessor (getter/setter) communication fields
+    val mutable AccessorGetterFn: int64        // [256:8] Getter function (heap offset) for accessor sentinel
+    val mutable AccessorThisObj: int64         // [264:8] This object (heap offset) for accessor sentinel
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -159,6 +162,8 @@ module ContextOffsets =
     let TypeErrorNullValue = 232L
     let TypeErrorUndefinedValue = 240L
     let ObjectProtoAddr = 248L
+    let AccessorGetterFn = 256L
+    let AccessorThisObj = 264L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -175,7 +180,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 256
+let ContextSize = 272
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

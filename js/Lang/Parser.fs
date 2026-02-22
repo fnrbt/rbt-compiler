@@ -260,10 +260,10 @@ and private parseObjectLiteral state =
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
                 if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
                     let propName = match advance state with TIdent n -> n | _ -> ""
-                    let prefix = if name = "get" then "__get_" else "__set_"
+                    let propKey = if name = "get" then PropGetter propName else PropSetter propName
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
                     let body = parseBlock state
-                    (PropName (prefix + propName), EFunction(None, parameters, defaultStmts @ body))
+                    (propKey, EFunction(None, parameters, defaultStmts @ body))
                 elif peek state = TColon then
                     // Regular: { x: expr }
                     advance state |> ignore
@@ -1436,8 +1436,8 @@ and private parseClassDecl state =
     expect state TLBrace
     let mutable constructorParams = []
     let mutable constructorBody = []
-    let mutable methods: (string * string list * Stmt list) list = []
-    let mutable staticMethods: (string * string list * Stmt list) list = []
+    let mutable methods: (string * bool * bool * string list * Stmt list) list = []
+    let mutable staticMethods: (string * bool * bool * string list * Stmt list) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
         let isStatic = matchTok state TStatic
@@ -1446,25 +1446,23 @@ and private parseClassDecl state =
             | TIdent name -> name
             | _ -> failwith "Expected method name in class body"
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
-        let (actualName, isGetterSetter) =
+        let (actualName, isGetter, isSetter) =
             if (methodName = "get" || methodName = "set") && (match peek state with TIdent _ | TLParen -> false | _ -> false) then
-                (methodName, false) // Not a getter/setter, just a method named "get" or "set"
+                (methodName, false, false)
             elif (methodName = "get" || methodName = "set") && (match peek state with TIdent _ -> true | _ -> false) then
                 let propName = match advance state with TIdent n -> n | _ -> ""
-                let prefix = if methodName = "get" then "__get_" else "__set_"
-                (prefix + propName, true)
+                (propName, methodName = "get", methodName = "set")
             else
-                (methodName, false)
-        let _ = isGetterSetter // used for naming
+                (methodName, false, false)
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
         if actualName = "constructor" then
             constructorParams <- parameters
             constructorBody <- defaultStmts @ body
         elif isStatic then
-            staticMethods <- staticMethods @ [(actualName, parameters, defaultStmts @ body)]
+            staticMethods <- staticMethods @ [(actualName, false, false, parameters, defaultStmts @ body)]
         else
-            methods <- methods @ [(actualName, parameters, defaultStmts @ body)]
+            methods <- methods @ [(actualName, isGetter, isSetter, parameters, defaultStmts @ body)]
 
     expect state TRBrace
 
@@ -1511,12 +1509,19 @@ and private parseClassDecl state =
     let needsSelf = methods.Length > 0
     let selfStmt = if needsSelf then [SVar(selfVar, Some EThis)] else []
     let methodStmts =
-        methods |> List.map (fun (name, parameters, body) ->
+        methods |> List.collect (fun (name, isGetter, _isSetter, parameters, body) ->
             let rewrittenBody = List.map (rewriteThisStmt selfVar) body
-            SExpr(EAssign(
+            let assignStmt = SExpr(EAssign(
                 EProperty(EThis, name),
                 EFunction(None, parameters, rewrittenBody)
             ))
+            if isGetter then
+                // After setting the property, mark it as a getter via flags builtin
+                // Raw flags: bit0-2=7 (writable,enumerable,configurable), bit3=8 (getter) = 15
+                let flagsStmt = SExpr(EBuiltinCall("obj_set_prop_flags", [EThis; EString name; ENumber 15.0]))
+                [assignStmt; flagsStmt]
+            else
+                [assignStmt]
         )
 
     // Handle inheritance: rewrite super() calls and copy parent methods
@@ -1556,10 +1561,10 @@ and private parseClassDecl state =
     // Static methods: emit as standalone functions ClassName$methodName
     // Register for property access rewriting
     if not staticMethods.IsEmpty then
-        let methodNames = staticMethods |> List.map (fun (n, _, _) -> n) |> Set.ofList
+        let methodNames = staticMethods |> List.map (fun (n, _, _, _, _) -> n) |> Set.ofList
         state.StaticMethods <- Map.add className methodNames state.StaticMethods
     let staticStmts =
-        staticMethods |> List.map (fun (name, parameters, body) ->
+        staticMethods |> List.map (fun (name, _, _, parameters, body) ->
             SFunction(className + "$" + name, parameters, body)
         )
 

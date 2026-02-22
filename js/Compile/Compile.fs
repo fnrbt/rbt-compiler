@@ -2163,7 +2163,8 @@ let initializeIC (jit: JitCompiler) =
         (createJsonWriteObjBuiltin ctxAddr, 3)
         (createJsonStringifyBuiltin(), 1)
     ]
-    compileFnApply jit |> ignore
+    let fnApplyAddr = compileFnApply jit
+    Js.IR.LowCodeGen.setFnApply fnApplyAddr
 
 // ============================================================================
 // Demo

@@ -5326,8 +5326,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Uses allocPtr as a very rough proxy for "time passing"
         // =========================================================================
         define "date_now" <@ fun (dummy: Val) ->
-            // Return 0 as placeholder - real implementation needs host callback
-            mkSmi 0
+            // Return a positive Smi as placeholder - real implementation needs host callback
+            mkSmi 1000
         @>
 
         // =========================================================================

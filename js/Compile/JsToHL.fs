@@ -21,7 +21,7 @@ let isPreludeGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
     | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" | "Boolean" -> true
-    | "JSON" | "Date" | "isNaN" | "isFinite" -> true
+    | "JSON" | "Date" | "isNaN" | "isFinite" | "Map" | "Set" -> true
     | "Error" | "TypeError" | "RangeError" | "SyntaxError" -> true
     | "ReferenceError" | "URIError" | "EvalError" -> true
     | "NaN" | "Infinity" -> true
@@ -34,7 +34,7 @@ let isPreludeGlobal (name: string) : bool =
 let getGlobalNames () : string list =
     ["Array"; "Promise"; "Math"; "Object"; "console";
      "parseInt"; "parseFloat"; "Number"; "String"; "Symbol"; "Function"; "Boolean";
-     "JSON"; "Date"; "isNaN"; "isFinite";
+     "JSON"; "Date"; "isNaN"; "isFinite"; "Map"; "Set";
      "Error"; "TypeError"; "RangeError"; "SyntaxError";
      "ReferenceError"; "URIError"; "EvalError";
      "NaN"; "Infinity";
@@ -1284,7 +1284,7 @@ and private compileNew (ctx: CompileCtx) (ctor: Expr) (args: Expr list) : HL.Exp
 
 and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list) : HL.Expr * HL.Expr list =
     // Pre-register shape for static objects
-    let staticNames = props |> List.choose (fun (k, _) -> match k with PropName n -> Some n | _ -> None)
+    let staticNames = props |> List.choose (fun (k, _) -> match k with PropName n | PropGetter n | PropSetter n -> Some n | _ -> None)
     if staticNames.Length = props.Length then
         let slots = staticNames |> List.mapi (fun i n -> (n, i)) |> Map.ofList
         ctx.Shapes.GetOrCreate(slots)
@@ -1299,6 +1299,24 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
         match key with
         | PropName name ->
             pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
+        | PropGetter name ->
+            // Set the getter function as the property value, then mark it as getter via flags
+            pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
+            let nameOffset = getPermanentPropString name
+            // Raw flags 15: bits 0-2=7 (writable,enumerable,configurable), bit 3=8 (getter)
+            // Smi(15) = (15 << 3) | 1 = 121
+            let flagsSmi = HL.Const 121L
+            let fTmp = fresh ctx "gsf"
+            pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
+        | PropSetter name ->
+            // Set the setter function as the property value, then mark it as setter via flags
+            pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
+            let nameOffset = getPermanentPropString name
+            // Raw flags 23: bits 0-2=7 (default), bit 3=0, bit 4=16 (setter) → 7+16=23
+            // Smi(23) = (23 << 3) | 1 = 185
+            let flagsSmi = HL.Const 185L
+            let fTmp = fresh ctx "ssf"
+            pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
         | PropExpr keyExpr ->
             let (k, kpre) = compileExpr ctx keyExpr
             pre <- pre @ kpre @ emitPropSetDyn ctx (HL.Var objTmp) k v
@@ -1884,7 +1902,7 @@ let rec private preRegisterShapesExpr (shapes: ShapeRegistryAdapter) (expr: Expr
         let hasSpread = props |> List.exists (fun (k, _) -> match k with PropSpread -> true | _ -> false)
         if not hasComputed && not hasSpread then
             let layout = props |> List.mapi (fun i (k, _) ->
-                (match k with PropName n -> n | PropExpr _ | PropSpread -> ""), i) |> Map.ofList
+                (match k with PropName n | PropGetter n | PropSetter n -> n | PropExpr _ | PropSpread -> ""), i) |> Map.ofList
             shapes.GetOrCreate(layout)
         props |> List.iter (fun (k, v) ->
             match k with PropExpr e -> preRegisterShapesExpr shapes e | _ -> ()
