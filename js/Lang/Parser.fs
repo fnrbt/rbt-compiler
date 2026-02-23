@@ -1505,36 +1505,18 @@ and private parseClassDecl state =
             SFor(Option.map (rewriteThisStmt selfVar) init, Option.map (rewriteThisExpr selfVar) cond, Option.map (rewriteThisExpr selfVar) incr, rewriteThisStmt selfVar body)
         | _ -> stmt
 
-    let selfVar = "__self_" + className
-    let needsSelf = methods.Length > 0
-    let selfStmt = if needsSelf then [SVar(selfVar, Some EThis)] else []
-    let methodStmts =
-        methods |> List.collect (fun (name, isGetter, _isSetter, parameters, body) ->
-            let rewrittenBody = List.map (rewriteThisStmt selfVar) body
-            let assignStmt = SExpr(EAssign(
-                EProperty(EThis, name),
-                EFunction(None, parameters, rewrittenBody)
-            ))
-            if isGetter then
-                // After setting the property, mark it as a getter via flags builtin
-                // Raw flags: bit0-2=7 (writable,enumerable,configurable), bit3=8 (getter) = 15
-                let flagsStmt = SExpr(EBuiltinCall("obj_set_prop_flags", [EThis; EString name; ENumber 15.0]))
-                [assignStmt; flagsStmt]
-            else
-                [assignStmt]
-        )
-
-    // Handle inheritance: rewrite super() calls and copy parent methods
+    // Handle inheritance: rewrite super() calls
     let constructorBody' =
         match parentClass with
         | Some parent ->
-            // Rewrite super(args) in constructor body to Parent(this, args)
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EVar "super", args) ->
-                    // super(args) -> Parent.call(this, args)
-                    // Uses .call() to pass current 'this' to parent constructor
                     ECall(EProperty(EVar parent, "call"), EThis :: args)
+                | ECall(EProperty(EVar "super", method), args) ->
+                    ECall(EProperty(EProperty(EProperty(EVar parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                | EProperty(EVar "super", prop) ->
+                    EProperty(EProperty(EVar parent, "prototype"), prop)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
                 | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
@@ -1553,10 +1535,62 @@ and private parseClassDecl state =
                 | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
                 | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
                 | _ -> stmt
-            List.map rewriteSuperStmt constructorBody
+            let ctorBody' = List.map rewriteSuperStmt constructorBody
+            // If no explicit constructor but has parent, generate implicit super(...args)
+            if constructorBody.IsEmpty then
+                let implicitParams = List.init 8 (sprintf "__p%d")
+                constructorParams <- implicitParams
+                [SExpr(ECall(EProperty(EVar parent, "call"), EThis :: (implicitParams |> List.map EVar)))]
+            else ctorBody'
         | None -> constructorBody
 
-    let fullBody = constructorBody' @ selfStmt @ methodStmts
+    let fullBody = constructorBody'
+
+    // Prototype method assignments: ClassName.prototype.method = function(...) { ... }
+    // Methods go on prototype for proper inheritance (super.method(), shared proto, instanceof)
+    let protoMethodStmts =
+        methods |> List.collect (fun (name, isGetter, _isSetter, parameters, body) ->
+            // Rewrite super references in method bodies for child classes
+            let body' =
+                match parentClass with
+                | Some parent ->
+                    let rec rewriteSuperExpr expr =
+                        match expr with
+                        | ECall(EProperty(EVar "super", method), args) ->
+                            ECall(EProperty(EProperty(EProperty(EVar parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                        | EProperty(EVar "super", prop) ->
+                            EProperty(EProperty(EVar parent, "prototype"), prop)
+                        | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
+                        | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
+                        | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
+                        | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
+                        | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
+                        | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
+                        | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
+                        | _ -> expr
+                    let rec rewriteSuperStmt stmt =
+                        match stmt with
+                        | SExpr e -> SExpr(rewriteSuperExpr e)
+                        | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
+                        | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
+                        | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
+                        | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
+                        | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
+                        | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
+                        | _ -> stmt
+                    List.map rewriteSuperStmt body
+                | None -> body
+            let assignStmt = SExpr(EAssign(
+                EProperty(EProperty(EVar className, "prototype"), name),
+                EFunction(None, parameters, body')
+            ))
+            if isGetter then
+                let flagsStmt = SExpr(EBuiltinCall("obj_set_prop_flags",
+                    [EProperty(EVar className, "prototype"); EString name; ENumber 15.0]))
+                [assignStmt; flagsStmt]
+            else
+                [assignStmt]
+        )
 
     // Static methods: emit as standalone functions ClassName$methodName
     // Register for property access rewriting
@@ -1568,9 +1602,26 @@ and private parseClassDecl state =
             SFunction(className + "$" + name, parameters, body)
         )
 
-    match staticStmts with
-    | [] -> SFunction(className, constructorParams, fullBody)
-    | _ -> SBlock(SFunction(className, constructorParams, fullBody) :: staticStmts)
+    // Set up prototype chain for inheritance
+    let inheritStmts =
+        match parentClass with
+        | Some parent ->
+            // B.prototype = Object.create(A.prototype)
+            // This ensures: (new B()) instanceof A === true
+            [SExpr(EAssign(
+                EProperty(EVar className, "prototype"),
+                ECall(EProperty(EVar "Object", "create"), [EProperty(EVar parent, "prototype")])))]
+        | None -> []
+
+    let allStmts =
+        [SFunction(className, constructorParams, fullBody)]
+        @ inheritStmts
+        @ protoMethodStmts
+        @ staticStmts
+
+    match allStmts with
+    | [single] -> single
+    | _ -> SBlock(allStmts)
 
 let parse (input: string) : Program =
     let tokens = Lexer.tokenize input

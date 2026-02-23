@@ -301,6 +301,11 @@ type private RewriteCtx = {
     /// Escaping siblings in the current TLetRec group: name → sorted capture list
     /// Used for within-group calls to escaping siblings
     EscapingSiblingCaptures: Map<string, C.Var list>
+    /// Mutable accumulator for boxing decisions that propagate across TSeqTerm siblings.
+    /// When convertLetRec boxes a variable, it adds to this dictionary so that later
+    /// siblings in the same TSeqTerm chain can see the boxing.
+    /// Scoped per function body — each function body gets a fresh one.
+    BoxAccum: System.Collections.Generic.Dictionary<C.Var, C.Var>
 }
 
 /// Resolve a variable for use as a closure capture expression.
@@ -388,8 +393,9 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
             // values are closure objects, so treat as closure call to extract funcPtr.
             C.EClosureCall(rewriteExpr ctx f, args')
         | _ ->
-            // Literal code address or other expression — keep as direct call
-            C.ECall(rewriteExpr ctx f, args')
+            // Any computed expression (array get, property get, IC, etc.) — all JS
+            // function values are closure objects, so treat as closure call.
+            C.EClosureCall(rewriteExpr ctx f, args')
     | C.EClosureCall(clo, args) ->
         C.EClosureCall(rewriteExpr ctx clo, args |> List.map (rewriteExpr ctx))
     | C.EBuiltin(name, args) -> C.EBuiltin(name, args |> List.map (rewriteExpr ctx))
@@ -492,7 +498,16 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     | C.THalt e -> C.THalt(rewriteExpr ctx e)
     | C.TSeq(stmts, term) ->
         C.TSeq(stmts |> List.map (rewriteStmt ctx), rewriteTerm ctx term)
-    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rewriteTerm ctx t1, rewriteTerm ctx t2)
+    | C.TSeqTerm(t1, t2) ->
+        let t1' = rewriteTerm ctx t1
+        // Propagate boxing decisions from t1 to t2 via the mutable BoxAccum.
+        // convertLetRec records new boxes in BoxAccum so sibling TLetRec groups see them.
+        let updatedBoxedVars =
+            ctx.BoxAccum |> Seq.fold (fun acc kv ->
+                if Map.containsKey kv.Key acc then acc
+                else Map.add kv.Key kv.Value acc) ctx.BoxedVars
+        let ctx2 = if updatedBoxedVars = ctx.BoxedVars then ctx else { ctx with BoxedVars = updatedBoxedVars }
+        C.TSeqTerm(t1', rewriteTerm ctx2 t2)
     | C.TIf(cond, thn, els) ->
         C.TIf(rewriteExpr ctx cond, rewriteTerm ctx thn, rewriteTerm ctx els)
     | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
@@ -639,7 +654,7 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
     // If no functions need closure conversion, just recurse into bodies for nested TLetRec
     if Set.isEmpty needsClosureConversion then
         let funs' = funs |> List.map (fun f ->
-            { f with Body = rewriteTerm ctx f.Body })
+            { f with Body = rewriteTerm { ctx with BoxAccum = System.Collections.Generic.Dictionary<_,_>() } f.Body })
         let body' = rewriteTerm ctx body
         C.TLetRec(funs', body')
     else
@@ -659,9 +674,13 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             Set.intersect closureFreeVars allMutated
             |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
 
+        // Allocate boxes for mutable captured variables
         let newBoxedVars =
             needsBoxing |> Set.fold (fun acc v ->
-                Map.add v (gen.Fresh(v + "_box")) acc) Map.empty
+                let boxName = gen.Fresh(v + "_box")
+                // Record in BoxAccum so sibling TLetRec groups (via TSeqTerm) see this boxing
+                ctx.BoxAccum.[v] <- boxName
+                Map.add v boxName acc) Map.empty
         let allBoxedVars = Map.foldBack Map.add newBoxedVars ctx.BoxedVars
 
         // Build closure variables only for functions that need closure conversion
@@ -698,7 +717,7 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
         // Use allBoxedVars (not filtered by fv) because non-escaping functions may create
         // inline closures for escaping siblings that need boxed var pointers as captures.
         let rwOther = otherFuns |> List.map (fun f ->
-            { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false } f.Body })
+            { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>() } f.Body })
 
         // Shared env layout for all escaping functions in the group
         let sharedEnvVars =
@@ -716,10 +735,11 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
             { f with
                 Params = newParams
-                Body = rewriteTerm { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved } f.Body })
+                Body = rewriteTerm { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>() } f.Body })
 
         let body' = rewriteTerm contCtx body
 
+        // Emit AllocBox for each newly boxed variable
         let boxAllocStmts =
             newBoxedVars |> Map.toList |> List.map (fun (origVar, boxName) ->
                 C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
@@ -758,5 +778,6 @@ let convert (m: C.Module) : C.Module =
         CurrentFunc = None
         IsEscaping = false
         EscapingSiblingCaptures = Map.empty
+        BoxAccum = System.Collections.Generic.Dictionary<C.Var, C.Var>()
     }
     { C.Module.Main = rewriteTerm ctx m.Main }

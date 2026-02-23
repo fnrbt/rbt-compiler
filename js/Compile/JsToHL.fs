@@ -74,7 +74,7 @@ let collectAllDeclaredNames (stmts: Stmt list) : Set<string> =
     let names = ResizeArray<string>()
     let rec walk (stmt: Stmt) =
         match stmt with
-        | SVar(name, _) | SLet(name, _) | SConst(name, _) -> names.Add(name)
+        | SVar(name, _) -> names.Add(name)
         | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> names.Add(name)
         | SBlock stmts -> stmts |> List.iter walk
         | SIf(_, t, e) -> walk t; match e with Some e -> walk e | None -> ()
@@ -125,6 +125,13 @@ let private collectVarHoistNames (stmts: Stmt list) : string list =
         | _ -> ()
     stmts |> List.iter walk
     names |> Seq.distinct |> Seq.toList
+
+/// Collect let/const names declared directly at this level (not recursive into blocks).
+/// These are block-scoped and need HL.Let bindings at the enclosing block/body.
+let private collectDirectLetConst (stmts: Stmt list) : string list =
+    stmts |> List.collect (function
+        | SLet(name, _) | SConst(name, _) -> [name]
+        | _ -> [])
 
 // ============================================================================
 // Shape Registry (for IC pre-registration)
@@ -195,6 +202,8 @@ type CompileCtx = {
     FreshCounter: int ref
     /// All names declared in the current scope (for hoisting detection)
     DeclaredVars: Set<string>
+    /// Block-scope renames: JS name → HL name (for let/const alpha-renaming)
+    Renames: Map<string, string>
     /// Vars from enclosing function scopes (NOT global scope).
     /// Only these propagate into inner function contexts.
     FunctionScopeVars: Set<string>
@@ -232,6 +241,12 @@ let private fresh (ctx: CompileCtx) (prefix: string) =
     ctx.FreshCounter.Value <- ctx.FreshCounter.Value + 1
     sprintf "%s_%d" prefix ctx.FreshCounter.Value
 
+/// Resolve a JS variable name through the block-scope rename map
+let private resolveName (ctx: CompileCtx) (name: string) =
+    match Map.tryFind name ctx.Renames with
+    | Some freshName -> freshName
+    | None -> name
+
 /// Get current globals from prelude store
 let private getPreludeGlobals () : Map<string, int64> =
     getGlobalNames()
@@ -244,6 +259,7 @@ let private getPreludeGlobals () : Map<string, int64> =
 let private makeCtx () =
     { FreshCounter = ref 0
       DeclaredVars = Set.empty
+      Renames = Map.empty
       FunctionScopeVars = Set.empty
       KnownFunctions = Set.empty
       LoopDepth = 0
@@ -517,9 +533,13 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     // --- Variables ---
     | EVar name ->
-        match Map.tryFind name ctx.Globals with
-        | Some value -> (HL.Const value, [])
+        // Check block-scope renames first (let/const alpha-renaming)
+        match Map.tryFind name ctx.Renames with
+        | Some freshName -> (HL.Var freshName, [])
         | None ->
+        match Map.tryFind name ctx.Globals with
+        | Some value when not (Set.contains name ctx.DeclaredVars) -> (HL.Const value, [])
+        | _ ->
             if Set.contains name ctx.GlobalVarNames then
                 // Global variable: read from globalThis
                 emitGlobalVarRead ctx name
@@ -827,7 +847,7 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
         let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
         (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
-    // InstanceOf: x instanceof Ctor → check obj.__proto__ === Ctor.prototype
+    // InstanceOf: x instanceof Ctor → walk __proto__ chain checking against Ctor.prototype
     | BinOp.InstanceOf ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
@@ -836,22 +856,38 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let resTmp = fresh ctx "ires"
         let tagCheck = HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 7L])
         let isHeap = HL.Op(ICmp(W64, Eq), [tagCheck; HL.Const 0L])
-        let protoTmp = fresh ctx "iproto"
+        let curProto = fresh ctx "icur"
         let ctorProtoTmp = fresh ctx "ictorproto"
-        let (protoExpr, protoPre) = emitPropGet ctx (HL.Var objTmp) "__proto__"
         let (ctorProtoExpr, ctorProtoPre) = emitPropGet ctx (HL.Var ctorTmp) "prototype"
+        // Walk the __proto__ chain in a loop
+        let (nextProtoExpr, nextProtoPre) = emitPropGet ctx (HL.Var curProto) "__proto__"
+        let (firstProtoExpr, firstProtoPre) = emitPropGet ctx (HL.Var objTmp) "__proto__"
+        let protoIsNull = HL.JsOp(JsStrictEq, [HL.Var curProto; jsUndefined])
+        let protoIsUndef = HL.JsOp(JsStrictEq, [HL.Var curProto; HL.Const(SpecialValues.nullValue())])
+        let isNullOrUndef = HL.Op(IOr W64, [protoIsNull; protoIsUndef])
+        let loopBody = HL.seqList [
+            HL.If(HL.JsOp(JsStrictEq, [HL.Var curProto; HL.Var ctorProtoTmp]),
+                HL.seqList [HL.Set(resTmp, HL.Const(SpecialValues.trueValue())); HL.Break(0, [])],
+                HL.seqList (
+                    nextProtoPre @ [
+                        HL.Set(curProto, nextProtoExpr)
+                        HL.If(isNullOrUndef,
+                            HL.seqList [HL.Set(resTmp, HL.Const(SpecialValues.falseValue())); HL.Break(0, [])],
+                            HL.Continue 0)
+                    ]))
+        ]
         (HL.Var resTmp, lpre @ rpre @ [
             HL.Set(objTmp, l)
             HL.Set(ctorTmp, r)
             HL.If(isHeap,
-                HL.seqList (protoPre @ [
-                    HL.Set(protoTmp, protoExpr)
-                ] @ ctorProtoPre @ [
+                HL.seqList (ctorProtoPre @ [
                     HL.Set(ctorProtoTmp, ctorProtoExpr)
-                    HL.Set(resTmp, HL.If(
-                        HL.JsOp(JsStrictEq, [HL.Var protoTmp; HL.Var ctorProtoTmp]),
-                        HL.Const(SpecialValues.trueValue()),
-                        HL.Const(SpecialValues.falseValue())))
+                ] @ firstProtoPre @ [
+                    HL.Set(curProto, firstProtoExpr)
+                    HL.Set(resTmp, HL.Const(SpecialValues.falseValue()))
+                    HL.If(isNullOrUndef,
+                        HL.seqList [],
+                        HL.Loop(loopBody))
                 ]),
                 HL.Set(resTmp, HL.Const(SpecialValues.falseValue())))
         ])
@@ -918,7 +954,7 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
     let one = HL.Const((1L <<< 3) ||| 1L) // Smi 1
     let jsOp = if isInc then JsAdd else JsSub
     match operand with
-    | EVar name when Set.contains name ctx.GlobalVarNames ->
+    | EVar name when Set.contains name ctx.GlobalVarNames && not (Map.containsKey name ctx.Renames) ->
         // Global variable: read/write through globalThis
         let oldVal = fresh ctx "old"
         let newVal = fresh ctx "new"
@@ -928,12 +964,13 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
         if isPre then (HL.Var newVal, pre)
         else (HL.Var oldVal, pre)
     | EVar name ->
+        let hlName = resolveName ctx name
         let oldVal = fresh ctx "old"
         let newVal = fresh ctx "new"
         let pre = [
-            HL.Set(oldVal, HL.Var name)
+            HL.Set(oldVal, HL.Var hlName)
             HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
-            HL.Set(name, HL.Var newVal)
+            HL.Set(hlName, HL.Var newVal)
         ]
         if isPre then (HL.Var newVal, pre)
         else (HL.Var oldVal, pre)
@@ -981,6 +1018,11 @@ and private compileAssign (ctx: CompileCtx) (target: Expr) (value: Expr) : HL.Ex
     match target with
     | EVar name ->
         let (v, pre) = compileExpr ctx value
+        // Check block-scope renames first
+        match Map.tryFind name ctx.Renames with
+        | Some freshName ->
+            (HL.Var freshName, pre @ [HL.Set(freshName, v)])
+        | None ->
         if Set.contains name ctx.GlobalVarNames then
             // Global variable: write through globalThis
             let tmp = fresh ctx "gsv"
@@ -1015,17 +1057,18 @@ and private compileCompoundAssign (ctx: CompileCtx) (op: CompoundOp) (target: Ex
     let binOp = compoundToBinOp op
     match target with
     | EVar name ->
+        let hlName = resolveName ctx name
         let (rhs, rpre) = compileExpr ctx value
         let oldVal = fresh ctx "old"
         let newVal = fresh ctx "new"
-        if Set.contains name ctx.GlobalVarNames then
+        if Set.contains name ctx.GlobalVarNames && not (Map.containsKey name ctx.Renames) then
             // Global variable: read/write through globalThis
             let (readExpr, readPre) = emitGlobalVarRead ctx name
             let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
             (HL.Var newVal, rpre @ readPre @ [HL.Set(oldVal, readExpr)] @ opPre @ [HL.Set(newVal, opExpr)] @ emitGlobalVarWrite ctx name (HL.Var newVal))
         else
             let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
-            (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var name)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(name, HL.Var newVal)])
+            (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var hlName)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(hlName, HL.Var newVal)])
 
     | EProperty(obj, prop) ->
         let (o, pre1) = compileExpr ctx obj
@@ -1412,11 +1455,22 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     | None -> ()
 
     if isGenerator then
-        compileGeneratorFunction ctx funcName allParams cleanParms restParam body
+        // compileGeneratorFunction adds to ctx.Functions (hoisted); undo for expressions
+        let countBefore = ctx.Functions.Count
+        let _ = compileGeneratorFunction ctx funcName allParams cleanParms restParam body
+        // Remove the hoisted binding and wrap in inline LetRec instead
+        if ctx.Functions.Count > countBefore then
+            let binding = ctx.Functions.[ctx.Functions.Count - 1]
+            ctx.Functions.RemoveAt(ctx.Functions.Count - 1)
+            (HL.LetRec([binding], HL.Var funcName), [])
+        else
+            (HL.Var funcName, [])
     else
 
-    // Collect declared names in function body
+    // Collect declared names in function body (var + functions only — they hoist)
     let bodyDeclared = collectAllDeclaredNames body
+    // Collect body-level let/const names (block-scoped, need HL.Let bindings)
+    let bodyLetConst = collectDirectLetConst body |> Set.ofList
 
     // Create inner context for function body
     // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
@@ -1424,12 +1478,20 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // Parent KnownFunctions are NOT included in DeclaredVars — inside nested functions,
     // parent functions must be read from globalThis (not re-created as new closures).
     // HLToCore still recognises them as KnownFunctions for direct ECall(EFuncAddr, ...).
-    let ownVars = Set.union (Set.ofList allParams)
-                    (Set.union bodyDeclared
-                        (match restParam with Some r -> Set.singleton r | None -> Set.empty))
+    // ownVarJsNames = JS names locally declared (params, var, body-level let/const)
+    let ownVarJsNames = Set.union (Set.ofList allParams)
+                            (Set.union bodyDeclared
+                                (Set.union bodyLetConst
+                                    (match restParam with Some r -> Set.singleton r | None -> Set.empty)))
+    // ownVars = HL names (for DeclaredVars/FunctionScopeVars). Includes fresh HL names
+    // from parent Renames for captured block-scoped variables.
+    let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
+    let capturedHlNames = capturedRenames |> Map.toList |> List.map snd |> Set.ofList
+    let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
     let innerCtx = { ctx with
                         DeclaredVars = innerFuncScope
+                        Renames = capturedRenames
                         FunctionScopeVars = innerFuncScope
                         KnownFunctions = Set.empty
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
@@ -1443,23 +1505,23 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // Compile function body
     let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync false
 
-    // Always hoist var declarations to the top of the function body.
-    // Use HL.Let (not HL.Set) so HLToCore always emits SLet for these,
-    // even if the same name exists in an outer scope. This prevents
-    // inner function locals from being confused with outer variables.
+    // Hoist var declarations and body-level let/const to the top of the function body.
+    // Use HL.Let so these are properly bound — HL.Set must always target bound variables.
     let innerFuncs = List.ofSeq innerCtx.Functions
     let varHoistNames = collectVarHoistNames body
+    let bodyLetConstNames = collectDirectLetConst body
     let innerBody =
         if List.isEmpty innerFuncs then bodyExpr
         else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
+    let withLetConst =
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) bodyLetConstNames innerBody
     let fullBody =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames innerBody
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames withLetConst
 
-    // Add to parent Functions as LetRec binding
-    ctx.Functions.Add((funcName, allParams, restParam, fullBody))
-
-    // Return a reference to the function
-    (HL.Var funcName, [])
+    // Emit inline LetRec at the use site (NOT hoisted to enclosing function).
+    // This ensures ClosureConvert places EMakeClosure where captured vars are in scope.
+    // Function DECLARATIONS are hoisted separately via compileFunctionDecl.
+    (HL.LetRec([(funcName, allParams, restParam, fullBody)], HL.Var funcName), [])
 
 /// Compile generator function: creates outer wrapper that returns {next, return, throw} iterator
 and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allParams: string list) (cleanParms: string list) (restParam: string option) (body: Stmt list) : HL.Expr * HL.Expr list =
@@ -1469,20 +1531,22 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
     let returnFuncName = fresh ctx "gen_return"
     let throwFuncName = fresh ctx "gen_throw"
 
-    // Collect declared names in function body
+    // Collect declared names in function body (var + functions only — they hoist)
     let bodyDeclared = collectAllDeclaredNames body
+    let bodyLetConst = collectDirectLetConst body |> Set.ofList
 
     // The body function needs its OWN genState variable name, distinct from gsVar.
-    // ClosureConvert boxes gsVar (since it's mutated + captured by escaping siblings),
-    // which would corrupt references inside the body function if they share the name.
-    // Using a separate name means the body's genState param is unaffected by boxing.
     let bodyGsVar = fresh ctx "bodyGS"
     let bodyExtraParams = bodyGsVar :: cleanParms
     let bodyParams = ["__this"; "_genInput"] @ bodyExtraParams
-    let bodyOwnVars = Set.union (Set.ofList bodyParams) bodyDeclared
+    let ownVarJsNames = Set.union (Set.ofList bodyParams) (Set.union bodyDeclared bodyLetConst)
+    let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
+    let capturedHlNames = capturedRenames |> Map.toList |> List.map snd |> Set.ofList
+    let bodyOwnVars = Set.union ownVarJsNames capturedHlNames
     let bodyFuncScope = Set.union ctx.FunctionScopeVars bodyOwnVars
     let bodyCtx = { ctx with
                       DeclaredVars = Set.union bodyFuncScope (Set.singleton bodyGsVar)
+                      Renames = capturedRenames
                       FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsVar)
                       KnownFunctions = Set.empty
                       GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
@@ -1498,15 +1562,15 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
 
     let bodyInnerFuncs = List.ofSeq bodyCtx.Functions
     let varHoistNames = collectVarHoistNames body
+    let bodyLetConstNames = collectDirectLetConst body
     let bodyWithFuncs =
         if List.isEmpty bodyInnerFuncs then bodyExpr
         else HL.LetRec(bodyInnerFuncs |> List.rev, bodyExpr)
-    // Body function just runs the compiled body (which ends with Return [undefined]).
-    // Done marking is handled by the next/resume code path tentatively setting done
-    // before calling body — gen_save_cont restores active if body yields.
+    let bodyWithLetConst =
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) bodyLetConstNames bodyWithFuncs
     let fullBodyExpr =
         HL.seqList [
-            List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames bodyWithFuncs
+            List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames bodyWithLetConst
         ]
 
     // Helpers for building {value, done} iterator result objects
@@ -1792,16 +1856,18 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 HL.Set(name, jsUndefined)
 
     | SLet(name, init) ->
+        let hlName = resolveName ctx name
         match init with
         | Some expr ->
             let (v, pre) = compileExpr ctx expr
-            HL.seqList (pre @ [HL.Set(name, v)])
+            HL.seqList (pre @ [HL.Set(hlName, v)])
         | None ->
-            HL.Set(name, jsUndefined)
+            HL.Set(hlName, jsUndefined)
 
     | SConst(name, expr) ->
+        let hlName = resolveName ctx name
         let (v, pre) = compileExpr ctx expr
-        HL.seqList (pre @ [HL.Set(name, v)])
+        HL.seqList (pre @ [HL.Set(hlName, v)])
 
     // --- Expression statement ---
     | SExpr expr ->
@@ -1810,8 +1876,21 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     // --- Block ---
     | SBlock stmts ->
-        let compiled = stmts |> List.map (compileStmt ctx)
-        HL.seqList compiled
+        let letNames = collectDirectLetConst stmts
+        if letNames.IsEmpty then
+            let compiled = stmts |> List.map (compileStmt ctx)
+            HL.seqList compiled
+        else
+            // Generate fresh names for block-scoped let/const (alpha-renaming for shadowing)
+            let freshNames = letNames |> List.map (fun name -> (name, fresh ctx name))
+            let freshNameSet = freshNames |> List.map snd |> Set.ofList
+            let newRenames = freshNames |> List.fold (fun m (jsName, hlName) -> Map.add jsName hlName m) ctx.Renames
+            let ctx = { ctx with Renames = newRenames
+                                 DeclaredVars = Set.union ctx.DeclaredVars freshNameSet
+                                 FunctionScopeVars = Set.union ctx.FunctionScopeVars freshNameSet }
+            let compiled = stmts |> List.map (compileStmt ctx)
+            let body = HL.seqList compiled
+            List.foldBack (fun (_, hlName) acc -> HL.Let([hlName], jsUndefined, acc)) freshNames body
 
     // --- If ---
     | SIf(cond, thenBr, elseBr) ->
@@ -1844,27 +1923,86 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     // --- For ---
     | SFor(init, cond, incr, body) ->
-        let initCode = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
-        let incrExpr = match incr with
-                       | Some e ->
-                           let (v, pre) = compileExpr ctx e
-                           Some (HL.seqList (pre @ [v]))
-                       | None -> None
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = incrExpr }
-        let bodyCode = compileStmt ctx body
-        let condCheck =
-            match cond with
-            | Some c ->
-                let (cv, cpre) = compileExpr ctx c
-                let condE = ensureBoolCond c cv
-                HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
-            | None -> HL.seqList []
-        let incrCode = match incrExpr with Some e -> e | None -> HL.seqList []
-        HL.Seq(initCode, HL.Loop(HL.seqList [condCheck; bodyCode; incrCode; HL.Continue 0]))
+        // Check if init declares a let/const (block-scoped to the for loop)
+        let forLetInfo =
+            match init with
+            | Some(SLet(name, _)) | Some(SConst(name, _)) -> Some name
+            | _ -> None
+        match forLetInfo with
+        | None ->
+            // No let/const init — normal for loop (var or no init)
+            let initCode = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
+            let incrExpr = match incr with
+                           | Some e ->
+                               let (v, pre) = compileExpr ctx e
+                               Some (HL.seqList (pre @ [v]))
+                           | None -> None
+            let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = incrExpr }
+            let bodyCode = compileStmt ctx body
+            let condCheck =
+                match cond with
+                | Some c ->
+                    let (cv, cpre) = compileExpr ctx c
+                    let condE = ensureBoolCond c cv
+                    HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
+                | None -> HL.seqList []
+            let incrCode = match incrExpr with Some e -> e | None -> HL.seqList []
+            HL.Seq(initCode, HL.Loop(HL.seqList [condCheck; bodyCode; incrCode; HL.Continue 0]))
+        | Some jsName ->
+            // for (let/const i = ...) — per-iteration scoping for closures
+            // Two variables: loopName (bridge across iterations) and iterName (per-iteration copy)
+            let loopName = fresh ctx (jsName + "_loop")
+            let iterName = fresh ctx jsName
+            let allFresh = Set.ofList [loopName; iterName]
+            let baseCtx = { ctx with DeclaredVars = Set.union ctx.DeclaredVars allFresh
+                                     FunctionScopeVars = Set.union ctx.FunctionScopeVars allFresh }
+            // Init: compile with i → loopName (sets initial value on loop bridge var)
+            let initCtx = { baseCtx with Renames = Map.add jsName loopName baseCtx.Renames }
+            let initCode = match init with Some s -> compileStmt initCtx s | None -> HL.seqList []
+            // Increment: compile with i → loopName (operates on bridge var)
+            let incrCtx = initCtx
+            let rawIncrExpr =
+                match incr with
+                | Some e ->
+                    let (v, pre) = compileExpr incrCtx e
+                    Some (HL.seqList (pre @ [v]))
+                | None -> None
+            // Body + condition: compile with i → iterName (per-iteration variable)
+            let iterCtx = { baseCtx with Renames = Map.add jsName iterName baseCtx.Renames }
+            // ForLoopIncr for continue: copy-back + increment
+            let copyBack = HL.Set(loopName, HL.Var iterName)
+            let forLoopIncr =
+                match rawIncrExpr with
+                | Some incr -> Some (HL.seqList [copyBack; incr])
+                | None -> Some copyBack
+            let loopCtx = { iterCtx with LoopDepth = iterCtx.LoopDepth + 1; ForLoopIncr = forLoopIncr }
+            let bodyCode = compileStmt loopCtx body
+            let condCheck =
+                match cond with
+                | Some c ->
+                    let (cv, cpre) = compileExpr iterCtx c
+                    let condE = ensureBoolCond c cv
+                    HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
+                | None -> HL.seqList []
+            let incrCode = match rawIncrExpr with Some e -> e | None -> HL.seqList []
+            // Structure: Let([loopName], undef, Seq(init, Loop(Let([iterName], loopName, ...body...) copyBack incrCode Continue)))
+            let loopBody =
+                HL.Let([iterName], HL.Var loopName,
+                    HL.seqList [condCheck; bodyCode; copyBack])
+            let loop = HL.Loop(HL.seqList [loopBody; incrCode; HL.Continue 0])
+            HL.Let([loopName], jsUndefined, HL.Seq(initCode, loop))
 
     // --- For-In ---
     | SForIn(varDecl, obj, body) ->
         let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        let isLetConst = match varDecl with ForLet _ | ForConst _ -> true | _ -> false
+        let (hlVarName, ctx) =
+            if isLetConst then
+                let fn = fresh ctx varName
+                (fn, { ctx with Renames = Map.add varName fn ctx.Renames
+                                DeclaredVars = Set.add fn ctx.DeclaredVars
+                                FunctionScopeVars = Set.add fn ctx.FunctionScopeVars })
+            else (varName, ctx)
         let (o, opre) = compileExpr ctx obj
         let iterTmp = fresh ctx "iter"
         let lenTmp = fresh ctx "len"
@@ -1874,7 +2012,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let one = HL.Const((1L <<< 3) ||| 1L)
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var iterTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var iterTmp) (HL.Var idxTmp)
-        HL.seqList (opre @ [
+        let result = HL.seqList (opre @ [
             HL.Set(iterTmp, HL.Builtin("obj_keys_enum", [o]))
         ] @ lenPre @ [
             HL.Set(lenTmp, lenExpr)
@@ -1882,7 +2020,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.Loop(HL.seqList [
                 HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                     HL.seqList (valPre @ [
-                        HL.Set(varName, valExpr)
+                        HL.Set(hlVarName, valExpr)
                         bodyCode
                         HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
                         HL.Continue 0
@@ -1890,10 +2028,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     HL.Break(0, []))
             ])
         ])
+        if isLetConst then HL.Let([hlVarName], jsUndefined, result) else result
 
     // --- For-Of ---
     | SForOf(varDecl, iterable, body) ->
         let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        let isLetConst = match varDecl with ForLet _ | ForConst _ -> true | _ -> false
+        let (hlVarName, ctx) =
+            if isLetConst then
+                let fn = fresh ctx varName
+                (fn, { ctx with Renames = Map.add varName fn ctx.Renames
+                                DeclaredVars = Set.add fn ctx.DeclaredVars
+                                FunctionScopeVars = Set.add fn ctx.FunctionScopeVars })
+            else (varName, ctx)
         let (iter, ipre) = compileExpr ctx iterable
         let arrTmp = fresh ctx "arr"
         let lenTmp = fresh ctx "len"
@@ -1904,7 +2051,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var arrTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
         // For..of iterates array-like — just index from 0 to length
-        HL.seqList (ipre @ [
+        let result = HL.seqList (ipre @ [
             HL.Set(arrTmp, iter)
         ] @ lenPre @ [
             HL.Set(lenTmp, lenExpr)
@@ -1912,7 +2059,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.Loop(HL.seqList [
                 HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                     HL.seqList (valPre @ [
-                        HL.Set(varName, valExpr)
+                        HL.Set(hlVarName, valExpr)
                         bodyCode
                         HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
                         HL.Continue 0
@@ -1920,6 +2067,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     HL.Break(0, []))
             ])
         ])
+        if isLetConst then HL.Let([hlVarName], jsUndefined, result) else result
 
     // --- Switch ---
     | SSwitch(expr, cases) ->
@@ -2034,13 +2182,29 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     // --- Try/Catch/Finally ---
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
-        let tryCode = tryBody |> List.map (compileStmt ctx) |> HL.seqList
-        let catchCode = catchBody |> List.map (compileStmt ctx) |> HL.seqList
+        // Wrap try/catch/finally bodies with HL.Let for block-scoped let/const
+        let wrapLetConst stmts code =
+            let names = collectDirectLetConst stmts
+            List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) names code
+        let tryLetConst = collectDirectLetConst tryBody |> Set.ofList
+        let tryCtx = if tryLetConst.IsEmpty then ctx
+                     else { ctx with DeclaredVars = Set.union ctx.DeclaredVars tryLetConst
+                                     FunctionScopeVars = Set.union ctx.FunctionScopeVars tryLetConst }
+        let tryCode = tryBody |> List.map (compileStmt tryCtx) |> HL.seqList |> wrapLetConst tryBody
+        let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
+        let catchCtx = if catchLetConst.IsEmpty then ctx
+                       else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
+                                       FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+        let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
         // The exnVar is bound by the Try handler tuple: (tag, [bindings], handler)
         let tryExpr = HL.Try(tryCode, [(0, [exnVar], catchCode)], None)
         match finallyBody with
         | Some finallyStmts ->
-            let finallyCode = finallyStmts |> List.map (compileStmt ctx) |> HL.seqList
+            let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
+            let finCtx = if finLetConst.IsEmpty then ctx
+                         else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
+                                         FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
+            let finallyCode = finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
             HL.Seq(tryExpr, finallyCode)
         | None -> tryExpr
 
@@ -2103,21 +2267,23 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
         HL.seqList []
     else
 
-    // Collect declared names in function body
+    // Collect declared names in function body (var + functions only — they hoist)
     let bodyDeclared = collectAllDeclaredNames body
+    let bodyLetConst = collectDirectLetConst body |> Set.ofList
 
-    // Create inner context
-    // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
-    // access globals via globalThis rather than capturing them as free variables.
-    // Parent KnownFunctions are NOT included in DeclaredVars — inside nested functions,
-    // parent functions must be read from globalThis (not re-created as new closures).
-    // HLToCore still recognises them as KnownFunctions for direct ECall(EFuncAddr, ...).
-    let ownVars = Set.union (Set.ofList allParams)
-                    (Set.union bodyDeclared
-                        (match restParam with Some r -> Set.singleton r | None -> Set.empty))
+    // Create inner context — inherit parent Renames for captured block-scoped vars,
+    // but remove entries shadowed by local declarations
+    let ownVarJsNames = Set.union (Set.ofList allParams)
+                            (Set.union bodyDeclared
+                                (Set.union bodyLetConst
+                                    (match restParam with Some r -> Set.singleton r | None -> Set.empty)))
+    let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
+    let capturedHlNames = capturedRenames |> Map.toList |> List.map snd |> Set.ofList
+    let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
     let innerCtx = { ctx with
                         DeclaredVars = innerFuncScope
+                        Renames = capturedRenames
                         FunctionScopeVars = innerFuncScope
                         KnownFunctions = Set.empty
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
@@ -2131,17 +2297,17 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
     // Compile function body
     let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync false
 
-    // Always hoist var declarations to the top of the function body.
-    // Use HL.Let (not HL.Set) so HLToCore always emits SLet for these,
-    // even if the same name exists in an outer scope. This prevents
-    // inner function locals from being confused with outer variables.
+    // Hoist var declarations and body-level let/const to the top of the function body.
     let innerFuncs = List.ofSeq innerCtx.Functions
     let varHoistNames = collectVarHoistNames body
+    let bodyLetConstNames = collectDirectLetConst body
     let innerBody =
         if List.isEmpty innerFuncs then bodyExpr
         else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
+    let withLetConst =
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) bodyLetConstNames innerBody
     let fullBody =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames innerBody
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames withLetConst
 
     // Add to parent's Functions list
     ctx.Functions.Add((name, allParams, restParam, fullBody))
@@ -2266,8 +2432,11 @@ let compileProgramToIR (program: Program) : HL.Module =
             | _ -> None)
         |> Set.ofList
 
-    // Collect all declared names in the top-level scope
+    // Collect all declared names in the top-level scope (var + functions hoist)
     let declaredVars = collectAllDeclaredNames program
+    // Also include top-level let/const in declaredVars so they compile as local vars
+    let topLetConst = collectDirectLetConst mainStmts |> Set.ofList
+    let declaredVars = Set.union declaredVars topLetConst
 
     // Collect top-level var names that live on globalThis
     let globalVarNames =
@@ -2328,31 +2497,35 @@ let compileProgramToIR (program: Program) : HL.Module =
         ftIndices.[kv.Key] <- kv.Value
     lastFuncTableIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
 
-    // Hoist var declarations OUTSIDE the LetRec so variables exist before
-    // closures capture them. This is essential for JS var hoisting semantics:
-    // variables are initialized to undefined at the start of the scope.
+    // Hoist var declarations and let/const with proper HL.Let bindings.
+    // Global vars write to globalThis (property set, not HL.Set).
+    // Local vars/let/const get HL.Let bindings so HL.Set always targets bound vars.
     let varHoistNames = collectVarHoistNames mainStmts
-    let varHoistCode = varHoistNames |> List.collect (fun name ->
-        if Set.contains name globalVarNames then
-            emitGlobalVarWrite ctx name jsUndefined
-        else
-            [HL.Set(name, jsUndefined)])
+    let topLetConstNames = collectDirectLetConst mainStmts
+    let (localVarHoists, globalVarHoists) =
+        varHoistNames |> List.partition (fun name -> not (Set.contains name globalVarNames))
+    let globalVarHoistCode =
+        globalVarHoists |> List.collect (fun name -> emitGlobalVarWrite ctx name jsUndefined)
 
     let mainWithFuncs =
-        if List.isEmpty funcs then
-            if varHoistCode.IsEmpty then mainBody
-            else HL.seqList(varHoistCode @ [mainBody])
-        else
-            let letRec = HL.LetRec(funcs, mainBody)
-            if varHoistCode.IsEmpty then letRec
-            else HL.seqList(varHoistCode @ [letRec])
-    { HL.Main = mainWithFuncs }
+        if List.isEmpty funcs then mainBody
+        else HL.LetRec(funcs, mainBody)
+    // Wrap with HL.Let for locally-bound names (let/const first, then var hoists)
+    let withLetConst =
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) topLetConstNames mainWithFuncs
+    let withVarHoists =
+        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) localVarHoists withLetConst
+    let withGlobalHoists =
+        if globalVarHoistCode.IsEmpty then withVarHoists
+        else HL.seqList(globalVarHoistCode @ [withVarHoists])
+    { HL.Main = withGlobalHoists }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
 let compileProgram (program: Program) : HL.Expr =
     let ctx = makeCtx ()
     let declaredVars = collectAllDeclaredNames program
-    let ctx = { ctx with DeclaredVars = declaredVars }
+    let topLetConst = collectDirectLetConst program |> Set.ofList
+    let ctx = { ctx with DeclaredVars = Set.union declaredVars topLetConst }
     let compileWithReturn stmts =
         match List.rev stmts with
         | [] -> HL.seqList []

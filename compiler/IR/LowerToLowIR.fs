@@ -243,6 +243,8 @@ let getVar (ctx: LowerCtx) (name: string) : Low.VReg =
         // Variable not found - this indicates a bug in linearization
         // (variable used before being defined)
         eprintfn "WARNING: Variable '%s' used but not defined in func '%s' (allocating VReg %d)" name ctx.FuncName ctx.NextVReg
+        eprintfn "  [DEBUG] Known vars: %s" (ctx.Vars.Keys |> Seq.filter (fun k -> k.StartsWith("i_")) |> Seq.truncate 20 |> String.concat ", ")
+        eprintfn "  [DEBUG] Stack trace: %s" (System.Environment.StackTrace.Split('\n') |> Array.truncate 10 |> String.concat " | ")
         let v = fresh ctx
         ctx.Vars.[name] <- v
         ctx.UninitVRegs.Add(v)

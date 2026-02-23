@@ -133,21 +133,51 @@ let private isIdentStart c =
 let private isIdentPart c =
     isIdentStart c || isDigit c
 
+/// Check if character is hex digit
+let private isHexDigit c =
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+
 /// Read a number
 let private readNumber state =
-    let sb = StringBuilder()
-    while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
-        sb.Append(advance state) |> ignore
-    // Handle exponential notation
-    if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
-        sb.Append(advance state) |> ignore
-        if not (atEnd state) && (peek state = '+' || peek state = '-') then
+    // Check for hex literal (0x or 0X)
+    if peek state = '0' then
+        let sb = StringBuilder()
+        sb.Append(advance state) |> ignore  // consume '0'
+        if not (atEnd state) && (peek state = 'x' || peek state = 'X') then
+            advance state |> ignore  // skip 'x'
+            let mutable hexVal = 0.0
+            while not (atEnd state) && isHexDigit (peek state) do
+                let c = advance state
+                let d = if c >= '0' && c <= '9' then int c - int '0'
+                        elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
+                        else int c - int 'A' + 10
+                hexVal <- hexVal * 16.0 + float d
+            TNumber hexVal
+        else
+            while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
+                sb.Append(advance state) |> ignore
+            if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
+                sb.Append(advance state) |> ignore
+                if not (atEnd state) && (peek state = '+' || peek state = '-') then
+                    sb.Append(advance state) |> ignore
+                while not (atEnd state) && isDigit (peek state) do
+                    sb.Append(advance state) |> ignore
+            match Double.TryParse(sb.ToString()) with
+            | true, n -> TNumber n
+            | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
+    else
+        let sb = StringBuilder()
+        while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
             sb.Append(advance state) |> ignore
-        while not (atEnd state) && isDigit (peek state) do
+        if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
             sb.Append(advance state) |> ignore
-    match Double.TryParse(sb.ToString()) with
-    | true, n -> TNumber n
-    | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
+            if not (atEnd state) && (peek state = '+' || peek state = '-') then
+                sb.Append(advance state) |> ignore
+            while not (atEnd state) && isDigit (peek state) do
+                sb.Append(advance state) |> ignore
+        match Double.TryParse(sb.ToString()) with
+        | true, n -> TNumber n
+        | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
 
 /// Parse a hex digit character to its value (0-15), or -1 if not hex
 let private hexVal (c: char) =

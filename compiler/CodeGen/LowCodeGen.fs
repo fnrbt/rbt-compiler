@@ -1570,8 +1570,35 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.truncate32 Reg.RAX)
             Instr(X64.truncate32 Reg.RCX)
             LabelBlock [
-                // 1. Bit-equal fast path
-                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "true", "not_bit_eq"))
+                // 1. Bit-equal fast path (must check for NaN: NaN === NaN should be false)
+                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "bit_eq_nan_chk", "not_bit_eq"))
+                // Bit-equal: check if it's a heap number (tag 0) that might be NaN
+                ("bit_eq_nan_chk", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                // tag & 1 != 0 → Smi/bool/null/undef, safe to return true
+                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "true", "bit_eq_heap"))
+                // It's a heap object. Check heap tag byte for Number (0)
+                ("bit_eq_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                // heapTag != 0 → not a number (string/object/etc), true
+                ("bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), "true", "bit_eq_nan"))
+                // It's a heap number. Load the float and check for NaN via ucomisd
+                ("bit_eq_nan", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
+                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)  // NaN != NaN sets parity
+                    Instr(setnp Reg.RDX)
+                    Instr(movzxRegByte Reg.RDX Reg.RDX)
+                    Instr(X64.addImm32 Reg.RDX 4)  // 4=false (NaN), 5=true (normal)
+                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Goto "done"
+                ])
                 // 2. Type filter: (a | b) & 6 — if any bits 1-2 set, non-numeric singleton
                 ("not_bit_eq", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
