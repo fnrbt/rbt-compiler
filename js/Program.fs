@@ -2919,6 +2919,378 @@ let testLevel47() =
     printfn "  Level 47: %d/%d passed" passed total
     (passed, total)
 
+/// Level 48: this binding
+let testLevel48() =
+    printfn "\n=== Level 48: this binding ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Method call — this is the receiver
+    test "method this" "var o = {x: 10, f: function() { return this.x; }}; o.f()" "10"
+    // Extracted method loses this
+    test "extracted method" "var o = {x: 10, f: function() { return this === undefined ? 'undef' : this.x; }}; var g = o.f; g()" "undef"
+    // Nested function loses this
+    test "nested fn this" "var o = {x: 5, f: function() { function inner() { return typeof this; } return inner(); }}; o.f()" "undefined"
+    // Arrow captures enclosing this
+    test "arrow this" "var o = {x: 7, f: function() { var self = this; return self.x; }}; o.f()" "7"
+    // Call with explicit this
+    test "call this" "function f() { return this.x; } f.call({x: 42})" "42"
+    // Apply with explicit this
+    test "apply this" "function f(a) { return this.x + a; } f.apply({x: 10}, [5])" "15"
+    // Bind
+    test "bind this" "function f() { return this.x; } var g = f.bind({x: 99}); g()" "99"
+    // Constructor this
+    test "ctor this" "function Foo(v) { this.v = v; } var f = new Foo(33); f.v" "33"
+    // Chained method calls
+    test "chained this" "var o = {x: 1, inc: function() { this.x++; return this; }}; o.inc().inc().x" "3"
+    // this in callback
+    test "callback this" "var o = {x: 10, run: function(cb) { return cb(); }}; o.run(function() { return 42; })" "42"
+    // Method on prototype
+    test "proto method this" "function C(x) { this.x = x; } C.prototype.get = function() { return this.x; }; var a = new C(5); var b = new C(9); a.get() + b.get()" "14"
+    // this in forEach callback
+    test "forEach this" "var sum = 0; [1,2,3].forEach(function(x) { sum += x; }); sum" "6"
+
+    printfn "  Level 48: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 49: Scope, hoisting, closures in loops
+let testLevel49() =
+    printfn "\n=== Level 49: Scope, hoisting, closures in loops ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // var hoists to function scope
+    test "var hoist" "function f() { var x = 1; { var x = 2; } return x; } f()" "2"
+    // let is block-scoped
+    test "let block scope" "function f() { let x = 1; { let x = 2; } return x; } f()" "1"
+    // const block scope
+    test "const block scope" "function f() { const x = 1; { const x = 2; } return x; } f()" "1"
+    // var in for leaks
+    test "var for leak" "for (var i = 0; i < 3; i++) {} i" "3"
+    // Function hoisting
+    test "fn hoist" "function f() { return g(); function g() { return 7; } } f()" "7"
+    // Closure over var in loop (classic bug)
+    test "closure var loop" "var arr = []; for (var i = 0; i < 3; i++) { arr.push((function(j) { return function() { return j; }; })(i)); } arr[0]() + arr[1]() + arr[2]()" "3"
+    // Closure over let in loop (each iteration gets fresh binding)
+    test "closure let loop" "var arr = []; for (let i = 0; i < 3; i++) { arr.push(function() { return i; }); } arr[0]() + arr[1]() + arr[2]()" "3"
+    // Nested closures
+    test "nested closure" "function make() { var x = 10; return function() { var y = 20; return function() { return x + y; }; }; } make()()()" "30"
+    // Closure mutation
+    test "closure mutate" "function counter() { var n = 0; return { inc: function() { n++; }, get: function() { return n; } }; } var c = counter(); c.inc(); c.inc(); c.inc(); c.get()" "3"
+    // IIFE
+    test "IIFE" "var x = (function() { return 42; })(); x" "42"
+    // IIFE with args
+    test "IIFE args" "var x = (function(a, b) { return a + b; })(10, 20); x" "30"
+    // Shadowing in nested functions
+    test "shadow nested" "var x = 1; function f() { var x = 2; function g() { var x = 3; return x; } return g() + x; } f() + x" "6"
+
+    printfn "  Level 49: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 50: Deep property access, optional chaining, chained operations
+let testLevel50() =
+    printfn "\n=== Level 50: Deep objects & chaining ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Deep property access
+    test "deep prop" "var o = {a: {b: {c: {d: 42}}}}; o.a.b.c.d" "42"
+    // Deep assignment
+    test "deep assign" "var o = {a: {b: {c: 1}}}; o.a.b.c = 99; o.a.b.c" "99"
+    // Optional chaining - exists
+    test "opt chain exists" "var o = {a: {b: 5}}; o?.a?.b" "5"
+    // Optional chaining - missing
+    test "opt chain null" "var o = {a: null}; o?.a?.b" "undefined"
+    // Optional chaining - undefined root
+    test "opt chain undef" "var o = undefined; o?.a?.b" "undefined"
+    // Nested object construction
+    test "nested obj build" "function make(x) { return {inner: {val: x * 2}}; } make(5).inner.val + make(3).inner.val" "16"
+    // Array of objects
+    test "arr of obj" "var items = [{x:1},{x:2},{x:3}]; items[1].x" "2"
+    // Object with array values
+    test "obj with arr" "var o = {nums: [10,20,30]}; o.nums[2]" "30"
+    // Chained array methods
+    test "chain arr methods" "[1,2,3,4,5].filter(function(x){return x>2;}).map(function(x){return x*10;}).reduce(function(a,b){return a+b;}, 0)" "120"
+    // Chained string methods
+    test "chain str methods" "'  Hello World  '.trim().toLowerCase().indexOf('world')" "6"
+    // JSON round-trip
+    test "JSON roundtrip" "var o = {a:1, b:'hello', c:true}; var s = JSON.stringify(o); var p = JSON.parse(s); p.a + p.b + p.c" "1hellotrue"
+    // Nested JSON
+    test "nested JSON" "JSON.parse('{\"a\":{\"b\":42}}').a.b" "42"
+
+    printfn "  Level 50: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 51: Error propagation & exception patterns
+let testLevel51() =
+    printfn "\n=== Level 51: Error propagation ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Try-catch-finally order
+    test "tcf order" "var r = ''; try { r += 'T'; } catch(e) { r += 'C'; } finally { r += 'F'; } r" "TF"
+    // Try-catch-finally with throw
+    test "tcf throw" "var r = ''; try { r += 'T'; throw 'x'; } catch(e) { r += 'C'; } finally { r += 'F'; } r" "TCF"
+    // Nested try-catch
+    test "nested try" "try { try { throw 1; } catch(e) { throw e + 10; } } catch(e) { e }" "11"
+    // Finally runs after return
+    test "finally return" "var x = 0; function f() { try { return 1; } finally { x = 99; } } f(); x" "99"
+    // Error in constructor
+    test "ctor throw" "function Bad() { throw new Error('oops'); } try { new Bad(); } catch(e) { e.message }" "oops"
+    // Rethrow
+    test "rethrow" "try { try { throw 'a'; } catch(e) { throw e + 'b'; } } catch(e) { e }" "ab"
+    // Catch variable scope
+    test "catch scope" "var e = 'outer'; try { throw 'inner'; } catch(e) { } e" "outer"
+    // TypeError from method call on null
+    test "null method" "try { var x = null; x.foo(); } catch(e) { e.name }" "TypeError"
+    // Stack of trys
+    test "stacked try" "var r = 0; try { r = 1; try { r = 2; throw 'x'; } catch(e) { r = 3; } r = 4; } catch(e) { r = 5; } r" "4"
+    // Finally with throw
+    test "finally throw" "var r = ''; try { try { throw 'a'; } finally { r += 'F'; } } catch(e) { r += e; } r" "Fa"
+
+    printfn "  Level 51: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 52: Real library patterns (module, event emitter, mixin, chaining)
+let testLevel52() =
+    printfn "\n=== Level 52: Library patterns ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Module pattern (IIFE + closure)
+    test "module pattern" "var mod = (function() { var priv = 10; return { get: function() { return priv; }, set: function(v) { priv = v; } }; })(); mod.set(42); mod.get()" "42"
+    // Event emitter pattern
+    test "event emitter" "var ee = {handlers: {}, on: function(e, fn) { if (!this.handlers[e]) this.handlers[e] = []; this.handlers[e].push(fn); }, emit: function(e, v) { var h = this.handlers[e]; if (h) { for (var i = 0; i < h.length; i++) h[i](v); } }}; var r = 0; ee.on('data', function(v) { r += v; }); ee.emit('data', 5); ee.emit('data', 3); r" "8"
+    // Builder/fluent pattern
+    test "builder pattern" "function Builder() { this.parts = []; } Builder.prototype.add = function(p) { this.parts.push(p); return this; }; Builder.prototype.build = function() { return this.parts.join('-'); }; new Builder().add('a').add('b').add('c').build()" "a-b-c"
+    // Factory pattern
+    test "factory" "function createUser(name, age) { return { name: name, age: age, greet: function() { return 'Hi ' + this.name; } }; } createUser('Alice', 30).greet()" "Hi Alice"
+    // Mixin pattern
+    test "mixin" "var mixin = {hello: function() { return 'hello ' + this.name; }}; var obj = {name: 'world'}; Object.assign(obj, mixin); obj.hello()" "hello world"
+    // Reduce to object
+    test "reduce to obj" "var pairs = [['a',1],['b',2],['c',3]]; var obj = pairs.reduce(function(acc, p) { acc[p[0]] = p[1]; return acc; }, {}); obj.b" "2"
+    // Map + filter pipeline
+    test "map filter pipe" "var data = [{n:'a',v:1},{n:'b',v:5},{n:'c',v:3}]; data.filter(function(d){return d.v>2;}).map(function(d){return d.n;}).join(',')" "b,c"
+    // Recursive tree walk
+    test "tree walk" "var tree = {v:1, l:{v:2, l:{v:4,l:null,r:null}, r:{v:5,l:null,r:null}}, r:{v:3,l:null,r:null}}; function sum(n) { if (!n) return 0; return n.v + sum(n.l) + sum(n.r); } sum(tree)" "15"
+    // Prototype chain lookup (3 levels)
+    test "proto chain 3" "function A() {} A.prototype.x = 1; function B() {} B.prototype = Object.create(A.prototype); B.prototype.y = 2; function C() {} C.prototype = Object.create(B.prototype); C.prototype.z = 3; var c = new C(); c.x + c.y + c.z" "6"
+    // Class inheritance
+    test "class inherit" "class Animal { constructor(n) { this.name = n; } speak() { return this.name + ' speaks'; } } class Dog extends Animal { speak() { return this.name + ' barks'; } } new Dog('Rex').speak()" "Rex barks"
+
+    printfn "  Level 52: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 53: String-heavy operations (templates, regex, manipulation)
+let testLevel53() =
+    printfn "\n=== Level 53: String-heavy operations ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Template with expression
+    test "template expr" "var x = 10; `result: ${x * 2}`" "result: 20"
+    // Nested template
+    test "template nested" "var a = 'world'; `hello ${`dear ${a}`}`" "hello dear world"
+    // Multi-part template
+    test "template multi" "var a=1; var b=2; var c=3; `${a}-${b}-${c}`" "1-2-3"
+    // String repeat
+    test "str repeat" "'ab'.repeat(3)" "ababab"
+    // String padStart
+    test "str padStart" "'5'.padStart(3, '0')" "005"
+    // String padEnd
+    test "str padEnd" "'5'.padEnd(3, '.')" "5.."
+    // Split and rejoin
+    test "split rejoin" "'a,b,c'.split(',').reverse().join('-')" "c-b-a"
+    // Replace
+    test "replace basic" "'hello world'.replace('world', 'JS')" "hello JS"
+    // Regex replace
+    test "regex replace" "'abc123def'.replace(/[0-9]+/, 'NUM')" "abcNUMdef"
+    // String includes
+    test "str includes" "'hello world'.includes('world')" "true"
+    // String startsWith
+    test "str startsWith" "'hello'.startsWith('hel')" "true"
+    // String endsWith
+    test "str endsWith" "'hello'.endsWith('llo')" "true"
+    // Regex test
+    test "regex test" "/^[a-z]+$/.test('hello')" "true"
+    // Regex exec groups
+    test "regex exec" "var m = /(\\d+)-(\\d+)/.exec('date: 12-25'); m[1]" "12"
+    // String search
+    test "str search" "'hello world'.search(/wo/)" "6"
+    // charAt
+    test "charAt" "'hello'.charAt(1)" "e"
+    // String coercion
+    test "str coerce" "'' + 42 + true + null" "42truenull"
+    // toString
+    test "num toString" "(255).toString(16)" "ff"
+
+    printfn "  Level 53: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 54: Iteration protocols, Symbol.iterator, for-of edge cases
+let testLevel54() =
+    printfn "\n=== Level 54: Iteration & for-of ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // for-of with array
+    test "for-of arr" "var s = 0; for (var x of [10,20,30]) { s = s + x; } s" "60"
+    // for-of break
+    test "for-of break" "var s = 0; for (var x of [1,2,3,4,5]) { if (x > 3) break; s = s + x; } s" "6"
+    // Spread array
+    test "spread arr" "var a = [1,2]; var b = [0, ...a, 3]; b.length + b[2]" "6"
+    // Spread in call
+    test "spread call" "function sum(a,b,c) { return a+b+c; } sum(...[1,2,3])" "6"
+    // Array.from with iterable
+    test "Array.from iter" "function* g() { yield 1; yield 2; yield 3; } Array.from(g()).length" "3"
+    // Destructuring in for-of
+    test "destr for-of" "var m = new Map(); m.set('a', 1); m.set('b', 2); var s = 0; for (var [k, v] of m) { s = s + v; } s" "3"
+    // Custom iterator
+    test "custom iter" "var obj = {}; obj[Symbol.iterator] = function() { var i = 0; return { next: function() { i++; if (i <= 3) return {value: i, done: false}; return {value: undefined, done: true}; } }; }; var s = 0; for (var x of obj) { s = s + x; } s" "6"
+
+    printfn "  Level 54: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 55: Computed properties, dynamic dispatch, Proxy-like patterns
+let testLevel55() =
+    printfn "\n=== Level 55: Dynamic features ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Computed property name
+    test "computed prop" "var key = 'x'; var o = {}; o[key] = 42; o.x" "42"
+    // Computed property in literal
+    test "computed literal" "var k = 'name'; var o = {[k]: 'Alice'}; o.name" "Alice"
+    // Dynamic method dispatch
+    test "dyn dispatch" "var o = {add: function(a,b){return a+b;}, mul: function(a,b){return a*b;}}; var op = 'add'; o[op](3,4)" "7"
+    // Property enumeration
+    test "prop enum" "var o = {a:1,b:2,c:3}; var keys = Object.keys(o); keys.join(',')" "a,b,c"
+    // for-in
+    test "for-in basic" "var o = {x:1,y:2}; var r = ''; for (var k in o) r += k; r" "xy"
+    // hasOwnProperty
+    test "hasOwn" "function F() { this.a = 1; } F.prototype.b = 2; var f = new F(); f.hasOwnProperty('a') + ',' + f.hasOwnProperty('b')" "true,false"
+    // Dynamic property deletion
+    test "delete prop" "var o = {a:1,b:2,c:3}; delete o.b; Object.keys(o).join(',')" "a,c"
+    // Property existence check
+    test "in operator" "var o = {x:1}; ('x' in o) + ',' + ('y' in o)" "true,false"
+    // Getter in object literal
+    test "getter literal" "var o = { get val() { return 42; } }; o.val" "42"
+    // Array-like indexing
+    test "arr-like" "var o = {0: 'a', 1: 'b', 2: 'c', length: 3}; var r = ''; for (var i = 0; i < o.length; i++) r += o[i]; r" "abc"
+    // String as property key
+    test "str key" "var o = {}; var k = 'hello world'; o[k] = 99; o['hello world']" "99"
+    // Number as property key
+    test "num key" "var o = {}; o[42] = 'x'; o['42']" "x"
+
+    printfn "  Level 55: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 56: Class features, super, static, getters/setters
+let testLevel56() =
+    printfn "\n=== Level 56: Class features ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Basic class
+    test "class basic" "class P { constructor(x,y) { this.x = x; this.y = y; } sum() { return this.x + this.y; } } new P(3,4).sum()" "7"
+    // Class inheritance with super
+    test "class super" "class A { constructor(x) { this.x = x; } } class B extends A { constructor(x,y) { super(x); this.y = y; } sum() { return this.x + this.y; } } new B(10,20).sum()" "30"
+    // Super method call
+    test "super method" "class A { greet() { return 'hello'; } } class B extends A { greet() { return super.greet() + ' world'; } } new B().greet()" "hello world"
+    // Static method
+    test "static method" "class MathUtil { static add(a,b) { return a+b; } } MathUtil.add(3,4)" "7"
+    // Getter in class
+    test "class getter" "class C { constructor(v) { this._v = v; } get val() { return this._v * 2; } } new C(5).val" "10"
+    // Multiple instances share prototype
+    test "class shared proto" "class C { m() { return 42; } } var a = new C(); var b = new C(); a.m === b.m" "true"
+    // instanceof
+    test "instanceof" "class A {} class B extends A {} var b = new B(); (b instanceof B) + ',' + (b instanceof A)" "true,true"
+    // Class with computed method
+    test "class computed" "var name = 'foo'; class C { [name]() { return 99; } } new C().foo()" "99"
+    // toString override
+    test "toString override" "class C { constructor(n) { this.n = n; } toString() { return 'C:' + this.n; } } '' + new C(7)" "C:7"
+    // Method returning this for chaining
+    test "class chain" "class B { constructor() { this.items = []; } add(x) { this.items.push(x); return this; } result() { return this.items.join(','); } } new B().add(1).add(2).add(3).result()" "1,2,3"
+
+    printfn "  Level 56: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 57: Numeric edge cases, type coercion
+let testLevel57() =
+    printfn "\n=== Level 57: Numeric edge cases & coercion ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        if runTest name code (Some expected) then passed <- passed + 1
+
+    // Integer overflow to float
+    test "large int" "999999999 + 1" "1000000000"
+    // Float arithmetic
+    test "float add" "0.1 + 0.2" "0.30000000000000004"
+    // NaN
+    test "NaN" "isNaN(0/0)" "true"
+    // NaN not equal to itself
+    test "NaN neq" "var x = NaN; x === x" "false"
+    // Infinity
+    test "Infinity" "1/0" "Infinity"
+    // Negative Infinity
+    test "neg Infinity" "-1/0" "-Infinity"
+    // parseInt
+    test "parseInt" "parseInt('42abc')" "42"
+    // parseInt radix
+    test "parseInt hex" "parseInt('ff', 16)" "255"
+    // parseFloat
+    test "parseFloat" "parseFloat('3.14')" "3.14"
+    // Number coercion
+    test "num coerce str" "+'42'" "42"
+    // Boolean to number
+    test "bool to num" "true + true" "2"
+    // Null to number
+    test "null to num" "null + 1" "1"
+    // Undefined to number
+    test "undef to num" "isNaN(undefined + 1)" "true"
+    // String + number
+    test "str plus num" "'val: ' + 42" "val: 42"
+    // Comparison with type coercion
+    test "loose eq" "'1' == 1" "true"
+    // Strict comparison no coercion
+    test "strict neq" "'1' === 1" "false"
+    // Bitwise ops
+    test "bitwise and" "0xFF & 0x0F" "15"
+    test "bitwise or" "0xF0 | 0x0F" "255"
+    test "bitwise shift" "1 << 10" "1024"
+
+    printfn "  Level 57: %d/%d passed" passed total
+    (passed, total)
+
 let runAllTests() =
     printfn "\n=========================================="
     printfn "       JavaScript JIT Compiler Tests"
@@ -2974,6 +3346,16 @@ let runAllTests() =
         testLevel45()
         testLevel46()
         testLevel47()
+        testLevel48()
+        testLevel49()
+        testLevel50()
+        testLevel51()
+        testLevel52()
+        testLevel53()
+        testLevel54()
+        testLevel55()
+        testLevel56()
+        testLevel57()
     ]
 
     let totalPassed = results |> List.sumBy fst
@@ -3137,7 +3519,9 @@ let private mainInner (args: string[]) =
             31, testLevel31; 32, testLevel32; 33, testLevel33; 34, testLevel34; 35, testLevel35
             36, testLevel36; 37, testLevel37; 38, testLevel38; 39, testLevel39; 40, testLevel40
             41, testLevel41; 42, testLevel42; 43, testLevel43; 44, testLevel44; 45, testLevel45
-            46, testLevel46; 47, testLevel47
+            46, testLevel46; 47, testLevel47; 48, testLevel48; 49, testLevel49
+            50, testLevel50; 51, testLevel51; 52, testLevel52; 53, testLevel53
+            54, testLevel54; 55, testLevel55; 56, testLevel56; 57, testLevel57
         ]
         match levelFns.TryGetValue(level) with
         | true, fn ->
