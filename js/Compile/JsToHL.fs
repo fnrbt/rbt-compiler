@@ -2215,22 +2215,104 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                      else { ctx with DeclaredVars = Set.union ctx.DeclaredVars tryLetConst
                                      FunctionScopeVars = Set.union ctx.FunctionScopeVars tryLetConst }
         let tryCode = tryBody |> List.map (compileStmt tryCtx) |> HL.seqList |> wrapLetConst tryBody
-        let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
-        let catchCtx = if catchLetConst.IsEmpty then ctx
-                       else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
-                                       FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
-        let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
-        // The exnVar is bound by the Try handler tuple: (tag, [bindings], handler)
-        let tryExpr = HL.Try(tryCode, [(0, [exnVar], catchCode)], None)
+
         match finallyBody with
         | Some finallyStmts ->
+            // === Finally desugaring ===
+            // JS finally must run on normal completion, return, and throw.
+            // We desugar by transforming returns into flag-set + throw(0),
+            // wrapping in an outer try-catch that runs finally before
+            // rethrowing or returning.
+            let finRetVar = fresh ctx "__finRet"
+            let finValVar = fresh ctx "__finVal"
+            let finExnVar = fresh ctx "__finEx"
+
+            // Transform HL.Return → set flag + throw sentinel
+            // Does NOT recurse into LetRec/Lambda bodies (inner function returns)
+            let rec transformReturns (e: HL.Expr) : HL.Expr =
+                match e with
+                | HL.Return values ->
+                    let retVal = match values with [v] -> v | [] -> jsUndefined | _ -> List.head values
+                    HL.seqList [
+                        HL.Set(finValVar, retVal)
+                        HL.Set(finRetVar, HL.Const(SpecialValues.trueValue()))
+                        HL.Throw(0, [jsUndefined])
+                    ]
+                | HL.LetRec(bindings, body) ->
+                    HL.LetRec(bindings, transformReturns body)
+                | HL.Lambda _ -> e
+                | HL.Seq(a, b) -> HL.Seq(transformReturns a, transformReturns b)
+                | HL.Let(names, value, body) -> HL.Let(names, transformReturns value, transformReturns body)
+                | HL.Set(name, value) -> HL.Set(name, transformReturns value)
+                | HL.If(c, t, el) -> HL.If(transformReturns c, transformReturns t, transformReturns el)
+                | HL.Block(body) -> HL.Block(transformReturns body)
+                | HL.Loop(body) -> HL.Loop(transformReturns body)
+                | HL.Try(body, catches, catchAll) ->
+                    HL.Try(transformReturns body,
+                           catches |> List.map (fun (tag, binds, handler) -> (tag, binds, transformReturns handler)),
+                           catchAll |> Option.map transformReturns)
+                | _ -> e
+
+            // Compile finally code
             let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
             let finCtx = if finLetConst.IsEmpty then ctx
                          else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
                                          FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
             let finallyCode = finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
-            HL.Seq(tryExpr, finallyCode)
-        | None -> tryExpr
+
+            // Return check: if __finRet is true, return __finVal
+            let returnCheck =
+                HL.If(HL.JsOp(JsStrictNe, [HL.Var finRetVar; jsUndefined]),
+                      HL.Return [HL.Var finValVar],
+                      jsUndefined)
+
+            let hasCatchClause = not (List.isEmpty catchBody)
+
+            let innerCode =
+                if hasCatchClause then
+                    // try { BODY } catch(e) { CATCH } finally { FIN }
+                    // Inner: try { BODY_transformed } catch(e) { guard + CATCH_transformed }
+                    let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
+                    let catchCtx = if catchLetConst.IsEmpty then ctx
+                                   else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
+                                                   FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+                    let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
+                    // Guard: if return-sentinel threw, pass it through to outer handler
+                    let guardedCatch =
+                        HL.Seq(
+                            HL.If(HL.JsOp(JsStrictNe, [HL.Var finRetVar; jsUndefined]),
+                                  HL.Throw(0, [HL.Var exnVar]),
+                                  jsUndefined),
+                            transformReturns catchCode)
+                    HL.Try(transformReturns tryCode,
+                           [(0, [exnVar], guardedCatch)], None)
+                else
+                    // try { BODY } finally { FIN } (no catch clause)
+                    transformReturns tryCode
+
+            // Outer: try { inner } catch(__finEx) { FIN; returnCheck; rethrow }
+            let outerHandler =
+                HL.seqList [
+                    finallyCode
+                    returnCheck
+                    HL.Throw(0, [HL.Var finExnVar])
+                ]
+            let outerTry = HL.Try(innerCode, [(0, [finExnVar], outerHandler)], None)
+
+            // Full: let __finRet = undef in let __finVal = undef in
+            //   outerTry; FIN; returnCheck
+            HL.Let([finRetVar], jsUndefined,
+                HL.Let([finValVar], jsUndefined,
+                    HL.seqList [outerTry; finallyCode; returnCheck]))
+
+        | None ->
+            // No finally — simple try/catch
+            let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
+            let catchCtx = if catchLetConst.IsEmpty then ctx
+                           else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
+                                           FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+            let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
+            HL.Try(tryCode, [(0, [exnVar], catchCode)], None)
 
     // --- Label ---
     | SLabel(label, inner) ->

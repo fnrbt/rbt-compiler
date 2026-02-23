@@ -13,20 +13,23 @@ module HL = Js.IR.HighLang
 
 /// Add exception edges for blocks containing SPushCatch.
 /// This ensures handler blocks are reachable and survive pruning.
+/// A block may contain multiple SPushCatch (from nested try-catch);
+/// all handler blocks must be added to successors.
 let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
     let blocks' =
         cfg.Blocks |> Map.map (fun _ block ->
-            block.Stmts |> List.tryPick (fun s ->
-                match s with
-                | SPushCatch(handlerBlock) -> Some handlerBlock
-                | _ -> None)
-            |> function
-            | Some handler ->
+            let handlers =
+                block.Stmts |> List.choose (fun s ->
+                    match s with
+                    | SPushCatch(handlerBlock) -> Some handlerBlock
+                    | _ -> None)
+            match handlers with
+            | [] -> block
+            | _ ->
                 let succs =
-                    if List.contains handler block.Succs then block.Succs
-                    else handler :: block.Succs
-                { block with CFG.Block.ExnSucc = Some handler; Succs = succs }
-            | None -> block)
+                    handlers |> List.fold (fun acc h ->
+                        if List.contains h acc then acc else h :: acc) block.Succs
+                { block with CFG.Block.ExnSucc = Some (List.last handlers); Succs = succs })
     { cfg with CFG.FunCFG.Blocks = blocks' }
 
 // ============================================================================
