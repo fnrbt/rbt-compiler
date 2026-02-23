@@ -1149,19 +1149,22 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         ]
 
     | LowJsOp(JsSub), [a; b] ->
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_sub_slow"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            LabelBlock (jsArithNorm "smi_chkA" @ [
+            LabelBlock [
                 ("smi_chkA", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi_chkB")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
                 ("smi", seqList [
                     Instr(subRegReg Reg.RAX Reg.RCX)
@@ -1169,70 +1172,42 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.movsxd Reg.RCX)
-                    Instr(X64.sarImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(subsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
-                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RAX)
-                    Instr(X64.movRegReg Reg.RAX Reg.R12)
-                    Instr(subRegReg Reg.RAX Reg.R14)
-                    Instr(X64.addImm32 Reg.R12 16)
+                ("slow", seqList [
+                    storeContextField 0 allocPtrReg
+                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    Instr(X64.subImm32 Reg.RSP 8)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                    loadContextField allocPtrReg 0
                     Goto "done"
                 ])
                 ("done", Nil)
-            ])
+            ]
         ]
 
     | LowJsOp(JsMul), [a; b] ->
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_mul_slow"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            LabelBlock (jsArithNorm "smi_chkA" @ [
+            LabelBlock [
                 ("smi_chkA", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi_chkB")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
                 ("smi", seqList [
-                    // Smi mul: untag both, multiply, retag
                     Instr(X64.movsxd Reg.RAX)
                     Instr(X64.sarImm Reg.RAX 3)
                     Instr(X64.movsxd Reg.RCX)
@@ -1243,72 +1218,41 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
-                ("float", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.movsxd Reg.RCX)
-                    Instr(X64.sarImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    Instr(mulsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
-                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RAX)
-                    Instr(X64.movRegReg Reg.RAX Reg.R12)
-                    Instr(subRegReg Reg.RAX Reg.R14)
-                    Instr(X64.addImm32 Reg.R12 16)
+                ("slow", seqList [
+                    storeContextField 0 allocPtrReg
+                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    Instr(X64.subImm32 Reg.RSP 8)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                    loadContextField allocPtrReg 0
                     Goto "done"
                 ])
                 ("done", Nil)
-            ])
+            ]
         ]
 
     | LowJsOp(JsDiv), [a; b] ->
-        // Division with Smi fast path and HeapNumber float path.
-        // Div-by-zero returns HeapNumber NaN / +/-Infinity.
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_div_slow"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            LabelBlock (jsArithNorm "smi_chkA" @ [
+            LabelBlock [
                 ("smi_chkA", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi_chkB")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
-                    // Check if b is Smi: (b & 1) != 0
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
-                // Both Smi: untag and do integer division
                 ("smi", seqList [
                     Instr(X64.movsxd Reg.RAX)
                     Instr(X64.sarImm Reg.RAX 3)
@@ -1316,13 +1260,11 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.sarImm Reg.RCX 3)
                     Br(Cond.CZero(Reg.RCX), "zero", "do_div")
                 ])
-                // --- div-by-zero handling (Smi path) ---
                 ("zero", seqList [
                     Instr(testRegReg Reg.RAX Reg.RAX)
                     Br(Cond.CZero Reg.RAX, "zero_num", "pos_inf")
                 ])
                 ("zero_num", seqList [
-                    // 0/0 → NaN
                     Instr(X64.xorRegReg Reg.RDX Reg.RDX)
                     Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
                     Instr(X64.movImm64 Reg.RCX 0x7FF8000000000000UL)
@@ -1337,7 +1279,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CLess(Reg.RAX, Reg.RDX), "neg_inf", "pos_inf_alloc")
                 ])
                 ("neg_inf", seqList [
-                    // negative/0 → -Infinity
                     Instr(X64.xorRegReg Reg.RDX Reg.RDX)
                     Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
                     Instr(X64.movImm64 Reg.RCX 0xFFF0000000000000UL)
@@ -1348,7 +1289,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Goto "done"
                 ])
                 ("pos_inf_alloc", seqList [
-                    // positive/0 → +Infinity
                     Instr(X64.xorRegReg Reg.RDX Reg.RDX)
                     Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
                     Instr(X64.movImm64 Reg.RCX 0x7FF0000000000000UL)
@@ -1358,7 +1298,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addImm32 Reg.R12 16)
                     Goto "done"
                 ])
-                // --- integer division ---
                 ("do_div", seqList [
                     Instr(X64.push Reg.RAX)
                     Instr(X64.push Reg.RCX)
@@ -1367,7 +1306,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CZero Reg.RDX, "do_div_exact", "do_div_frac")
                 ])
                 ("do_div_exact", seqList [
-                    // Integer result - discard saved values, return Smi
                     Instr(X64.pop Reg.RCX)
                     Instr(X64.pop Reg.RCX)
                     Instr(X64.shlImm Reg.RAX 3)
@@ -1376,7 +1314,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Goto "done"
                 ])
                 ("do_div_frac", seqList [
-                    // Non-integer result - restore originals and do float division
                     Instr(X64.pop Reg.RCX)
                     Instr(X64.pop Reg.RAX)
                     Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
@@ -1391,56 +1328,21 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addImm32 Reg.R12 16)
                     Goto "done"
                 ])
-                // --- HeapNumber float path ---
-                ("float", seqList [
-                    // Convert a (RAX) to float in xmm0
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    // Convert b (RCX) to float in xmm1
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.movsxd Reg.RCX)
-                    Instr(X64.sarImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    // IEEE 754 divsd handles div-by-zero naturally (→ NaN/±Infinity)
-                    Instr(divsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
-                    // Allocate HeapNumber
-                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RAX)
-                    Instr(X64.movRegReg Reg.RAX Reg.R12)
-                    Instr(subRegReg Reg.RAX Reg.R14)
-                    Instr(X64.addImm32 Reg.R12 16)
+                ("slow", seqList [
+                    storeContextField 0 allocPtrReg
+                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    Instr(X64.subImm32 Reg.RSP 8)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                    loadContextField allocPtrReg 0
                     Goto "done"
                 ])
                 ("done", Nil)
-            ])
+            ]
         ]
 
     | LowJsOp(JsMod), [a; b] ->
@@ -1909,53 +1811,27 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         ]
 
     | LowJsOp(JsEq), [a; b] ->
-        // Loose equality: a == b is true when:
-        //   1. a and b are the same value (bitwise equal), OR
-        //   2. both a and b are null/undefined (null==undefined per JS spec)
-        //   3. boolean coercion: false→Smi(0), true→Smi(1), then re-compare
-        // null tag = 2 (0b010), undefined tag = 3 (0b011)
-        // bool: false=4 (0b100), true=5 (0b101) → (v & ~1) == 4
-        // Check: (v & ~1) == 2 means v is null or undefined
+        // Loose equality: fast inline checks + slow builtin fallback
+        let slowAddr = BuiltinRegistry.getAddress builtins "loose_eq"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             LabelBlock [
-                ("eq_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_true", "eq_bool_a"))
-                // Check if a is boolean: (a & ~1) == 4
-                ("eq_bool_a", seqList [
+                ("eq_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_true", "eq_smi_chk"))
+                // Both Smi (tag & 7 == 1): different values means not equal
+                ("eq_smi_chk", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX -2)
-                    Instr(X64.subImm32 Reg.RDX 4)
+                    Instr(orRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
                 ])
-                ("eq_bool_a2", Br(Cond.CNotZero(Reg.RDX), "eq_bool_b", "eq_coerce_a"))
-                // a is boolean: convert to Smi → ((a & 1) << 3) | 1
-                ("eq_coerce_a", seqList [
-                    Instr(andImm32 Reg.RAX 1)
-                    Instr(X64.shlImm Reg.RAX 3)
-                    Instr(X64.orImm32 Reg.RAX 1)
-                ])
-                ("eq_coerce_a2", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_true", "eq_bool_b"))
-                // Check if b is boolean: (b & ~1) == 4
-                ("eq_bool_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX -2)
-                    Instr(X64.subImm32 Reg.RDX 4)
-                ])
-                ("eq_bool_b2", Br(Cond.CNotZero(Reg.RDX), "eq_nul_a", "eq_coerce_b"))
-                // b is boolean: convert to Smi → ((b & 1) << 3) | 1
-                ("eq_coerce_b", seqList [
-                    Instr(andImm32 Reg.RCX 1)
-                    Instr(X64.shlImm Reg.RCX 3)
-                    Instr(X64.orImm32 Reg.RCX 1)
-                ])
-                ("eq_coerce_b2", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_true", "eq_nul_a"))
+                ("eq_smi_chk2", Br(Cond.CNotZero(Reg.RDX), "eq_slow", "eq_nul_a"))
                 // Check if a is null/undefined: (a & ~1) - 2 == 0
                 ("eq_nul_a", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX -2)
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
-                ("eq_nul_a2", Br(Cond.CNotZero(Reg.RDX), "eq_false", "eq_nul_b"))
+                ("eq_nul_a2", Br(Cond.CNotZero(Reg.RDX), "eq_slow", "eq_nul_b"))
                 // Check if b is null/undefined
                 ("eq_nul_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
@@ -1963,6 +1839,20 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
                 ("eq_nul_b2", Br(Cond.CNotZero(Reg.RDX), "eq_false", "eq_true"))
+                // Slow path: handles boolean coercion, string-to-number, etc.
+                ("eq_slow", seqList [
+                    storeContextField 0 allocPtrReg
+                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    Instr(X64.subImm32 Reg.RSP 8)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                    loadContextField allocPtrReg 0
+                    Goto "eq_done"
+                ])
                 ("eq_true", seqList [
                     Instr(X64.movImm32 Reg.RAX 5u)  // JS true
                     Goto "eq_done"
@@ -1976,50 +1866,48 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         ]
 
     | LowJsOp(JsNe), [a; b] ->
-        // Loose inequality: inverse of JsEq (with boolean coercion)
+        // Loose inequality: inverse of loose_eq
+        let slowAddr = BuiltinRegistry.getAddress builtins "loose_eq"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             LabelBlock [
-                ("ne_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_false", "ne_bool_a"))
-                // Check if a is boolean: (a & ~1) == 4
-                ("ne_bool_a", seqList [
+                ("ne_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_false", "ne_smi_chk"))
+                // Both Smi: different values means not equal
+                ("ne_smi_chk", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX -2)
-                    Instr(X64.subImm32 Reg.RDX 4)
+                    Instr(orRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
                 ])
-                ("ne_bool_a2", Br(Cond.CNotZero(Reg.RDX), "ne_bool_b", "ne_coerce_a"))
-                ("ne_coerce_a", seqList [
-                    Instr(andImm32 Reg.RAX 1)
-                    Instr(X64.shlImm Reg.RAX 3)
-                    Instr(X64.orImm32 Reg.RAX 1)
-                ])
-                ("ne_coerce_a2", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_false", "ne_bool_b"))
-                // Check if b is boolean: (b & ~1) == 4
-                ("ne_bool_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX -2)
-                    Instr(X64.subImm32 Reg.RDX 4)
-                ])
-                ("ne_bool_b2", Br(Cond.CNotZero(Reg.RDX), "ne_nul_a", "ne_coerce_b"))
-                ("ne_coerce_b", seqList [
-                    Instr(andImm32 Reg.RCX 1)
-                    Instr(X64.shlImm Reg.RCX 3)
-                    Instr(X64.orImm32 Reg.RCX 1)
-                ])
-                ("ne_coerce_b2", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_false", "ne_nul_a"))
+                ("ne_smi_chk2", Br(Cond.CNotZero(Reg.RDX), "ne_slow", "ne_nul_a"))
                 ("ne_nul_a", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX -2)
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
-                ("ne_nul_a2", Br(Cond.CNotZero(Reg.RDX), "ne_true", "ne_nul_b"))
+                ("ne_nul_a2", Br(Cond.CNotZero(Reg.RDX), "ne_slow", "ne_nul_b"))
                 ("ne_nul_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX -2)
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
                 ("ne_nul_b2", Br(Cond.CNotZero(Reg.RDX), "ne_true", "ne_false"))
+                ("ne_slow", seqList [
+                    storeContextField 0 allocPtrReg
+                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    Instr(X64.subImm32 Reg.RSP 8)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                    loadContextField allocPtrReg 0
+                    // Invert: loose_eq returns 5(true)/4(false), flip bit 0
+                    Instr(X64.movImm32 Reg.RDX 1u)
+                    Instr(xorRegReg Reg.RAX Reg.RDX)
+                    Goto "ne_done"
+                ])
                 ("ne_true", seqList [
                     Instr(X64.movImm32 Reg.RAX 5u)  // JS true
                     Goto "ne_done"

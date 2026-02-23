@@ -836,17 +836,28 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
         let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
         (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
-    // In: "prop" in obj → check if property exists (propget != undefined)
+    // In: "prop" in obj → check if property exists
+    // Two-step: 1) obj_get_prop_flags for own props (handles undefined values)
+    //           2) obj_get_by_name fallback for prototype chain
     | BinOp.In ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
         let objTmp = fresh ctx "inobj"
-        let valTmp = fresh ctx "inval"
         let resTmp = fresh ctx "inres"
+        let (strKey, keyPre) = emitKeyToString ctx l
+        let flagsTmp = fresh ctx "inflags"
+        let flagsExpr = HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; strKey])
+        // obj_get_prop_flags returns Smi(-1) = -7 when not found, else Smi(flags)
+        let notFoundSmi = int64 ((-1 <<< 3) ||| 1) // Smi(-1) = -7
+        let isOwn = HL.Op(ICmp(W64, Ne), [HL.Var flagsTmp; HL.Const notFoundSmi])
+        // Fallback: check prototype chain via obj_get_by_name
+        let valTmp = fresh ctx "inval"
         let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
         let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
-        let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
-        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
+        let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+        let fullCheck = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
+                              HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
+        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(flagsTmp, flagsExpr); fullCheck])
     // InstanceOf: x instanceof Ctor → walk __proto__ chain checking against Ctor.prototype
     | BinOp.InstanceOf ->
         let (l, lpre) = compileExpr ctx left
@@ -1176,12 +1187,19 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
         (HL.Var tmp, [HL.Set(tmp, l); HL.If(isNullish, HL.Set(tmp, r), HL.seqList [])])
     | BinOp.In ->
         let objTmp = fresh ctx "inobj"
-        let valTmp = fresh ctx "inval"
         let resTmp = fresh ctx "inres"
+        let (strKey, keyPre) = emitKeyToString ctx l
+        let flagsTmp = fresh ctx "inflags"
+        let flagsExpr = HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; strKey])
+        let notFoundSmi = int64 ((-1 <<< 3) ||| 1) // Smi(-1) = -7
+        let isOwn = HL.Op(ICmp(W64, Ne), [HL.Var flagsTmp; HL.Const notFoundSmi])
+        let valTmp = fresh ctx "inval"
         let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
         let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
-        let boolResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
-        (HL.Var resTmp, [HL.Set(objTmp, r)] @ getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, boolResult)])
+        let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+        let fullCheck = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
+                              HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
+        (HL.Var resTmp, [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(flagsTmp, flagsExpr); fullCheck])
     | BinOp.InstanceOf ->
         // Check obj.__proto__ === Ctor.prototype
         let objTmp = fresh ctx "iobj"

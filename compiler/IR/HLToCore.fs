@@ -19,24 +19,29 @@ type FreshGen() =
     let mutable counter = 0
     let mutable knownFunctions = Set.empty<string>
     let mutable declaredVars = Set.empty<string>
-    let scopeStack = System.Collections.Generic.Stack<Set<string>>()
+    let scopeStack = System.Collections.Generic.Stack<Set<string> * Set<string>>()
     member _.Fresh(prefix: string) =
         counter <- counter + 1
         sprintf "%s_%d" prefix counter
     member _.KnownFunctions = knownFunctions
     member _.AddKnownFunction(name: string) =
         knownFunctions <- Set.add name knownFunctions
-    /// Track a variable as declared (via HL.Let or function param)
+    /// Track a variable as declared (via HL.Let or function param).
+    /// Removes the name from knownFunctions so params shadow letrec names.
     member _.DeclareVar(name: string) =
         declaredVars <- Set.add name declaredVars
+        knownFunctions <- Set.remove name knownFunctions
     /// Check if a variable is declared (HL.Let, param, or LetRec function name).
     /// HL.Set to an undeclared variable should emit SLet (first definition).
     member _.IsDeclared(name: string) =
         declaredVars.Contains(name) || knownFunctions.Contains(name)
     /// Push current scope (before entering a function body)
-    member _.PushScope() = scopeStack.Push(declaredVars)
+    member _.PushScope() = scopeStack.Push((declaredVars, knownFunctions))
     /// Pop scope (after leaving a function body)
-    member _.PopScope() = declaredVars <- scopeStack.Pop()
+    member _.PopScope() =
+        let (dv, kf) = scopeStack.Pop()
+        declaredVars <- dv
+        knownFunctions <- kf
 
 // ============================================================================
 // HL.Literal → Core.Expr

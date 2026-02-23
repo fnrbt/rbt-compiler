@@ -1728,6 +1728,196 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Num.create (FloatI.add fa fb)
         @>
 
+        // Arithmetic slow paths for sub/mul/div/mod — handle string-to-number coercion
+        // Helper pattern: convert tagged value to float64 bits
+        // Smi → fromInt, heap float → read bits, heap string → parse, bool/null → 0/1, undefined → NaN
+
+        define "js_sub_slow" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable fa = 0L
+            let mutable fb = 0L
+            if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then fa <- Num.bits absA
+                elif htA = 1L then
+                    // String: parse integer
+                    let s = absA
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
+                    else fa <- 0x7FF8000000000000L  // NaN
+                else fa <- 0x7FF8000000000000L  // object/array → NaN
+            elif a = 5 then fa <- FloatI.fromInt 1L
+            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            else fa <- 0x7FF8000000000000L  // undefined → NaN
+            if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then fb <- Num.bits absB
+                elif htB = 1L then
+                    let s = absB
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
+                    else fb <- 0x7FF8000000000000L
+                else fb <- 0x7FF8000000000000L
+            elif b = 5 then fb <- FloatI.fromInt 1L
+            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            else fb <- 0x7FF8000000000000L
+            // Try Smi result first
+            let resultBits = FloatI.sub fa fb
+            let ri = FloatI.toInt resultBits
+            if FloatI.fromInt ri = resultBits && ri >= -1073741824L && ri <= 1073741823L then
+                mkSmi (int32 ri)
+            else
+                Num.create resultBits
+        @>
+
+        define "js_mul_slow" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable fa = 0L
+            let mutable fb = 0L
+            if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then fa <- Num.bits absA
+                elif htA = 1L then
+                    let s = absA
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
+                    else fa <- 0x7FF8000000000000L
+                else fa <- 0x7FF8000000000000L
+            elif a = 5 then fa <- FloatI.fromInt 1L
+            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            else fa <- 0x7FF8000000000000L
+            if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then fb <- Num.bits absB
+                elif htB = 1L then
+                    let s = absB
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
+                    else fb <- 0x7FF8000000000000L
+                else fb <- 0x7FF8000000000000L
+            elif b = 5 then fb <- FloatI.fromInt 1L
+            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            else fb <- 0x7FF8000000000000L
+            let resultBits = FloatI.mul fa fb
+            let ri = FloatI.toInt resultBits
+            if FloatI.fromInt ri = resultBits && ri >= -1073741824L && ri <= 1073741823L then
+                mkSmi (int32 ri)
+            else
+                Num.create resultBits
+        @>
+
+        define "js_div_slow" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable fa = 0L
+            let mutable fb = 0L
+            if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then fa <- Num.bits absA
+                elif htA = 1L then
+                    let s = absA
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
+                    else fa <- 0x7FF8000000000000L
+                else fa <- 0x7FF8000000000000L
+            elif a = 5 then fa <- FloatI.fromInt 1L
+            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            else fa <- 0x7FF8000000000000L
+            if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then fb <- Num.bits absB
+                elif htB = 1L then
+                    let s = absB
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
+                    else fb <- 0x7FF8000000000000L
+                else fb <- 0x7FF8000000000000L
+            elif b = 5 then fb <- FloatI.fromInt 1L
+            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            else fb <- 0x7FF8000000000000L
+            Num.create (FloatI.div fa fb)
+        @>
+
         // =========================================================================
         // toString: Smi integer to string conversion
         // =========================================================================
@@ -2329,28 +2519,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     ti <- len
                         if valid = 1L && trailOk = 1L then
                             mkSmi (int32 (if neg = 1L then -result else result))
-                        else 1  // NaN → return Smi 0
+                        else Num.create 0x7FF8000000000000L  // NaN
                 elif ht = 0L then
-                    // Heap number: convert to Smi (truncate)
-                    let bits = Num.bits abs
-                    let sign = (bits >>> 63) &&& 1L
-                    let exp = (bits >>> 52) &&& 0x7FFL
-                    let man = bits &&& 0x000FFFFFFFFFFFFFL
-                    if exp = 0x7FFL then 1  // NaN/Inf → 0
-                    elif exp = 0L then 1  // denormal → 0
-                    else
-                        let e = exp - 1023L
-                        if e < 0L then 1  // fractional → 0
-                        elif e > 30L then 1  // overflow for Smi
-                        else
-                            let mant = (1L <<< 52) ||| man
-                            let intPart = if e >= 52L then mant <<< int (e - 52L)
-                                          else mant >>> int (52L - e)
-                            mkSmi (int32 (if sign = 1L then -intPart else intPart))
-                else 1  // object/array/function → NaN → 0
+                    // Heap number: pass through
+                    value
+                else Num.create 0x7FF8000000000000L  // object/array/function → NaN
             elif tag = 4 then 1  // false → 0
             elif tag = 5 then mkSmi 1  // true → 1
-            else 1  // null(2)/undefined(3) → 0
+            elif value = 2 then 1  // null → 0
+            else Num.create 0x7FF8000000000000L  // undefined → NaN
         @>
 
         // =========================================================================

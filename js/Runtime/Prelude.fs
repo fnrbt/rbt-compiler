@@ -384,12 +384,10 @@ __StringProto.toString = function() { return $this_arg(); };
 __StringProto.valueOf = function() { return $this_arg(); };
 __StringProto.codePointAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
 
-var String = {
-    __call__: function(x) { return $to_string(x); },
-    fromCharCode: function(code) { return $str_fromCharCode(code); },
-    fromCodePoint: function(code) { return $str_fromCharCode(code); },
-    prototype: __StringProto
-};
+var String = function(x) { if (x === undefined) return ""; return $to_string(x); };
+String.fromCharCode = function(code) { return $str_fromCharCode(code); };
+String.fromCodePoint = function(code) { return $str_fromCharCode(code); };
+String.prototype = __StringProto;
 
 var __ObjectProto = {
     hasOwnProperty: function(key) {
@@ -678,7 +676,7 @@ var Symbol = {
     hasInstance: $symbol_wellknown(4)
 };
 
-var isNaN = function(x) { if (x === undefined) return true; if (typeof x === "number") return $number_isNaN(x); return false; };
+var isNaN = function(x) { if (x === undefined) return true; if (typeof x === "number") return $number_isNaN(x); return $number_isNaN($to_number(x)); };
 var isFinite = function(x) { return $number_isFinite(x); };
 var parseInt = function(s, radix) { return radix === undefined ? $parseInt(s) : $parseInt_radix(s, radix); };
 var parseFloat = function(s) {
