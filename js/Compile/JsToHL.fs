@@ -76,7 +76,7 @@ let collectAllDeclaredNames (stmts: Stmt list) : Set<string> =
         match stmt with
         | SVar(name, _) -> names.Add(name)
         | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> names.Add(name)
-        | SBlock stmts -> stmts |> List.iter walk
+        | SBlock stmts | SSeq stmts -> stmts |> List.iter walk
         | SIf(_, t, e) -> walk t; match e with Some e -> walk e | None -> ()
         | SWhile(_, body) | SDoWhile(body, _) -> walk body
         | SFor(init, _, _, body) ->
@@ -106,7 +106,7 @@ let private collectVarHoistNames (stmts: Stmt list) : string list =
     let rec walk (stmt: Stmt) =
         match stmt with
         | SVar(name, _) -> names.Add(name)
-        | SBlock stmts -> stmts |> List.iter walk
+        | SBlock stmts | SSeq stmts -> stmts |> List.iter walk
         | SIf(_, t, e) -> walk t; match e with Some e -> walk e | None -> ()
         | SWhile(_, body) | SDoWhile(body, _) -> walk body
         | SFor(init, _, _, body) ->
@@ -128,9 +128,10 @@ let private collectVarHoistNames (stmts: Stmt list) : string list =
 
 /// Collect let/const names declared directly at this level (not recursive into blocks).
 /// These are block-scoped and need HL.Let bindings at the enclosing block/body.
-let private collectDirectLetConst (stmts: Stmt list) : string list =
+let rec private collectDirectLetConst (stmts: Stmt list) : string list =
     stmts |> List.collect (function
         | SLet(name, _) | SConst(name, _) -> [name]
+        | SSeq inner -> collectDirectLetConst inner
         | _ -> [])
 
 // ============================================================================
@@ -1910,6 +1911,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let body = HL.seqList compiled
             List.foldBack (fun (_, hlName) acc -> HL.Let([hlName], jsUndefined, acc)) freshNames body
 
+    // --- Non-scoping sequence (destructuring desugaring) ---
+    | SSeq stmts ->
+        let compiled = stmts |> List.map (compileStmt ctx)
+        HL.seqList compiled
+
     // --- If ---
     | SIf(cond, thenBr, elseBr) ->
         let (c, pre) = compileExpr ctx cond
@@ -2375,7 +2381,7 @@ and private preRegisterShapesStmt (shapes: ShapeRegistryAdapter) (stmt: Stmt) : 
     | SVar(_, Some e) | SLet(_, Some e) | SConst(_, e) -> preRegisterShapesExpr shapes e
     | SVar(_, None) | SLet(_, None) -> ()
     | SExpr e -> preRegisterShapesExpr shapes e
-    | SBlock stmts -> stmts |> List.iter (preRegisterShapesStmt shapes)
+    | SBlock stmts | SSeq stmts -> stmts |> List.iter (preRegisterShapesStmt shapes)
     | SIf(c, t, e) ->
         preRegisterShapesExpr shapes c
         preRegisterShapesStmt shapes t
@@ -2431,10 +2437,11 @@ let compileProgramToIR (program: Program) : HL.Module =
     let shapes = ShapeRegistryAdapter()
     program |> List.iter (preRegisterShapesStmt shapes)
 
-    // Flatten top-level SBlocks that start with SFunction
+    // Flatten top-level SBlocks/SSeqs that start with SFunction
     let program =
         program |> List.collect (function
             | SBlock(stmts) when (match stmts with SFunction _ :: _ -> true | _ -> false) -> stmts
+            | SSeq(stmts) -> stmts
             | s -> [s])
 
     // Separate function declarations from other statements
@@ -2462,7 +2469,7 @@ let compileProgramToIR (program: Program) : HL.Module =
         else
             mainStmts |> List.collect (function
                 | SVar(name, _) -> [name]
-                | SBlock(stmts) ->
+                | SBlock(stmts) | SSeq(stmts) ->
                     stmts |> List.choose (function SVar(n, _) -> Some n | _ -> None)
                 | _ -> [])
             |> Set.ofList
@@ -2572,7 +2579,7 @@ let compileToModule (program: Program) : HL.Module =
 // ============================================================================
 
 /// Mangle variable names in a statement for module scoping
-let private mangleStmtNames (idx: int) (stmt: Stmt) : Stmt =
+let rec private mangleStmtNames (idx: int) (stmt: Stmt) : Stmt =
     match stmt with
     | SFunction(name, ps, body) -> SFunction(sprintf "__m%d_%s" idx name, ps, body)
     | SAsyncFunction(name, ps, body) -> SAsyncFunction(sprintf "__m%d_%s" idx name, ps, body)
@@ -2580,6 +2587,7 @@ let private mangleStmtNames (idx: int) (stmt: Stmt) : Stmt =
     | SVar(name, init) -> SVar(sprintf "__m%d_%s" idx name, init)
     | SLet(name, init) -> SLet(sprintf "__m%d_%s" idx name, init)
     | SConst(name, init) -> SConst(sprintf "__m%d_%s" idx name, init)
+    | SSeq stmts -> SSeq(stmts |> List.map (mangleStmtNames idx))
     | other -> other
 
 /// Compile a module graph (from ModuleLoader) to a single HL.Module

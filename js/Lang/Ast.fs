@@ -86,6 +86,8 @@ and Stmt =
     | SExpr of Expr                      // expr;
     // Block
     | SBlock of Stmt list                // { stmts }
+    // Non-scoping sequence (for destructuring desugaring — no block scope)
+    | SSeq of Stmt list
     // If statement
     | SIf of Expr * Stmt * Stmt option   // if (cond) then [else]
     // While loop

@@ -1003,7 +1003,7 @@ and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt
     let initExpr = parseExpr state
     matchTok state TSemi |> ignore
     let tmpDecl = makeDecl tmpName initExpr
-    SBlock(tmpDecl :: List.ofSeq stmts)
+    SSeq(tmpDecl :: List.ofSeq stmts)
 
 and private parseVarDecl state =
     expect state TVar
@@ -1050,7 +1050,7 @@ and private parseLetDecl state =
                         decls.Add(SLet(n2, init2))
                     | None -> failwith "Expected variable name"
                 matchTok state TSemi |> ignore
-                SBlock(List.ofSeq decls)
+                SSeq(List.ofSeq decls)
             else
                 matchTok state TSemi |> ignore
                 SLet(name, init)
@@ -1077,7 +1077,7 @@ and private parseConstDecl state =
                         decls.Add(SConst(n2, init2))
                     | _ -> failwith "Expected variable name"
                 matchTok state TSemi |> ignore
-                SBlock(List.ofSeq decls)
+                SSeq(List.ofSeq decls)
             else
                 matchTok state TSemi |> ignore
                 SConst(name, init)
@@ -1342,7 +1342,7 @@ and private parseFor state =
                                 let init2 = optional state TAssign (fun () -> parseAssignment state)
                                 decls.Add(makeDecl n2 init2)
                             | _ -> failwith "Expected variable name"
-                        SBlock(List.ofSeq decls)
+                        SSeq(List.ofSeq decls)
                     else
                         firstDecl
                 expect state TSemi
@@ -1501,6 +1501,7 @@ and private parseClassDecl state =
         | SReturn(Some e) -> SReturn(Some(rewriteThisExpr selfVar e))
         | SWhile(c, b) -> SWhile(rewriteThisExpr selfVar c, rewriteThisStmt selfVar b)
         | SBlock stmts -> SBlock(List.map (rewriteThisStmt selfVar) stmts)
+        | SSeq stmts -> SSeq(List.map (rewriteThisStmt selfVar) stmts)
         | SFor(init, cond, incr, body) ->
             SFor(Option.map (rewriteThisStmt selfVar) init, Option.map (rewriteThisExpr selfVar) cond, Option.map (rewriteThisExpr selfVar) incr, rewriteThisStmt selfVar body)
         | _ -> stmt
@@ -1534,6 +1535,7 @@ and private parseClassDecl state =
                 | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
                 | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
                 | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
+                | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
                 | _ -> stmt
             let ctorBody' = List.map rewriteSuperStmt constructorBody
             // If no explicit constructor but has parent, generate implicit super(...args)
@@ -1577,6 +1579,7 @@ and private parseClassDecl state =
                         | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
                         | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
                         | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
+                        | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
                         | _ -> stmt
                     List.map rewriteSuperStmt body
                 | None -> body
