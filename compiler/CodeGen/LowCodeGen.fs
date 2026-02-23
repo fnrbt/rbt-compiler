@@ -1602,7 +1602,14 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     // heap tag 1 = String
                     Instr(X64.subImm32 Reg.RDX 1)
                 ])
-                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "float", "str_check_b"))
+                // RDX = heapTag - 1. If string (1), RDX=0 → str_check_b
+                // If number (0), RDX=0xFFFFFFFF. If object/fn/array (2+), RDX=1+
+                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "a_num_chk", "str_check_b"))
+                // Only boxed numbers go to float; objects/functions/arrays → false
+                ("a_num_chk", seqList [
+                    Instr(X64.addImm32 Reg.RDX 1)
+                ])
+                ("a_is_num", Br(Cond.CZero(Reg.RDX), "float", "false"))
                 // a is string. Check if b is also a string.
                 ("str_check_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
@@ -1754,7 +1761,12 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(movzxRegMemByte Reg.RDX Reg.RDX)
                     Instr(X64.subImm32 Reg.RDX 1)
                 ])
-                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "float", "str_check_b"))
+                // RDX = heapTag - 1. String(1)→0, Number(0)→0xFFFFFFFF, Object+(2+)→1+
+                ("a_str_chk", Br(Cond.CNotZero(Reg.RDX), "a_num_chk", "str_check_b"))
+                ("a_num_chk", seqList [
+                    Instr(X64.addImm32 Reg.RDX 1)
+                ])
+                ("a_is_num", Br(Cond.CZero(Reg.RDX), "float", "true"))
                 ("str_check_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX 1)

@@ -855,6 +855,85 @@ Set.prototype.clear = function() {
     this.size = 0;
 };
 
+// WeakMap (non-weak, array-backed — sufficient for correctness tests)
+var WeakMap = function() {
+    this.__keys = [];
+    this.__vals = [];
+};
+WeakMap.prototype = {};
+WeakMap.prototype.set = function(key, value) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) { this.__vals[i] = value; return this; }
+        i = i + 1;
+    }
+    this.__keys.push(key);
+    this.__vals.push(value);
+    return this;
+};
+WeakMap.prototype.get = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) return this.__vals[i];
+        i = i + 1;
+    }
+    return undefined;
+};
+WeakMap.prototype.has = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) return true;
+        i = i + 1;
+    }
+    return false;
+};
+WeakMap.prototype.delete = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+        if (this.__keys[i] === key) {
+            this.__keys.splice(i, 1);
+            this.__vals.splice(i, 1);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+};
+
+// WeakSet (non-weak, array-backed)
+var WeakSet = function() {
+    this.__items = [];
+};
+WeakSet.prototype = {};
+WeakSet.prototype.add = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+        if (this.__items[i] === value) return this;
+        i = i + 1;
+    }
+    this.__items.push(value);
+    return this;
+};
+WeakSet.prototype.has = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+        if (this.__items[i] === value) return true;
+        i = i + 1;
+    }
+    return false;
+};
+WeakSet.prototype.delete = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+        if (this.__items[i] === value) {
+            this.__items.splice(i, 1);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+};
+
 var __compiledCount = function() { return $lazy_compiled_count(); };
 var __TypeErrorNullObj = new TypeError("Cannot read properties of null");
 var __TypeErrorUndefinedObj = new TypeError("Cannot read properties of undefined");
@@ -874,6 +953,8 @@ var __globals = {
     Function: Function,
     Map: Map,
     Set: Set,
+    WeakMap: WeakMap,
+    WeakSet: WeakSet,
     Error: Error,
     TypeError: TypeError,
     RangeError: RangeError,

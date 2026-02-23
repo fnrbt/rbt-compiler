@@ -21,7 +21,7 @@ let isPreludeGlobal (name: string) : bool =
     match name with
     | "Array" | "Promise" | "Math" | "Object" | "console" -> true
     | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" | "Boolean" -> true
-    | "JSON" | "Date" | "isNaN" | "isFinite" | "Map" | "Set" -> true
+    | "JSON" | "Date" | "isNaN" | "isFinite" | "Map" | "Set" | "WeakMap" | "WeakSet" -> true
     | "Error" | "TypeError" | "RangeError" | "SyntaxError" -> true
     | "ReferenceError" | "URIError" | "EvalError" -> true
     | "NaN" | "Infinity" -> true
@@ -34,7 +34,7 @@ let isPreludeGlobal (name: string) : bool =
 let getGlobalNames () : string list =
     ["Array"; "Promise"; "Math"; "Object"; "console";
      "parseInt"; "parseFloat"; "Number"; "String"; "Symbol"; "Function"; "Boolean";
-     "JSON"; "Date"; "isNaN"; "isFinite"; "Map"; "Set";
+     "JSON"; "Date"; "isNaN"; "isFinite"; "Map"; "Set"; "WeakMap"; "WeakSet";
      "Error"; "TypeError"; "RangeError"; "SyntaxError";
      "ReferenceError"; "URIError"; "EvalError";
      "NaN"; "Infinity";
