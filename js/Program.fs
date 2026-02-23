@@ -2011,7 +2011,7 @@ let testLevel32() =
     // Set constructor with iterable
     test "Set from array" "var s = new Set([1,2,3]); s.size" "3"
     test "Set from array has" "var s = new Set([10,20,30]); s.has(20)" "true"
-    test "Set from array dedup" "var s = new Set([1,1,2,2,3]); s.size" "5"
+    test "Set from array dedup" "var s = new Set([1,1,2,2,3]); s.size" "3"
 
     // Map constructor with iterable
     test "Map from entries" "var m = new Map([['a',1],['b',2]]); m.size" "2"
@@ -2808,7 +2808,7 @@ let testLevel45() =
 
     // Object.create sets prototype
     test "Object.create(null)" "var o = Object.create(null); typeof o" "object"
-    test "Object.getPrototypeOf type" "var o = Object.create(null); typeof Object.getPrototypeOf(o)" "undefined"
+    test "Object.getPrototypeOf type" "var o = Object.create(null); typeof Object.getPrototypeOf(o)" "object"
 
     // Promise.resolve / reject
     test "Promise.resolve value" "var p = Promise.resolve(42); typeof p" "object"
@@ -2938,12 +2938,13 @@ let runAllTests() =
         testLevel9()
         testLevel10()
         testLevel11()
+        testLevel12()
+        testLevel13()
         testLevel14()
         // testLevel15() // Array.map hangs — pre-existing issue
-        testLevel12()  // Testing with trivial slow path (some IC issues)
-        testLevel13()
         testLevel16()
         testLevel17()
+        testLevel18()
         testLevel19()
         testLevel20()
         testLevel21()
@@ -2952,12 +2953,25 @@ let runAllTests() =
         testLevel24()
         testLevel25()
         testLevel26()
-        // Skip generator-related levels (hang — pre-existing issue)
-        // testLevel27(); testLevel28(); testLevel29(); testLevel30()
-        // testLevel31(); testLevel32(); testLevel33(); testLevel34()
-        // testLevel35(); testLevel36(); testLevel37(); testLevel38()
-        // testLevel39(); testLevel40(); testLevel41(); testLevel42()
-        // testLevel43(); testLevel44(); testLevel18(); testLevel45()
+        testLevel27()
+        testLevel28()
+        testLevel29()
+        testLevel30()
+        testLevel31()
+        testLevel32()
+        testLevel33()
+        testLevel34()
+        testLevel35()
+        testLevel36()
+        testLevel37()
+        testLevel38()
+        testLevel39()
+        testLevel40()
+        testLevel41()
+        testLevel42()
+        testLevel43()
+        testLevel44()
+        testLevel45()
         testLevel46()
         testLevel47()
     ]
