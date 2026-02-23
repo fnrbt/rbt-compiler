@@ -502,6 +502,22 @@ var __FunctionProto = {
     }
 };
 
+var __RegExpProto = {};
+__RegExpProto.test = function(str) {
+    var re = $this_arg();
+    return $regex_test(re, str);
+};
+__RegExpProto.exec = function(str) {
+    var re = $this_arg();
+    var result = $str_match_re(str, re);
+    return result;
+};
+
+var RegExp = function(pattern, flags) {
+    if (flags === undefined) flags = "";
+    return $regex_compile(pattern, flags);
+};
+
 var JSON = {
     stringify: function(x) { return $json_stringify(x); },
     parse: function(s) {
@@ -953,6 +969,7 @@ var __globals = {
     Function: Function,
     Map: Map,
     Set: Set,
+    RegExp: RegExp,
     WeakMap: WeakMap,
     WeakSet: WeakSet,
     Error: Error,
@@ -972,6 +989,7 @@ var __globals = {
     __BooleanProto: __BooleanProto,
     __ArrayProto: __ArrayProto,
     __ObjectProto: __ObjectProto,
+    __RegExpProto: __RegExpProto,
     __compiledCount: __compiledCount,
     __TypeErrorNullObj: __TypeErrorNullObj,
     __TypeErrorUndefinedObj: __TypeErrorUndefinedObj
@@ -1081,6 +1099,10 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
         let objProtoValue = getGlobalProp "__ObjectProto"
         if int32 objProtoValue <> Js.Value.Tagged.jsUndefined && (objProtoValue &&& 7L) = 0L then
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr) objProtoValue
+
+        let regexpProtoValue = getGlobalProp "__RegExpProto"
+        if int32 regexpProtoValue <> Js.Value.Tagged.jsUndefined && (regexpProtoValue &&& 7L) = 0L then
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegExpProtoAddr) regexpProtoValue
 
         // Prebuilt TypeError objects used by native throw trampoline.
         let typeErrorNullValue = getGlobalProp "__TypeErrorNullObj"

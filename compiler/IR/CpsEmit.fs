@@ -385,7 +385,9 @@ let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr
         | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
             let retVar = sprintf "_esc_%s" cont
             let k = callGen.Fresh("K_app")
-            CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppClosure(CpsVar cont, args, k))
+            // Prepend undefined thisArg: LClosureCall consumes the first arg as thisArg,
+            // but continuation args don't include one (unlike regular JS closure calls).
+            CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppClosure(CpsVar cont, CpsConst Tag.Undefined :: args, k))
         | CpsIf(c, thn, els) -> CpsIf(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(rewriteEscaping mustEscape body,

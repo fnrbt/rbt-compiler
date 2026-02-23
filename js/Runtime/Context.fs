@@ -117,6 +117,8 @@ type RuntimeContext =
     // Accessor (getter/setter) communication fields
     val mutable AccessorGetterFn: int64        // [256:8] Getter function (heap offset) for accessor sentinel
     val mutable AccessorThisObj: int64         // [264:8] This object (heap offset) for accessor sentinel
+    // RegExp prototype
+    val mutable RegExpProtoAddr: int64         // [272:8] Compressed pointer to RegExp.prototype object
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -164,6 +166,7 @@ module ContextOffsets =
     let ObjectProtoAddr = 248L
     let AccessorGetterFn = 256L
     let AccessorThisObj = 264L
+    let RegExpProtoAddr = 272L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -180,7 +183,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 272
+let ContextSize = 280
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

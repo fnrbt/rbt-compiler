@@ -629,7 +629,9 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
                         curStack <- (curCtx, frame) :: curStack
                         curExpr <- body
                     else
-                        let envParam = curCtx.Fresh.Fresh "env"
+                        // Must use "__env" to match LowerToLowIR's LLetEnvGet which
+                        // always reads the env from a variable named "__env".
+                        let envParam = "__env"
                         let envParams = envParam :: pars
 
                         let rec addEnvGets (slot: int) (fvs: string list) (innerBody: LExpr) : LExpr =

@@ -161,6 +161,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let numberProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
     let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
+    let regexpProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RegExpProtoAddr"))
     let lengthHash = hashPropertyName "length"
     let protoNameHash = hashPropertyName "__proto__"
     let prototypeHash = hashPropertyName "prototype"
@@ -277,6 +278,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         protoOff <- stringProtoOffset
                 elif tag = 0L then
                     protoOff <- numberProtoOffset  // HeapNumber
+                elif tag = 6L then
+                    protoOff <- regexpProtoOffset  // RegExp
 
             // Phase 2: Scan prototype if needed
             if protoOff >= 0L then
@@ -473,6 +476,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let numberProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
     let booleanProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
+    let regexpProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RegExpProtoAddr"))
     let lengthHash = hashPropertyName "length"
     let protoNameHash = hashPropertyName "__proto__"
     let prototypeHash2 = hashPropertyName "prototype"
@@ -578,6 +582,8 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         protoOff2 <- stringProtoOffset
                 elif tag2 = 0L then
                     protoOff2 <- numberProtoOffset
+                elif tag2 = 6L then
+                    protoOff2 <- regexpProtoOffset  // RegExp
 
             // Phase 2: Scan prototype if needed
             if protoOff2 >= 0L then
