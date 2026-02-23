@@ -2220,24 +2220,34 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some finallyStmts ->
             // === Finally desugaring ===
             // JS finally must run on normal completion, return, and throw.
-            // We desugar by transforming returns into flag-set + throw(0),
-            // wrapping in an outer try-catch that runs finally before
-            // rethrowing or returning.
-            let finRetVar = fresh ctx "__finRet"
-            let finValVar = fresh ctx "__finVal"
+            // Compile the finally body as a letrec function called from:
+            //   1. Before each return in the try/catch bodies
+            //   2. The exception handler (before rethrowing)
+            //   3. The normal completion path
+            let finFuncName = fresh ctx "__fin"
+            let finThisParam = fresh ctx "__fin_this"
             let finExnVar = fresh ctx "__finEx"
 
-            // Transform HL.Return → set flag + throw sentinel
+            // Compile finally body
+            let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
+            let finCtx = if finLetConst.IsEmpty then ctx
+                         else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
+                                         FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
+            let finallyCode = finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
+
+            // Call to the finally function
+            let finCall = HL.Call(HL.Var finFuncName, [jsUndefined])
+
+            // Transform HL.Return → call __fin() then return
             // Does NOT recurse into LetRec/Lambda bodies (inner function returns)
             let rec transformReturns (e: HL.Expr) : HL.Expr =
                 match e with
                 | HL.Return values ->
                     let retVal = match values with [v] -> v | [] -> jsUndefined | _ -> List.head values
-                    HL.seqList [
-                        HL.Set(finValVar, retVal)
-                        HL.Set(finRetVar, HL.Const(SpecialValues.trueValue()))
-                        HL.Throw(0, [jsUndefined])
-                    ]
+                    // Evaluate retVal first, then call finally, then return
+                    let tmp = fresh ctx "__retv"
+                    HL.Let([tmp], retVal,
+                        HL.Seq(finCall, HL.Return [HL.Var tmp]))
                 | HL.LetRec(bindings, body) ->
                     HL.LetRec(bindings, transformReturns body)
                 | HL.Lambda _ -> e
@@ -2253,57 +2263,34 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                            catchAll |> Option.map transformReturns)
                 | _ -> e
 
-            // Compile finally code
-            let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
-            let finCtx = if finLetConst.IsEmpty then ctx
-                         else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
-                                         FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
-            let finallyCode = finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
-
-            // Return check: if __finRet is true, return __finVal
-            let returnCheck =
-                HL.If(HL.JsOp(JsStrictNe, [HL.Var finRetVar; jsUndefined]),
-                      HL.Return [HL.Var finValVar],
-                      jsUndefined)
-
             let hasCatchClause = not (List.isEmpty catchBody)
 
             let innerCode =
                 if hasCatchClause then
                     // try { BODY } catch(e) { CATCH } finally { FIN }
-                    // Inner: try { BODY_transformed } catch(e) { guard + CATCH_transformed }
+                    // Inner try-catch with returns transformed in both bodies
                     let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
                     let catchCtx = if catchLetConst.IsEmpty then ctx
                                    else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
                                                    FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
                     let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
-                    // Guard: if return-sentinel threw, pass it through to outer handler
-                    let guardedCatch =
-                        HL.Seq(
-                            HL.If(HL.JsOp(JsStrictNe, [HL.Var finRetVar; jsUndefined]),
-                                  HL.Throw(0, [HL.Var exnVar]),
-                                  jsUndefined),
-                            transformReturns catchCode)
                     HL.Try(transformReturns tryCode,
-                           [(0, [exnVar], guardedCatch)], None)
+                           [(0, [exnVar], transformReturns catchCode)], None)
                 else
                     // try { BODY } finally { FIN } (no catch clause)
                     transformReturns tryCode
 
-            // Outer: try { inner } catch(__finEx) { FIN; returnCheck; rethrow }
+            // Outer: try { inner } catch(__finEx) { __fin(); rethrow }
             let outerHandler =
-                HL.seqList [
-                    finallyCode
-                    returnCheck
-                    HL.Throw(0, [HL.Var finExnVar])
-                ]
+                HL.Seq(finCall, HL.Throw(0, [HL.Var finExnVar]))
             let outerTry = HL.Try(innerCode, [(0, [finExnVar], outerHandler)], None)
 
-            // Full: let __finRet = undef in let __finVal = undef in
-            //   outerTry; FIN; returnCheck
-            HL.Let([finRetVar], jsUndefined,
-                HL.Let([finValVar], jsUndefined,
-                    HL.seqList [outerTry; finallyCode; returnCheck]))
+            // letrec __fin(__this) = FIN; undefined in
+            //   try { inner } catch(__e) { __fin(); throw __e }
+            //   __fin()  // normal completion
+            HL.LetRec(
+                [(finFuncName, [finThisParam], None, HL.Seq(finallyCode, jsUndefined))],
+                HL.Seq(outerTry, finCall))
 
         | None ->
             // No finally — simple try/catch
