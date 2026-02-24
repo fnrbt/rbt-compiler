@@ -777,17 +777,11 @@ var _promRes = function(p, value) {
     if (children !== undefined) {
         for (var ci = 0; ci < children.length; ci++) {
             var ch = children[ci];
-            if (ch.__finally) {
-                var onF = ch.__onFulfilled;
-                if (typeof onF === 'function') onF();
-                _promRes(ch, value);
+            var onF = ch.__onFulfilled;
+            if (typeof onF === 'function') {
+                _promRes(ch, onF(value));
             } else {
-                var onF = ch.__onFulfilled;
-                if (typeof onF === 'function') {
-                    _promRes(ch, onF(value));
-                } else {
-                    _promRes(ch, value);
-                }
+                _promRes(ch, value);
             }
         }
     }
@@ -801,17 +795,11 @@ var _promRej = function(p, reason) {
     if (children !== undefined) {
         for (var ci = 0; ci < children.length; ci++) {
             var ch = children[ci];
-            if (ch.__finally) {
-                var onR = ch.__onRejected;
-                if (typeof onR === 'function') onR();
-                _promRej(ch, reason);
+            var onR = ch.__onRejected;
+            if (typeof onR === 'function') {
+                _promRes(ch, onR(reason));
             } else {
-                var onR = ch.__onRejected;
-                if (typeof onR === 'function') {
-                    _promRes(ch, onR(reason));
-                } else {
-                    _promRej(ch, reason);
-                }
+                _promRej(ch, reason);
             }
         }
     }
@@ -852,22 +840,10 @@ _PromProto.catch = function(onRejected) {
 
 _PromProto.finally = function(onFinally) {
     var self = $this_arg();
-    // Simplified finally — just call onFinally and pass through
-    // Avoids inner closures which break prelude method return values
-    if (self.__state === 0) {
-        if (typeof onFinally === 'function') onFinally();
-        return Promise.resolve(self.__value);
-    }
-    if (self.__state === 2) {
-        if (typeof onFinally === 'function') onFinally();
-        return Promise.reject(self.__value);
-    }
-    // Pending — chain via .then with data-based approach
-    var child = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: onFinally, __onRejected: onFinally, __finally: true};
-    child.__proto__ = _PromProto;
-    if (self.__children === undefined) self.__children = [];
-    self.__children.push(child);
-    return child;
+    return self.then(
+        function(v) { if (typeof onFinally === 'function') onFinally(); return v; },
+        function(r) { if (typeof onFinally === 'function') onFinally(); throw r; }
+    );
 };
 
 // Global temp for Promise constructor — avoids inner closures
