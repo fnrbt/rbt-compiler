@@ -188,10 +188,15 @@ let registerGlobalStoreAsGcRoots () =
 let rec valueToString (v: JsValue) : string =
     if v.IsDouble then
         let d = v.AsDouble
-        if d = Math.Floor(d) && Math.Abs(d) < 1e15 then
+        if Double.IsNaN(d) then "NaN"
+        elif Double.IsPositiveInfinity(d) then "Infinity"
+        elif Double.IsNegativeInfinity(d) then "-Infinity"
+        elif d = 0.0 then "0"
+        elif d = Math.Floor(d) && Math.Abs(d) < 1e15 then
             sprintf "%.0f" d
         else
-            sprintf "%g" d
+            // Use R format for round-trip precision (matches JS semantics for shortest unique representation)
+            d.ToString("R")
     elif v.IsInt32 then
         sprintf "%d" (v.ToInt32())
     elif v.IsArray then

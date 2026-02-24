@@ -1228,11 +1228,12 @@ and private parseFor state =
                             SExpr(EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0)))
                         ]))
                 ]
-            // Iterator protocol path: use srcTmp directly as iterator
+            // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
             let iterLoop =
                 SBlock [
+                    SVar(iterTmp, Some (ECall(EIndex(EVar srcTmp, EProperty(EVar "Symbol", "iterator")), [])))
                     SWhile(EBool true, SBlock ([
-                        SVar(resultTmp, Some (ECall(EProperty(EVar srcTmp, "next"), [])))
+                        SVar(resultTmp, Some (ECall(EProperty(EVar iterTmp, "next"), [])))
                         SIf(EProperty(EVar resultTmp, "done"), SBreak None, None)
                         SVar(valueTmp, Some (EProperty(EVar resultTmp, "value")))
                     ] @ List.ofSeq stmts @ [body]))
@@ -1304,11 +1305,14 @@ and private parseFor state =
                                 SExpr(EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0)))
                             ])
                     ]
-                // Iterator protocol path: use srcTmp directly as iterator
+                // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
+                let iterTmp = sprintf "__of_iter_%d" n
                 let iterLoop =
                     SBlock [
+                        // Get the iterator by calling src[Symbol.iterator]()
+                        SVar(iterTmp, Some (ECall(EIndex(EVar srcTmp, EProperty(EVar "Symbol", "iterator")), [])))
                         SWhile(EBool true, SBlock [
-                            SVar(resultTmp, Some (ECall(EProperty(EVar srcTmp, "next"), [])))
+                            SVar(resultTmp, Some (ECall(EProperty(EVar iterTmp, "next"), [])))
                             SIf(EProperty(EVar resultTmp, "done"), SBreak None, None)
                             declToSVar varDeclOf (EProperty(EVar resultTmp, "value"))
                             body

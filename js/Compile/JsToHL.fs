@@ -40,6 +40,8 @@ let getGlobalNames () : string list =
      "NaN"; "Infinity";
      "globalThis"; "self"; "global";
      "__compiledCount";
+     "_PromProto"; "_promRes"; "_promRej";
+     "_pendingPromise"; "_promResolveCb"; "_promRejectCb";
      "__ArrayProto"; "__StringProto"; "__NumberProto"; "__BooleanProto";
      "__ObjectProto"; "__FunctionProto";
      "__TypeErrorNullObj"; "__TypeErrorUndefinedObj"]
@@ -453,10 +455,16 @@ let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Exp
 
 /// Emit property SET using obj_set_prop builtin
 /// Returns prefixStmts (no result value needed — sets are side effects)
+/// Checks for setter sentinel (0x7) and invokes accessor setter if detected
 let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: HL.Expr) : HL.Expr list =
     let nameOffset = getPermanentPropString prop
     let tmp = fresh ctx "ps"
-    [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; HL.Const nameOffset; value]))]
+    let setterTmp = fresh ctx "pss"
+    [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; HL.Const nameOffset; value]))
+     HL.Set(setterTmp,
+        HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
+              HL.Builtin("invoke_accessor_setter", [HL.Const 0L]),
+              HL.Const 3L))]
 
 /// Emit key-to-string conversion for dynamic property access.
 /// JS semantics: obj[expr] always stringifies the key.
@@ -471,10 +479,16 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
     (HL.Var tmp, keyPre @ [HL.Set(tmp, HL.Builtin("obj_get_by_name", [obj; strKey]))])
 
 /// Emit dynamic property SET using obj_set_prop builtin
+/// Checks for setter sentinel (0x7) and invokes accessor setter if detected
 let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (value: HL.Expr) : HL.Expr list =
     let (strKey, keyPre) = emitKeyToString ctx key
     let tmp = fresh ctx "dps"
-    keyPre @ [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; strKey; value]))]
+    let setterTmp = fresh ctx "dpss"
+    keyPre @ [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; strKey; value]))
+              HL.Set(setterTmp,
+                HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
+                      HL.Builtin("invoke_accessor_setter", [HL.Const 0L]),
+                      HL.Const 3L))]
 
 /// Read a global variable from globalThis via IC
 let private emitGlobalVarRead (ctx: CompileCtx) (name: string) : HL.Expr * HL.Expr list =
@@ -934,6 +948,8 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         let (e, pre) = compileExpr ctx operand
         (jsUndefined, pre @ [e])
     | Delete ->
+        // Use Reserved2 tag (0b111 = 7) as deleted sentinel — distinct from undefined
+        let deletedSentinel = Js.Value.Tagged.Tag.Reserved2
         match operand with
         | EProperty(obj, prop) ->
             let (o, pre) = compileExpr ctx obj
@@ -941,7 +957,7 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             let tmp = fresh ctx "del"
             (HL.Const(SpecialValues.trueValue()),
              pre @ [
-                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; HL.Const nameOffset; HL.Const(SpecialValues.undefinedValue())]))
+                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; HL.Const nameOffset; HL.Const deletedSentinel]))
              ])
         | EIndex(obj, idx) ->
             let (o, pre1) = compileExpr ctx obj
@@ -949,7 +965,7 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             let tmp = fresh ctx "del"
             (HL.Const(SpecialValues.trueValue()),
              pre1 @ pre2 @ [
-                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; i; HL.Const(SpecialValues.undefinedValue())]))
+                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; i; HL.Const deletedSentinel]))
              ])
         | _ ->
             let (_, pre) = compileExpr ctx operand
@@ -1037,6 +1053,10 @@ and private compileAssign (ctx: CompileCtx) (target: Expr) (value: Expr) : HL.Ex
         | None ->
         if Set.contains name ctx.GlobalVarNames then
             // Global variable: write through globalThis
+            let tmp = fresh ctx "gsv"
+            (HL.Var tmp, pre @ [HL.Set(tmp, v)] @ emitGlobalVarWrite ctx name (HL.Var tmp))
+        elif not (Set.contains name ctx.DeclaredVars) then
+            // Free variable: write through globalThis (consistent with reads)
             let tmp = fresh ctx "gsv"
             (HL.Var tmp, pre @ [HL.Set(tmp, v)] @ emitGlobalVarWrite ctx name (HL.Var tmp))
         else
@@ -1400,14 +1420,25 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
             let fTmp = fresh ctx "gsf"
             pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
         | PropSetter name ->
-            // Set the setter function as the property value, then mark it as setter via flags
-            pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
-            let nameOffset = getPermanentPropString name
-            // Raw flags 23: bits 0-2=7 (default), bit 3=0, bit 4=16 (setter) → 7+16=23
-            // Smi(23) = (23 << 3) | 1 = 185
-            let flagsSmi = HL.Const 185L
-            let fTmp = fresh ctx "ssf"
-            pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
+            // Check if getter was already defined for this property (it would be earlier in the prop list)
+            let hasGetter = props |> List.exists (fun (k, _) -> match k with PropGetter n when n = name -> true | _ -> false)
+            if hasGetter then
+                // Getter+setter pair: getter is in main slot, setter goes to __set_<name>
+                let setterPropName = "__set_" + name
+                pre <- pre @ emitPropSet ctx (HL.Var objTmp) setterPropName v
+                let nameOffset = getPermanentPropString name
+                // Set getter+setter+w+e+c flags: 8+16+7 = 31. Smi(31) = 249
+                let flagsSmi = HL.Const 249L
+                let fTmp = fresh ctx "ssf"
+                pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
+            else
+                // Setter-only: store setter fn in main slot, set setter flag
+                pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
+                let nameOffset = getPermanentPropString name
+                // Raw flags 23: setter(16) + w+e+c(7). Smi(23) = 185
+                let flagsSmi = HL.Const 185L
+                let fTmp = fresh ctx "ssf"
+                pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
         | PropExpr keyExpr ->
             let (k, kpre) = compileExpr ctx keyExpr
             pre <- pre @ kpre @ emitPropSetDyn ctx (HL.Var objTmp) k v
@@ -1742,6 +1773,12 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
     ctx.FunctionParamCounts.[returnFuncName] <- 1
     ctx.FunctionParamCounts.[throwFuncName] <- 1
 
+    // [Symbol.iterator]() => this — makes generators conformant iterator protocol
+    let symIterFuncName = fresh ctx "gen_symIter"
+    let symIterBody = HL.Return [HL.Var "__this"]
+    ctx.FunctionParamCounts.[symIterFuncName] <- 0
+    let symIterPropOff = getPermanentPropString "@@1"  // Symbol.iterator internal key
+
     let outerBody = HL.seqList [
         HL.Set(gsVar, HL.Builtin("gen_create", [HL.Const 0L]))
         HL.LetRec([
@@ -1749,12 +1786,14 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
             (nextFuncName, ["__this"; "nextInput"], None, nextBody)
             (returnFuncName, ["__this"; "retVal"], None, returnBody)
             (throwFuncName, ["__this"; "throwErr"], None, throwBody)
+            (symIterFuncName, ["__this"], None, symIterBody)
         ],
         HL.seqList [
             HL.Set(objTmp, HL.Builtin("obj_create_default", [HL.Const 0L]))
             HL.Set(nsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const nextPropOff; HL.Var nextFuncName]))
             HL.Set(rsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const returnPropOff; HL.Var returnFuncName]))
             HL.Set(tsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const throwPropOff; HL.Var throwFuncName]))
+            HL.Set(fresh ctx "_gsi", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const symIterPropOff; HL.Var symIterFuncName]))
             HL.Return [HL.Var objTmp]
         ])
     ]

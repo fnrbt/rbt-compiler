@@ -203,18 +203,23 @@ var Array = {
     },
     isArray: function(x) { return $arr_is_array(x); },
     from: function(arr, mapFn) {
-        if (mapFn) {
-            var result = [];
-            for (var i = 0; i < arr.length; i++) {
-                result.push(mapFn(arr[i]));
+        var result = [];
+        var iterFn = arr[Symbol.iterator];
+        if (iterFn) {
+            var iter = iterFn.call(arr);
+            var idx = 0;
+            while (true) {
+                var r = iter.next();
+                if (r.done) break;
+                result.push(mapFn ? mapFn(r.value, idx) : r.value);
+                idx = idx + 1;
             }
-            return result;
+        } else {
+            for (var j = 0; j < arr.length; j++) {
+                result.push(mapFn ? mapFn(arr[j], j) : arr[j]);
+            }
         }
-        var result2 = [];
-        for (var j = 0; j < arr.length; j++) {
-            result2.push(arr[j]);
-        }
-        return result2;
+        return result;
     },
     of: function(...args) { return args; },
     prototype: __ArrayProto
@@ -443,16 +448,40 @@ var Object = {
         return target;
     },
     defineProperty: function(obj, key, desc) {
+        var getter = desc.get;
+        var setter = desc.set;
+        if (getter !== undefined || setter !== undefined) {
+            // Accessor descriptor
+            var flags = 0;
+            var e = desc.enumerable;
+            var c = desc.configurable;
+            if (e === undefined || e) flags = flags + 2;
+            if (c === undefined || c) flags = flags + 4;
+            if (getter !== undefined) {
+                $obj_set_prop(obj, key, getter);
+                flags = flags + 8;
+            } else {
+                $obj_set_prop(obj, key, undefined);
+            }
+            if (setter !== undefined) {
+                flags = flags + 16;
+                // Store setter alongside getter — use a paired slot approach:
+                // The getter goes in the main slot, setter goes in a companion "__set_<key>" slot
+                $obj_set_prop(obj, "__set_" + key, setter);
+            }
+            $obj_set_prop_flags(obj, key, flags);
+            return obj;
+        }
         var value = desc.value;
         $obj_set_prop(obj, key, value);
         var w = desc.writable;
-        var e = desc.enumerable;
-        var c = desc.configurable;
-        var flags = 0;
-        if (w === undefined || w) flags = flags + 1;
-        if (e === undefined || e) flags = flags + 2;
-        if (c === undefined || c) flags = flags + 4;
-        $obj_set_prop_flags(obj, key, flags);
+        var e2 = desc.enumerable;
+        var c2 = desc.configurable;
+        var flags2 = 0;
+        if (w === undefined || w) flags2 = flags2 + 1;
+        if (e2 === undefined || e2) flags2 = flags2 + 2;
+        if (c2 === undefined || c2) flags2 = flags2 + 4;
+        $obj_set_prop_flags(obj, key, flags2);
         return obj;
     },
     getPrototypeOf: function(obj) { return $obj_get_prototype(obj); },
@@ -718,18 +747,209 @@ var parseFloat = function(s) {
     return result;
 };
 
-var Promise = {
-    resolve: function(value) {
-        var p = $promise_create(0);
-        $promise_resolve(p, value);
-        return p;
-    },
-    reject: function(reason) {
-        var p = $promise_create(0);
-        $promise_reject(p, reason);
-        return p;
+var _PromProto = {};
+
+// Resolve a promise. Uses __children array (child promise objects) instead of closures.
+var _promRes = function(p, value) {
+    if (p.__state !== 1) return;
+    // Thenable check: if value is a pending promise, chain it
+    if (value !== null && value !== undefined && typeof value === 'object' && value.__state !== undefined) {
+        if (value.__state === 0) {
+            // Already resolved thenable — resolve with its value
+            _promRes(p, value.__value);
+            return;
+        }
+        if (value.__state === 2) {
+            _promRej(p, value.__value);
+            return;
+        }
+        // Pending thenable — register p as a child of value
+        if (value.__children === undefined) value.__children = [];
+        p.__onFulfilled = undefined;
+        p.__onRejected = undefined;
+        value.__children.push(p);
+        return;
+    }
+    p.__state = 0;
+    p.__value = value;
+    // Propagate to children
+    var children = p.__children;
+    if (children !== undefined) {
+        for (var ci = 0; ci < children.length; ci++) {
+            var ch = children[ci];
+            if (ch.__finally) {
+                var onF = ch.__onFulfilled;
+                if (typeof onF === 'function') onF();
+                _promRes(ch, value);
+            } else {
+                var onF = ch.__onFulfilled;
+                if (typeof onF === 'function') {
+                    _promRes(ch, onF(value));
+                } else {
+                    _promRes(ch, value);
+                }
+            }
+        }
     }
 };
+
+var _promRej = function(p, reason) {
+    if (p.__state !== 1) return;
+    p.__state = 2;
+    p.__value = reason;
+    var children = p.__children;
+    if (children !== undefined) {
+        for (var ci = 0; ci < children.length; ci++) {
+            var ch = children[ci];
+            if (ch.__finally) {
+                var onR = ch.__onRejected;
+                if (typeof onR === 'function') onR();
+                _promRej(ch, reason);
+            } else {
+                var onR = ch.__onRejected;
+                if (typeof onR === 'function') {
+                    _promRes(ch, onR(reason));
+                } else {
+                    _promRej(ch, reason);
+                }
+            }
+        }
+    }
+};
+
+_PromProto.then = function(onFulfilled, onRejected) {
+    var self = $this_arg();
+    var child = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: onFulfilled, __onRejected: onRejected};
+    child.__proto__ = _PromProto;
+    var state = self.__state;
+    if (state === 0) {
+        var val = self.__value;
+        if (typeof onFulfilled === 'function') {
+            _promRes(child, onFulfilled(val));
+        } else {
+            _promRes(child, val);
+        }
+    }
+    if (state === 2) {
+        var reason = self.__value;
+        if (typeof onRejected === 'function') {
+            _promRes(child, onRejected(reason));
+        } else {
+            _promRej(child, reason);
+        }
+    }
+    if (state === 1) {
+        // Pending — register child promise
+        if (self.__children === undefined) self.__children = [];
+        self.__children.push(child);
+    }
+    return child;
+};
+
+_PromProto.catch = function(onRejected) {
+    return $this_arg().then(undefined, onRejected);
+};
+
+_PromProto.finally = function(onFinally) {
+    var self = $this_arg();
+    // Simplified finally — just call onFinally and pass through
+    // Avoids inner closures which break prelude method return values
+    if (self.__state === 0) {
+        if (typeof onFinally === 'function') onFinally();
+        return Promise.resolve(self.__value);
+    }
+    if (self.__state === 2) {
+        if (typeof onFinally === 'function') onFinally();
+        return Promise.reject(self.__value);
+    }
+    // Pending — chain via .then with data-based approach
+    var child = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: onFinally, __onRejected: onFinally, __finally: true};
+    child.__proto__ = _PromProto;
+    if (self.__children === undefined) self.__children = [];
+    self.__children.push(child);
+    return child;
+};
+
+// Global temp for Promise constructor — avoids inner closures
+var _pendingPromise = undefined;
+var _promResolveCb = function(v) { _promRes(_pendingPromise, v); };
+var _promRejectCb = function(r) { _promRej(_pendingPromise, r); };
+
+var Promise = function(executor) {
+    var p = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
+    p.__proto__ = _PromProto;
+    if (typeof executor === 'function') {
+        var saved = _pendingPromise;
+        _pendingPromise = p;
+        executor(_promResolveCb, _promRejectCb);
+        _pendingPromise = saved;
+    }
+    return p;
+};
+Promise.resolve = function(value) {
+    var p = {__state: 0, __value: value, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
+    p.__proto__ = _PromProto;
+    return p;
+};
+Promise.reject = function(reason) {
+    var p = {__state: 2, __value: reason, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
+    p.__proto__ = _PromProto;
+    return p;
+};
+Promise.all = function(promises) {
+    var results = [];
+    var count = promises.length;
+    var resolved = 0;
+    var child = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
+    child.__proto__ = _PromProto;
+    if (count === 0) { _promRes(child, results); return child; }
+    for (var i = 0; i < count; i++) {
+        var p = promises[i];
+        if (p !== null && p !== undefined && typeof p === 'object' && p.__state !== undefined) {
+            if (p.__state === 0) {
+                results.push(p.__value);
+                resolved = resolved + 1;
+            } else if (p.__state === 2) {
+                _promRej(child, p.__value);
+                return child;
+            } else {
+                // Pending — register child (simplified: just push placeholder)
+                results.push(undefined);
+                if (p.__children === undefined) p.__children = [];
+                p.__children.push(child);
+            }
+        } else {
+            results.push(p);
+            resolved = resolved + 1;
+        }
+    }
+    if (resolved === count) _promRes(child, results);
+    return child;
+};
+Promise.race = function(promises) {
+    var child = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
+    child.__proto__ = _PromProto;
+    for (var i = 0; i < promises.length; i++) {
+        var p = promises[i];
+        if (p !== null && p !== undefined && typeof p === 'object' && p.__state !== undefined) {
+            if (p.__state === 0) {
+                _promRes(child, p.__value);
+                return child;
+            }
+            if (p.__state === 2) {
+                _promRej(child, p.__value);
+                return child;
+            }
+            if (p.__children === undefined) p.__children = [];
+            p.__children.push(child);
+        } else {
+            _promRes(child, p);
+            return child;
+        }
+    }
+    return child;
+};
+Promise.prototype = _PromProto;
 
 var Function = function(a, b, c, d) {
     var args = [];
@@ -810,6 +1030,20 @@ Map.prototype.forEach = function(fn) {
         i = i + 1;
     }
 };
+Map.prototype.entries = function() {
+    var keys = this.__keys;
+    var vals = this.__vals;
+    var idx = 0;
+    return { next: function() {
+        if (idx < keys.length) {
+            var pair = [keys[idx], vals[idx]];
+            idx = idx + 1;
+            return {value: pair, done: false};
+        }
+        return {value: undefined, done: true};
+    }};
+};
+Map.prototype[Symbol.iterator] = function() { return this.entries(); };
 Map.prototype.clear = function() {
     this.__keys = [];
     this.__vals = [];
@@ -988,6 +1222,13 @@ var __globals = {
     __ArrayProto: __ArrayProto,
     __ObjectProto: __ObjectProto,
     __RegExpProto: __RegExpProto,
+    __PromiseProto: _PromProto,
+    _PromProto: _PromProto,
+    _promRes: _promRes,
+    _promRej: _promRej,
+    _pendingPromise: _pendingPromise,
+    _promResolveCb: _promResolveCb,
+    _promRejectCb: _promRejectCb,
     __compiledCount: __compiledCount,
     __TypeErrorNullObj: __TypeErrorNullObj,
     __TypeErrorUndefinedObj: __TypeErrorUndefinedObj

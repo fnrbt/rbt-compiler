@@ -43,6 +43,7 @@ let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
 
+
 // ============================================================================
 // MethodInfo Extraction
 // ============================================================================
@@ -1701,6 +1702,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let alignB = (totalB + 7L) &&& -8L
                         allocPtrSet (ns + alignB) |> ignore
                     else
+                        // Object/Array/Function: "[object Object]" (TODO: call toString)
                         strB <- Str.open_ (Str.literal "[object Object]")
                 else
                     strB <- Str.open_ (Str.literal "undefined")
@@ -1719,12 +1721,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif tagA = 0 && a <> 0 then fa <- Num.bits (toAbsolute a)
                 elif a = 5 then fa <- FloatI.fromInt 1L
                 elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
-                else fa <- FloatI.fromInt 0L // NaN would be better but close enough
+                else fa <- 0x7FF8000000000000L // undefined → NaN
                 if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
                 elif tagB = 0 && b <> 0 then fb <- Num.bits (toAbsolute b)
                 elif b = 5 then fb <- FloatI.fromInt 1L
                 elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
-                else fb <- FloatI.fromInt 0L
+                else fb <- 0x7FF8000000000000L // undefined → NaN
                 Num.create (FloatI.add fa fb)
         @>
 
@@ -1983,6 +1985,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pos <- pos - 1L
                 if isNeg then Str.set newStr 0L 45L  // '-'
                 Str.finish newStr
+            elif value &&& 7 = 6 then
+                // Symbol → internal key string "@@N"
+                let id = value >>> 3
+                if id = 1 then Str.literal "@@1"
+                elif id = 2 then Str.literal "@@2"
+                elif id = 3 then Str.literal "@@3"
+                elif id = 4 then Str.literal "@@4"
+                else Str.literal "@@0"
             elif value &&& 7 = 0 && value <> 0 then
                 let absVal = toAbsolute value
                 let heapTag = load8i absVal

@@ -396,6 +396,10 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
             // Opaque variable callee (loaded from IC, property, etc.) — all JS function
             // values are closure objects, so treat as closure call to extract funcPtr.
             C.EClosureCall(rewriteExpr ctx f, args')
+        | C.ELit _ ->
+            // Literal callee = raw code address from callIndirect — NOT a closure.
+            // Preserve as ECall so it lowers to CallIndirect, not ClosureCall.
+            C.ECall(f, args')
         | _ ->
             // Any computed expression (array get, property get, IC, etc.) — all JS
             // function values are closure objects, so treat as closure call.

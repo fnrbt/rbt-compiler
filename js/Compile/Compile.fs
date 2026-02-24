@@ -2133,6 +2133,83 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     printfn "  compiled fn_apply (%d bytes) @ 0x%X" code.Length funcAddr
     funcAddr
 
+/// Hand-assembled invoke_accessor_setter(dummy) trampoline
+/// Reads setter fn, thisArg, value from RuntimeContext fields and calls setter(value)
+let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
+    let buf = CodeBuffer()
+    // Context is at [R14 - contextSize]. Read setter fields from context.
+    let ctxSize = ContextSize
+    let setterFnOff = int ContextOffsets.AccessorSetterFn
+    let setterThisOff = int ContextOffsets.AccessorSetterThisObj
+    let setterValOff = int ContextOffsets.AccessorSetterValue
+
+    // Prologue
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R15)
+
+    // Save RSP for restoration
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Load setter fn from context: [R14 - ctxSize + setterFnOff]
+    // RAX = R14, sub ctxSize, add setterFnOff → context field address
+    // Use mov rax, [r14 + disp32] where disp32 = -(ctxSize - setterFnOff)
+    let fnDisp = setterFnOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)     // RBX = setter fn (closure heap offset)
+
+    let thisDisp = setterThisOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)   // RCX = thisArg
+
+    let valDisp = setterValOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valDisp)    // RDX = value
+
+    // Extract function pointer from closure via function table
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)              // RSI = fn heap offset
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)               // RSI = absolute closure address
+    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])       // movsxd rsi, [rsi+4] — funcId
+    buf.Emit(andImm32 Reg.RSI -8)                         // RSI = funcId & ~7 = idx * 8
+    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)               // RSI = funcTableBase + idx*8
+    buf.Emit(movRegMem Reg.RSI Reg.RSI)                   // RSI = code pointer
+
+    // Push value as argument
+    buf.Emit(X64.push Reg.RDX)        // arg: value
+
+    // Push closure as first arg
+    buf.Emit(X64.push Reg.RBX)        // closure
+
+    // Push argCount = 2 (closure + value)
+    buf.Emit(X64.movImm64 Reg.RAX 2UL)
+    buf.Emit(X64.push Reg.RAX)        // argCount
+
+    // Push thisArg
+    buf.Emit(X64.push Reg.RCX)        // thisArg
+
+    // Call the setter function
+    buf.Emit(callReg Reg.RSI)
+
+    // Restore RSP
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+
+    // Return undefined (3L)
+    buf.Emit(X64.movImm64 Reg.RAX 3UL)
+
+    // Epilogue
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "invoke_accessor_setter" funcAddr 1
+    printfn "  compiled invoke_accessor_setter (%d bytes) @ 0x%X" code.Length funcAddr
+    funcAddr
+
 /// Initialize GC — must be called after heap is initialized, before any compilation
 let initializeGC () =
     Js.Runtime.Gc.initGcTrampoline()
@@ -2165,6 +2242,14 @@ let initializeIC (jit: JitCompiler) =
     ]
     let fnApplyAddr = compileFnApply jit
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
+    compileInvokeAccessorSetter jit |> ignore
+    // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
+    let toPrimStrAddr = compileSingleBuiltin jit (createToPrimitiveStringBuiltin ctxAddr) 1
+    // Set toPrimStr address in LowCodeGen for JsAdd slow path to call directly
+    Js.IR.LowCodeGen.setToPrimStr toPrimStrAddr
+    // Compile to_primitive_number (walks prototype chain, returns valueOf closure or 0)
+    let toPrimNumAddr = compileSingleBuiltin jit (createToPrimitiveNumberBuiltin ctxAddr) 1
+    Js.IR.LowCodeGen.setToPrimNum toPrimNumAddr
 
 // ============================================================================
 // Demo

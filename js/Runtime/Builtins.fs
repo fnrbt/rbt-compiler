@@ -867,6 +867,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock
     let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
     let protoNameHash = hashPropertyName "__proto__"
+    let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
+    let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
+    let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
 
     let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
@@ -956,9 +959,43 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         else
                             let desc = blk + shapeHeaderSize + bj * propDescSize
                             if load64i(desc + descNameHashOffset) = hash2 then
-                                let si = (int64 (load32i(desc + descSlotIndexOffset))) &&& 0xFFFFL
-                                store32i(compAbs + 8L + si * 4L) (int32 value) |> ignore
-                                value
+                                let rawSI2 = int64 (load32i(desc + descSlotIndexOffset))
+                                let si = rawSI2 &&& 0xFFFFL
+                                let pFlags2 = (rawSI2 >>> 16) &&& 0xFFL
+                                if (pFlags2 &&& 16L) <> 0L then
+                                    // Setter on companion: compute __set_ hash and find setter fn
+                                    let sph2 =
+                                        let hh0 = (~~~0x340d631b7bdddcdaL ^^^ 95L) * 0x100000001b3L
+                                        let hh1 = (hh0 ^^^ 95L) * 0x100000001b3L
+                                        let hh2 = (hh1 ^^^ 115L) * 0x100000001b3L
+                                        let hh3 = (hh2 ^^^ 101L) * 0x100000001b3L
+                                        let hh4 = (hh3 ^^^ 116L) * 0x100000001b3L
+                                        (hh4 ^^^ 95L) * 0x100000001b3L
+                                    let s5 = Str.open_ (int32 nameStr)
+                                    let sl5 = Str.length s5
+                                    let rec shl5 (i5: int64) (h5: int64) : int64 =
+                                        if i5 < sl5 then shl5 (i5 + 1L) ((h5 ^^^ (Str.get s5 i5)) * 0x100000001b3L)
+                                        else h5
+                                    let sHash2 = shl5 0L sph2
+                                    let rec findSetterComp (sb: int64) (sbj: int64) (sj: int64) : int64 =
+                                        if sj < compPropCount then
+                                            if sbj >= maxPB then
+                                                findSetterComp (load64i(sb + shapeHeaderSize + maxPB * propDescSize)) 0L sj
+                                            else
+                                                let sd2 = sb + shapeHeaderSize + sbj * propDescSize
+                                                if load64i(sd2 + descNameHashOffset) = sHash2 then
+                                                    let sSI2 = (int64 (load32i(sd2 + descSlotIndexOffset))) &&& 0xFFFFL
+                                                    int64 (load32i(compAbs + 8L + sSI2 * 4L))
+                                                else findSetterComp sb (sbj + 1L) (sj + 1L)
+                                        else int64 (load32i(compAbs + 8L + si * 4L))
+                                    let setterFn2 = findSetterComp compDescAddr 0L 0L
+                                    store64i(ctxAddr + accessorSetterFnOffset) setterFn2 |> ignore
+                                    store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                    store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                                    0x7L
+                                else
+                                    store32i(compAbs + 8L + si * 4L) (int32 value) |> ignore
+                                    value
                             else scanComp blk (bj + 1L) (j + 1L)
                     else -1L
                 let existingComp = scanComp compDescAddr 0L 0L
@@ -1063,6 +1100,23 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             if protoWritten = 1L then value
             else
 
+            // Compute hash of "__set_" + property name for setter lookup
+            let setterPrefixHash =
+                let hc0 = (~~~0x340d631b7bdddcdaL ^^^ 95L) * 0x100000001b3L  // '_'
+                let hc1 = (hc0 ^^^ 95L) * 0x100000001b3L  // '_'
+                let hc2 = (hc1 ^^^ 115L) * 0x100000001b3L // 's'
+                let hc3 = (hc2 ^^^ 101L) * 0x100000001b3L // 'e'
+                let hc4 = (hc3 ^^^ 116L) * 0x100000001b3L // 't'
+                (hc4 ^^^ 95L) * 0x100000001b3L             // '_'
+            // Hash the rest of the original name with the setter prefix
+            let s4 = Str.open_ (int32 nameStr)
+            let strLen4 = Str.length s4
+            let rec setterHashLoop (i4: int64) (h4: int64) : int64 =
+                if i4 < strLen4 then
+                    setterHashLoop (i4 + 1L) ((h4 ^^^ (Str.get s4 i4)) * 0x100000001b3L)
+                else h4
+            let setterHash = setterHashLoop 0L setterPrefixHash
+
             // 3. Check if property already exists (chain-aware scan)
             let rec scanExisting (blk: int64) (bj: int64) (j: int64) : int64 =
                 if j < curPropCount then
@@ -1073,21 +1127,111 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         let desc = blk + shapeHeaderSize + bj * propDescSize
                         let h = load64i(desc + descNameHashOffset)
                         if h = hash then
-                            // Found: overwrite slot value, invalidate validity cell
-                            let si = (int64 (load32i(desc + descSlotIndexOffset))) &&& 0xFFFFL
-                            let slotAddr = absPtr + 8L + si * 4L
-                            store32i slotAddr (int32 value) |> ignore
-                            let cellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
-                            if cellIdx > 0L then
-                                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                store32i(vcBase + cellIdx) 0 |> ignore
-                                ()
-                            value
+                            let rawSI = int64 (load32i(desc + descSlotIndexOffset))
+                            let si = rawSI &&& 0xFFFFL
+                            let propFlags = (rawSI >>> 16) &&& 0xFFL
+                            if (propFlags &&& 16L) <> 0L then
+                                // Setter property (bit 4): find setter fn in __set_<name> slot
+                                let rec findSetter (sblk: int64) (sbj: int64) (sj: int64) : int64 =
+                                    if sj < curPropCount then
+                                        if sbj >= maxPB then
+                                            let nextBlk2 = load64i(sblk + shapeHeaderSize + maxPB * propDescSize)
+                                            findSetter nextBlk2 0L sj
+                                        else
+                                            let sd = sblk + shapeHeaderSize + sbj * propDescSize
+                                            if load64i(sd + descNameHashOffset) = setterHash then
+                                                let sSI = (int64 (load32i(sd + descSlotIndexOffset))) &&& 0xFFFFL
+                                                int64 (load32i(absPtr + 8L + sSI * 4L))
+                                            else findSetter sblk (sbj + 1L) (sj + 1L)
+                                    else
+                                        // Fallback: if no __set_ slot found, use the main slot value
+                                        int64 (load32i(absPtr + 8L + si * 4L))
+                                let setterFn = findSetter curDescAddr 0L 0L
+                                store64i(ctxAddr + accessorSetterFnOffset) setterFn |> ignore
+                                store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                                0x7L  // accessor sentinel
+                            else
+                                // Normal property: overwrite slot value, invalidate validity cell
+                                let slotAddr = absPtr + 8L + si * 4L
+                                store32i slotAddr (int32 value) |> ignore
+                                let cellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
+                                if cellIdx > 0L then
+                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                    store32i(vcBase + cellIdx) 0 |> ignore
+                                    ()
+                                value
                         else scanExisting blk (bj + 1L) (j + 1L)
                 else -1L  // not found sentinel
             let existing = scanExisting curDescAddr 0L 0L
             if existing >= 0L then existing
             else
+                // 3b. Walk prototype chain looking for setters
+                let mutable setterFound = 0L
+                let mutable protoDA = curDescAddr
+                let mutable protoAbs = absPtr
+                let mutable protoWalking = 1L
+                while protoWalking > 0L && setterFound = 0L do
+                    let protoFlags = int64 (load32i(protoDA + flagsFieldOffset))
+                    if (protoFlags &&& 1L) <> 1L then
+                        protoWalking <- 0L  // no HAS_PROTO
+                    else
+                        let rawP = int64 (load32i(protoAbs + 8L))
+                        if (rawP &&& 7L) <> 0L || rawP = 0L then
+                            protoWalking <- 0L
+                        else
+                            let hb = load64i(ctxAddr + heapBaseOffset)
+                            let mutable nextAbs = rawP + hb
+                            let mutable nextHT = load8i nextAbs
+                            while nextHT = 7L do
+                                let fwd = int64 (load32i(nextAbs + 4L))
+                                nextAbs <- fwd + hb
+                                nextHT <- load8i nextAbs
+                            if nextHT <> 2L then
+                                protoWalking <- 0L
+                            else
+                                let nextSID = int64 (load32i(nextAbs + 4L))
+                                let nextTI = nextSID >>> 8
+                                let stBase = load64i(ctxAddr + shapeTableOffset)
+                                let nextDescA = stBase + nextTI * shapeDescSize
+                                let nextPC = int64 (load32i(nextDescA + propCountFieldOffset))
+                                let mutable pb = nextDescA
+                                let mutable pj = 0L
+                                let mutable pi = 0L
+                                while pi < nextPC && setterFound = 0L do
+                                    if pj >= maxPB then
+                                        pb <- load64i(pb + shapeHeaderSize + maxPB * propDescSize)
+                                        pj <- 0L
+                                    let pd = pb + shapeHeaderSize + pj * propDescSize
+                                    if load64i(pd + descNameHashOffset) = hash then
+                                        let rawSI3 = int64 (load32i(pd + descSlotIndexOffset))
+                                        let si3 = rawSI3 &&& 0xFFFFL
+                                        let pf3 = (rawSI3 >>> 16) &&& 0xFFL
+                                        if (pf3 &&& 16L) <> 0L then
+                                            // Find setter fn via __set_ hash scan on proto
+                                            let rec findSetterProto (spb: int64) (spj: int64) (spi: int64) : int64 =
+                                                if spi < nextPC then
+                                                    if spj >= maxPB then
+                                                        findSetterProto (load64i(spb + shapeHeaderSize + maxPB * propDescSize)) 0L spi
+                                                    else
+                                                        let spd = spb + shapeHeaderSize + spj * propDescSize
+                                                        if load64i(spd + descNameHashOffset) = setterHash then
+                                                            let sSI3 = (int64 (load32i(spd + descSlotIndexOffset))) &&& 0xFFFFL
+                                                            int64 (load32i(nextAbs + 8L + sSI3 * 4L))
+                                                        else findSetterProto spb (spj + 1L) (spi + 1L)
+                                                else int64 (load32i(nextAbs + 8L + si3 * 4L))
+                                            let setterFn3 = findSetterProto nextDescA 0L 0L
+                                            store64i(ctxAddr + accessorSetterFnOffset) setterFn3 |> ignore
+                                            store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                            store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                                            setterFound <- 0x7L
+                                    pj <- pj + 1L
+                                    pi <- pi + 1L
+                                if setterFound = 0L then
+                                    protoAbs <- nextAbs
+                                    protoDA <- nextDescA
+                if setterFound <> 0L then setterFound
+                else
                 // 4. Property not found: create new shape
                 let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
                 store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
@@ -1327,7 +1471,11 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             let h = load64i(pd + descNameHashOffset)
                             if h = hash then
                                 let si = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
-                                found <- int64 (load32i(targetPtr + 8L + si * 4L))
+                                let sv = int64 (load32i(targetPtr + 8L + si * 4L))
+                                if sv = 7L then
+                                    found <- 3L  // deleted → return undefined
+                                else
+                                    found <- sv
                             else
                                 bj <- bj + 1L
                                 ci <- ci + 1L
@@ -1413,6 +1561,175 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
             else 3L  // not heap pointer
     @>
     defineBuiltin "obj_get_by_name" quot.Raw
+
+/// ToPrimitive-string: look up toString on an object and call it.
+/// Returns a tagged JS string value, or falls back to "[object Object]".
+/// obj must be a tagged heap object (heap tag 2 = Object).
+let createToPrimitiveStringBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let maxPB = int64 MaxPropsPerBlock
+    let toStringHash = hashPropertyName "toString"
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                // Follow forwarding pointers
+                let mutable absPtr = obj + QMarkers.heapBase()
+                let mutable heapTag = load8i absPtr
+                while heapTag = 7L do
+                    let fwd = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwd + QMarkers.heapBase()
+                    heapTag <- load8i absPtr
+                if heapTag = 2L then
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    // Walk prototype chain: search each object's shape for toString
+                    let mutable found = 0L
+                    let mutable curAbs = absPtr
+                    let mutable walking = 1L
+                    while walking = 1L && found = 0L do
+                        let shapeId = int64 (load32i(curAbs + 4L))
+                        let tableIndex = shapeId >>> 8
+                        let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                        let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                        let mutable blk = descAddr
+                        let mutable bj = 0L
+                        let mutable ci = 0L
+                        while ci < propCount && found = 0L do
+                            if bj >= maxPB then
+                                blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                bj <- 0L
+                            let pd = blk + shapeHeaderSize + bj * propDescSize
+                            let h = load64i(pd + descNameHashOffset)
+                            if h = toStringHash then
+                                let si = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                                let slotVal = int64 (load32i(curAbs + 8L + si * 4L))
+                                // Check if slot value is a function (closure)
+                                if slotVal > 0L && (slotVal &&& 7L) = 0L then
+                                    let funcAbs = slotVal + QMarkers.heapBase()
+                                    let funcHT = load8i funcAbs
+                                    if funcHT = 3L then
+                                        found <- slotVal  // return closure heap offset
+                            bj <- bj + 1L
+                            ci <- ci + 1L
+                        // If not found, follow prototype chain
+                        if found = 0L then
+                            let flags = int64 (load32i(descAddr + flagsFieldOffset))
+                            if (flags &&& 1L) = 1L then
+                                // HAS_PROTO: slot 0 holds prototype heap offset
+                                let protoOff = int64 (load32i(curAbs + 8L))
+                                if protoOff > 0L && (protoOff &&& 7L) = 0L then
+                                    let mutable protoAbs = protoOff + QMarkers.heapBase()
+                                    // Follow forwarding pointers on prototype
+                                    let mutable protoHT = load8i protoAbs
+                                    while protoHT = 7L do
+                                        let fwd2 = int64 (load32i(protoAbs + 4L))
+                                        protoAbs <- fwd2 + QMarkers.heapBase()
+                                        protoHT <- load8i protoAbs
+                                    if protoHT = 2L then
+                                        curAbs <- protoAbs
+                                    else
+                                        walking <- 0L
+                                else
+                                    walking <- 0L
+                            else
+                                walking <- 0L
+                    found
+                else
+                    0L
+            else
+                0L
+    @>
+    defineBuiltin "to_primitive_string" quot.Raw
+
+/// ToPrimitive-number: look up valueOf on an object and return the closure.
+/// Returns the valueOf closure heap offset if found, or 0 if not found.
+/// obj must be a tagged heap object (heap tag 2 = Object).
+let createToPrimitiveNumberBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let maxPB = int64 MaxPropsPerBlock
+    let valueOfHash = hashPropertyName "valueOf"
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let mutable absPtr = obj + QMarkers.heapBase()
+                let mutable heapTag = load8i absPtr
+                while heapTag = 7L do
+                    let fwd = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwd + QMarkers.heapBase()
+                    heapTag <- load8i absPtr
+                if heapTag = 2L then
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let mutable found = 0L
+                    let mutable curAbs = absPtr
+                    let mutable walking = 1L
+                    while walking = 1L && found = 0L do
+                        let shapeId = int64 (load32i(curAbs + 4L))
+                        let tableIndex = shapeId >>> 8
+                        let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                        let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                        let mutable blk = descAddr
+                        let mutable bj = 0L
+                        let mutable ci = 0L
+                        while ci < propCount && found = 0L do
+                            if bj >= maxPB then
+                                blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                bj <- 0L
+                            let pd = blk + shapeHeaderSize + bj * propDescSize
+                            let h = load64i(pd + descNameHashOffset)
+                            if h = valueOfHash then
+                                let si = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                                let slotVal = int64 (load32i(curAbs + 8L + si * 4L))
+                                if slotVal > 0L && (slotVal &&& 7L) = 0L then
+                                    let funcAbs = slotVal + QMarkers.heapBase()
+                                    let funcHT = load8i funcAbs
+                                    if funcHT = 3L then
+                                        found <- slotVal
+                            bj <- bj + 1L
+                            ci <- ci + 1L
+                        if found = 0L then
+                            let flags = int64 (load32i(descAddr + flagsFieldOffset))
+                            if (flags &&& 1L) = 1L then
+                                let protoOff = int64 (load32i(curAbs + 8L))
+                                if protoOff > 0L && (protoOff &&& 7L) = 0L then
+                                    let mutable protoAbs = protoOff + QMarkers.heapBase()
+                                    let mutable protoHT = load8i protoAbs
+                                    while protoHT = 7L do
+                                        let fwd2 = int64 (load32i(protoAbs + 4L))
+                                        protoAbs <- fwd2 + QMarkers.heapBase()
+                                        protoHT <- load8i protoAbs
+                                    if protoHT = 2L then
+                                        curAbs <- protoAbs
+                                    else
+                                        walking <- 0L
+                                else
+                                    walking <- 0L
+                            else
+                                walking <- 0L
+                    found
+                else
+                    0L
+            else
+                0L
+    @>
+    defineBuiltin "to_primitive_number" quot.Raw
+
 
 /// Object.keys: return array of own property name strings
 /// Parameters: obj (heap offset)
@@ -1719,6 +2036,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset))
 
                 // Read flags from SlotIndex upper bits (chain-aware)
+                // Check slot value for deleted sentinel (tag 7 = 0b111)
                 let rec scanProps (blk: int64) (bj: int64) (j: int64) : int64 =
                     if j < curPropCount then
                         if bj >= maxPB then
@@ -1728,12 +2046,19 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                             let desc = blk + shapeHeaderSize + bj * propDescSize
                             let h = load64i(desc + descNameHashOffset)
                             if h = hash then
+                                // Check if slot value is deleted sentinel
                                 let rawSI = int64 (load32i(desc + descSlotIndexOffset))
-                                let rawFlags = (rawSI >>> 16) &&& 0xFFL
-                                if (rawFlags &&& 0x80L) <> 0L then
-                                    int64 (mkSmi (int32 (rawFlags &&& 0x7L)))
+                                let si = rawSI &&& 0xFFFFL
+                                let slotVal = int64 (load32i(absPtr + 8L + si * 4L))
+                                if slotVal = 7L then
+                                    // Deleted — treat as not found
+                                    int64 (mkSmi (-1))
                                 else
-                                    int64 (mkSmi 7)
+                                    let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                                    if (rawFlags &&& 0x80L) <> 0L then
+                                        int64 (mkSmi (int32 (rawFlags &&& 0x7L)))
+                                    else
+                                        int64 (mkSmi 7)
                             else scanProps blk (bj + 1L) (j + 1L)
                     else
                         int64 (mkSmi (-1))
@@ -1814,7 +2139,7 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     let curTableIdx = curShapeId >>> 8
                     let descAddr = shapeTableBase + curTableIdx * shapeDescSize
                     let propCount = int64 (load32i(descAddr + propCountFieldOffset))
-                    // First pass: count enumerable properties (chain-aware, flags in SlotIndex)
+                    // First pass: count enumerable, non-deleted properties (chain-aware, flags in SlotIndex)
                     let mutable blk1 = descAddr
                     let mutable bj1 = 0L
                     let mutable i1 = 0L
@@ -1825,16 +2150,19 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                             bj1 <- 0L
                         let pd = blk1 + shapeHeaderSize + bj1 * propDescSize
                         let rawSI = int64 (load32i(pd + descSlotIndexOffset))
-                        let rawFlags = (rawSI >>> 16) &&& 0xFFL
-                        let isEnum =
-                            if (rawFlags &&& 0x80L) <> 0L then
-                                (rawFlags &&& 0x2L) <> 0L  // bit 1 = enumerable
-                            else true  // default: enumerable
-                        if isEnum then enumCount <- enumCount + 1L
+                        let si = rawSI &&& 0xFFFFL
+                        let slotVal = int64 (load32i(actualAbsPtr + 8L + si * 4L))
+                        if slotVal <> 7L then  // skip deleted (sentinel = 7 = Reserved2 tag)
+                            let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                            let isEnum =
+                                if (rawFlags &&& 0x80L) <> 0L then
+                                    (rawFlags &&& 0x2L) <> 0L  // bit 1 = enumerable
+                                else true  // default: enumerable
+                            if isEnum then enumCount <- enumCount + 1L
                         bj1 <- bj1 + 1L
                         i1 <- i1 + 1L
                     let arr = Arr.create enumCount
-                    // Second pass: collect enumerable keys (chain-aware)
+                    // Second pass: collect enumerable, non-deleted keys (chain-aware)
                     let mutable blk2 = descAddr
                     let mutable bj2 = 0L
                     let mutable i2 = 0L
@@ -1845,15 +2173,18 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                             bj2 <- 0L
                         let pd = blk2 + shapeHeaderSize + bj2 * propDescSize
                         let rawSI = int64 (load32i(pd + descSlotIndexOffset))
-                        let rawFlags = (rawSI >>> 16) &&& 0xFFL
-                        let isEnum =
-                            if (rawFlags &&& 0x80L) <> 0L then
-                                (rawFlags &&& 0x2L) <> 0L
-                            else true
-                        if isEnum then
-                            let nameStr = load32i(pd + descNameStrOffset)
-                            Arr.set arr arrIdx nameStr
-                            arrIdx <- arrIdx + 1L
+                        let si2 = rawSI &&& 0xFFFFL
+                        let slotVal2 = int64 (load32i(actualAbsPtr + 8L + si2 * 4L))
+                        if slotVal2 <> 7L then  // skip deleted
+                            let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                            let isEnum =
+                                if (rawFlags &&& 0x80L) <> 0L then
+                                    (rawFlags &&& 0x2L) <> 0L
+                                else true
+                            if isEnum then
+                                let nameStr = load32i(pd + descNameStrOffset)
+                                Arr.set arr arrIdx nameStr
+                                arrIdx <- arrIdx + 1L
                         bj2 <- bj2 + 1L
                         i2 <- i2 + 1L
                     int64 (Arr.finish arr)
