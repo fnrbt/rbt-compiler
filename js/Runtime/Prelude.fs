@@ -746,6 +746,7 @@ var parseFloat = function(s) {
     if (neg) result = 0 - result;
     return result;
 };
+Number.parseFloat = parseFloat;
 
 var _PromProto = {};
 

@@ -1028,11 +1028,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let a1 = Arr.open_ arr
             let len1 = Arr.length a1
             let otherTag = int64 other &&& 7L
-            // Check if other is a heap pointer to an array (heapTag 4 or 5)
+            // Check if other is a heap pointer to an array (heapTag 4, 5, or 7=forwarding)
             let isArr =
                 if otherTag = 0L && other <> 0 then
-                    let absPtr = toAbsolute other
-                    let ht = load8i absPtr
+                    // Follow forwarding pointers (tag 7) to find the real heap tag
+                    let mutable absPtr = toAbsolute other
+                    let mutable ht = load8i absPtr
+                    while ht = 7L do
+                        absPtr <- int64 (load32i (absPtr + 4L)) + heapBase()
+                        ht <- load8i absPtr
                     if ht = 4L || ht = 5L then 1L else 0L
                 else 0L
             if isArr = 1L then

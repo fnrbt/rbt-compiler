@@ -1370,8 +1370,8 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             else valid <- 0L
                             pi <- pi + 1L
                         if valid = 1L && idx < sLen then
-                            // Return single-char string
-                            int64 (Str.char (load8i(absPtr + 4L + idx)))
+                            // Return single-char string (UTF-16: 2 bytes per code unit)
+                            int64 (Str.char (load16i(absPtr + 4L + idx * 2L)))
                         else 3L  // undefined
                 elif heapTag = 4L then
                     // Array: check for "length" or numeric index
