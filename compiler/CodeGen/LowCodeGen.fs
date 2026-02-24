@@ -557,6 +557,256 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             ])
         ]
         normOne "na" Reg.RAX "nb_chk" @ normOne "nb" Reg.RCX nextLabel
+
+    /// Generate the slow path label blocks for arithmetic operators (sub, mul, div, mod)
+    /// that includes valueOf/toPrimitive conversion before calling the slow builtin.
+    /// Returns label blocks: ("slow", ...), conversion blocks, ("slow_call", ...).
+    /// The slow_call block jumps to doneLabel when finished.
+    let genArithSlowWithConversion (slowAddr: int64) (doneLabel: string) : (string * S) list =
+        let hasConversion = (toPrimStrAddr <> 0L || toPrimNumAddr <> 0L) && fnApplyAddr <> 0L
+        [
+            ("slow", seqList [
+                storeContextField 0 allocPtrReg
+                yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                if hasConversion then
+                    Instr(X64.push Reg.RCX)   // save b on stack
+                    Goto "conv_a_chkTag"
+                else
+                    Goto "slow_call"
+            ])
+        ] @
+        (if hasConversion then
+            [
+                // --- Convert operand A (in RAX) ---
+                ("conv_a_chkTag", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "conv_a_done", "conv_a_chkNull")
+                ])
+                ("conv_a_chkNull", seqList [
+                    if toPrimNumAddr <> 0L then
+                        Br(Cond.CNotZero(Reg.RAX), "conv_a_callPrimNum", "conv_a_done")
+                    else
+                        Br(Cond.CNotZero(Reg.RAX), "conv_a_callPrimStr", "conv_a_done")
+                ])
+                ("conv_a_callPrimNum", seqList [
+                    if toPrimNumAddr <> 0L then
+                        Instr(X64.push Reg.RAX)   // save original a for thisArg
+                        Instr(X64.push Reg.RAX)   // arg for to_primitive_number
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)   // pop arg
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "conv_a_hasValOf", "conv_a_noValOf")
+                    else
+                        Goto "conv_a_done"
+                ])
+                ("conv_a_noValOf", seqList [
+                    if toPrimStrAddr <> 0L then
+                        Instr(X64.pop Reg.RAX)   // restore original a
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.push Reg.RAX)  // arg for to_primitive_string
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "conv_a_hasToStr", "conv_a_noToStr")
+                    else
+                        Instr(X64.pop Reg.RAX)
+                        Goto "conv_a_done"
+                ])
+                ("conv_a_hasValOf", seqList [
+                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
+                    Instr(X64.push Reg.RDX)  // save original a for fallback
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
+                    Instr(X64.push Reg.RSI)  // argsArray = undefined
+                    Instr(X64.push Reg.RDX)  // thisArg = original a
+                    Instr(X64.push Reg.RAX)  // fn = closure
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)  // pop 3 args
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "conv_a_valof_prim", "conv_a_valof_chkobj")
+                ])
+                ("conv_a_valof_chkobj", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "conv_a_valof_isobj", "conv_a_valof_prim")
+                ])
+                ("conv_a_valof_isobj", seqList [
+                    Instr(X64.pop Reg.RAX)   // restore original a
+                    if toPrimStrAddr <> 0L then
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "conv_a_hasToStr", "conv_a_noToStr")
+                    else
+                        Goto "conv_a_done"
+                ])
+                ("conv_a_valof_prim", seqList [
+                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original a
+                    Goto "conv_a_done"
+                ])
+                ("conv_a_callPrimStr", seqList [
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "conv_a_hasToStr", "conv_a_noToStr")
+                ])
+                ("conv_a_noToStr", seqList [
+                    Instr(X64.pop Reg.RAX)
+                    Goto "conv_a_done"
+                ])
+                ("conv_a_hasToStr", seqList [
+                    Instr(X64.pop Reg.RDX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Goto "conv_a_done"
+                ])
+                ("conv_a_done", seqList [
+                    Instr(X64.pop Reg.RCX)    // restore b
+                    Instr(X64.push Reg.RAX)   // save converted a
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeContextField 0 allocPtrReg
+                    Goto "conv_b_chkTag"
+                ])
+                // --- Convert operand B (in RAX) ---
+                ("conv_b_chkTag", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "conv_b_done", "conv_b_chkNull")
+                ])
+                ("conv_b_chkNull", seqList [
+                    if toPrimNumAddr <> 0L then
+                        Br(Cond.CNotZero(Reg.RAX), "conv_b_callPrimNum", "conv_b_done")
+                    else
+                        Br(Cond.CNotZero(Reg.RAX), "conv_b_callPrimStr", "conv_b_done")
+                ])
+                ("conv_b_callPrimNum", seqList [
+                    if toPrimNumAddr <> 0L then
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "conv_b_hasValOf", "conv_b_noValOf")
+                    else
+                        Goto "conv_b_done"
+                ])
+                ("conv_b_noValOf", seqList [
+                    if toPrimStrAddr <> 0L then
+                        Instr(X64.pop Reg.RAX)
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "conv_b_hasToStr", "conv_b_noToStr")
+                    else
+                        Instr(X64.pop Reg.RAX)
+                        Goto "conv_b_done"
+                ])
+                ("conv_b_hasValOf", seqList [
+                    Instr(X64.pop Reg.RDX)
+                    Instr(X64.push Reg.RDX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "conv_b_valof_prim", "conv_b_valof_chkobj")
+                ])
+                ("conv_b_valof_chkobj", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "conv_b_valof_isobj", "conv_b_valof_prim")
+                ])
+                ("conv_b_valof_isobj", seqList [
+                    Instr(X64.pop Reg.RAX)
+                    if toPrimStrAddr <> 0L then
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "conv_b_hasToStr", "conv_b_noToStr")
+                    else
+                        Goto "conv_b_done"
+                ])
+                ("conv_b_valof_prim", seqList [
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    Goto "conv_b_done"
+                ])
+                ("conv_b_callPrimStr", seqList [
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "conv_b_hasToStr", "conv_b_noToStr")
+                ])
+                ("conv_b_noToStr", seqList [
+                    Instr(X64.pop Reg.RAX)
+                    Goto "conv_b_done"
+                ])
+                ("conv_b_hasToStr", seqList [
+                    Instr(X64.pop Reg.RDX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Goto "conv_b_done"
+                ])
+                ("conv_b_done", seqList [
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)  // RCX = converted b
+                    Instr(X64.pop Reg.RAX)    // RAX = converted a
+                    Goto "slow_call"
+                ])
+            ]
+        else
+            []) @
+        [
+            ("slow_call", seqList [
+                // 7 saves + 2 args = 9 pushes, pad for alignment
+                Instr(X64.subImm32 Reg.RSP 8)
+                Instr(X64.push Reg.RCX)  // b
+                Instr(X64.push Reg.RAX)  // a
+                Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
+                Instr(X64.callReg Reg.RAX)
+                Instr(X64.addImm32 Reg.RSP 24)  // 2 args + 8 pad
+                yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                loadContextField allocPtrReg 0
+                Goto doneLabel
+            ])
+        ]
+
     // Helper: relational operator with Smi, string (lexicographic), and float paths
     let jsRelational a b smiCC strCC strLenCC floatCC =
         seqList [
@@ -1127,254 +1377,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
-                ("slow", seqList [
-                    // Non-Smi path: convert objects to primitives (valueOf first, then toString), then call js_add_slow
-                    storeContextField 0 allocPtrReg
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    if (toPrimStrAddr <> 0L || toPrimNumAddr <> 0L) && fnApplyAddr <> 0L then
-                        Instr(X64.push Reg.RCX)   // save b on stack
-                        Goto "conv_a_chkTag"
-                    else
-                        Goto "slow_call"
-                ])
-                // --- Convert operand A (in RAX) ---
-                ("conv_a_chkTag", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "conv_a_done", "conv_a_chkNull")
-                ])
-                ("conv_a_chkNull", seqList [
-                    if toPrimNumAddr <> 0L then
-                        Br(Cond.CNotZero(Reg.RAX), "conv_a_callPrimNum", "conv_a_done")
-                    else
-                        Br(Cond.CNotZero(Reg.RAX), "conv_a_callPrimStr", "conv_a_done")
-                ])
-                // Try valueOf first
-                ("conv_a_callPrimNum", seqList [
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RAX)   // save original a for thisArg
-                        Instr(X64.push Reg.RAX)   // arg for to_primitive_number
-                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
-                        Instr(X64.callReg Reg.RAX)
-                        Instr(X64.addImm32 Reg.RSP 8)   // pop arg
-                        loadContextField allocPtrReg 0
-                        Br(Cond.CNotZero(Reg.RAX), "conv_a_hasValOf", "conv_a_noValOf")
-                    else
-                        Goto "conv_a_done"
-                ])
-                ("conv_a_noValOf", seqList [
-                    // valueOf not found, try toString — original a is still on stack
-                    if toPrimStrAddr <> 0L then
-                        Instr(X64.pop Reg.RAX)   // restore original a
-                        Instr(X64.push Reg.RAX)  // save again
-                        Instr(X64.push Reg.RAX)  // arg for to_primitive_string
-                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
-                        Instr(X64.callReg Reg.RAX)
-                        Instr(X64.addImm32 Reg.RSP 8)   // pop arg
-                        loadContextField allocPtrReg 0
-                        Br(Cond.CNotZero(Reg.RAX), "conv_a_hasToStr", "conv_a_noToStr")
-                    else
-                        Instr(X64.pop Reg.RAX)   // restore original a
-                        Goto "conv_a_done"
-                ])
-                ("conv_a_hasValOf", seqList [
-                    // RAX = valueOf closure, stack top = original a
-                    // Save original a on stack for fallback
-                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
-                    Instr(X64.push Reg.RDX)  // save original a for fallback
-                    storeContextField 0 allocPtrReg
-                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
-                    Instr(X64.push Reg.RSI)  // argsArray = undefined
-                    Instr(X64.push Reg.RDX)  // thisArg = original a
-                    Instr(X64.push Reg.RAX)  // fn = closure
-                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)  // pop 3 args
-                    loadContextField allocPtrReg 0
-                    // Check if valueOf result is primitive (tag != 0 or null)
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "conv_a_valof_prim", "conv_a_valof_chkobj")
-                ])
-                ("conv_a_valof_chkobj", seqList [
-                    // Result is tag=0. If null (0), it's a primitive. Otherwise check heap tag.
-                    Br(Cond.CNotZero(Reg.RAX), "conv_a_valof_isobj", "conv_a_valof_prim")
-                ])
-                ("conv_a_valof_isobj", seqList [
-                    // valueOf returned an object — not a primitive. Fall back to toString.
-                    Instr(X64.pop Reg.RAX)   // restore original a
-                    if toPrimStrAddr <> 0L then
-                        Instr(X64.push Reg.RAX)  // save original a
-                        Instr(X64.push Reg.RAX)  // arg for to_primitive_string
-                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
-                        Instr(X64.callReg Reg.RAX)
-                        Instr(X64.addImm32 Reg.RSP 8)
-                        loadContextField allocPtrReg 0
-                        Br(Cond.CNotZero(Reg.RAX), "conv_a_hasToStr", "conv_a_noToStr")
-                    else
-                        Goto "conv_a_done"
-                ])
-                ("conv_a_valof_prim", seqList [
-                    // valueOf returned a primitive — use it, pop saved original a
-                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original a
-                    Goto "conv_a_done"
-                ])
-                ("conv_a_callPrimStr", seqList [
-                    Instr(X64.push Reg.RAX)   // save original a for thisArg
-                    Instr(X64.push Reg.RAX)   // arg for to_primitive_string
-                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 8)   // pop arg
-                    loadContextField allocPtrReg 0
-                    Br(Cond.CNotZero(Reg.RAX), "conv_a_hasToStr", "conv_a_noToStr")
-                ])
-                ("conv_a_noToStr", seqList [
-                    Instr(X64.pop Reg.RAX)   // restore original a
-                    Goto "conv_a_done"
-                ])
-                ("conv_a_hasToStr", seqList [
-                    // RAX = closure, stack top = original a
-                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
-                    storeContextField 0 allocPtrReg
-                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
-                    Instr(X64.push Reg.RSI)  // argsArray = undefined
-                    Instr(X64.push Reg.RDX)  // thisArg = original a
-                    Instr(X64.push Reg.RAX)  // fn = closure
-                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)  // pop 3 args
-                    loadContextField allocPtrReg 0
-                    Goto "conv_a_done"
-                ])
-                ("conv_a_done", seqList [
-                    // RAX = converted a (or original), stack top = saved b
-                    Instr(X64.pop Reg.RCX)    // restore b
-                    Instr(X64.push Reg.RAX)   // save converted a
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)  // RAX = b
-                    storeContextField 0 allocPtrReg
-                    Goto "conv_b_chkTag"
-                ])
-                // --- Convert operand B (in RAX) ---
-                ("conv_b_chkTag", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "conv_b_done", "conv_b_chkNull")
-                ])
-                ("conv_b_chkNull", seqList [
-                    if toPrimNumAddr <> 0L then
-                        Br(Cond.CNotZero(Reg.RAX), "conv_b_callPrimNum", "conv_b_done")
-                    else
-                        Br(Cond.CNotZero(Reg.RAX), "conv_b_callPrimStr", "conv_b_done")
-                ])
-                // Try valueOf first for B
-                ("conv_b_callPrimNum", seqList [
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RAX)   // save original b for thisArg
-                        Instr(X64.push Reg.RAX)   // arg for to_primitive_number
-                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
-                        Instr(X64.callReg Reg.RAX)
-                        Instr(X64.addImm32 Reg.RSP 8)   // pop arg
-                        loadContextField allocPtrReg 0
-                        Br(Cond.CNotZero(Reg.RAX), "conv_b_hasValOf", "conv_b_noValOf")
-                    else
-                        Goto "conv_b_done"
-                ])
-                ("conv_b_noValOf", seqList [
-                    if toPrimStrAddr <> 0L then
-                        Instr(X64.pop Reg.RAX)   // restore original b
-                        Instr(X64.push Reg.RAX)  // save again
-                        Instr(X64.push Reg.RAX)  // arg for to_primitive_string
-                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
-                        Instr(X64.callReg Reg.RAX)
-                        Instr(X64.addImm32 Reg.RSP 8)
-                        loadContextField allocPtrReg 0
-                        Br(Cond.CNotZero(Reg.RAX), "conv_b_hasToStr", "conv_b_noToStr")
-                    else
-                        Instr(X64.pop Reg.RAX)
-                        Goto "conv_b_done"
-                ])
-                ("conv_b_hasValOf", seqList [
-                    Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
-                    Instr(X64.push Reg.RDX)  // save original b for fallback
-                    storeContextField 0 allocPtrReg
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)
-                    loadContextField allocPtrReg 0
-                    // Check if valueOf result is primitive
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "conv_b_valof_prim", "conv_b_valof_chkobj")
-                ])
-                ("conv_b_valof_chkobj", seqList [
-                    Br(Cond.CNotZero(Reg.RAX), "conv_b_valof_isobj", "conv_b_valof_prim")
-                ])
-                ("conv_b_valof_isobj", seqList [
-                    Instr(X64.pop Reg.RAX)   // restore original b
-                    if toPrimStrAddr <> 0L then
-                        Instr(X64.push Reg.RAX)
-                        Instr(X64.push Reg.RAX)
-                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
-                        Instr(X64.callReg Reg.RAX)
-                        Instr(X64.addImm32 Reg.RSP 8)
-                        loadContextField allocPtrReg 0
-                        Br(Cond.CNotZero(Reg.RAX), "conv_b_hasToStr", "conv_b_noToStr")
-                    else
-                        Goto "conv_b_done"
-                ])
-                ("conv_b_valof_prim", seqList [
-                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original b
-                    Goto "conv_b_done"
-                ])
-                ("conv_b_callPrimStr", seqList [
-                    Instr(X64.push Reg.RAX)   // save original b for thisArg
-                    Instr(X64.push Reg.RAX)   // arg for to_primitive_string
-                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 8)   // pop arg
-                    loadContextField allocPtrReg 0
-                    Br(Cond.CNotZero(Reg.RAX), "conv_b_hasToStr", "conv_b_noToStr")
-                ])
-                ("conv_b_noToStr", seqList [
-                    Instr(X64.pop Reg.RAX)   // restore original b
-                    Goto "conv_b_done"
-                ])
-                ("conv_b_hasToStr", seqList [
-                    Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
-                    storeContextField 0 allocPtrReg
-                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
-                    Instr(X64.push Reg.RSI)  // argsArray = undefined
-                    Instr(X64.push Reg.RDX)  // thisArg = original b
-                    Instr(X64.push Reg.RAX)  // fn = closure
-                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)  // pop 3 args
-                    loadContextField allocPtrReg 0
-                    Goto "conv_b_done"
-                ])
-                ("conv_b_done", seqList [
-                    // RAX = converted b, stack top = converted a
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)  // RCX = converted b
-                    Instr(X64.pop Reg.RAX)    // RAX = converted a
-                    Goto "slow_call"
-                ])
-                // --- Call js_add_slow(a', b') ---
-                ("slow_call", seqList [
-                    // 7 saves + 2 args = 9 pushes, pad for alignment
-                    Instr(X64.subImm32 Reg.RSP 8)
-                    Instr(X64.push Reg.RCX)  // b
-                    Instr(X64.push Reg.RAX)  // a
-                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)  // 2 args + 8 pad
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                    loadContextField allocPtrReg 0
-                    Goto "done"
-                ])
+                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
@@ -1403,19 +1406,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
-                ("slow", seqList [
-                    storeContextField 0 allocPtrReg
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    Instr(X64.subImm32 Reg.RSP 8)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                    loadContextField allocPtrReg 0
-                    Goto "done"
-                ])
+                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
@@ -1449,19 +1440,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
-                ("slow", seqList [
-                    storeContextField 0 allocPtrReg
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    Instr(X64.subImm32 Reg.RSP 8)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                    loadContextField allocPtrReg 0
-                    Goto "done"
-                ])
+                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
@@ -1559,43 +1538,29 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addImm32 Reg.R12 16)
                     Goto "done"
                 ])
-                ("slow", seqList [
-                    storeContextField 0 allocPtrReg
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    Instr(X64.subImm32 Reg.RSP 8)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.movImm64 Reg.RAX (uint64 slowAddr))
-                    Instr(X64.callReg Reg.RAX)
-                    Instr(X64.addImm32 Reg.RSP 24)
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                    loadContextField allocPtrReg 0
-                    Goto "done"
-                ])
+                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
 
     | LowJsOp(JsMod), [a; b] ->
-        // Modulo with Smi fast path and HeapNumber float path.
-        // Mod-by-zero returns HeapNumber NaN.
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_mod_slow"
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
-            LabelBlock (jsArithNorm "smi_chkA" @ [
-                // Check if a is Smi: (a & 1) != 0
+            LabelBlock [
                 ("smi_chkA", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi_chkB")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
-                    // Check if b is Smi: (b & 1) != 0
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float", "smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
-                // Both Smi: untag and do integer modulo
                 ("smi", seqList [
                     Instr(X64.movsxd Reg.RAX)
                     Instr(X64.sarImm Reg.RAX 3)
@@ -1623,70 +1588,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
                 ])
-                // --- HeapNumber float path ---
-                ("float", seqList [
-                    // Convert a (RAX) to float in xmm0
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_a_heap", "float_a_smi")
-                ])
-                ("float_a_smi", seqList [
-                    Instr(X64.movsxd Reg.RAX)
-                    Instr(X64.sarImm Reg.RAX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Goto ("float_cvtB")
-                ])
-                ("float_a_heap", seqList [
-                    Instr(X64.addRegReg Reg.RAX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
-                    Goto ("float_cvtB")
-                ])
-                ("float_cvtB", seqList [
-                    // Convert b (RCX) to float in xmm1
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "float_b_heap", "float_b_smi")
-                ])
-                ("float_b_smi", seqList [
-                    Instr(X64.movsxd Reg.RCX)
-                    Instr(X64.sarImm Reg.RCX 3)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
-                    Goto ("float_op")
-                ])
-                ("float_b_heap", seqList [
-                    Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Goto ("float_op")
-                ])
-                ("float_op", seqList [
-                    // a % b = a - trunc(a/b) * b
-                    // Save a (xmm0 bits) in RAX
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
-                    // xmm0 = a / b
-                    Instr(divsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    // Truncate quotient to integer
-                    Instr(cvttsd2siRegXmm Reg.RCX Xmm.Xmm0)
-                    // Convert back to float
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RCX)
-                    // xmm0 = trunc(a/b) * b
-                    Instr(mulsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    // Restore a into xmm1
-                    Instr(movqXmmReg Xmm.Xmm1 Reg.RAX)
-                    // xmm1 = a - trunc(a/b) * b
-                    Instr(subsdXmmXmm Xmm.Xmm1 Xmm.Xmm0)
-                    // Result bits to RAX
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm1)
-                    // Allocate HeapNumber
-                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX)
-                    Instr(movMemDisp32Reg Reg.R12 4 Reg.RAX)
-                    Instr(X64.movRegReg Reg.RAX Reg.R12)
-                    Instr(subRegReg Reg.RAX Reg.R14)
-                    Instr(X64.addImm32 Reg.R12 16)
-                    Goto "done"
-                ])
+                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
-            ])
+            ]
         ]
 
     | LowJsOp(JsStrictEq), [a; b] ->
