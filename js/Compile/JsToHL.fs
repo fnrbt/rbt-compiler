@@ -210,8 +210,6 @@ type CompileCtx = {
     /// Vars from enclosing function scopes (NOT global scope).
     /// Only these propagate into inner function contexts.
     FunctionScopeVars: Set<string>
-    /// Known LetRec-bound function names (direct calls)
-    KnownFunctions: Set<string>
     /// Current loop nesting depth (for break/continue depth)
     LoopDepth: int
     /// Label -> (loop depth, optional for-loop increment expr)
@@ -264,7 +262,6 @@ let private makeCtx () =
       DeclaredVars = Set.empty
       Renames = Map.empty
       FunctionScopeVars = Set.empty
-      KnownFunctions = Set.empty
       LoopDepth = 0
       Labels = Map.empty
       ForLoopIncr = None
@@ -1310,19 +1307,6 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
             (HL.Var resultTmp, opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
                 @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
 
-    // Direct call: f(args) → call with undefined as __this
-    | EVar name when Set.contains name ctx.KnownFunctions ->
-        if hasSpread then
-            let (argsArr, argsPre) = buildSpreadArgs ctx args
-            let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var name; jsUndefined; argsArr]))])
-        else
-            let compiledArgs = args |> List.map (compileExpr ctx)
-            let argsPre = compiledArgs |> List.collect snd
-            let argExprs = compiledArgs |> List.map fst
-            let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var name, [jsUndefined] @ argExprs))])
-
     // Index call: obj[expr](args)
     | EIndex(obj, idx) ->
         let (o, opre) = compileExpr ctx obj
@@ -1525,9 +1509,6 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // Create inner context for function body
     // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
     // access globals via globalThis rather than capturing them as free variables.
-    // Parent KnownFunctions are NOT included in DeclaredVars — inside nested functions,
-    // parent functions must be read from globalThis (not re-created as new closures).
-    // HLToCore still recognises them as KnownFunctions for direct ECall(EFuncAddr, ...).
     // ownVarJsNames = JS names locally declared (params, var, body-level let/const)
     let ownVarJsNames = Set.union (Set.ofList allParams)
                             (Set.union bodyDeclared
@@ -1543,7 +1524,6 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
                         DeclaredVars = innerFuncScope
                         Renames = capturedRenames
                         FunctionScopeVars = innerFuncScope
-                        KnownFunctions = Set.empty
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
                         Labels = Map.empty
@@ -1598,7 +1578,6 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
                       DeclaredVars = Set.union bodyFuncScope (Set.singleton bodyGsVar)
                       Renames = capturedRenames
                       FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsVar)
-                      KnownFunctions = Set.empty
                       GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
                       LoopDepth = 0
                       Labels = Map.empty
@@ -1836,15 +1815,6 @@ and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: string o
         body |> List.partition (function
             | SFunction _ | SAsyncFunction _ | SGeneratorFunction _ -> true
             | _ -> false)
-
-    // Collect function names for inner KnownFunctions
-    let innerFuncNames =
-        funcStmts |> List.choose (function
-            | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> Some name
-            | _ -> None)
-        |> Set.ofList
-
-    let ctx = { ctx with KnownFunctions = Set.union ctx.KnownFunctions innerFuncNames }
 
     // Compile inner function declarations
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)
@@ -2417,7 +2387,6 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
                         DeclaredVars = innerFuncScope
                         Renames = capturedRenames
                         FunctionScopeVars = innerFuncScope
-                        KnownFunctions = Set.empty
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
                         Labels = Map.empty
@@ -2583,7 +2552,7 @@ let compileProgramToIR (program: Program) : HL.Module =
             |> Set.ofList
 
     // Initialize context
-    let ctx = { ctx with KnownFunctions = funcNames; DeclaredVars = declaredVars; SuppressGlobalVarAssign = suppressGlobalVarAssign; GlobalVarNames = globalVarNames }
+    let ctx = { ctx with DeclaredVars = declaredVars; SuppressGlobalVarAssign = suppressGlobalVarAssign; GlobalVarNames = globalVarNames }
 
     // Compile function declarations
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)

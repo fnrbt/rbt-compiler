@@ -283,6 +283,75 @@ let rec private nonTailCallAddrsTerm (t: C.Term) : Set<string> =
     | C.TYield(e, _, _, k) -> Set.union (nonTailCallAddrsExpr e) (nonTailCallAddrsTerm k)
 
 // ============================================================================
+// Nested function body EFuncAddr collection
+// ============================================================================
+
+/// Collect ALL EFuncAddr names from an expression (including call position).
+let rec private allFuncAddrsExpr (e: C.Expr) : Set<string> =
+    match e with
+    | C.EFuncAddr name -> Set.singleton name
+    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _
+    | C.ENull | C.EUndefined | C.EEnvGet _ -> Set.empty
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (allFuncAddrsExpr a)) Set.empty
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> allFuncAddrsExpr ptr
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> allFuncAddrsExpr obj
+    | C.EJsPropGetDyn(obj, key) -> Set.union (allFuncAddrsExpr obj) (allFuncAddrsExpr key)
+    | C.EJsArrayGet(arr, idx) -> Set.union (allFuncAddrsExpr arr) (allFuncAddrsExpr idx)
+    | C.EJsNewObject props -> props |> List.fold (fun acc (_, v) -> Set.union acc (allFuncAddrsExpr v)) Set.empty
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun acc a -> Set.union acc (allFuncAddrsExpr a)) (allFuncAddrsExpr f)
+    | C.EMakeClosure(name, caps) ->
+        caps |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) (Set.singleton name)
+
+let private allFuncAddrsStmt (s: C.Stmt) : Set<string> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> allFuncAddrsExpr e
+    | C.SStore(_, ptr, v) -> Set.union (allFuncAddrsExpr ptr) (allFuncAddrsExpr v)
+    | C.SJsPropSet(obj, _, v) -> Set.union (allFuncAddrsExpr obj) (allFuncAddrsExpr v)
+    | C.SJsPropSetDyn(obj, key, v) ->
+        Set.unionMany [allFuncAddrsExpr obj; allFuncAddrsExpr key; allFuncAddrsExpr v]
+    | C.SJsArraySet(arr, idx, v) ->
+        Set.unionMany [allFuncAddrsExpr arr; allFuncAddrsExpr idx; allFuncAddrsExpr v]
+    | C.SStoreBox(b, v) -> Set.union (allFuncAddrsExpr b) (allFuncAddrsExpr v)
+
+let rec private allFuncAddrsTerm (t: C.Term) : Set<string> =
+    match t with
+    | C.THalt e -> allFuncAddrsExpr e
+    | C.TSeq(stmts, term) ->
+        let ss = stmts |> List.fold (fun acc s -> Set.union acc (allFuncAddrsStmt s)) Set.empty
+        Set.union ss (allFuncAddrsTerm term)
+    | C.TSeqTerm(t1, t2) -> Set.union (allFuncAddrsTerm t1) (allFuncAddrsTerm t2)
+    | C.TIf(cond, thn, els) ->
+        Set.unionMany [allFuncAddrsExpr cond; allFuncAddrsTerm thn; allFuncAddrsTerm els]
+    | C.TBlock body | C.TLoop body -> allFuncAddrsTerm body
+    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+        vs |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) Set.empty
+    | C.TLetRec(funs, body) ->
+        let fe = funs |> List.fold (fun acc f -> Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
+        Set.union fe (allFuncAddrsTerm body)
+    | C.TTry(body, _, handler) -> Set.union (allFuncAddrsTerm body) (allFuncAddrsTerm handler)
+    | C.TAwait(e, _, _, k) -> Set.union (allFuncAddrsExpr e) (allFuncAddrsTerm k)
+    | C.TYield(e, _, _, k) -> Set.union (allFuncAddrsExpr e) (allFuncAddrsTerm k)
+
+/// Collect EFuncAddr names that appear inside nested function definition bodies.
+/// Functions in nested TLetRec groups may be compiled as separate functions by
+/// CoreToCFG, so any EFuncAddr target they reference must be a module-level symbol.
+let rec private funcAddrsInNestedFunBodies (t: C.Term) : Set<string> =
+    match t with
+    | C.TLetRec(funs, body) ->
+        let inFunBodies = funs |> List.fold (fun acc f ->
+            Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
+        Set.union inFunBodies (funcAddrsInNestedFunBodies body)
+    | C.TSeq(_, term) -> funcAddrsInNestedFunBodies term
+    | C.TSeqTerm(t1, t2) -> Set.union (funcAddrsInNestedFunBodies t1) (funcAddrsInNestedFunBodies t2)
+    | C.TIf(_, thn, els) -> Set.union (funcAddrsInNestedFunBodies thn) (funcAddrsInNestedFunBodies els)
+    | C.TBlock body | C.TLoop body -> funcAddrsInNestedFunBodies body
+    | C.TTry(body, _, handler) -> Set.union (funcAddrsInNestedFunBodies body) (funcAddrsInNestedFunBodies handler)
+    | _ -> Set.empty
+
+// ============================================================================
 // Rewriting
 // ============================================================================
 
@@ -529,6 +598,16 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
     | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
     | C.TLetRec(funs, body) ->
+        // Pre-replace EFuncAddr → EVar for outer ClosureVars so that
+        // free-var analysis in convertLetRec can detect the closure variable
+        // dependencies (EFuncAddr is NOT counted as a free variable).
+        let funs, body =
+            if Map.isEmpty ctx.ClosureVars then funs, body
+            else
+                let funs' = funs |> List.map (fun f ->
+                    { f with Body = preSibTerm ctx.ClosureVars f.Body })
+                let body' = preSibTerm ctx.ClosureVars body
+                funs', body'
         if Map.isEmpty ctx.EscapingSiblingCaptures then
             convertLetRec ctx funs body
         else
@@ -656,6 +735,50 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             eprintfn "[CC] Promoting non-tail-recursive+capturing to escaping: %s" (recursivePromoted |> Set.toList |> String.concat ", ")
             Set.union allEscaping recursivePromoted
 
+    // Promote non-escaping capturable functions referenced from nested function bodies.
+    // Nested TLetRec functions (in the body or in group function bodies) may be compiled
+    // as separate functions by CoreToCFG. If they contain EFuncAddr references to a
+    // capturable function in this group, that function must be a module-level symbol.
+    // Closure conversion achieves this by making it a proper closure.
+    let nestedRefs =
+        let bodyRefs = funcAddrsInNestedFunBodies body
+        let funBodyRefs = funs |> List.fold (fun acc f -> Set.union acc (funcAddrsInNestedFunBodies f.Body)) Set.empty
+        Set.intersect funcNames (Set.union bodyRefs funBodyRefs)
+    let allEscaping =
+        if Set.isEmpty nestedRefs then allEscaping
+        else
+            // Start with directly referenced capturable functions
+            let mutable promoted = Set.empty
+            for f in funs do
+                if not (Set.contains f.Name allEscaping)
+                   && not (Set.isEmpty (Map.find f.Name freeVarsMap))
+                   && Set.contains f.Name nestedRefs then
+                    promoted <- Set.add f.Name promoted
+            // Transitive closure: if a newly-promoted function's body references another
+            // non-escaping capturable in the group via EFuncAddr, promote it too — its
+            // body will be compiled separately and needs the callee to be module-level.
+            if not (Set.isEmpty promoted) then
+                let intraGroupRefs =
+                    funs |> List.map (fun f ->
+                        (f.Name, Set.intersect (allFuncAddrsTerm f.Body) funcNames)) |> Map.ofList
+                let mutable changed = true
+                while changed do
+                    changed <- false
+                    let currentEscaping = Set.union allEscaping promoted
+                    for name in currentEscaping do
+                        match Map.tryFind name intraGroupRefs with
+                        | Some callees ->
+                            for callee in callees do
+                                if not (Set.contains callee currentEscaping)
+                                   && not (Set.isEmpty (Map.find callee freeVarsMap)) then
+                                    promoted <- Set.add callee promoted
+                                    changed <- true
+                        | None -> ()
+            if Set.isEmpty promoted then allEscaping
+            else
+                eprintfn "[CC] Promoting due to nested function body reference: %s" (promoted |> Set.toList |> String.concat ", ")
+                fixpoint (Set.union allEscaping promoted)
+
     // All escaping functions need closure conversion — even those with no free vars.
     // Function values in JS must be heap-allocated closure objects (32-bit heap offsets)
     // because object properties use 32-bit tagged values. Raw 64-bit code addresses
@@ -697,7 +820,7 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
         // Build closure variables only for functions that need closure conversion
         let closureVarMap =
             closureFuns |> List.map (fun f ->
-                (f.Name, gen.Fresh(f.Name + "_clos"))) |> Map.ofList
+                (f.Name, gen.FreshCapturable(f.Name + "_clos"))) |> Map.ofList
 
         // All escaping functions in the group share the same env layout (union of free vars).
         // This is critical: when function A calls sibling B, A needs B's captures in scope.
