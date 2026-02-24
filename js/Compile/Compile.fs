@@ -152,13 +152,14 @@ let syncShapeTable () =
                     Marshal.WriteInt32(descAddr + 8n, slotIndex)  // SlotIndex in low 16 bits, flags=0 in upper
                     Marshal.WriteInt32(descAddr + 12n, nameStr)
                     slotInBlock <- slotInBlock + 1
-    // Update ShapeTableBase and ShapeCount in context buffer
-    // ShapeCount includes overflow blocks so runtime can allocate new entries after them
-    // Never decrease ShapeCount — JIT code may have allocated native shapes beyond managed ones
+    // Update ShapeTableBase and ShapeCount in context buffer.
+    // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT
+    // builtins allocate new shapes beyond all managed shapes.
     writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
+    let nextCounter = int Js.Object.Shape.registry.NextCounter
     let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
-    if totalEntries > currentCount then
-        writeCtx(int ContextOffsets.ShapeCount) (nativeint totalEntries)
+    let newCount = max nextCounter (max totalEntries currentCount)
+    writeCtx(int ContextOffsets.ShapeCount) (nativeint newCount)
 
 // ============================================================================
 // Compiled Function
@@ -1335,6 +1336,12 @@ let private useStrictInitReachable () =
 /// Compile JS source with functions to executable
 /// Escaping functions are deferred (lazy stubs installed) when above threshold; otherwise compiled eagerly.
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    // Sync managed shape counter with JIT runtime to prevent ID collisions.
+    // JIT builtins allocate shapes at runtime using ShapeCount; managed registry
+    // must start beyond those to avoid overwriting JIT-created shapes.
+    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+
     let backend = X64Backend() :> IBackend
     let ast = parse source
     let prog = compileProgramToIR ast

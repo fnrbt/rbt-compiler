@@ -102,6 +102,18 @@ type ShapeRegistry() =
     member _.ProtoBaseShape = protoBaseShape
     member _.FuncProtoCompanionShape = funcProtoCompanionShape
 
+    /// Sync the managed counter with JIT runtime's ShapeCount to avoid ID collisions.
+    /// JIT builtins (e.g., obj_set_prop) allocate shapes at runtime using ShapeCount,
+    /// which is separate from this registry's nextCounter. Call this before compilation
+    /// so new managed shapes get IDs beyond all JIT-allocated shapes.
+    member _.SyncCounter(jitShapeCount: int64) =
+        if jitShapeCount > nextCounter then
+            nextCounter <- jitShapeCount
+
+    /// Get the current counter value (next table index that would be allocated).
+    /// Used by syncShapeTable to set ShapeCount correctly.
+    member _.NextCounter = nextCounter
+
     member _.GetShape(id: int64) =
         match shapes.TryGetValue(id) with
         | true, shape -> Some shape
