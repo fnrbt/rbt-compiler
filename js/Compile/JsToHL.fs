@@ -335,19 +335,23 @@ let private emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.
 /// Cache for permanent property name strings (allocated once, never GC'd).
 /// Maps property name → heap offset (int64).
 let private permStringCache = System.Collections.Generic.Dictionary<string, int64>()
+let private traceGetPropStr = false
+
+let private getPropLog fmt =
+    Printf.kprintf (fun s -> if traceGetPropStr then eprintfn "%s" s) fmt
 
 /// Get or allocate a permanent heap string for a property name.
 /// Returns the heap offset ready for use as an obj_set_prop argument.
 let private getPermanentPropString (prop: string) : int64 =
     match permStringCache.TryGetValue(prop) with
     | true, offset ->
-        eprintfn "[getPropStr] cache hit '%s' -> offset=%d (0x%X)" prop offset offset
+        getPropLog "[getPropStr] cache hit '%s' -> offset=%d (0x%X)" prop offset offset
         offset
     | false, _ ->
         let heap = Js.Runtime.Heap.get()
         let ptr = heap.AllocPermanentString(prop)
         let offset = int64 ptr - int64 Js.Value.Tagged.heapBase
-        eprintfn "[getPropStr] alloc '%s' ptr=0x%X heapBase=0x%X offset=%d (0x%X)" prop (int64 ptr) (int64 Js.Value.Tagged.heapBase) offset offset
+        getPropLog "[getPropStr] alloc '%s' ptr=0x%X heapBase=0x%X offset=%d (0x%X)" prop (int64 ptr) (int64 Js.Value.Tagged.heapBase) offset offset
         permStringCache.[prop] <- offset
         offset
 
@@ -1002,26 +1006,43 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
     let one = HL.Const((1L <<< 3) ||| 1L) // Smi 1
     let jsOp = if isInc then JsAdd else JsSub
     match operand with
-    | EVar name when Set.contains name ctx.GlobalVarNames && not (Map.containsKey name ctx.Renames) ->
-        // Global variable: read/write through globalThis
-        let oldVal = fresh ctx "old"
-        let newVal = fresh ctx "new"
-        let (readExpr, readPre) = emitGlobalVarRead ctx name
-        let writePre = emitGlobalVarWrite ctx name (HL.Var newVal)
-        let pre = readPre @ [HL.Set(oldVal, readExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))] @ writePre
-        if isPre then (HL.Var newVal, pre)
-        else (HL.Var oldVal, pre)
     | EVar name ->
-        let hlName = resolveName ctx name
-        let oldVal = fresh ctx "old"
-        let newVal = fresh ctx "new"
-        let pre = [
-            HL.Set(oldVal, HL.Var hlName)
-            HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
-            HL.Set(hlName, HL.Var newVal)
-        ]
-        if isPre then (HL.Var newVal, pre)
-        else (HL.Var oldVal, pre)
+        // Keep ++/-- semantics consistent with reads/writes:
+        // block-renamed locals -> local slot, declared locals -> local slot,
+        // undeclared/free or global vars -> globalThis property.
+        match Map.tryFind name ctx.Renames with
+        | Some freshName ->
+            let oldVal = fresh ctx "old"
+            let newVal = fresh ctx "new"
+            let pre = [
+                HL.Set(oldVal, HL.Var freshName)
+                HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
+                HL.Set(freshName, HL.Var newVal)
+            ]
+            if isPre then (HL.Var newVal, pre)
+            else (HL.Var oldVal, pre)
+        | None ->
+            let isGlobalLike =
+                Set.contains name ctx.GlobalVarNames || not (Set.contains name ctx.DeclaredVars)
+            if isGlobalLike then
+                let oldVal = fresh ctx "old"
+                let newVal = fresh ctx "new"
+                let (readExpr, readPre) = emitGlobalVarRead ctx name
+                let writePre = emitGlobalVarWrite ctx name (HL.Var newVal)
+                let pre =
+                    readPre @ [HL.Set(oldVal, readExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))] @ writePre
+                if isPre then (HL.Var newVal, pre)
+                else (HL.Var oldVal, pre)
+            else
+                let oldVal = fresh ctx "old"
+                let newVal = fresh ctx "new"
+                let pre = [
+                    HL.Set(oldVal, HL.Var name)
+                    HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
+                    HL.Set(name, HL.Var newVal)
+                ]
+                if isPre then (HL.Var newVal, pre)
+                else (HL.Var oldVal, pre)
     | EProperty(obj, prop) ->
         let (o, opre) = compileExpr ctx obj
         let objTmp = fresh ctx "obj"
@@ -1109,18 +1130,24 @@ and private compileCompoundAssign (ctx: CompileCtx) (op: CompoundOp) (target: Ex
     let binOp = compoundToBinOp op
     match target with
     | EVar name ->
-        let hlName = resolveName ctx name
         let (rhs, rpre) = compileExpr ctx value
         let oldVal = fresh ctx "old"
         let newVal = fresh ctx "new"
-        if Set.contains name ctx.GlobalVarNames && not (Map.containsKey name ctx.Renames) then
-            // Global variable: read/write through globalThis
-            let (readExpr, readPre) = emitGlobalVarRead ctx name
+        match Map.tryFind name ctx.Renames with
+        | Some freshName ->
             let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
-            (HL.Var newVal, rpre @ readPre @ [HL.Set(oldVal, readExpr)] @ opPre @ [HL.Set(newVal, opExpr)] @ emitGlobalVarWrite ctx name (HL.Var newVal))
-        else
-            let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
-            (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var hlName)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(hlName, HL.Var newVal)])
+            (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var freshName)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(freshName, HL.Var newVal)])
+        | None ->
+            let isGlobalLike =
+                Set.contains name ctx.GlobalVarNames || not (Set.contains name ctx.DeclaredVars)
+            if isGlobalLike then
+                // Global variable or undeclared/free variable: read/write through globalThis
+                let (readExpr, readPre) = emitGlobalVarRead ctx name
+                let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
+                (HL.Var newVal, rpre @ readPre @ [HL.Set(oldVal, readExpr)] @ opPre @ [HL.Set(newVal, opExpr)] @ emitGlobalVarWrite ctx name (HL.Var newVal))
+            else
+                let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
+                (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var name)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(name, HL.Var newVal)])
 
     | EProperty(obj, prop) ->
         let (o, pre1) = compileExpr ctx obj

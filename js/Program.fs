@@ -23,7 +23,9 @@ let private ensureJitInitialized() =
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
         if Js.Runtime.Heap.globalHeap.IsNone then
-            Js.Runtime.Heap.init(128 * 1024 * 1024)  // 128MB heap (64MB per semispace)
+            // Larger default heap reduces GC pressure in large benchmark programs.
+            // (two-space collector: total/2 per semispace)
+            Js.Runtime.Heap.init(1024 * 1024 * 1024)  // 1GB heap (512MB per semispace)
         initHeapState()
         Js.Compile.Compile.initializeGC()
         let jit = new JitCompiler(32 * 1024 * 1024)  // 32 MB

@@ -5,6 +5,9 @@ module Js.Runtime.Gc
 open System.Runtime.InteropServices
 open Js.Runtime.Context
 
+let private traceGc = false
+let private gcLog fmt = Printf.kprintf (fun s -> if traceGc then eprintfn "%s" s) fmt
+
 // ============================================================================
 // GC TypedPtr structs for safe heap object access
 // ============================================================================
@@ -101,7 +104,7 @@ let mutable gcCount = 0
 
 let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
     gcCount <- gcCount + 1
-    eprintfn "[GC #%d] collecting..." gcCount
+    gcLog "[GC #%d] collecting..." gcCount
     let ctx = contextPtr
     let youngFromBase = readCtx64 (int ContextOffsets.YoungFromBase)
     let youngToBase = readCtx64 (int ContextOffsets.YoungToBase)
@@ -113,7 +116,9 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
     // we must not scan past the from-space boundary
     let allocPtr = min rawAllocPtr youngFromEnd
 
-    let mutable freePtr = youngToBase
+    // Offset 0 is reserved so compressed pointer 0 remains null.
+    // Keep the same invariant as the bump allocator (starts at +8).
+    let mutable freePtr = youngToBase + 8L
 
     // --- Helper: copy/forward a single object ---
     // Returns the new tagged value (forwarded or original)
@@ -134,31 +139,39 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                     // Already forwarded — read new compressed ptr from offset 4
                     int64 (Marshal.ReadInt32(nativeint absPtr + 4n))
                 else
-                    // Validate header magic byte (bits 8-15 must be 0x42)
-                    // This rejects false-positive pointers from stack data (e.g. interior Number doubles)
-                    let magic = (header >>> 8) &&& 0xFF
-                    if magic <> 0x42 then taggedVal
+                let htag = header &&& 0xFF
+                // Most heap objects use the uniform header with magic=0x42.
+                // RegExp (tag=6) uses a packed custom header:
+                // [tag:1][flags:1][numGroups:2][lastIndex:4][bytecodeLen:4][sourceOff:4]
+                let objSizeOpt =
+                    if htag = 6 then
+                        let bcLen = int64 (Marshal.ReadInt32(nativeint absPtr + 8n))
+                        if bcLen < 0L || bcLen > youngSize then None
+                        else Some ((16L + bcLen + 7L) &&& ~~~7L)
                     else
-                        // Validate tag: must be 0-5
-                        let htag = header &&& 0xFF
-                        if htag > 5 then taggedVal
-                        else
-                            // Compute object size
-                            let objSize = objectSizeFromHeader (int64 header)
-                            // Validate: object must fit within allocated region
-                            if absPtr + objSize > allocPtr then taggedVal
-                            else
-                                let newAbsPtr = freePtr
-                                // Copy object bytes
-                                for i in 0..int objSize-1 do
-                                    Marshal.WriteByte(nativeint newAbsPtr + nativeint i,
-                                        Marshal.ReadByte(nativeint absPtr + nativeint i))
-                                freePtr <- freePtr + objSize
-                                // Install forwarding pointer
-                                Marshal.WriteInt32(nativeint absPtr, ForwardingMarker)
-                                let newCompressed = newAbsPtr - heapBase
-                                Marshal.WriteInt32(nativeint absPtr + 4n, int32 newCompressed)
-                                newCompressed
+                        // Validate header magic byte (bits 8-15 must be 0x42)
+                        // This rejects false-positive pointers from stack data.
+                        let magic = (header >>> 8) &&& 0xFF
+                        if magic <> 0x42 then None
+                        elif htag > 5 then None
+                        else Some (objectSizeFromHeader (int64 header))
+                match objSizeOpt with
+                | None -> taggedVal
+                | Some objSize ->
+                    // Validate: object must fit within allocated region
+                    if objSize <= 0L || absPtr + objSize > allocPtr then taggedVal
+                    else
+                        let newAbsPtr = freePtr
+                        // Copy object bytes
+                        for i in 0..int objSize-1 do
+                            Marshal.WriteByte(nativeint newAbsPtr + nativeint i,
+                                Marshal.ReadByte(nativeint absPtr + nativeint i))
+                        freePtr <- freePtr + objSize
+                        // Install forwarding pointer
+                        Marshal.WriteInt32(nativeint absPtr, ForwardingMarker)
+                        let newCompressed = newAbsPtr - heapBase
+                        Marshal.WriteInt32(nativeint absPtr + 4n, int32 newCompressed)
+                        newCompressed
 
     // --- Phase 1: Scan stack roots ---
     // Walk from stackTop down to stackBottom, 8 bytes at a time
@@ -210,7 +223,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                     Marshal.WriteInt64(nativeint addr, newAbsAddr)
                     stackAbsCount <- stackAbsCount + 1
         addr <- addr - 8L
-    eprintfn "[GC] Phase1: scanned %d stack slots, forwarded %d compressed + %d absolute" stackSlotCount stackForwardCount stackAbsCount
+    gcLog "[GC] Phase1: scanned %d stack slots, forwarded %d compressed + %d absolute" stackSlotCount stackForwardCount stackAbsCount
 
     // --- Phase 1b: Validate no stale pointers remain on stack ---
     let mutable staleStackCount = 0
@@ -228,12 +241,15 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                 let magic = (hdr >>> 8) &&& 0xFF
                 if magic = 0x42 || hdr = ForwardingMarker then
                     staleStackCount <- staleStackCount + 1
+                    // Sanitize stale pointer-like stack data to avoid accidental use-after-flip.
+                    // Use JS undefined tagged value (0b011 = 3).
+                    Marshal.WriteInt64(nativeint checkAddr, 3L)
                     if staleStackCount <= 10 then
                         let stackOff = stackTop - checkAddr
-                        eprintfn "[GC] STALE STACK at offset %d (addr=0x%X): val=0x%X (hdr=0x%08X)" stackOff checkAddr lower hdr
+                        gcLog "[GC] STALE STACK at offset %d (addr=0x%X): val=0x%X (hdr=0x%08X)" stackOff checkAddr lower hdr
         checkAddr <- checkAddr - 8L
     if staleStackCount > 0 then
-        eprintfn "[GC] Phase1b: %d stale compressed pointers REMAIN on stack!" staleStackCount
+        gcLog "[GC] Phase1b: %d stale compressed pointers REMAIN on stack!" staleStackCount
 
     // --- Phase 2: Scan context roots ---
     // globalThis (32-bit tagged Val at offset 136)
@@ -241,7 +257,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
     let globalThisTag = globalThis &&& 7L
     if globalThisTag = 0L && globalThis <> 0L then
         let newGT = copyOrForward globalThis
-        eprintfn "[GC] Phase2: globalThis 0x%X -> 0x%X (tag=%d)" globalThis newGT globalThisTag
+        gcLog "[GC] Phase2: globalThis 0x%X -> 0x%X (tag=%d)" globalThis newGT globalThisTag
         if newGT <> globalThis then
             Marshal.WriteInt32(ctx + nativeint (int ContextOffsets.GlobalThis), int32 newGT)
 
@@ -295,7 +311,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
     | None -> ()
 
     // --- Phase 3: Cheney scan (process to-space) ---
-    let mutable scanPtr = youngToBase
+    let mutable scanPtr = youngToBase + 8L
     let mutable scanObjCount = 0
     let mutable scanForwardCount = 0
     while scanPtr < freePtr do
@@ -303,11 +319,32 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
         let tag = header &&& 0xFF
         let magic = (header >>> 8) &&& 0xFF
         let slotCount = (header >>> 16) &&& 0xFFFF
-        let objSize = objectSizeFromHeader (int64 header)
+        let regexObj = (tag = 6 && magic <> 0x42)
+        let objSize =
+            if regexObj then
+                let bcLen = int64 (Marshal.ReadInt32(nativeint scanPtr + 8n))
+                if bcLen < 0L then 0L else ((16L + bcLen + 7L) &&& ~~~7L)
+            else
+                objectSizeFromHeader (int64 header)
         scanObjCount <- scanObjCount + 1
 
-        if magic <> 0x42 then
-            eprintfn "[GC-SCAN] ERROR: bad magic 0x%02X at scanPtr=0x%X (obj #%d, tag=%d, slotCount=%d, objSize=%d)" magic scanPtr scanObjCount tag slotCount objSize
+        if regexObj then
+            if objSize <= 0L then
+                gcLog "[GC-SCAN] ERROR: invalid regex size at scanPtr=0x%X (obj #%d)" scanPtr scanObjCount
+                scanPtr <- freePtr
+            else
+                // RegExp custom layout: only sourceOff at +12 is a heap pointer slot.
+                let slotAddr = nativeint (scanPtr + 12L)
+                let slotVal = int64 (Marshal.ReadInt32(slotAddr))
+                let slotTag = slotVal &&& 7L
+                if slotTag = 0L && slotVal <> 0L then
+                    let newVal = copyOrForward slotVal
+                    if newVal <> slotVal then
+                        Marshal.WriteInt32(slotAddr, int32 newVal)
+                        scanForwardCount <- scanForwardCount + 1
+                scanPtr <- scanPtr + objSize
+        elif magic <> 0x42 then
+            gcLog "[GC-SCAN] ERROR: bad magic 0x%02X at scanPtr=0x%X (obj #%d, tag=%d, slotCount=%d, objSize=%d)" magic scanPtr scanObjCount tag slotCount objSize
             scanPtr <- freePtr  // stop scanning
         else
 
@@ -331,7 +368,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                     scanForwardCount <- scanForwardCount + 1
 
         scanPtr <- scanPtr + objSize
-    eprintfn "[GC] Phase3: scanned %d objects, forwarded %d slots" scanObjCount scanForwardCount
+    gcLog "[GC] Phase3: scanned %d objects, forwarded %d slots" scanObjCount scanForwardCount
 
     // --- Phase 3b: Validate globalThis slots (diagnostic) ---
     let gtVal = int64 (Marshal.ReadInt32(ctx + nativeint (int ContextOffsets.GlobalThis)))
@@ -340,7 +377,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
         let gtHeader = Marshal.ReadInt32(nativeint gtAbs)
         let gtMagic = (gtHeader >>> 8) &&& 0xFF
         let gtSlotCount = (gtHeader >>> 16) &&& 0xFFFF
-        eprintfn "[GC] globalThis validation: abs=0x%X header=0x%08X magic=0x%02X slotCount=%d" gtAbs gtHeader gtMagic gtSlotCount
+        gcLog "[GC] globalThis validation: abs=0x%X header=0x%08X magic=0x%02X slotCount=%d" gtAbs gtHeader gtMagic gtSlotCount
         if gtMagic = 0x42 then
             let mutable staleCount = 0
             let mutable heapPtrCount = 0
@@ -354,7 +391,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                     if absSlot >= youngFromBase && absSlot < allocPtr then
                         staleCount <- staleCount + 1
                         if staleCount <= 5 then
-                            eprintfn "[GC] STALE globalThis slot %d: val=0x%X abs=0x%X (still in old from-space!)" i slotVal absSlot
+                            gcLog "[GC] STALE globalThis slot %d: val=0x%X abs=0x%X (still in old from-space!)" i slotVal absSlot
                     else
                         // Validate the forwarded object's header
                         let childHeader = Marshal.ReadInt32(nativeint absSlot)
@@ -363,11 +400,11 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
                         if childMagic <> 0x42 then
                             badHeaderCount <- badHeaderCount + 1
                             if badHeaderCount <= 10 then
-                                eprintfn "[GC] BAD HEADER in globalThis slot %d: childAbs=0x%X header=0x%08X (magic=0x%02X tag=%d)" i absSlot childHeader childMagic childTag
+                                gcLog "[GC] BAD HEADER in globalThis slot %d: childAbs=0x%X header=0x%08X (magic=0x%02X tag=%d)" i absSlot childHeader childMagic childTag
                         elif heapPtrCount <= 10 then
                             let childSlotCount = (childHeader >>> 16) &&& 0xFFFF
-                            eprintfn "[GC] globalThis slot %d: val=0x%X abs=0x%X tag=%d slotCount=%d" i slotVal absSlot childTag childSlotCount
-            eprintfn "[GC] globalThis: %d heap ptrs, %d STALE, %d BAD headers" heapPtrCount staleCount badHeaderCount
+                            gcLog "[GC] globalThis slot %d: val=0x%X abs=0x%X tag=%d slotCount=%d" i slotVal absSlot childTag childSlotCount
+            gcLog "[GC] globalThis: %d heap ptrs, %d STALE, %d BAD headers" heapPtrCount staleCount badHeaderCount
 
     // --- Phase 4: Invalidate all ICs ---
     let icDataBase = readCtx64 (int ContextOffsets.ICDataBase)
@@ -395,7 +432,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
 
     let survived = freePtr - youngToBase
     gcGeneration <- gcGeneration + 1
-    eprintfn "[GC #%d] done: survived=%d bytes" gcCount survived
+    gcLog "[GC #%d] done: survived=%d bytes" gcCount survived
 
     survived
 
