@@ -178,6 +178,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
+    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
+    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
+    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
+    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -219,7 +223,33 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult <- (arrLen <<< 3) ||| 1L    // encode as Smi
                         protoOff <- -1L
                     else
-                        protoOff <- arrayProtoOffset
+                        // Array expando lookup: (arrayOff, propHash) -> value
+                        let arrOff = ptr - QMarkers.heapBase()
+                        let mutable idx = (arrOff ^^^ propHash) &&& arrExpandoMask
+                        let mutable found = 0L
+                        let mutable probes = 0L
+                        while found = 0L && probes < arrExpandoCap do
+                            let entryAddr = arrExpandoBase + idx * arrExpandoEntrySize
+                            let keyArr = load64i entryAddr
+                            if keyArr = 0L then
+                                found <- -1L
+                            else
+                                let keyMatch =
+                                    if keyArr = arrOff then 1L
+                                    else
+                                        let keyAbs = keyArr + QMarkers.heapBase()
+                                        if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
+                                            store64i entryAddr arrOff |> ignore
+                                            1L
+                                        else 0L
+                                if keyMatch = 1L && load64i(entryAddr + 8L) = propHash then
+                                    earlyResult <- load64i(entryAddr + 16L)
+                                    found <- 1L
+                                else
+                                    idx <- (idx + 1L) &&& arrExpandoMask
+                                    probes <- probes + 1L
+                        if found = 1L then protoOff <- -1L
+                        else protoOff <- arrayProtoOffset
                 elif tag = 3L then
                     // Function: check companion first, then Function.prototype
                     let companionRaw = int64 (load32i(ptr + 8L))
@@ -513,6 +543,10 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let companionSlots2 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize2 = (8L + companionSlots2 * 4L + 7L) &&& ~~~7L
     let maxPB = int64 MaxPropsPerBlock
+    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
+    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
+    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
+    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -544,7 +578,33 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult2 <- (arrLen <<< 3) ||| 1L
                         protoOff2 <- -1L
                     else
-                        protoOff2 <- arrayProtoOffset
+                        // Array expando lookup: (arrayOff, propHash) -> value
+                        let arrOff = ptr2 - QMarkers.heapBase()
+                        let mutable idx = (arrOff ^^^ propHash) &&& arrExpandoMask
+                        let mutable found = 0L
+                        let mutable probes = 0L
+                        while found = 0L && probes < arrExpandoCap do
+                            let entryAddr = arrExpandoBase + idx * arrExpandoEntrySize
+                            let keyArr = load64i entryAddr
+                            if keyArr = 0L then
+                                found <- -1L
+                            else
+                                let keyMatch =
+                                    if keyArr = arrOff then 1L
+                                    else
+                                        let keyAbs = keyArr + QMarkers.heapBase()
+                                        if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
+                                            store64i entryAddr arrOff |> ignore
+                                            1L
+                                        else 0L
+                                if keyMatch = 1L && load64i(entryAddr + 8L) = propHash then
+                                    earlyResult2 <- load64i(entryAddr + 16L)
+                                    found <- 1L
+                                else
+                                    idx <- (idx + 1L) &&& arrExpandoMask
+                                    probes <- probes + 1L
+                        if found = 1L then protoOff2 <- -1L
+                        else protoOff2 <- arrayProtoOffset
                 elif tag2 = 3L then
                     // Function: check companion first, then Function.prototype
                     let companionRaw = int64 (load32i(ptr2 + 8L))
@@ -904,6 +964,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 
     let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
+    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
+    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
+    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
     eprintfn "[obj_set_prop] propDescSize=%d descNameHashOffset=%d descSlotIndexOffset=%d descNameStrOffset=%d shapeHeaderSize=%d shapeDescSize=%d" propDescSize descNameHashOffset descSlotIndexOffset descNameStrOffset shapeHeaderSize shapeDescSize
 
     let quot = <@
@@ -960,6 +1024,32 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newEnd = newArr + 4L + newCap * 4L
                             let newAligned = (newEnd + 7L) &&& -8L
                             store64i(ctxAddr + allocPtrOffset) newAligned |> ignore
+                            // Preserve array expando properties across relocation by aliasing
+                            // old key -> new key (keep old key too, because locals may still hold it).
+                            let oldArrOff = rawAbsPtr - QMarkers.heapBase()
+                            let newArrOff = newArr - QMarkers.heapBase()
+                            if newArrOff <> oldArrOff then
+                                let mutable remapI = 0L
+                                while remapI < arrExpandoCap do
+                                    let srcAddr = arrExpandoBase + remapI * arrExpandoEntrySize
+                                    if load64i srcAddr = oldArrOff then
+                                        let h = load64i (srcAddr + 8L)
+                                        let v = load64i (srcAddr + 16L)
+                                        let mutable insIdx = (newArrOff ^^^ h) &&& arrExpandoMask
+                                        let mutable insProbes = 0L
+                                        let mutable inserted = 0L
+                                        while inserted = 0L && insProbes < arrExpandoCap do
+                                            let dstAddr = arrExpandoBase + insIdx * arrExpandoEntrySize
+                                            let dstKey = load64i dstAddr
+                                            if dstKey = 0L || (dstKey = newArrOff && load64i(dstAddr + 8L) = h) then
+                                                store64i dstAddr newArrOff |> ignore
+                                                store64i (dstAddr + 8L) h |> ignore
+                                                store64i (dstAddr + 16L) v |> ignore
+                                                inserted <- 1L
+                                            else
+                                                insIdx <- (insIdx + 1L) &&& arrExpandoMask
+                                                insProbes <- insProbes + 1L
+                                    remapI <- remapI + 1L
                             store32i rawAbsPtr (int32 7L) |> ignore
                             let newOffset = int32 (newArr - QMarkers.heapBase())
                             store32i (rawAbsPtr + 4L) newOffset |> ignore
@@ -976,7 +1066,35 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                 store64i(ctxAddr + allocPtrOffset) aligned |> ignore
                     value
                 else
-                    // Non-numeric key (e.g. "length" assignment): just return value for now
+                    // Non-numeric key: store in array expando table (arrayOff + propHash -> value)
+                    let rec hashLoopA (iA: int64) (hA: int64) : int64 =
+                        if iA < strLen then hashLoopA (iA + 1L) ((hA ^^^ (Str.get s iA)) * 0x100000001b3L)
+                        else hA
+                    let hashA = hashLoopA 0L (~~~0x340d631b7bdddcdaL)
+                    let arrOff = rawAbsPtr - QMarkers.heapBase()
+                    let mutable idx = (arrOff ^^^ hashA) &&& arrExpandoMask
+                    let mutable doneSet = 0L
+                    let mutable probes = 0L
+                    while doneSet = 0L && probes < arrExpandoCap do
+                        let entryAddr = arrExpandoBase + idx * arrExpandoEntrySize
+                        let keyArr = load64i entryAddr
+                        let keyMatch =
+                            if keyArr = arrOff then 1L
+                            elif keyArr <> 0L then
+                                let keyAbs = keyArr + QMarkers.heapBase()
+                                if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
+                                    store64i entryAddr arrOff |> ignore
+                                    1L
+                                else 0L
+                            else 0L
+                        if keyArr = 0L || (keyMatch = 1L && load64i(entryAddr + 8L) = hashA) then
+                            store64i entryAddr arrOff |> ignore
+                            store64i (entryAddr + 8L) hashA |> ignore
+                            store64i (entryAddr + 16L) value |> ignore
+                            doneSet <- 1L
+                        else
+                            idx <- (idx + 1L) &&& arrExpandoMask
+                            probes <- probes + 1L
                     value
 
             // Check if target is a function (tag=3) — redirect to companion object
@@ -1463,6 +1581,10 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let companionSlots3 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize3 = (8L + companionSlots3 * 4L + 7L) &&& ~~~7L
     let maxPB = int64 MaxPropsPerBlock
+    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
+    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
+    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
+    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -1519,18 +1641,45 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             // Return element (32-bit value at offset 4 + idx*4)
                             int64 (load32i(absPtr + 4L + idx * 4L))
                         else
-                            // Not numeric or out of bounds — look up Array.prototype
+                            // Not numeric/out of bounds: check array expando table first
+                            let rec hashLoop2 (i: int64) (h: int64) : int64 =
+                                if i < strLen then
+                                    let ch = Str.get s i
+                                    let h' = (h ^^^ ch) * 0x100000001b3L
+                                    hashLoop2 (i + 1L) h'
+                                else h
+                            let hash2 = hashLoop2 0L (~~~0x340d631b7bdddcdaL)
+                            let arrOff = absPtr - QMarkers.heapBase()
+                            let mutable expVal = 3L
+                            let mutable idx2 = (arrOff ^^^ hash2) &&& arrExpandoMask
+                            let mutable probes2 = 0L
+                            let mutable searching2 = 1L
+                            while searching2 = 1L && probes2 < arrExpandoCap do
+                                let entryAddr = arrExpandoBase + idx2 * arrExpandoEntrySize
+                                let keyArr = load64i entryAddr
+                                if keyArr = 0L then
+                                    searching2 <- 0L
+                                else
+                                    let keyMatch =
+                                        if keyArr = arrOff then 1L
+                                        else
+                                            let keyAbs = keyArr + QMarkers.heapBase()
+                                            if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
+                                                store64i entryAddr arrOff |> ignore
+                                                1L
+                                            else 0L
+                                    if keyMatch = 1L && load64i(entryAddr + 8L) = hash2 then
+                                        expVal <- load64i(entryAddr + 16L)
+                                        searching2 <- 0L
+                                    else
+                                        idx2 <- (idx2 + 1L) &&& arrExpandoMask
+                                        probes2 <- probes2 + 1L
+                            if expVal <> 3L then expVal
+                            else
+                            // Not in expando table — look up Array.prototype
                             let arrProtoOff = load64i(ctxAddr + arrayProtoOffset)
                             if arrProtoOff <> 0L && (arrProtoOff &&& 7L) = 0L then
                                 let arrProtoAbs = arrProtoOff + QMarkers.heapBase()
-                                // Hash the property name (FNV-1a)
-                                let rec hashLoop2 (i: int64) (h: int64) : int64 =
-                                    if i < strLen then
-                                        let ch = Str.get s i
-                                        let h' = (h ^^^ ch) * 0x100000001b3L
-                                        hashLoop2 (i + 1L) h'
-                                    else h
-                                let hash2 = hashLoop2 0L (~~~0x340d631b7bdddcdaL)
                                 let shapeId2 = int64 (load32i(arrProtoAbs + 4L))
                                 let tableIndex2 = shapeId2 >>> 8
                                 let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)

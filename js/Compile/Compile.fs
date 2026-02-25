@@ -2459,6 +2459,8 @@ let initHeapState () =
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     // Initialize console output buffer
     Js.Runtime.Context.initConsoleOutput()
+    // Clear per-run array expando table (arrayOffset + propHash -> value)
+    Js.Runtime.Context.initArrayExpandoTable()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.
