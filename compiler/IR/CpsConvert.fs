@@ -164,8 +164,31 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
     | CpsLetJsNewObject(x, props, body) ->
         let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
         sprintf "%slet %s = { %s }\n%s" indent x propsStr (prettyExpr indent body)
+    | CpsLetJsNewArray(x, elems, body) ->
+        let elemsStr = elems |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = [%s]\n%s" indent x elemsStr (prettyExpr indent body)
+    | CpsLetJsPropGet(x, obj, prop, body) ->
+        sprintf "%slet %s = %s.%s\n%s" indent x (prettyValue obj) prop (prettyExpr indent body)
+    | CpsLetJsPropGetDyn(x, obj, key, body) ->
+        sprintf "%slet %s = %s[%s]\n%s" indent x (prettyValue obj) (prettyValue key) (prettyExpr indent body)
     | CpsJsPropSet(obj, prop, v, body) ->
         sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
+    | CpsJsPropSetDyn(obj, key, v, body) ->
+        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
+    | CpsLetJsArrayGet(x, arr, idx, body) ->
+        sprintf "%slet %s = %s[%s]\n%s" indent x (prettyValue arr) (prettyValue idx) (prettyExpr indent body)
+    | CpsJsArraySet(arr, idx, v, body) ->
+        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue arr) (prettyValue idx) (prettyValue v) (prettyExpr indent body)
+    | CpsLetICGet(x, obj, hash, _, body) ->
+        sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent x (prettyValue obj) hash (prettyExpr indent body)
+    | CpsLetAllocBox(x, init, body) ->
+        sprintf "%slet %s = alloc_box(%s)\n%s" indent x (prettyValue init) (prettyExpr indent body)
+    | CpsLetLoadBox(x, bx, body) ->
+        sprintf "%slet %s = load_box(%s)\n%s" indent x (prettyValue bx) (prettyExpr indent body)
+    | CpsStoreBox(bx, v, body) ->
+        sprintf "%sstore_box %s <- %s\n%s" indent (prettyValue bx) (prettyValue v) (prettyExpr indent body)
+    | CpsLetEnvGet(x, slot, body) ->
+        sprintf "%slet %s = env[%d]\n%s" indent x slot (prettyExpr indent body)
     | CpsAppFunIndirect(addr, args, k) ->
         sprintf "%scall_indirect %s(%s) -> %s" indent (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") k
     | CpsAppClosure(clo, args, k) ->

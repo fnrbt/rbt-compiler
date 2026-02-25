@@ -150,6 +150,7 @@ and ForVarDecl =
     | ForVar of string   // var x
     | ForLet of string   // let x
     | ForConst of string // const x
+    | ForExisting of string // x (no declaration, existing variable)
 
 /// Source type (script vs module)
 type SourceType = Script | Module
@@ -219,6 +220,8 @@ and stmtFreeVars (stmt: Stmt) : string list =
     | SConst(name, expr) -> Set.remove name (exprFreeVars expr) |> Set.toList
     | SExpr e -> exprFreeVars e |> Set.toList
     | SBlock stmts -> stmts |> List.collect stmtFreeVars
+    // SSeq is a non-scoping statement list wrapper used by desugaring passes.
+    | SSeq stmts -> stmts |> List.collect stmtFreeVars
     | SIf(cond, thenBranch, elseBranch) ->
         let condVars = exprFreeVars cond
         let thenVars = stmtFreeVars thenBranch |> Set.ofList
@@ -235,12 +238,12 @@ and stmtFreeVars (stmt: Stmt) : string list =
         let bodyVars = stmtFreeVars body |> Set.ofList
         Set.unionMany [initVars; condVars; incrVars; bodyVars] |> Set.toList
     | SForIn(varDecl, obj, body) ->
-        let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        let varName = match varDecl with ForVar n | ForLet n | ForConst n | ForExisting n -> n
         let objVars = exprFreeVars obj
         let bodyVars = stmtFreeVars body |> Set.ofList |> Set.remove varName
         Set.union objVars bodyVars |> Set.toList
     | SForOf(varDecl, iterable, body) ->
-        let varName = match varDecl with ForVar n | ForLet n | ForConst n -> n
+        let varName = match varDecl with ForVar n | ForLet n | ForConst n | ForExisting n -> n
         let iterVars = exprFreeVars iterable
         let bodyVars = stmtFreeVars body |> Set.ofList |> Set.remove varName
         Set.union iterVars bodyVars |> Set.toList

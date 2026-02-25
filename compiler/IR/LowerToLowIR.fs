@@ -18,7 +18,10 @@ module Low = Js.IR.LowIR
 /// A box is just a heap cell containing a single value
 module BoxLayout =
     let Size = 8L
-    let ValueOffset = 0L
+    let HeaderOffset = 0L
+    let ValueOffset = 4L
+    // Box header: tag=5, magic=0x42, slotCount=1 (one 32-bit slot holding the boxed value)
+    let Header = 5L ||| (0x42L <<< 8) ||| (1L <<< 16)  // 0x00014205
 
 /// Closure layout: [header:4][funcIdx:4][companion:4][capture0:4][capture1:4]...
 /// header = tag=3 | (slotCount << 16)
@@ -363,36 +366,33 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let vreg = bindVar ctx var
             let initAtom = lowerValue ctx initial
             let allocPtrReg = fresh ctx
-            let absBoxReg = fresh ctx
             let newAllocPtrReg = fresh ctx
+            // Box layout: [header:4][value:4] = 8 bytes, tag=5
             // Box pointer is stored as heap-relative offset (fits in 32-bit capture slots)
+            // Use HeapStore to avoid storing absolute addresses on the stack (GC safety)
             frames.Add(fun b ->
                 Low.LetAllocPtr(allocPtrReg,
-                    Low.LetAtom(absBoxReg, Low.Vreg allocPtrReg,
-                        Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg absBoxReg; Low.Lit heapBaseAddr],
-                            Low.LetPtrAdd(newAllocPtrReg, Low.Vreg absBoxReg, Low.Lit BoxLayout.Size,
-                                Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                    Low.Store(W64, Low.Vreg absBoxReg, initAtom, b)))))))
+                    Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
+                        Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
+                            Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
+                                    Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
             cur <- body
 
         | LLetLoadBox(var, box, body) ->
             let vreg = bindVar ctx var
             let boxAtom = lowerValue ctx box
-            let absBoxReg = fresh ctx
-            // Convert heap-relative offset back to absolute address before load
+            // Load W32 from heap object at ValueOffset (adds R14 on-the-fly, no absolute on stack)
             frames.Add(fun b ->
-                Low.LetPrim(absBoxReg, Low.LowOp(IAdd W64), [boxAtom; Low.Lit heapBaseAddr],
-                    Low.LetLoad(vreg, W64, Low.Vreg absBoxReg, b)))
+                Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
             cur <- body
 
         | LStoreBox(box, value, body) ->
             let boxAtom = lowerValue ctx box
             let valAtom = lowerValue ctx value
-            let absBoxReg = fresh ctx
-            // Convert heap-relative offset back to absolute address before store
+            // Store W32 at heap object ValueOffset (adds R14 on-the-fly, no absolute on stack)
             frames.Add(fun b ->
-                Low.LetPrim(absBoxReg, Low.LowOp(IAdd W64), [boxAtom; Low.Lit heapBaseAddr],
-                    Low.Store(W64, Low.Vreg absBoxReg, valAtom, b)))
+                Low.HeapStore(W32, boxAtom, BoxLayout.ValueOffset, valAtom, b))
             cur <- body
 
         | LLetMakeClosure(var, funcName, captures, body) ->
@@ -400,53 +400,35 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let numCaptures = List.length captures
             let closureSize = ClosureLayout.size numCaptures
             let allocPtrReg = fresh ctx
-            let absClosureReg = fresh ctx
             let newAllocPtrReg = fresh ctx
             let smiIdx = reserveFuncTableSlot funcName
-            let rec storeCaptures absReg idx caps cont =
-                match caps with
-                | [] -> cont
-                | cap :: rest ->
-                    let capAtom = lowerValue ctx cap
-                    let offsetReg = fresh ctx
-                    Low.LetPtrAdd(offsetReg, Low.Vreg absReg, Low.Lit (ClosureLayout.captureOffset idx),
-                        Low.Store(W32, Low.Vreg offsetReg, capAtom,
-                            storeCaptures absReg (idx + 1) rest cont))
-            let headerVal = 3L ||| ((2L + int64 numCaptures) <<< 16)
-            let funcIdxOffReg = fresh ctx
-            let companionOffReg = fresh ctx
+            let headerVal = 3L ||| (0x42L <<< 8) ||| ((2L + int64 numCaptures) <<< 16)
             // Pre-compute capture atoms
-            let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap, fresh ctx))
+            let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
             frames.Add(fun b ->
+                // Use HeapStore to avoid storing absolute addresses on the stack (GC safety)
                 let rec storeCaps caps cont =
                     match caps with
                     | [] -> cont
-                    | (idx, capAtom, offsetReg) :: rest ->
-                        Low.LetPtrAdd(offsetReg, Low.Vreg absClosureReg, Low.Lit (ClosureLayout.captureOffset idx),
-                            Low.Store(W32, Low.Vreg offsetReg, capAtom,
-                                storeCaps rest cont))
+                    | (idx, capAtom) :: rest ->
+                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.captureOffset idx, capAtom,
+                            storeCaps rest cont)
                 Low.LetAllocPtr(allocPtrReg,
-                    Low.LetAtom(absClosureReg, Low.Vreg allocPtrReg,
-                        Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg absClosureReg; Low.Lit heapBaseAddr],
-                            Low.LetPtrAdd(newAllocPtrReg, Low.Vreg absClosureReg, Low.Lit closureSize,
-                                Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                    Low.Store(W32, Low.Vreg absClosureReg, Low.Lit headerVal,
-                                        Low.LetPtrAdd(funcIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
-                                            Low.Store(W32, Low.Vreg funcIdxOffReg, Low.Lit smiIdx,
-                                                Low.LetPtrAdd(companionOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.CompanionOffset,
-                                                    Low.Store(W32, Low.Vreg companionOffReg, Low.Lit 3L,
-                                                        storeCaps captureAtoms b)))))))))))
+                    Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
+                        Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
+                            Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
+                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
+                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit 3L,
+                                            storeCaps captureAtoms b))))))))
             cur <- body
 
         | LLetEnvGet(var, slot, body) ->
             let vreg = bindVar ctx var
             let envReg = getVar ctx "__env"
-            let absEnvReg = fresh ctx
-            let offsetReg = fresh ctx
+            // Load capture from closure env (adds R14 on-the-fly, no absolute on stack)
             frames.Add(fun b ->
-                Low.LetPrim(absEnvReg, Low.LowOp(IAdd W64), [Low.Vreg envReg; Low.Lit heapBaseAddr],
-                    Low.LetPtrAdd(offsetReg, Low.Vreg absEnvReg, Low.Lit (ClosureLayout.captureOffset slot),
-                        Low.LetLoad(vreg, W32, Low.Vreg offsetReg, b))))
+                Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
             cur <- body
 
         | LLetJsPropGet(var, obj, prop, body) ->
@@ -531,8 +513,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let vreg = bindVar ctx var
             let closureAtom = lowerValue ctx closure
             let argAtoms = lowerValues ctx args
-            let absClosureReg = fresh ctx
-            let fIdxOffReg = fresh ctx
             let fIdxReg = fresh ctx
             let idxReg = fresh ctx
             let entryAddrReg = fresh ctx
@@ -545,17 +525,16 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 match argAtoms with
                 | h :: t -> h, t
                 | [] -> Low.Lit 3L, []  // undefined thisArg fallback
+            // Use LetHeapLoad to load funcIdx from closure (adds R14 on-the-fly, no absolute on stack)
             frames.Add(fun b ->
-                Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
-                    Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
-                        Low.LetLoad(fIdxReg, W32, Low.Vreg fIdxOffReg,
-                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                        (if ctx.JsCallConvention then
-                                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
-                                         else
-                                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))))
+                Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                    Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                            Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                (if ctx.JsCallConvention then
+                                    Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
+                                 else
+                                    Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))
             cur <- body
 
         // Nodes with branches or terminals — stop iteration
@@ -686,31 +665,27 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             // Check if this is a closure-converted continuation
             match ctx.ClosureConts.TryGetValue(cont) with
             | true, _ ->
-                // Closure call: closure is heap-relative; convert to absolute for funcIdx read
+                // Closure call: closure is heap-relative
                 let closureAtom = lowerValue ctx (LVar cont)
                 let argAtoms = args |> List.map (lowerValue ctx)
                 let resultReg = fresh ctx
-                let absClosureReg = fresh ctx
-                let fIdxOffReg = fresh ctx
                 let fIdxReg = fresh ctx
                 let idxReg = fresh ctx
                 let entryAddrReg = fresh ctx
                 let funcPtrReg = fresh ctx
                 let funcTableBase = funcTableBaseAddr
-                // Convert heap-relative closure to absolute
-                Low.LetPrim(absClosureReg, Low.LowOp(IAdd W64), [closureAtom; Low.Lit heapBaseAddr],
-                    Low.LetPtrAdd(fIdxOffReg, Low.Vreg absClosureReg, Low.Lit ClosureLayout.FuncIdxOffset,
-                        Low.LetLoad(fIdxReg, W32, Low.Vreg fIdxOffReg,
-                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                        // Pass heap-relative closure as env (first arg)
-                                        (if ctx.JsCallConvention then
-                                            Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms,
-                                                Low.Return(Low.Vreg resultReg))
-                                         else
-                                            Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
-                                                Low.Return(Low.Vreg resultReg)))))))))
+                // Use LetHeapLoad to load funcIdx (adds R14 on-the-fly, no absolute on stack)
+                Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                    Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                            Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                // Pass heap-relative closure as env (first arg)
+                                (if ctx.JsCallConvention then
+                                    Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms,
+                                        Low.Return(Low.Vreg resultReg))
+                                 else
+                                    Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
+                                        Low.Return(Low.Vreg resultReg)))))))
             | false, _ ->
                 // Check pending continuations for inlining
                 match ctx.PendingConts.TryGetValue(cont) with

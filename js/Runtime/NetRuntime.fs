@@ -20,8 +20,8 @@ let initGlobalThis () : int64 =
         let numSlots = 8192
         let size = objectSize numSlots
         let objPtr = heap.AllocRaw(size)
-        // Write uniform header: tag=2 (Object), slotCount in upper bits
-        let header = 2 ||| (numSlots <<< 16)
+        // Write uniform header: tag=2 (Object), magic=0x42, slotCount in upper bits
+        let header = 2 ||| 0x4200 ||| (numSlots <<< 16)
         Marshal.WriteInt32(objPtr, header)
         // Use the empty managed shape (0x02) which is synced to native table entry 0
         // by syncShapeTable. This ensures JIT IC can read this object's shape.

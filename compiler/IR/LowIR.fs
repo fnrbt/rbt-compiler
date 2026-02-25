@@ -70,6 +70,8 @@ type Expr =
     | LetLoad of VReg * Width * ptr:Atom * body:Expr        // vreg = load[width] ptr
     | Store of Width * ptr:Atom * value:Atom * body:Expr    // store[width] ptr value (effect, no binding)
     | LetPtrAdd of VReg * ptr:Atom * offset:Atom * body:Expr // vreg = ptr + offset
+    | LetHeapLoad of VReg * Width * ptr:Atom * offset:int64 * body:Expr // vreg = load[width] [R14 + ptr + offset]
+    | HeapStore of Width * ptr:Atom * offset:int64 * value:Atom * body:Expr // store[width] [R14 + ptr + offset] = value
 
     // Inline cache property get
     // Generates: load shape, cmp with cached shape, branch hit/miss, load from slot

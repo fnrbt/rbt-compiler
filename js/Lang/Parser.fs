@@ -1292,6 +1292,7 @@ and private parseFor state =
                     | ForVar nm -> SVar(nm, Some expr)
                     | ForLet nm -> SLet(nm, Some expr)
                     | ForConst nm -> SConst(nm, expr)
+                    | ForExisting nm -> SExpr(EAssign(EVar nm, expr))
                 // Array fast path: copy to separate var to avoid codegen conflicts
                 let isArrayCheck = ECall(EProperty(EVar "Array", "isArray"), [EVar srcTmp])
                 let arrayLoop =
@@ -1366,8 +1367,38 @@ and private parseFor state =
         expect state TRParen
         let body = parseStmt state
         SFor(None, cond, incr, body)
+    | TIdent _ ->
+        // Could be: for (x in obj), for (x of iterable), or for (expr; cond; incr)
+        // Peek ahead: if ident followed by 'in' or 'of', treat as for-in/for-of
+        let savedPos = state.Pos
+        match advance state with
+        | TIdent name when peek state = TIn ->
+            // for (x in obj) — existing variable, no declaration
+            advance state |> ignore  // consume 'in'
+            let obj = parseExpr state
+            expect state TRParen
+            let body = parseStmt state
+            SForIn(ForExisting name, obj, body)
+        | TIdent name when peek state = TOf ->
+            // for (x of iterable) — existing variable, no declaration
+            advance state |> ignore  // consume 'of'
+            let iterable = parseExpr state
+            expect state TRParen
+            let body = parseStmt state
+            SForOf(ForExisting name, iterable, body)
+        | _ ->
+            // Not for-in/for-of — restore position and parse as regular for loop
+            state.Pos <- savedPos
+            let initExpr = parseExpr state
+            expect state TSemi
+            let cond = if check state TSemi then None else Some (parseExpr state)
+            expect state TSemi
+            let incr = if check state TRParen then None else Some (parseExpr state)
+            expect state TRParen
+            let body = parseStmt state
+            SFor(Some (SExpr initExpr), cond, incr, body)
     | _ ->
-        // for (expr; cond; incr)
+        // for (expr; cond; incr) — expression doesn't start with an identifier
         let initExpr = parseExpr state
         expect state TSemi
         let cond = if check state TSemi then None else Some (parseExpr state)

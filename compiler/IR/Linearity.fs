@@ -219,6 +219,40 @@ let rec freeVarsL (e: LExpr) : Set<string> =
     | LHalt v ->
         freeValue v
 
+let rec private containsEnvGet (e: LExpr) : bool =
+    match e with
+    | LLetEnvGet _ -> true
+    | LLetVal(_, _, body)
+    | LLetPrim(_, _, _, body)
+    | LLetDup(_, _, _, body)
+    | LDrop(_, body)
+    | LLetLoad(_, _, _, body)
+    | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body)
+    | LLetLoadBox(_, _, body)
+    | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body)
+    | LLetJsPropGet(_, _, _, body)
+    | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body)
+    | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body)
+    | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body)
+    | LLetJsNewObject(_, _, body)
+    | LLetFuncAddr(_, _, body)
+    | LLetICGet(_, _, _, _, body)
+    | LCall(_, _, _, body)
+    | LCallIndirect(_, _, _, body)
+    | LClosureCall(_, _, _, body)
+    | LLetCont(_, _, _, _, body) -> containsEnvGet body
+    | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> false
+    | LIf(_, thn, els) -> containsEnvGet thn || containsEnvGet els
+    | LTry(body, catches, catchAll) ->
+        containsEnvGet body
+        || (catches |> List.exists (fun (_, _, h) -> containsEnvGet h))
+        || (catchAll |> Option.exists containsEnvGet)
+
 // ============================================================================
 // Use counting
 // ============================================================================
@@ -623,8 +657,9 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
                     let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
                     let isSelfRef = List.contains name freeVars
                     let captureVars = if isSelfRef then List.filter (fun v -> v <> name) freeVars else freeVars
+                    let needsEnvParam = containsEnvGet lcontBody
 
-                    if List.isEmpty captureVars && not isSelfRef then
+                    if List.isEmpty captureVars && not isSelfRef && not needsEnvParam then
                         let frame = fun result -> LLetCont(name, pars, Escaping, lcontBody, result)
                         curStack <- (curCtx, frame) :: curStack
                         curExpr <- body
@@ -824,8 +859,31 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%slet %s = { %s }\n%s" indent x propsStr (prettyExpr indent body)
     | LLetJsPropGet(x, obj, prop, body) ->
         sprintf "%slet %s = %s.%s\n%s" indent x (prettyValue obj) prop (prettyExpr indent body)
+    | LLetJsPropGetDyn(x, obj, key, body) ->
+        sprintf "%slet %s = %s[%s]\n%s" indent x (prettyValue obj) (prettyValue key) (prettyExpr indent body)
     | LJsPropSet(obj, prop, v, body) ->
         sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
+    | LJsPropSetDyn(obj, key, v, body) ->
+        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
+    | LLetJsArrayGet(x, arr, idx, body) ->
+        sprintf "%slet %s = %s[%s]\n%s" indent x (prettyValue arr) (prettyValue idx) (prettyExpr indent body)
+    | LJsArraySet(arr, idx, v, body) ->
+        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue arr) (prettyValue idx) (prettyValue v) (prettyExpr indent body)
+    | LLetJsNewArray(x, elems, body) ->
+        sprintf "%slet %s = [%s]\n%s" indent x (elems |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | LLetICGet(x, obj, propHash, _, body) ->
+        sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent x (prettyValue obj) propHash (prettyExpr indent body)
+    | LTry(body, catches, catchAll) ->
+        let catchesStr =
+            catches
+            |> List.map (fun (tag, pars, h) ->
+                sprintf "%scatch #%d (%s) =\n%s" indent tag (String.concat ", " pars) (prettyExpr i h))
+            |> String.concat "\n"
+        let catchAllStr =
+            match catchAll with
+            | Some h -> sprintf "\n%scatch_all =\n%s" indent (prettyExpr i h)
+            | None -> ""
+        sprintf "%stry =\n%s\n%s%s" indent (prettyExpr i body) catchesStr catchAllStr
     | LClosureCall(x, clo, args, body) ->
         sprintf "%slet %s = closure_call %s(%s)\n%s" indent x (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetEnvGet(x, slot, body) ->

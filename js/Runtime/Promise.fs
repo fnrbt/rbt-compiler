@@ -35,5 +35,5 @@ let PromiseShapeIdOffset = 4L
 let PromiseStateOffset = 8L
 let PromiseValueOffset = 12L
 let PromiseContinuationOffset = 16L
-/// Header value: tag=2 (Object), slotCount=4
-let PromiseHeaderVal = 2L ||| (4L <<< 16)
+/// Header value: tag=2 (Object), magic=0x42, slotCount=4
+let PromiseHeaderVal = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)

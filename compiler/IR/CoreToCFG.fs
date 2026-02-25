@@ -432,6 +432,28 @@ let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<string>) : Set<stri
     | C.TAwait(e, _, _, k) -> collectDirectCallsTerm k (collectDirectCallsExpr e acc)
     | C.TYield(e, _, _, k) -> collectDirectCallsTerm k (collectDirectCallsExpr e acc)
 
+/// Like collectDirectCallsTerm but does NOT recurse into nested LetRec function
+/// bodies. Those functions get compiled separately and can't reach inline
+/// dispatch blocks, so their calls shouldn't influence the inline classification.
+let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+    match t with
+    | C.THalt e -> collectDirectCallsExpr e acc
+    | C.TSeq(stmts, term) ->
+        let acc' = stmts |> List.fold (fun a s -> collectDirectCallsStmt s a) acc
+        collectShallowDirectCallsTerm term acc'
+    | C.TSeqTerm(t1, t2) -> collectShallowDirectCallsTerm t2 (collectShallowDirectCallsTerm t1 acc)
+    | C.TIf(c, t, e) -> collectShallowDirectCallsTerm e (collectShallowDirectCallsTerm t (collectDirectCallsExpr c acc))
+    | C.TBlock b | C.TLoop b -> collectShallowDirectCallsTerm b acc
+    | C.TLetRec(_, b) ->
+        // Only recurse into the continuation body, NOT into function bodies.
+        collectShallowDirectCallsTerm b acc
+    | C.TTry(b, _, h) -> collectShallowDirectCallsTerm h (collectShallowDirectCallsTerm b acc)
+    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
+        vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
+    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
+    | C.TAwait(e, _, _, k) -> collectShallowDirectCallsTerm k (collectDirectCallsExpr e acc)
+    | C.TYield(e, _, _, k) -> collectShallowDirectCallsTerm k (collectDirectCallsExpr e acc)
+
 // ============================================================================
 // Control frame stack for Block/Loop
 // ============================================================================
@@ -844,29 +866,39 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Entry = entryId
             })
 
-        // Capturable bindings that are never directly called via label can still be
-        // emitted as standalone functions. This preserves entries that are only
-        // reached indirectly (e.g. through preassigned function-table slots).
-        let directCallNames =
+        // Determine which capturable functions can be inlined as dispatch blocks.
+        // Use shallow collection for the body: don't recurse into nested LetRec
+        // function bodies, because those get compiled separately and can't reach
+        // inline dispatch blocks via CallLabel.
+        let directCallNamesShallow =
+            collectShallowDirectCallsTerm body Set.empty
+        // Deep collection to find ALL direct calls (including from nested LetRec bodies).
+        // Functions called deeply but not shallowly need lambda-lifting.
+        let directCallNamesDeep =
             funs |> List.fold (fun a f -> collectDirectCallsTerm f.Body a) (collectDirectCallsTerm body Set.empty)
-        let capturableExtractable, capturableInlineRaw =
-            capturable |> List.partition (fun f -> not (Set.contains f.Name directCallNames))
+
+        // Functions directly called from same-CFG code → capturableInline candidates
+        let capturableInlineCandidates, capturableRest =
+            capturable |> List.partition (fun f -> Set.contains f.Name directCallNamesShallow)
+
+        // Functions called from separately-compiled code → lambda-lift
+        // Functions not directly called at all → standalone (captures via closure env)
+        let extraLambdaLifted, capturableExtractable =
+            capturableRest |> List.partition (fun f -> Set.contains f.Name directCallNamesDeep)
 
         // Detect cycles among capturableInline functions.
         // Inline dispatch uses a single retAddr per function, so re-entrant calls
         // (mutual recursion) would corrupt the return address. Lambda-lift cyclic
         // functions instead: pass captures as extra params, emit as standalone functions.
-        let lambdaLifted, capturableInline =
-            if capturableInlineRaw.Length <= 1 then
-                [], capturableInlineRaw
+        let cyclicLifted, capturableInline =
+            if capturableInlineCandidates.Length <= 1 then
+                [], capturableInlineCandidates
             else
-                let inlineNames = capturableInlineRaw |> List.map (fun f -> f.Name) |> Set.ofList
-                // Build call graph: which inline functions does each inline function call?
+                let inlineNames = capturableInlineCandidates |> List.map (fun f -> f.Name) |> Set.ofList
                 let callGraph =
-                    capturableInlineRaw |> List.map (fun f ->
+                    capturableInlineCandidates |> List.map (fun f ->
                         let callees = collectFuncAddrsTerm f.Body Set.empty |> Set.intersect inlineNames
                         (f.Name, callees)) |> Map.ofList
-                // Find functions that can reach themselves transitively
                 let rec reachable (visited: Set<string>) (node: string) : Set<string> =
                     if Set.contains node visited then visited
                     else
@@ -876,17 +908,18 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                         | None -> visited
                 let cyclic =
                     inlineNames |> Set.filter (fun name ->
-                        let reached = reachable Set.empty name
-                        // Check if any callee can reach back to us
                         match Map.tryFind name callGraph with
                         | Some callees -> callees |> Set.exists (fun c -> Set.contains name (reachable Set.empty c))
                         | None -> false)
                 if Set.isEmpty cyclic then
-                    [], capturableInlineRaw
+                    [], capturableInlineCandidates
                 else
-                    let lifted = capturableInlineRaw |> List.filter (fun f -> Set.contains f.Name cyclic)
-                    let kept = capturableInlineRaw |> List.filter (fun f -> not (Set.contains f.Name cyclic))
+                    let lifted = capturableInlineCandidates |> List.filter (fun f -> Set.contains f.Name cyclic)
+                    let kept = capturableInlineCandidates |> List.filter (fun f -> not (Set.contains f.Name cyclic))
                     lifted, kept
+
+        // Merge all lambda-lifted functions (cyclic + separately-called)
+        let lambdaLifted = cyclicLifted @ extraLambdaLifted
 
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
@@ -898,6 +931,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             lambdaLifted |> List.map (fun f ->
                 let captures = Map.find f.Name freeVarsMap |> Set.toList
                 (f.Name, captures)) |> Map.ofList
+        let mergedLambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
 
         // Merge all renames so far
         let allRenames = Map.foldBack Map.add lambdaLiftedRenames extractCtxRenames
@@ -915,7 +949,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 TryStack = []
                 ExtraFunctions = ctx.ExtraFunctions
                 LetRecBindings = Map.empty
-                LambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
+                LambdaLifted = mergedLambdaLifted
                 LetRecReturn = None
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
@@ -947,7 +981,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 TryStack = []
                 ExtraFunctions = ctx.ExtraFunctions
                 LetRecBindings = Map.empty
-                LambdaLifted = ctx.LambdaLifted
+                LambdaLifted = mergedLambdaLifted
                 LetRecReturn = None
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames

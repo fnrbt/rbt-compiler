@@ -58,6 +58,18 @@ let movRegMemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
 let movRegMemDisp32 (dst: Reg) (src: Reg) (disp: int32) =
     Array.append (regMemOp 0x8Buy 0b10 dst src) (System.BitConverter.GetBytes(disp))
 
+/// MOV r32, [r64+disp32] — 32-bit load, zero-extends to full r64
+/// Like movRegMemDisp32 but without REX.W (32-bit operand size)
+let mov32RegMemDisp32 (dst: Reg) (src: Reg) (disp: int32) =
+    let r = hi dst
+    let b = hi src
+    let rexByte = 0x40uy ||| (byte r <<< 2) ||| byte b
+    let prefix = if rexByte <> 0x40uy then [| rexByte |] else [||]
+    let modrmSib =
+        if lo src = 4 then [| modrm 0b10 (lo dst) 4; 0x24uy |]
+        else [| modrm 0b10 (lo dst) (lo src) |]
+    Array.concat [prefix; [| 0x8Buy |]; modrmSib; System.BitConverter.GetBytes(disp)]
+
 /// MOV [r64+disp8], r64
 let movMemDisp8Reg (dst: Reg) (disp: int8) (src: Reg) =
     Array.append (regMemOp 0x89uy 0b01 src dst) [| byte disp |]

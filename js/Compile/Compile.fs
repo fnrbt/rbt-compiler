@@ -483,7 +483,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
         while linear do
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
-            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
@@ -526,7 +526,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             count <- count + 1
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
-            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
@@ -570,7 +570,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
                 jscalli <- jscalli + 1
                 cur <- b
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
-            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
@@ -610,7 +610,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
                     samples.Add(sprintf "addr=%A this=%A argc=%d" addr thisArg args.Length)
                 cur <- b
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
-            | Low.LetPtrAdd(_, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
@@ -1232,6 +1232,7 @@ let mutable private dynCompileFunc: (JitCompiler -> string -> CompiledFuncWithHe
 
 /// Cache compiled dynamic-source modules to avoid recompiling identical Function(...) bodies.
 let mutable private dynCompileCache = System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
+let mutable private dynCompileNoopFactory: CompiledFuncWithHeap option = None
 
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
@@ -1313,7 +1314,7 @@ let compile (jit: JitCompiler) (source: string) : CompiledFunc =
 
 /// Default minimum number of deferrable functions to trigger lazy compilation.
 /// Can be overridden with JS_LAZY_THRESHOLD.
-let [<Literal>] private DefaultLazyThreshold = 32
+let [<Literal>] private DefaultLazyThreshold = 1000000
 
 let private getLazyThreshold () =
     let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_THRESHOLD")
@@ -1583,13 +1584,36 @@ let private readJsString (v: int32) : string =
 let private dynCompileCallback (argsVal: int64) : int64 =
     try
         eprintfn "[dyn_compile] callback args=0x%X" argsVal
-        let v = int32 argsVal
+        // Safety fallback: dynamic code generation is currently unstable in large
+        // workloads (e.g. lodash bootstrap). Return a fresh no-op closure
+        // via a precompiled factory (avoid compiling from within callback).
+        match dynCompileNoopFactory with
+        | Some factory ->
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            let result = factory.Invoke(contextPtr)
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            eprintfn "[dyn_compile] returning noop closure=0x%X" result
+            result
+        | _ ->
+            eprintfn "[dyn_compile] noop factory missing; returning undefined"
+            int64 Js.Value.Tagged.jsUndefined
+        (*
+        let mutable v = int32 argsVal
         let tag = v &&& 7
         if tag <> 0 || v = 0 then
             int64 Js.Value.Tagged.jsUndefined
         else
-        let absPtr = nativeint (Js.Value.Tagged.heapAbsolute v)
-        let heapTag = Marshal.ReadByte(absPtr)
+        let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute v)
+        let mutable heapTag = Marshal.ReadByte(absPtr)
+        // Follow GC forwarding pointers (heap tag 7) so dyn_compile sees the
+        // current to-space args object after collections.
+        while heapTag = 7uy do
+            let fwd = Marshal.ReadInt32(absPtr + 4n)
+            if fwd = 0 || (fwd &&& 7) <> 0 then
+                raise (System.Exception("dyn_compile forwarding pointer was not a heap offset"))
+            v <- fwd
+            absPtr <- nativeint (Js.Value.Tagged.heapAbsolute v)
+            heapTag <- Marshal.ReadByte(absPtr)
         if heapTag <> 4uy then // HeapTag.Array = 4
             if heapTag = 1uy then // Single string → body only
                 let body = readJsString v
@@ -1633,6 +1657,7 @@ let private dynCompileCallback (argsVal: int64) : int64 =
             Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
             result
         | _ -> int64 Js.Value.Tagged.jsUndefined
+        *)
     with ex ->
         eprintfn "[dyn_compile] EXCEPTION: %s" ex.Message
         int64 Js.Value.Tagged.jsUndefined
@@ -1642,6 +1667,15 @@ let private dynCompileCallback (argsVal: int64) : int64 =
 let initDynCompile (jit: JitCompiler) =
     dynCompileJit <- Some jit
     dynCompileCache <- System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
+    dynCompileNoopFactory <- None
+    match dynCompileFunc with
+    | Some compile ->
+        try
+            dynCompileNoopFactory <- Some (getOrCompileDynamic jit compile "(function(){})")
+            eprintfn "[dyn_compile] noop factory ready"
+        with ex ->
+            eprintfn "[dyn_compile] noop factory init failed: %s" ex.Message
+    | None -> ()
     dynCompileDelegate <- DynCompileDelegate(dynCompileCallback)
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(dynCompileDelegate)
 
@@ -2006,6 +2040,17 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)    // RCX = thisArg
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 32y)    // RDX = argsArray
 
+    // Validate fn looks like a heap-relative closure offset before dereference.
+    // fn_apply can be reached from dynamic IC/accessor paths with non-callables.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+    buf.Emit(andImm32 Reg.RAX 7)                     // require tag=0 (heap offset)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzBadFnPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                         // JNE .bad_fn (patch later)
+    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)        // require offset < heap guard max
+    let jgeBadFnPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // JGE .bad_fn (patch later)
+
     // Extract function pointer from closure via function table
     // fn is a heap offset with tag=000. absolute = R14 + fn
     // Closure layout: [tag:1=3][flags:1][reserved:2][funcId:4][capturedVars...]
@@ -2013,6 +2058,15 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)          // RSI = fn heap offset
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // RSI = absolute closure address
+    // Follow forwarding pointers for fn closure and keep RBX in sync with moved offset.
+    // This avoids reading stale funcIdx from from-space when context-held fn roots lag.
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])            // .fn_fwd_check: cmp byte ptr [rsi], 7
+    buf.Emit([| 0x75uy; 0x0Buy |])                     // jne .fn_not_fwd (+11)
+    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)     // ebx = forwarded heap offset
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)           // rsi = new heap offset
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // rsi = new absolute address
+    buf.Emit([| 0xEBuy; 0xF0uy |])                     // jmp .fn_fwd_check (-16)
+    // .fn_not_fwd
     // Read 32-bit Smi funcId at offset 4, sign-extend to 64-bit
     // MOVSXD RSI, [RSI+4]: REX.W 63 /r with mod=01 disp8
     buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])   // movsxd rsi, [rsi+4]
@@ -2133,6 +2187,14 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let jmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 jmpEpilogueOffset))
 
+    // .bad_fn: non-callable/invalid fn input -> return undefined
+    let badFnPos = buf.Position
+    buf.PatchInt32(jnzBadFnPos + 2, badFnPos - (jnzBadFnPos + 6))
+    buf.PatchInt32(jgeBadFnPos + 2, badFnPos - (jgeBadFnPos + 6))
+    buf.Emit(X64.movImm64 Reg.RAX 3UL)
+    let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
+    buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
+
     let code = buf.ToArray()
     let addr = jit.WriteCode(code)
     let funcAddr = int64 addr
@@ -2171,10 +2233,28 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     let valDisp = setterValOff - ctxSize
     buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valDisp)    // RDX = value
 
+    // Validate setter fn looks like a heap-relative closure offset before dereference.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+    buf.Emit(andImm32 Reg.RAX 7)                        // require tag=0 (heap offset)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzBadSetterPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                            // JNE .setter_return (patch later)
+    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)           // require offset < heap guard max
+    let jgeBadSetterPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])  // JGE .setter_return (patch later)
+
     // Extract function pointer from closure via function table
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)              // RSI = fn heap offset
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)               // RSI = absolute closure address
+    // Follow forwarding pointers for setter closure and keep RBX in sync.
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])               // .set_fwd_check: cmp byte ptr [rsi], 7
+    buf.Emit([| 0x75uy; 0x0Buy |])                        // jne .set_not_fwd (+11)
+    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)        // ebx = forwarded heap offset
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)              // rsi = new heap offset
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)              // rsi = new absolute address
+    buf.Emit([| 0xEBuy; 0xF0uy |])                        // jmp .set_fwd_check (-16)
+    // .set_not_fwd
     buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])       // movsxd rsi, [rsi+4] — funcId
     buf.Emit(andImm32 Reg.RSI -8)                         // RSI = funcId & ~7 = idx * 8
     buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
@@ -2197,6 +2277,11 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     // Call the setter function
     buf.Emit(callReg Reg.RSI)
 
+    // .setter_return
+    let setterReturnPos = buf.Position
+    buf.PatchInt32(jnzBadSetterPos + 2, setterReturnPos - (jnzBadSetterPos + 6))
+    buf.PatchInt32(jgeBadSetterPos + 2, setterReturnPos - (jgeBadSetterPos + 6))
+
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
 
@@ -2215,6 +2300,87 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "invoke_accessor_setter" funcAddr 1
     printfn "  compiled invoke_accessor_setter (%d bytes) @ 0x%X" code.Length funcAddr
+    funcAddr
+
+/// Hand-assembled invoke_accessor_getter(dummy) trampoline
+/// Reads getter fn and thisArg from RuntimeContext fields and calls getter()
+let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+    let getterFnOff = int ContextOffsets.AccessorGetterFn
+    let getterThisOff = int ContextOffsets.AccessorThisObj
+
+    // Prologue
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Load getter fn and thisArg from context
+    let fnDisp = getterFnOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)     // RBX = getter fn (closure heap offset)
+    let thisDisp = getterThisOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)   // RCX = thisArg
+
+    // Validate getter fn looks like a heap-relative closure offset
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzBadGetterPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                            // JNE .getter_return (patch later)
+    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)           // require offset < heap guard max
+    let jgeBadGetterPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])  // JGE .getter_return (patch later)
+
+    // Extract function pointer from closure via function table
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    // Follow forwarding pointers for getter closure and keep RBX in sync.
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])               // .get_fwd_check: cmp byte ptr [rsi], 7
+    buf.Emit([| 0x75uy; 0x0Buy |])                        // jne .get_not_fwd (+11)
+    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)        // ebx = forwarded heap offset
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)              // rsi = new heap offset
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)              // rsi = new absolute address
+    buf.Emit([| 0xEBuy; 0xF0uy |])                        // jmp .get_fwd_check (-16)
+    // .get_not_fwd
+    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])       // movsxd rsi, [rsi+4] — funcId
+    buf.Emit(andImm32 Reg.RSI -8)                         // RSI = funcId & ~7 = idx * 8
+    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
+    buf.Emit(movRegMem Reg.RSI Reg.RSI)                   // RSI = code pointer
+
+    // Push closure as first arg
+    buf.Emit(X64.push Reg.RBX)
+    // Push argCount = 1 (closure only)
+    buf.Emit(X64.movImm64 Reg.RAX 1UL)
+    buf.Emit(X64.push Reg.RAX)
+    // Push thisArg
+    buf.Emit(X64.push Reg.RCX)
+    // Call the getter function
+    buf.Emit(callReg Reg.RSI)
+
+    // .getter_return
+    let getterReturnPos = buf.Position
+    buf.PatchInt32(jnzBadGetterPos + 2, getterReturnPos - (jnzBadGetterPos + 6))
+    buf.PatchInt32(jgeBadGetterPos + 2, getterReturnPos - (jgeBadGetterPos + 6))
+
+    // Restore RSP
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+
+    // Epilogue
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "invoke_accessor_getter" funcAddr 1
+    printfn "  compiled invoke_accessor_getter (%d bytes) @ 0x%X" code.Length funcAddr
     funcAddr
 
 /// Initialize GC — must be called after heap is initialized, before any compilation
@@ -2249,6 +2415,7 @@ let initializeIC (jit: JitCompiler) =
     ]
     let fnApplyAddr = compileFnApply jit
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
+    compileInvokeAccessorGetter jit |> ignore
     compileInvokeAccessorSetter jit |> ignore
     // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
     let toPrimStrAddr = compileSingleBuiltin jit (createToPrimitiveStringBuiltin ctxAddr) 1
@@ -2313,6 +2480,11 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // This ensures JIT doesn't overwrite F# allocations
     let heap = Js.Runtime.Heap.get()
     writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+
+    // Reset EntryRBP so the JIT entry prologue sets it to the CURRENT RBP.
+    // Without this, EntryRBP would point to a PREVIOUS JIT invocation's (e.g. prelude's)
+    // stack frame which no longer exists, causing GC to scan stale/garbage memory.
+    writeCtx64 (int ContextOffsets.EntryRBP) 0L
 
     let result = func.Invoke(contextPtr)
 

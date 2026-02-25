@@ -140,6 +140,20 @@ let derefHeapPtr () : S list =
         Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)    // lea rax, [r14 + rax*1]
     ]
 
+/// Conditionally set EntryRBP in context: only if it's currently 0.
+/// When called from managed code, EntryRBP is 0 and we set it to RBP.
+/// When called from JIT code (e.g., builtin called from user program),
+/// EntryRBP is already set to the outermost JIT frame — leave it alone
+/// so GC scans the entire JIT stack, not just the innermost frame.
+/// Uses RAX as scratch (safe at entry before any other code).
+let conditionalSetEntryRBP : S =
+    seqList [
+        loadContextField Reg.RAX 168           // RAX = current EntryRBP
+        Instr(X64.cmpImm32 Reg.RAX 0)         // is it zero?
+        Instr(X64.cmove Reg.RAX Reg.RBP)      // if zero, RAX = RBP
+        storeContextField 168 Reg.RAX          // store (either RBP or old value)
+    ]
+
 /// GC trampoline address — called when R12 >= AllocEnd
 /// Signature: (stackTop: int64, stackBottom: int64) -> int64
 /// Set during GC initialization before any code runs
@@ -370,7 +384,8 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
     | PushCatchFrame(_, _, body, afterBody) ->
         union2 (collectLabelsInExpr body) (collectLabelsInExpr afterBody)
     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
     | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
     | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
@@ -395,6 +410,8 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | LetLoad(v, w, ptr, b) -> LetLoad(v, w, ptr, ensurePopCatchOnNormalExit localLabels b)
     | Store(w, ptr, value, b) -> Store(w, ptr, value, ensurePopCatchOnNormalExit localLabels b)
     | LetPtrAdd(v, ptr, off, b) -> LetPtrAdd(v, ptr, off, ensurePopCatchOnNormalExit localLabels b)
+    | LetHeapLoad(v, w, ptr, off, b) -> LetHeapLoad(v, w, ptr, off, ensurePopCatchOnNormalExit localLabels b)
+    | HeapStore(w, ptr, off, value, b) -> HeapStore(w, ptr, off, value, ensurePopCatchOnNormalExit localLabels b)
     | LetAllocPtr(v, b) -> LetAllocPtr(v, ensurePopCatchOnNormalExit localLabels b)
     | SetAllocPtr(a, b) -> SetAllocPtr(a, ensurePopCatchOnNormalExit localLabels b)
     | LetJsArgCount(v, b) -> LetJsArgCount(v, ensurePopCatchOnNormalExit localLabels b)
@@ -2161,6 +2178,12 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     | LowBuiltin("load_exn_value"), _ ->
         loadContextField Reg.RAX 192  // Context.ExceptionValue
 
+    // Load globalThis from context — 32-bit load, zero-extends to 64-bit
+    // Must load at runtime (not bake as immediate) since GC can move globalThis
+    | LowBuiltin("load_global_this"), _ ->
+        let disp = 136 - contextSize  // ContextOffsets.GlobalThis=136
+        Instr(mov32RegMemDisp32 Reg.RAX heapBaseReg disp)
+
     // Pre-compiled builtins - look up address and generate call
     // Must save/restore caller-saved registers (R8-R11, RDX) since builtins clobber them
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
@@ -2245,6 +2268,64 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             acc.Add(loadAtomTo ctx offset Reg.RCX)
             acc.Add(Instr(X64.addRegReg Reg.RAX Reg.RCX))
             acc.Add(storeTo ctx loc)
+            current <- body
+        | LetHeapLoad(vr, width, ptr, offset, body) ->
+            let loc = allocate ctx vr
+            // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
+            let lblChk = freshGuardLabel "heap_ld_chk"
+            let lblBad = freshGuardLabel "heap_ld_bad"
+            let lblOk = freshGuardLabel "heap_ld_ok"
+            let lblDone = freshGuardLabel "heap_ld_done"
+            acc.Add(LabelBlock [
+                (lblChk, seqList [
+                    loadAtomTo ctx ptr Reg.RAX
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), lblBad, lblOk)
+                ])
+                (lblBad, seqList [
+                    Instr(X64.movImm64 Reg.RAX 3UL) // undefined
+                    storeTo ctx loc
+                    Goto lblDone
+                ])
+                (lblOk, seqList [
+                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                    if offset <> 0L then Instr(X64.addImm32 Reg.RAX (int offset)) else Nil
+                    match width with
+                    | W8 -> Instr(movzxRegMemByte Reg.RAX Reg.RAX)
+                    | W16 -> Instr(movzxRegMemWord Reg.RAX Reg.RAX)
+                    | W32 -> Instr(movReg32Mem Reg.RAX Reg.RAX)
+                    | W64 -> Instr(movRegMem Reg.RAX Reg.RAX)
+                    storeTo ctx loc
+                    Goto lblDone
+                ])
+                (lblDone, Nil)
+            ])
+            current <- body
+        | HeapStore(width, ptr, offset, value, body) ->
+            let lblChk = freshGuardLabel "heap_st_chk"
+            let lblOk = freshGuardLabel "heap_st_ok"
+            let lblDone = freshGuardLabel "heap_st_done"
+            acc.Add(LabelBlock [
+                (lblChk, seqList [
+                    loadAtomTo ctx ptr Reg.RAX
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), lblDone, lblOk)
+                ])
+                (lblOk, seqList [
+                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                    if offset <> 0L then Instr(X64.addImm32 Reg.RAX (int offset)) else Nil
+                    loadAtomTo ctx value Reg.RCX
+                    match width with
+                    | W8 -> Instr(movMemReg8 Reg.RAX Reg.RCX)
+                    | W16 -> Instr(movMemReg16 Reg.RAX Reg.RCX)
+                    | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
+                    | W64 -> Instr(movMemReg Reg.RAX Reg.RCX)
+                    Goto lblDone
+                ])
+                (lblDone, Nil)
+            ])
             current <- body
         | LetAllocPtr(vr, body) ->
             // GC pre-check: if R12 >= AllocEnd, collect before allocating
@@ -3112,7 +3193,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         // Store entry RBP in context for GC stack scanning
-        storeContextField 168 Reg.RBP  // EntryRBP offset = 168
+        conditionalSetEntryRBP
         genZeroInit ctx initialStackOffset
         saveEntryExnChain ctx
         body
@@ -3150,7 +3231,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
-        storeContextField 168 Reg.RBP  // EntryRBP
+        conditionalSetEntryRBP
         genZeroInit ctx initialStackOffset
         saveEntryExnChain ctx
         body
@@ -3305,7 +3386,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             while linear do
                 match cur with
                 | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-                | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+                | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                 | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
                 | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
                 | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
@@ -3429,7 +3511,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         if mainFrameSize2 > 0 then Instr(X64.subImm32 Reg.RSP mainFrameSize2) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
-        storeContextField 168 Reg.RBP  // EntryRBP
+        conditionalSetEntryRBP
         genZeroInit mainCtx mainInitialStackOffset2
         saveEntryExnChain mainCtx
     ]
@@ -3462,7 +3544,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 while work.Count > 0 do
                     match work.Pop() with
                     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-                    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+                    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
                     | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
                     | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
@@ -3521,7 +3604,8 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             while linear do
                 match cur with
                 | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-                | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+                | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                 | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
                 | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
                 | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
@@ -3630,7 +3714,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         if mainFrameSize > 0 then Instr(X64.subImm32 Reg.RSP mainFrameSize) else Nil
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
-        storeContextField 168 Reg.RBP  // EntryRBP
+        conditionalSetEntryRBP
         genZeroInit mainCtx mainInitialStackOffset
         saveEntryExnChain mainCtx
     ]
@@ -3644,6 +3728,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         let uniqueIndices = seen.Values |> Seq.toArray |> Array.sort
         uniqueIndices |> Array.map (fun i -> blocks.[i]) |> Array.toList
     let definedFuncNames = deduped |> List.map fst |> Set.ofList
+
     let referencedFuncNames =
         let mainRefs = collectReferencedFuncLabels prog.Main
         let funRefs = prog.Functions |> List.fold (fun acc f -> Set.union acc (collectReferencedFuncLabels f.Body)) Set.empty
@@ -3661,7 +3746,8 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
                 while work.Count > 0 do
                     match work.Pop() with
                     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-                    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+                    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
                     | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
                     | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)

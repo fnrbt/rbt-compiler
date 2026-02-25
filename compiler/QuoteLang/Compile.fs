@@ -1097,8 +1097,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [lenExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Str" ->
         let (lenImp, _, env') = compileExpr env lenExpr
         let v = "__str_alloc"
-        // header = tag(1) | (len << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 1L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
+        // header = tag(1) | magic(0x42<<8) | (len << 16)
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4201L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var v, header),
                 HL.Var v)), TInt64, env')
@@ -1148,7 +1148,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let len = chars.Length
         let v = "__str_lit"
         // allocPtr, write uniform header, write each code unit (W16), align, bump, return offset
-        let header = 1L ||| (int64 len <<< 16)  // tag=1 | slotCount=len (code unit count)
+        let header = 0x4201L ||| (int64 len <<< 16)  // tag=1 | magic=0x42 | slotCount=len
         let stores = [
             yield HL.Store(W32, HL.Var v, HL.Lit (HL.LInt header))  // uniform header
             for i = 0 to len - 1 do
@@ -1190,8 +1190,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; aligned])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])
-        // header = tag(1) | (len << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 1L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
+        // header = tag(1) | magic(0x42<<8) | (len << 16)
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4201L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var v, header),
                 HL.Let([iVar], HL.Lit (HL.LInt 0L),
@@ -1261,7 +1261,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [codeExpr]) when mi.Name = "char" && mi.DeclaringType.Name = "Str" ->
         let (codeImp, _, env') = compileExpr env codeExpr
         let v = "__str_char"
-        let header = 1L ||| (1L <<< 16)  // tag=1, slotCount=1
+        let header = 0x4201L ||| (1L <<< 16)  // tag=1, magic=0x42, slotCount=1
         let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt header))
         let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), codeImp)
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 8L)])])  // 4+2 aligned to 8
@@ -1432,8 +1432,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
         let (countImp, _, env') = compileExpr env countExpr
         let v = "__arr_alloc"
-        // header = tag(4) | (count << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 4L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
+        // header = tag(4) | magic(0x42<<8) | (count << 16)
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var v, header),
                 HL.Var v)), TInt64, env')
@@ -1486,7 +1486,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [bitsExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Num" ->
         let (bitsImp, _, env') = compileExpr env bitsExpr
         let v = "__num_alloc"
-        let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 0L))  // uniform header: tag=0, slotCount=0
+        let storeHeader = HL.Store(W32, HL.Var v, HL.Lit (HL.LInt 0x4200L))  // uniform header: tag=0, magic=0x42, slotCount=0
         let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), bitsImp)
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 16L)])])
         let offset = HL.Op(ISub W64, [HL.Var v; HL.Builtin("HeapBase", [])])

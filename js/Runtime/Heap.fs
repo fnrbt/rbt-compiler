@@ -109,11 +109,13 @@ type Heap(size: int) =
 
     /// Allocate a JavaScript object with given initial slot capacity
     member this.AllocObject(initialSlots: int) : nativeint =
-        let size = objectSize (max initialSlots MAX_SLOTS)
+        let actualSlots = max initialSlots MAX_SLOTS
+        let size = objectSize actualSlots
         let ptr = this.AllocRaw(size)
-        // Initialize with empty shape
-        initObject ptr
-        initSlots ptr (max initialSlots MAX_SLOTS)
+        // gcSlotCount = (size - 4) / 4: everything after the 4-byte uniform header, measured in 4-byte units
+        let gcSlotCount = (size - 4) / 4
+        initObject ptr gcSlotCount
+        initSlots ptr actualSlots
         ptr
 
     /// Allocate a JavaScript object and return as JsValue
@@ -126,8 +128,8 @@ type Heap(size: int) =
     member this.AllocString(s: string) : nativeint =
         let numCodeUnits = s.Length
         let ptr = this.AllocRaw(4 + numCodeUnits * 2)  // 4 (uniform header) + code units * 2
-        // Write uniform header: [tag:8=1][gc:8=0][slotCount:16=numCodeUnits]
-        let header = 1 ||| (numCodeUnits <<< 16)
+        // Write uniform header: [tag:8=1][magic:8=0x42][slotCount:16=numCodeUnits]
+        let header = 1 ||| 0x4200 ||| (numCodeUnits <<< 16)
         Marshal.WriteInt32(ptr, header)
         // Write UTF-16 code units at offset 4
         for i = 0 to numCodeUnits - 1 do
@@ -153,7 +155,7 @@ type Heap(size: int) =
     member this.AllocPermanentString(s: string) : nativeint =
         let numCodeUnits = s.Length
         let ptr = this.AllocPermanent(4 + numCodeUnits * 2)
-        let header = 1 ||| (numCodeUnits <<< 16)
+        let header = 1 ||| 0x4200 ||| (numCodeUnits <<< 16)
         Marshal.WriteInt32(ptr, header)
         for i = 0 to numCodeUnits - 1 do
             Marshal.WriteInt16(ptr + nativeint (4 + i * 2), int16 s.[i])
@@ -239,7 +241,7 @@ let allocStringValue (s: string) =
 let allocNumber (d: float) : Js.Value.Tagged.JsValue =
     let heap = get()
     let ptr = heap.AllocRaw(16)
-    Marshal.WriteInt32(ptr, 0)  // uniform header: tag=0 (Number), slotCount=0
+    Marshal.WriteInt32(ptr, 0x4200)  // uniform header: tag=0, magic=0x42, slotCount=0
     let bits = System.BitConverter.DoubleToInt64Bits(d)
     Marshal.WriteInt64(ptr + 4n, bits)  // float at offset 4
     Js.Value.Tagged.ofPointer ptr  // heap offset (tag=000, converted from absolute)

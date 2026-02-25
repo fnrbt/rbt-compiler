@@ -1234,7 +1234,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
                 i <- i + 1L
             // Write uniform header with final length, then finalize
-            store32i strAddr (int32 (1L ||| (writePos <<< 16))) |> ignore
+            store32i strAddr (int32 (0x4201L ||| (writePos <<< 16))) |> ignore
             Str.finish strAddr
         @>
 
@@ -2128,7 +2128,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     k <- k + 1L
                         // null/undefined and unsupported element kinds stringify as empty
                         i <- i + 1L
-                    store32i strAddr (int32 (1L ||| (writePos <<< 16))) |> ignore
+                    store32i strAddr (int32 (0x4201L ||| (writePos <<< 16))) |> ignore
                     Str.finish strAddr
                 elif heapTag = 0L then
                     // HeapNumber → decimal string conversion
@@ -4871,7 +4871,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "gen_create" <@ fun (_: int32) ->
             let p = allocPtr()
             allocPtrSet (p + 24L) |> ignore
-            store32i p (int32 (2L ||| (4L <<< 16))) |> ignore  // header: tag=2(Object), slotCount=4
+            store32i p (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore  // header: tag=2, magic=0x42, slotCount=4
             store32i (p + 4L) 2 |> ignore              // shapeId = empty shape (2)
             store32i (p + 8L) 1 |> ignore              // status = Smi(0) = active
             store32i (p + 12L) 0 |> ignore             // continuation = 0 (no cont)
@@ -5502,10 +5502,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
         define "obj_create" <@ fun (proto: Val) ->
             // Allocate a fresh object with inline slot capacity.
-            // [header:8][slots:N*4] — aligned to 8 bytes
+            // [header:4][shapeId:4][slots:62*4] = 256 bytes, slotCount=63
             let objAddr = allocPtr()
-            store32i objAddr (int32 (2L ||| (1L <<< 16))) |> ignore  // uniform header
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (63L <<< 16))) |> ignore  // slotCount=63 for 256-byte alloc
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
+            // Zero-initialize all property slots (offsets 8-255)
+            let mutable zi = 8L
+            while zi < 256L do
+                store64i (objAddr + zi) 0L |> ignore
+                zi <- zi + 8L
             // slot 0 = [[Prototype]]
             let protoTag = proto &&& 7
             if protoTag = 0 && proto <> 0 then
@@ -5523,8 +5528,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
         define "obj_create_default" <@ fun (dummy: Val) ->
             let objAddr = allocPtr()
-            store32i objAddr (int32 (2L ||| (1L <<< 16))) |> ignore  // uniform header
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (63L <<< 16))) |> ignore  // slotCount=63 for 256-byte alloc
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
+            // Zero-initialize all property slots (offsets 8-255)
+            let mutable zi2 = 8L
+            while zi2 < 256L do
+                store64i (objAddr + zi2) 0L |> ignore
+                zi2 <- zi2 + 8L
             // slot 0 = Object.prototype from runtime context
             let objProto = load64i(contextBase() + objectProtoOffset)
             if objProto <> 0L then

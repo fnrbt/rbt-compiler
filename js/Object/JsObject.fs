@@ -164,7 +164,12 @@ let objectSize (slotCount: int) =
     HEADER_SIZE + slotCount * SLOT_SIZE
 
 /// Initialize an object at the given pointer with empty shape
-let initObject (objPtr: nativeint) =
+/// Writes uniform header at offset 0 so GC can correctly size/forward the object.
+/// gcSlotCount = (totalObjectBytes - 4) / 4  (includes shapeId + all property slots)
+let initObject (objPtr: nativeint) (gcSlotCount: int) =
+    // Write uniform header: tag=2 (object), magic=0x42, slotCount
+    let header = 2 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
+    Marshal.WriteInt32(objPtr, header)
     writeShapeId objPtr (Shape.empty().Id)
 
 /// Initialize object slots to undefined

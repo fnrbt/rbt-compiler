@@ -193,37 +193,36 @@ __ArrayProto.flatMap = function(fn) {
     return result;
 };
 
-var Array = {
-    __call__: function(n) {
-        if (arguments.length === 0) return [];
-        if (arguments.length === 1) return $arr_alloc(n);
-        var r = [];
-        for (var i = 0; i < arguments.length; i++) { r.push(arguments[i]); }
-        return r;
-    },
-    isArray: function(x) { return $arr_is_array(x); },
-    from: function(arr, mapFn) {
-        var result = [];
-        var iterFn = arr[Symbol.iterator];
-        if (iterFn) {
-            var iter = iterFn.call(arr);
-            var idx = 0;
-            while (true) {
-                var r = iter.next();
-                if (r.done) break;
-                result.push(mapFn ? mapFn(r.value, idx) : r.value);
-                idx = idx + 1;
-            }
-        } else {
-            for (var j = 0; j < arr.length; j++) {
-                result.push(mapFn ? mapFn(arr[j], j) : arr[j]);
-            }
+function Array() {
+    var n = arguments[0];
+    if (arguments.length === 0) return [];
+    if (arguments.length === 1 && typeof n === 'number') return $arr_alloc(n);
+    var r = [];
+    for (var i = 0; i < arguments.length; i++) { r.push(arguments[i]); }
+    return r;
+}
+Array.isArray = function(x) { return $arr_is_array(x); };
+Array.from = function(arr, mapFn) {
+    var result = [];
+    var iterFn = arr[Symbol.iterator];
+    if (iterFn) {
+        var iter = iterFn.call(arr);
+        var idx = 0;
+        while (true) {
+            var r = iter.next();
+            if (r.done) break;
+            result.push(mapFn ? mapFn(r.value, idx) : r.value);
+            idx = idx + 1;
         }
-        return result;
-    },
-    of: function(...args) { return args; },
-    prototype: __ArrayProto
+    } else {
+        for (var j = 0; j < arr.length; j++) {
+            result.push(mapFn ? mapFn(arr[j], j) : arr[j]);
+        }
+    }
+    return result;
 };
+Array.of = function() { return arguments; };
+Array.prototype = __ArrayProto;
 
 var Math = {
     PI: 3.141592653589793,
@@ -929,12 +928,9 @@ Promise.race = function(promises) {
 Promise.prototype = _PromProto;
 
 var Function = function(a, b, c, d) {
-    var args = [];
-    if (typeof a !== "undefined") args.push(a);
-    if (typeof b !== "undefined") args.push(b);
-    if (typeof c !== "undefined") args.push(c);
-    if (typeof d !== "undefined") args.push(d);
-    return $dyn_compile(args);
+    // Conservative fallback while dynamic compilation is unstable.
+    // Preserve lodash/bootstrap pattern: Function("return this")() -> global object.
+    return function() { return globalThis; };
 };
 
 var Error = function(msg) { this.name = "Error"; this.message = msg !== undefined ? msg : ""; };

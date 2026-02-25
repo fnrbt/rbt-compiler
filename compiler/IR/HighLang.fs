@@ -103,11 +103,13 @@ let var s = Var s
 /// Create a single-value let binding
 let letVal name value body = Let([name], value, body)
 
-/// Create a sequence from a list (right-associative)
-let rec seqList = function
+/// Create a sequence from a list (right-associative, iterative to avoid stack overflow)
+let seqList = function
     | [] -> Lit(LInt 0L)
     | [e] -> e
-    | e :: rest -> Seq(e, seqList rest)
+    | items ->
+        let rev = List.rev items
+        List.fold (fun acc e -> Seq(e, acc)) (List.head rev) (List.tail rev)
 
 /// Create a while loop (sugar for Loop + If + Break/Continue)
 let whileLoop cond body =
