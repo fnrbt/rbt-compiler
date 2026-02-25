@@ -942,12 +942,38 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         // In-bounds: write directly
                         store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
                     else
-                        // Extension: update length
-                        let newLen = idx + 1L
-                        let oldHeader = int64 (load32i rawAbsPtr)
-                        let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
-                        store32i rawAbsPtr (int32 newHeader) |> ignore
-                        store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
+                        // Extension write: guard against alloc frontier collisions.
+                        // Without this relocation step, writes can stomp later heap objects.
+                        let writePos = rawAbsPtr + 4L + idx * 4L
+                        let cur = load64i(ctxAddr + allocPtrOffset)
+                        if writePos < cur then
+                            // Collision: relocate array to allocation frontier and forward old header.
+                            let newLen = idx + 1L
+                            let newCap = if newLen < 4L then 8L else newLen * 2L
+                            let newArr = Arr.create newCap
+                            let mutable ci = 0L
+                            while ci < arrLen do
+                                Arr.set newArr ci (load32i(rawAbsPtr + 4L + ci * 4L))
+                                ci <- ci + 1L
+                            Arr.set newArr idx (int32 value)
+                            Arr.setLength newArr newLen
+                            let newEnd = newArr + 4L + newCap * 4L
+                            let newAligned = (newEnd + 7L) &&& -8L
+                            store64i(ctxAddr + allocPtrOffset) newAligned |> ignore
+                            store32i rawAbsPtr (int32 7L) |> ignore
+                            let newOffset = int32 (newArr - QMarkers.heapBase())
+                            store32i (rawAbsPtr + 4L) newOffset |> ignore
+                        else
+                            // No collision: write in place and grow length.
+                            store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
+                            let newLen = idx + 1L
+                            let oldHeader = int64 (load32i rawAbsPtr)
+                            let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
+                            store32i rawAbsPtr (int32 newHeader) |> ignore
+                            let pastEnd = rawAbsPtr + 4L + newLen * 4L
+                            let aligned = (pastEnd + 7L) &&& -8L
+                            if aligned > cur then
+                                store64i(ctxAddr + allocPtrOffset) aligned |> ignore
                     value
                 else
                     // Non-numeric key (e.g. "length" assignment): just return value for now

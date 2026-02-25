@@ -1085,6 +1085,27 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
 
 and private compileAssign (ctx: CompileCtx) (target: Expr) (value: Expr) : HL.Expr * HL.Expr list =
     match target with
+    // Nested indexed assignment a[i][j] = v:
+    // Lower explicitly to avoid composing nested EIndex read/write temporaries via compileExpr,
+    // which can corrupt dynamic writes in hot nested-loop patterns.
+    | EIndex(EIndex(baseArr, baseIdx), idx) ->
+        let (b, bpre) = compileExpr ctx baseArr
+        let (bi, bipre) = compileExpr ctx baseIdx
+        let (i, ipre) = compileExpr ctx idx
+        let (v, vpre) = compileExpr ctx value
+        let bTmp = fresh ctx "ba"
+        let biTmp = fresh ctx "bi"
+        let innerTmp = fresh ctx "inner"
+        let iTmp = fresh ctx "si"
+        let tmp = fresh ctx "setv"
+        let (innerExpr, innerPre) = emitPropGetDyn ctx (HL.Var bTmp) (HL.Var biTmp)
+        let setPre = emitPropSetDyn ctx (HL.Var innerTmp) (HL.Var iTmp) (HL.Var tmp)
+        (HL.Var tmp,
+            bpre @ bipre @ ipre @ vpre @
+            [HL.Set(bTmp, b); HL.Set(biTmp, bi)] @
+            innerPre @
+            [HL.Set(innerTmp, innerExpr); HL.Set(iTmp, i); HL.Set(tmp, v)] @
+            setPre)
     | EVar name ->
         let (v, pre) = compileExpr ctx value
         // Check block-scope renames first
