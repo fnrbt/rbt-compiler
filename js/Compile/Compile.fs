@@ -1272,6 +1272,7 @@ let mutable private domReplaceChildHandler: (int -> int -> int -> bool) option =
 let mutable private domContainsHandler: (int -> int -> bool) option = None
 let mutable private domGetNextSiblingHandler: (int -> int) option = None
 let mutable private domGetPreviousSiblingHandler: (int -> int) option = None
+let mutable private domGetParentNodeHandler: (int -> int) option = None
 let mutable private domGetFirstChildHandler: (int -> int) option = None
 let mutable private domGetLastChildHandler: (int -> int) option = None
 let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
@@ -1319,6 +1320,8 @@ let setDomGetNextSiblingHandler (handler: (int -> int) option) =
     domGetNextSiblingHandler <- handler
 let setDomGetPreviousSiblingHandler (handler: (int -> int) option) =
     domGetPreviousSiblingHandler <- handler
+let setDomGetParentNodeHandler (handler: (int -> int) option) =
+    domGetParentNodeHandler <- handler
 let setDomGetFirstChildHandler (handler: (int -> int) option) =
     domGetFirstChildHandler <- handler
 let setDomGetLastChildHandler (handler: (int -> int) option) =
@@ -1552,6 +1555,20 @@ let private domGetPreviousSiblingCallback (handleVal: int64) : int64 =
                 | None -> 0
             domDebug (sprintf "builtin bridge_previousSibling handle=%d -> %d" handle sibHandle)
             domInt sibHandle
+        | None -> domFailInt()
+    with _ ->
+        domFailInt()
+
+let private domGetParentNodeCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let parentHandle =
+                match domGetParentNodeHandler with
+                | Some handler -> handler handle
+                | None -> 0
+            domDebug (sprintf "builtin bridge_parentNode handle=%d -> %d" handle parentHandle)
+            domInt parentHandle
         | None -> domFailInt()
     with _ ->
         domFailInt()
@@ -1866,6 +1883,7 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin2 jit "bridge_contains" (DomBinaryDelegate(domContainsCallback))
         registerDomBuiltin1 jit "bridge_nextSibling" (DomUnaryDelegate(domGetNextSiblingCallback))
         registerDomBuiltin1 jit "bridge_previousSibling" (DomUnaryDelegate(domGetPreviousSiblingCallback))
+        registerDomBuiltin1 jit "bridge_parentNode" (DomUnaryDelegate(domGetParentNodeCallback))
         registerDomBuiltin1 jit "bridge_firstChild" (DomUnaryDelegate(domGetFirstChildCallback))
         registerDomBuiltin1 jit "bridge_lastChild" (DomUnaryDelegate(domGetLastChildCallback))
         registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
