@@ -1265,8 +1265,13 @@ let mutable private domCreateElementHandler: (string -> int) option = None
 let mutable private domCreateTextNodeHandler: (string -> int) option = None
 let mutable private domAppendChildHandler: (int -> int -> bool) option = None
 let mutable private domRemoveChildHandler: (int -> int -> bool) option = None
+let mutable private domInsertBeforeHandler: (int -> int -> int -> bool) option = None
+let mutable private domReplaceChildHandler: (int -> int -> int -> bool) option = None
 let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
 let mutable private domRemoveAttributeHandler: (int -> string -> bool) option = None
+let mutable private domAddClassHandler: (int -> string -> bool) option = None
+let mutable private domRemoveClassHandler: (int -> string -> bool) option = None
+let mutable private domToggleClassHandler: (int -> string -> bool) option = None
 let mutable private domSetStyleHandler: (int -> string -> string -> bool) option = None
 let mutable private domSetTextContentHandler: (int -> string -> bool) option = None
 let mutable private domSetInnerHtmlHandler: (int -> string -> bool) option = None
@@ -1287,10 +1292,20 @@ let setDomAppendChildHandler (handler: (int -> int -> bool) option) =
     domAppendChildHandler <- handler
 let setDomRemoveChildHandler (handler: (int -> int -> bool) option) =
     domRemoveChildHandler <- handler
+let setDomInsertBeforeHandler (handler: (int -> int -> int -> bool) option) =
+    domInsertBeforeHandler <- handler
+let setDomReplaceChildHandler (handler: (int -> int -> int -> bool) option) =
+    domReplaceChildHandler <- handler
 let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
     domSetAttributeHandler <- handler
 let setDomRemoveAttributeHandler (handler: (int -> string -> bool) option) =
     domRemoveAttributeHandler <- handler
+let setDomAddClassHandler (handler: (int -> string -> bool) option) =
+    domAddClassHandler <- handler
+let setDomRemoveClassHandler (handler: (int -> string -> bool) option) =
+    domRemoveClassHandler <- handler
+let setDomToggleClassHandler (handler: (int -> string -> bool) option) =
+    domToggleClassHandler <- handler
 let setDomSetStyleHandler (handler: (int -> string -> string -> bool) option) =
     domSetStyleHandler <- handler
 let setDomSetTextContentHandler (handler: (int -> string -> bool) option) =
@@ -1407,6 +1422,34 @@ let private domRemoveChildCallback (parentVal: int64) (childVal: int64) : int64 
     with _ ->
         domFailBool()
 
+let private domInsertBeforeCallback (parentVal: int64) (newChildVal: int64) (refChildVal: int64) : int64 =
+    try
+        match domValueToInt32 parentVal, domValueToInt32 newChildVal, domValueToInt32 refChildVal with
+        | Some parentHandle, Some newChildHandle, Some refChildHandle ->
+            let ok =
+                match domInsertBeforeHandler with
+                | Some handler -> handler parentHandle newChildHandle refChildHandle
+                | None -> false
+            domDebug (sprintf "builtin bridge_insertBefore parent=%d new=%d ref=%d ok=%b" parentHandle newChildHandle refChildHandle ok)
+            domBool ok
+        | _ -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domReplaceChildCallback (parentVal: int64) (newChildVal: int64) (oldChildVal: int64) : int64 =
+    try
+        match domValueToInt32 parentVal, domValueToInt32 newChildVal, domValueToInt32 oldChildVal with
+        | Some parentHandle, Some newChildHandle, Some oldChildHandle ->
+            let ok =
+                match domReplaceChildHandler with
+                | Some handler -> handler parentHandle newChildHandle oldChildHandle
+                | None -> false
+            domDebug (sprintf "builtin bridge_replaceChild parent=%d new=%d old=%d ok=%b" parentHandle newChildHandle oldChildHandle ok)
+            domBool ok
+        | _ -> domFailBool()
+    with _ ->
+        domFailBool()
+
 let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
     try
         match domValueToInt32 handleVal with
@@ -1434,6 +1477,51 @@ let private domRemoveAttributeCallback (handleVal: int64) (nameVal: int64) : int
                 | None -> false
             domDebug (sprintf "builtin bridge_removeAttribute handle=%d name=%s ok=%b" handle name ok)
             domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domAddClassCallback (handleVal: int64) (classVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let className = domValueToString classVal
+            let ok =
+                match domAddClassHandler with
+                | Some handler -> handler handle className
+                | None -> false
+            domDebug (sprintf "builtin bridge_addClass handle=%d class=%s ok=%b" handle className ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domRemoveClassCallback (handleVal: int64) (classVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let className = domValueToString classVal
+            let ok =
+                match domRemoveClassHandler with
+                | Some handler -> handler handle className
+                | None -> false
+            domDebug (sprintf "builtin bridge_removeClass handle=%d class=%s ok=%b" handle className ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domToggleClassCallback (handleVal: int64) (classVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let className = domValueToString classVal
+            let added =
+                match domToggleClassHandler with
+                | Some handler -> handler handle className
+                | None -> false
+            domDebug (sprintf "builtin bridge_toggleClass handle=%d class=%s added=%b" handle className added)
+            domBool added
         | None -> domFailBool()
     with _ ->
         domFailBool()
@@ -1543,8 +1631,13 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin1 jit "bridge_createTextNode" (DomUnaryDelegate(domCreateTextNodeCallback))
         registerDomBuiltin2 jit "bridge_appendChild" (DomBinaryDelegate(domAppendChildCallback))
         registerDomBuiltin2 jit "bridge_removeChild" (DomBinaryDelegate(domRemoveChildCallback))
+        registerDomBuiltin3 jit "bridge_insertBefore" (DomTernaryDelegate(domInsertBeforeCallback))
+        registerDomBuiltin3 jit "bridge_replaceChild" (DomTernaryDelegate(domReplaceChildCallback))
         registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
         registerDomBuiltin2 jit "bridge_removeAttribute" (DomBinaryDelegate(domRemoveAttributeCallback))
+        registerDomBuiltin2 jit "bridge_addClass" (DomBinaryDelegate(domAddClassCallback))
+        registerDomBuiltin2 jit "bridge_removeClass" (DomBinaryDelegate(domRemoveClassCallback))
+        registerDomBuiltin2 jit "bridge_toggleClass" (DomBinaryDelegate(domToggleClassCallback))
         registerDomBuiltin3 jit "bridge_setStyle" (DomTernaryDelegate(domSetStyleCallback))
         registerDomBuiltin2 jit "bridge_setTextContent" (DomBinaryDelegate(domSetTextContentCallback))
         registerDomBuiltin2 jit "bridge_setInnerHTML" (DomBinaryDelegate(domSetInnerHtmlCallback))
