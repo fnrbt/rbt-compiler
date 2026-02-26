@@ -178,10 +178,6 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
-    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
-    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
-    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
-    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -223,33 +219,33 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult <- (arrLen <<< 3) ||| 1L    // encode as Smi
                         protoOff <- -1L
                     else
-                        // Array expando lookup: (arrayOff, propHash) -> value
-                        let arrOff = ptr - QMarkers.heapBase()
-                        let mutable idx = (arrOff ^^^ propHash) &&& arrExpandoMask
+                        // Array expando companion lookup: companion object pointer at +4
+                        let companionRaw = int64 (load32i(ptr + 4L))
                         let mutable found = 0L
-                        let mutable probes = 0L
-                        while found = 0L && probes < arrExpandoCap do
-                            let entryAddr = arrExpandoBase + idx * arrExpandoEntrySize
-                            let keyArr = load64i entryAddr
-                            if keyArr = 0L then
-                                found <- -1L
-                            else
-                                let keyMatch =
-                                    if keyArr = arrOff then 1L
-                                    else
-                                        let keyAbs = keyArr + QMarkers.heapBase()
-                                        if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
-                                            store64i entryAddr arrOff |> ignore
-                                            1L
-                                        else 0L
-                                if keyMatch = 1L && load64i(entryAddr + 8L) = propHash then
-                                    earlyResult <- load64i(entryAddr + 16L)
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                            let compAbs = companionRaw + QMarkers.heapBase()
+                            let shapeId = int64 (load32i(compAbs + 4L))
+                            let tableIdx = shapeId >>> 8
+                            let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                            let descAddr = shapeTableBase2 + tableIdx * shapeDescSize
+                            let propCount = int64 (load32i(descAddr + propCountOffset))
+                            let mutable blk = descAddr
+                            let mutable bj = 0L
+                            let mutable ci = 0L
+                            while ci < propCount && found = 0L do
+                                if bj >= maxPB then
+                                    blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                    bj <- 0L
+                                let d = blk + shapeHeaderSize + bj * propDescSize
+                                if load64i(d + descNameHashOffset) = propHash then
+                                    let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
+                                    let v = int64 (load32i(compAbs + 8L + si * 4L))
+                                    earlyResult <- if v = 7L then 3L else v
                                     found <- 1L
                                 else
-                                    idx <- (idx + 1L) &&& arrExpandoMask
-                                    probes <- probes + 1L
-                        if found = 1L then protoOff <- -1L
-                        else protoOff <- arrayProtoOffset
+                                    bj <- bj + 1L
+                                    ci <- ci + 1L
+                        if found = 1L then protoOff <- -1L else protoOff <- arrayProtoOffset
                 elif tag = 3L then
                     // Function: check companion first, then Function.prototype
                     let companionRaw = int64 (load32i(ptr + 8L))
@@ -543,10 +539,6 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let companionSlots2 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize2 = (8L + companionSlots2 * 4L + 7L) &&& ~~~7L
     let maxPB = int64 MaxPropsPerBlock
-    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
-    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
-    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
-    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -578,33 +570,33 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult2 <- (arrLen <<< 3) ||| 1L
                         protoOff2 <- -1L
                     else
-                        // Array expando lookup: (arrayOff, propHash) -> value
-                        let arrOff = ptr2 - QMarkers.heapBase()
-                        let mutable idx = (arrOff ^^^ propHash) &&& arrExpandoMask
+                        // Array expando companion lookup: companion object pointer at +4
+                        let companionRaw = int64 (load32i(ptr2 + 4L))
                         let mutable found = 0L
-                        let mutable probes = 0L
-                        while found = 0L && probes < arrExpandoCap do
-                            let entryAddr = arrExpandoBase + idx * arrExpandoEntrySize
-                            let keyArr = load64i entryAddr
-                            if keyArr = 0L then
-                                found <- -1L
-                            else
-                                let keyMatch =
-                                    if keyArr = arrOff then 1L
-                                    else
-                                        let keyAbs = keyArr + QMarkers.heapBase()
-                                        if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
-                                            store64i entryAddr arrOff |> ignore
-                                            1L
-                                        else 0L
-                                if keyMatch = 1L && load64i(entryAddr + 8L) = propHash then
-                                    earlyResult2 <- load64i(entryAddr + 16L)
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                            let compAbs = companionRaw + QMarkers.heapBase()
+                            let shapeId = int64 (load32i(compAbs + 4L))
+                            let tableIdx = shapeId >>> 8
+                            let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                            let descAddr = shapeTableBase2 + tableIdx * shapeDescSize
+                            let propCount = int64 (load32i(descAddr + propCountOffset))
+                            let mutable blk = descAddr
+                            let mutable bj = 0L
+                            let mutable ci = 0L
+                            while ci < propCount && found = 0L do
+                                if bj >= maxPB then
+                                    blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                    bj <- 0L
+                                let d = blk + shapeHeaderSize + bj * propDescSize
+                                if load64i(d + descNameHashOffset) = propHash then
+                                    let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
+                                    let v = int64 (load32i(compAbs + 8L + si * 4L))
+                                    earlyResult2 <- if v = 7L then 3L else v
                                     found <- 1L
                                 else
-                                    idx <- (idx + 1L) &&& arrExpandoMask
-                                    probes <- probes + 1L
-                        if found = 1L then protoOff2 <- -1L
-                        else protoOff2 <- arrayProtoOffset
+                                    bj <- bj + 1L
+                                    ci <- ci + 1L
+                        if found = 1L then protoOff2 <- -1L else protoOff2 <- arrayProtoOffset
                 elif tag2 = 3L then
                     // Function: check companion first, then Function.prototype
                     let companionRaw = int64 (load32i(ptr2 + 8L))
@@ -964,10 +956,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 
     let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
-    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
-    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
-    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
-    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
     eprintfn "[obj_set_prop] propDescSize=%d descNameHashOffset=%d descSlotIndexOffset=%d descNameStrOffset=%d shapeHeaderSize=%d shapeDescSize=%d" propDescSize descNameHashOffset descSlotIndexOffset descNameStrOffset shapeHeaderSize shapeDescSize
 
     let quot = <@
@@ -1004,11 +992,11 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     let arrLen = (int64 (load32i rawAbsPtr)) >>> 16
                     if idx < arrLen then
                         // In-bounds: write directly
-                        store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
+                        store32i(rawAbsPtr + 8L + idx * 4L) (int32 value) |> ignore
                     else
                         // Extension write: guard against alloc frontier collisions.
                         // Without this relocation step, writes can stomp later heap objects.
-                        let writePos = rawAbsPtr + 4L + idx * 4L
+                        let writePos = rawAbsPtr + 8L + idx * 4L
                         let cur = load64i(ctxAddr + allocPtrOffset)
                         if writePos < cur then
                             // Collision: relocate array to allocation frontier and forward old header.
@@ -1017,85 +1005,192 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newArr = Arr.create newCap
                             let mutable ci = 0L
                             while ci < arrLen do
-                                Arr.set newArr ci (load32i(rawAbsPtr + 4L + ci * 4L))
+                                Arr.set newArr ci (load32i(rawAbsPtr + 8L + ci * 4L))
                                 ci <- ci + 1L
+                            // Preserve per-array companion pointer (+4 slot) on relocation.
+                            store32i (newArr + 4L) (load32i(rawAbsPtr + 4L)) |> ignore
                             Arr.set newArr idx (int32 value)
                             Arr.setLength newArr newLen
-                            let newEnd = newArr + 4L + newCap * 4L
+                            let newEnd = newArr + 8L + newCap * 4L
                             let newAligned = (newEnd + 7L) &&& -8L
                             store64i(ctxAddr + allocPtrOffset) newAligned |> ignore
-                            // Preserve array expando properties across relocation by aliasing
-                            // old key -> new key (keep old key too, because locals may still hold it).
-                            let oldArrOff = rawAbsPtr - QMarkers.heapBase()
-                            let newArrOff = newArr - QMarkers.heapBase()
-                            if newArrOff <> oldArrOff then
-                                let mutable remapI = 0L
-                                while remapI < arrExpandoCap do
-                                    let srcAddr = arrExpandoBase + remapI * arrExpandoEntrySize
-                                    if load64i srcAddr = oldArrOff then
-                                        let h = load64i (srcAddr + 8L)
-                                        let v = load64i (srcAddr + 16L)
-                                        let mutable insIdx = (newArrOff ^^^ h) &&& arrExpandoMask
-                                        let mutable insProbes = 0L
-                                        let mutable inserted = 0L
-                                        while inserted = 0L && insProbes < arrExpandoCap do
-                                            let dstAddr = arrExpandoBase + insIdx * arrExpandoEntrySize
-                                            let dstKey = load64i dstAddr
-                                            if dstKey = 0L || (dstKey = newArrOff && load64i(dstAddr + 8L) = h) then
-                                                store64i dstAddr newArrOff |> ignore
-                                                store64i (dstAddr + 8L) h |> ignore
-                                                store64i (dstAddr + 16L) v |> ignore
-                                                inserted <- 1L
-                                            else
-                                                insIdx <- (insIdx + 1L) &&& arrExpandoMask
-                                                insProbes <- insProbes + 1L
-                                    remapI <- remapI + 1L
                             store32i rawAbsPtr (int32 7L) |> ignore
                             let newOffset = int32 (newArr - QMarkers.heapBase())
                             store32i (rawAbsPtr + 4L) newOffset |> ignore
                         else
                             // No collision: write in place and grow length.
-                            store32i(rawAbsPtr + 4L + idx * 4L) (int32 value) |> ignore
+                            store32i(rawAbsPtr + 8L + idx * 4L) (int32 value) |> ignore
                             let newLen = idx + 1L
                             let oldHeader = int64 (load32i rawAbsPtr)
                             let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
                             store32i rawAbsPtr (int32 newHeader) |> ignore
-                            let pastEnd = rawAbsPtr + 4L + newLen * 4L
+                            let pastEnd = rawAbsPtr + 8L + newLen * 4L
                             let aligned = (pastEnd + 7L) &&& -8L
                             if aligned > cur then
                                 store64i(ctxAddr + allocPtrOffset) aligned |> ignore
                     value
                 else
-                    // Non-numeric key: store in array expando table (arrayOff + propHash -> value)
-                    let rec hashLoopA (iA: int64) (hA: int64) : int64 =
-                        if iA < strLen then hashLoopA (iA + 1L) ((hA ^^^ (Str.get s iA)) * 0x100000001b3L)
-                        else hA
-                    let hashA = hashLoopA 0L (~~~0x340d631b7bdddcdaL)
-                    let arrOff = rawAbsPtr - QMarkers.heapBase()
-                    let mutable idx = (arrOff ^^^ hashA) &&& arrExpandoMask
-                    let mutable doneSet = 0L
-                    let mutable probes = 0L
-                    while doneSet = 0L && probes < arrExpandoCap do
-                        let entryAddr = arrExpandoBase + idx * arrExpandoEntrySize
-                        let keyArr = load64i entryAddr
-                        let keyMatch =
-                            if keyArr = arrOff then 1L
-                            elif keyArr <> 0L then
-                                let keyAbs = keyArr + QMarkers.heapBase()
-                                if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
-                                    store64i entryAddr arrOff |> ignore
-                                    1L
-                                else 0L
-                            else 0L
-                        if keyArr = 0L || (keyMatch = 1L && load64i(entryAddr + 8L) = hashA) then
-                            store64i entryAddr arrOff |> ignore
-                            store64i (entryAddr + 8L) hashA |> ignore
-                            store64i (entryAddr + 16L) value |> ignore
-                            doneSet <- 1L
+                    // Non-numeric key: store on per-array companion object at +4.
+                    let companionRaw = int64 (load32i(rawAbsPtr + 4L))
+                    let companionOff =
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
                         else
-                            idx <- (idx + 1L) &&& arrExpandoMask
-                            probes <- probes + 1L
-                    value
+                            let allocPtr = load64i(ctxAddr + allocPtrOffset)
+                            let companionSize = (8L + companionSlots * 4L + 7L) &&& ~~~7L
+                            let newAllocPtr = allocPtr + companionSize
+                            store64i(ctxAddr + allocPtrOffset) newAllocPtr |> ignore
+                            let companionHeader = 2L ||| (0x42L <<< 8) ||| (companionSlots <<< 16)
+                            store32i(allocPtr) (int32 companionHeader) |> ignore
+                            store32i(allocPtr + 4L) 0 |> ignore
+                            let mutable czi = 8L
+                            while czi < companionSize do
+                                store64i (allocPtr + czi) 0L |> ignore
+                                czi <- czi + 8L
+                            let heapBase = load64i(ctxAddr + heapBaseOffset)
+                            let cOff = allocPtr - heapBase
+                            store32i(rawAbsPtr + 4L) (int32 cOff) |> ignore
+                            cOff
+                    // Hash property name
+                    let s2 = Str.open_ (int32 nameStr)
+                    let strLen2 = Str.length s2
+                    let rec hashLoop2 (i2: int64) (h2: int64) : int64 =
+                        if i2 < strLen2 then hashLoop2 (i2 + 1L) ((h2 ^^^ (Str.get s2 i2)) * 0x100000001b3L)
+                        else h2
+                    let hash2 = hashLoop2 0L (~~~0x340d631b7bdddcdaL)
+                    let compAbs = companionOff + QMarkers.heapBase()
+                    let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                    let compShapeId = int64 (load32i(compAbs + 4L))
+                    let compTableIdx = compShapeId >>> 8
+                    let compDescAddr = shapeTableBase2 + compTableIdx * shapeDescSize
+                    let compPropCount = int64 (load32i(compDescAddr + propCountFieldOffset))
+                    let rec scanCompA (blk: int64) (bj: int64) (j: int64) : int64 =
+                        if j < compPropCount then
+                            if bj >= maxPB then
+                                let nextBlk = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                scanCompA nextBlk 0L j
+                            else
+                                let desc = blk + shapeHeaderSize + bj * propDescSize
+                                if load64i(desc + descNameHashOffset) = hash2 then
+                                    let rawSI2 = int64 (load32i(desc + descSlotIndexOffset))
+                                    let si = rawSI2 &&& 0xFFFFL
+                                    let pFlags2 = (rawSI2 >>> 16) &&& 0xFFL
+                                    if (pFlags2 &&& 16L) <> 0L then
+                                        let sph2 =
+                                            let hh0 = (~~~0x340d631b7bdddcdaL ^^^ 95L) * 0x100000001b3L
+                                            let hh1 = (hh0 ^^^ 95L) * 0x100000001b3L
+                                            let hh2 = (hh1 ^^^ 115L) * 0x100000001b3L
+                                            let hh3 = (hh2 ^^^ 101L) * 0x100000001b3L
+                                            let hh4 = (hh3 ^^^ 116L) * 0x100000001b3L
+                                            (hh4 ^^^ 95L) * 0x100000001b3L
+                                        let s5 = Str.open_ (int32 nameStr)
+                                        let sl5 = Str.length s5
+                                        let rec shl5 (i5: int64) (h5: int64) : int64 =
+                                            if i5 < sl5 then shl5 (i5 + 1L) ((h5 ^^^ (Str.get s5 i5)) * 0x100000001b3L)
+                                            else h5
+                                        let sHash2 = shl5 0L sph2
+                                        let rec findSetterCompA (sb: int64) (sbj: int64) (sj: int64) : int64 =
+                                            if sj < compPropCount then
+                                                if sbj >= maxPB then
+                                                    findSetterCompA (load64i(sb + shapeHeaderSize + maxPB * propDescSize)) 0L sj
+                                                else
+                                                    let sd2 = sb + shapeHeaderSize + sbj * propDescSize
+                                                    if load64i(sd2 + descNameHashOffset) = sHash2 then
+                                                        let sSI2 = (int64 (load32i(sd2 + descSlotIndexOffset))) &&& 0xFFFFL
+                                                        int64 (load32i(compAbs + 8L + sSI2 * 4L))
+                                                    else findSetterCompA sb (sbj + 1L) (sj + 1L)
+                                            else int64 (load32i(compAbs + 8L + si * 4L))
+                                        let setterFn2 = findSetterCompA compDescAddr 0L 0L
+                                        store64i(ctxAddr + accessorSetterFnOffset) setterFn2 |> ignore
+                                        store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                        store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                                        0x7L
+                                    else
+                                        store32i(compAbs + 8L + si * 4L) (int32 value) |> ignore
+                                        value
+                                else scanCompA blk (bj + 1L) (j + 1L)
+                        else -1L
+                    let existingComp = scanCompA compDescAddr 0L 0L
+                    if existingComp >= 0L then existingComp
+                    else
+                        let transAreaBase3 = compDescAddr + transitionAreaOffsetL
+                        let transCount3 = int64 (load32i transAreaBase3)
+                        let rec findTransCompA (ti3: int64) : int64 =
+                            if ti3 < transCount3 && ti3 < maxTransitionsL then
+                                if load64i(transAreaBase3 + 8L + ti3 * 16L) = hash2 then
+                                    load64i(transAreaBase3 + 8L + ti3 * 16L + 8L)
+                                else findTransCompA (ti3 + 1L)
+                            else -1L
+                        let cachedCompIdx = findTransCompA 0L
+                        if cachedCompIdx >= 0L then
+                            let childShapeId3 = (cachedCompIdx <<< 8) ||| heapTagObject
+                            store32i(compAbs + 4L) (int32 childShapeId3) |> ignore
+                            let hasProtoSlot3c = int64 (load32i(compDescAddr + flagsFieldOffset)) &&& 1L
+                            let slotIdx3c = compPropCount + hasProtoSlot3c
+                            store32i(compAbs + 8L + slotIdx3c * 4L) (int32 value) |> ignore
+                            value
+                        else
+                            let newShapeCounter2 = load64i(ctxAddr + shapeCountOffset)
+                            store64i(ctxAddr + shapeCountOffset) (newShapeCounter2 + 1L) |> ignore
+                            let newShapeId2 = (newShapeCounter2 <<< 8) ||| heapTagObject
+                            let newDescAddr2 = shapeTableBase2 + newShapeCounter2 * shapeDescSize
+                            let newPropCount2 = compPropCount + 1L
+                            store32i(newDescAddr2 + propCountFieldOffset) (int32 newPropCount2) |> ignore
+                            let hasProtoSlot2 = int64 (load32i(compDescAddr + flagsFieldOffset)) &&& 1L
+                            let rawSize2 = 8L + (newPropCount2 + hasProtoSlot2) * 4L
+                            store32i(newDescAddr2 + objectSizeFieldOffset) (int32 ((rawSize2 + 7L) &&& ~~~7L)) |> ignore
+                            let oldFlags2 = int64 (load32i(compDescAddr + flagsFieldOffset))
+                            let newFlags2 = oldFlags2
+                            store32i(newDescAddr2 + flagsFieldOffset) (int32 newFlags2) |> ignore
+                            let oldCellIdx2 = int64 (load32i(compDescAddr + validityCellIdxFieldOffset))
+                            if oldCellIdx2 > 0L then
+                                store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdx2) 0 |> ignore
+                                ()
+                            store32i(newDescAddr2 + validityCellIdxFieldOffset) 0 |> ignore
+                            let mutable srcBlk2 = compDescAddr
+                            let mutable srcJ2 = 0L
+                            let mutable dstBlk2 = newDescAddr2
+                            let mutable dstJ2 = 0L
+                            let mutable ci2 = 0L
+                            while ci2 < compPropCount do
+                                if srcJ2 >= maxPB then
+                                    srcBlk2 <- load64i(srcBlk2 + shapeHeaderSize + maxPB * propDescSize)
+                                    srcJ2 <- 0L
+                                if dstJ2 >= maxPB then
+                                    let ovIdx = load64i(ctxAddr + shapeCountOffset)
+                                    store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
+                                    let ovAddr = load64i(ctxAddr + shapeTableOffset) + ovIdx * shapeDescSize
+                                    store64i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize) ovAddr |> ignore
+                                    store32i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize + descSlotIndexOffset) 0xFFFF |> ignore
+                                    dstBlk2 <- ovAddr
+                                    dstJ2 <- 0L
+                                let srcDesc2 = srcBlk2 + shapeHeaderSize + srcJ2 * propDescSize
+                                let dstDesc2 = dstBlk2 + shapeHeaderSize + dstJ2 * propDescSize
+                                store64i(dstDesc2 + descNameHashOffset) (load64i(srcDesc2 + descNameHashOffset)) |> ignore
+                                store32i(dstDesc2 + descSlotIndexOffset) (load32i(srcDesc2 + descSlotIndexOffset)) |> ignore
+                                store32i(dstDesc2 + descNameStrOffset) (load32i(srcDesc2 + descNameStrOffset)) |> ignore
+                                srcJ2 <- srcJ2 + 1L
+                                dstJ2 <- dstJ2 + 1L
+                                ci2 <- ci2 + 1L
+                            if dstJ2 >= maxPB then
+                                let ovIdx2 = load64i(ctxAddr + shapeCountOffset)
+                                store64i(ctxAddr + shapeCountOffset) (ovIdx2 + 1L) |> ignore
+                                let ovAddr2 = load64i(ctxAddr + shapeTableOffset) + ovIdx2 * shapeDescSize
+                                store64i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize) ovAddr2 |> ignore
+                                store32i(dstBlk2 + shapeHeaderSize + maxPB * propDescSize + descSlotIndexOffset) 0xFFFF |> ignore
+                                dstBlk2 <- ovAddr2
+                                dstJ2 <- 0L
+                            let newPropDesc2 = dstBlk2 + shapeHeaderSize + dstJ2 * propDescSize
+                            let newSlotIdx2 = compPropCount + hasProtoSlot2
+                            store64i(newPropDesc2 + descNameHashOffset) hash2 |> ignore
+                            store32i(newPropDesc2 + descSlotIndexOffset) (int32 newSlotIdx2) |> ignore
+                            store32i(newPropDesc2 + descNameStrOffset) (int32 nameStr) |> ignore
+                            store32i(compAbs + 4L) (int32 newShapeId2) |> ignore
+                            store32i(compAbs + 8L + newSlotIdx2 * 4L) (int32 value) |> ignore
+                            if transCount3 < maxTransitionsL then
+                                store64i(transAreaBase3 + 8L + transCount3 * 16L) hash2 |> ignore
+                                store64i(transAreaBase3 + 8L + transCount3 * 16L + 8L) newShapeCounter2 |> ignore
+                                store32i transAreaBase3 (int32 (transCount3 + 1L)) |> ignore
+                            value
 
             // Check if target is a function (tag=3) — redirect to companion object
             elif headerTag = 3L then
@@ -1581,10 +1676,6 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let companionSlots3 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize3 = (8L + companionSlots3 * 4L + 7L) &&& ~~~7L
     let maxPB = int64 MaxPropsPerBlock
-    let arrExpandoBase = Js.Runtime.Context.getArrayExpandoTableBase()
-    let arrExpandoMask = Js.Runtime.Context.getArrayExpandoTableMask()
-    let arrExpandoCap = int64 Js.Runtime.Context.ArrayExpandoCapacity
-    let arrExpandoEntrySize = int64 Js.Runtime.Context.ArrayExpandoEntrySize
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -1639,9 +1730,9 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             pi <- pi + 1L
                         if valid = 1L && idx < arrLen then
                             // Return element (32-bit value at offset 4 + idx*4)
-                            int64 (load32i(absPtr + 4L + idx * 4L))
+                            int64 (load32i(absPtr + 8L + idx * 4L))
                         else
-                            // Not numeric/out of bounds: check array expando table first
+                            // Not numeric/out of bounds: check array expando companion first
                             let rec hashLoop2 (i: int64) (h: int64) : int64 =
                                 if i < strLen then
                                     let ch = Str.get s i
@@ -1649,34 +1740,33 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                     hashLoop2 (i + 1L) h'
                                 else h
                             let hash2 = hashLoop2 0L (~~~0x340d631b7bdddcdaL)
-                            let arrOff = absPtr - QMarkers.heapBase()
                             let mutable expVal = 3L
-                            let mutable idx2 = (arrOff ^^^ hash2) &&& arrExpandoMask
-                            let mutable probes2 = 0L
-                            let mutable searching2 = 1L
-                            while searching2 = 1L && probes2 < arrExpandoCap do
-                                let entryAddr = arrExpandoBase + idx2 * arrExpandoEntrySize
-                                let keyArr = load64i entryAddr
-                                if keyArr = 0L then
-                                    searching2 <- 0L
-                                else
-                                    let keyMatch =
-                                        if keyArr = arrOff then 1L
-                                        else
-                                            let keyAbs = keyArr + QMarkers.heapBase()
-                                            if load32i keyAbs = int32 7L && int64 (load32i(keyAbs + 4L)) = arrOff then
-                                                store64i entryAddr arrOff |> ignore
-                                                1L
-                                            else 0L
-                                    if keyMatch = 1L && load64i(entryAddr + 8L) = hash2 then
-                                        expVal <- load64i(entryAddr + 16L)
-                                        searching2 <- 0L
+                            let companionRaw = int64 (load32i(absPtr + 4L))
+                            if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                                let compAbs = companionRaw + QMarkers.heapBase()
+                                let shapeIdC = int64 (load32i(compAbs + 4L))
+                                let tableIndexC = shapeIdC >>> 8
+                                let shapeTableBaseC = load64i(ctxAddr + shapeTableOffset)
+                                let descAddrC = shapeTableBaseC + tableIndexC * shapeDescSize
+                                let propCountC = int64 (load32i(descAddrC + propCountFieldOffset))
+                                let mutable blkC = descAddrC
+                                let mutable bjC = 0L
+                                let mutable ciC = 0L
+                                while ciC < propCountC && expVal = 3L do
+                                    if bjC >= maxPB then
+                                        blkC <- load64i(blkC + shapeHeaderSize + maxPB * propDescSize)
+                                        bjC <- 0L
+                                    let pdC = blkC + shapeHeaderSize + bjC * propDescSize
+                                    if load64i(pdC + descNameHashOffset) = hash2 then
+                                        let siC = (int64 (load32i(pdC + descSlotIndexOffset))) &&& 0xFFFFL
+                                        let vv = int64 (load32i(compAbs + 8L + siC * 4L))
+                                        expVal <- if vv = 7L then 3L else vv
                                     else
-                                        idx2 <- (idx2 + 1L) &&& arrExpandoMask
-                                        probes2 <- probes2 + 1L
+                                        bjC <- bjC + 1L
+                                        ciC <- ciC + 1L
                             if expVal <> 3L then expVal
                             else
-                            // Not in expando table — look up Array.prototype
+                            // Not on companion — look up Array.prototype
                             let arrProtoOff = load64i(ctxAddr + arrayProtoOffset)
                             if arrProtoOff <> 0L && (arrProtoOff &&& 7L) = 0L then
                                 let arrProtoAbs = arrProtoOff + QMarkers.heapBase()
@@ -2151,7 +2241,7 @@ let createObjEntriesBuiltin (ctxAddr: int64) : Builtin =
                         Arr.set pair 0L nameStr
                         Arr.set pair 1L value
                         let pairVal = Arr.finish pair
-                        store32i (outerBase + 4L + i * 4L) pairVal |> ignore
+                        store32i (outerBase + 8L + i * 4L) pairVal |> ignore
                         bj <- bj + 1L
                         i <- i + 1L
                     int64 (toOffset outerBase)
@@ -2976,7 +3066,7 @@ let createJsonWriteArrBuiltin () : Builtin =
                 if i > 0L then
                     store16i (buf + 4L + wp * 2L) 44L |> ignore
                     wp <- wp + 1L
-                let elem = int64 (load32i (absPtr + 4L + i * 4L))
+                let elem = int64 (load32i (absPtr + 8L + i * 4L))
                 let newPos = jsonWrite buf wp elem
                 if newPos = -1L then
                     store16i (buf + 4L + wp * 2L) 110L |> ignore

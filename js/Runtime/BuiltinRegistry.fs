@@ -683,20 +683,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     Arr.set a i value
                 else
                     // Extension write: check for collision like method_arr_push
-                    let writePos = a + 4L + i * 4L
+                    let writePos = a + 8L + i * 4L
                     let cur = allocPtr()
                     if writePos < cur then
                         // Collision: relocate array to allocation frontier
                         let newLen = i + 1L
                         let newCap = if newLen < 4L then 8L else newLen * 2L
                         let newArr = Arr.create newCap
+                        store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
                         let mutable ci = 0L
                         while ci < len do
                             Arr.set newArr ci (Arr.get a ci)
                             ci <- ci + 1L
                         Arr.set newArr i value
                         Arr.setLength newArr newLen
-                        let newEnd = newArr + 4L + newCap * 4L
+                        let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
                         store32i a (int32 7L) |> ignore
@@ -720,12 +721,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "arr_push" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
-            let writePos = a + 4L + oldLen * 4L
+            let writePos = a + 8L + oldLen * 4L
             let cur = allocPtr()
             if writePos < cur then
                 // Collision: relocate array
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
                 let newArr = Arr.create newCap
+                store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
                 let mutable ci = 0L
                 while ci < oldLen do
                     Arr.set newArr ci (Arr.get a ci)
@@ -733,7 +735,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.set newArr oldLen value
                 let newLen = oldLen + 1L
                 Arr.setLength newArr newLen
-                let newEnd = newArr + 4L + newCap * 4L
+                let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 store32i a (int32 7L) |> ignore
@@ -744,7 +746,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.set a oldLen value
                 let newLen = oldLen + 1L
                 Arr.setLength a newLen
-                let pastEnd = a + 4L + newLen * 4L
+                let pastEnd = a + 8L + newLen * 4L
                 let aligned = (pastEnd + 7L) &&& -8L
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -807,13 +809,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_arr_push" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
-            let writePos = a + 4L + oldLen * 4L
+            let writePos = a + 8L + oldLen * 4L
             let cur = allocPtr()
             if writePos < cur then
                 // Collision: another object was allocated after this array.
                 // Relocate to a new array at the allocation frontier.
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
                 let newArr = Arr.create newCap
+                store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
                 // Copy existing elements
                 let mutable ci = 0L
                 while ci < oldLen do
@@ -824,7 +827,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newLen = oldLen + 1L
                 Arr.setLength newArr newLen
                 // Bump alloc pointer past the new array's full capacity
-                let newEnd = newArr + 4L + newCap * 4L
+                let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 // Write forwarding marker at old location: tag=7 at byte 0, new heap offset at +4
@@ -837,7 +840,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.set a oldLen value
                 let newLen = oldLen + 1L
                 Arr.setLength a newLen
-                let pastEnd = a + 4L + newLen * 4L
+                let pastEnd = a + 8L + newLen * 4L
                 let aligned = (pastEnd + 7L) &&& -8L
                 if aligned > cur then
                     allocPtrSet aligned |> ignore

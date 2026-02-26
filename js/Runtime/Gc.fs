@@ -33,12 +33,14 @@ let ForwardingMarker = 0x7FFFFFFF
 
 /// Compute object size in bytes from uniform header (inline in QuoteLang)
 /// tag = header & 0xFF, slotCount = (header >>> 16) & 0xFFFF
-/// tag 0 → 16; tag 1 → align8(4 + slotCount*2); tag 2/3/4 → align8(4 + slotCount*4)
+/// tag 0 → 16; tag 1 → align8(4 + slotCount*2); tag 2/3 → align8(4 + slotCount*4)
+/// tag 4 (array) reserves +4 for expando companion pointer: align8(8 + slotCount*4)
 let objectSizeFromHeader (header: int64) : int64 =
     let tag = header &&& 0xFFL
     let slotCount = (header >>> 16) &&& 0xFFFFL
     if tag = 0L then 16L
     elif tag = 1L then (4L + slotCount * 2L + 7L) &&& ~~~7L
+    elif tag = 4L then (8L + slotCount * 4L + 7L) &&& ~~~7L
     elif tag = 5L then 8L  // Box: [header:4][value:4] = 8 bytes
     else (4L + slotCount * 4L + 7L) &&& ~~~7L
 
@@ -353,7 +355,7 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
             match tag with
             | 2 -> struct(8, max 0 (slotCount - 1))  // Object: skip shapeId at +4
             | 3 -> struct(8, max 0 (slotCount - 1))  // Function: skip funcTable SMI at +4
-            | 4 -> struct(4, slotCount)               // Array: all slots
+            | 4 -> struct(4, slotCount + 1)           // Array: expando slot + elements
             | 5 -> struct(4, 1)                       // Box: one slot at offset 4
             | _ -> struct(0, 0)                       // Number/String: no scan
 

@@ -2102,7 +2102,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit([| 0xEBuy; 0xF3uy |])                     // jmp .fwd_check (-13 bytes)
     // .not_fwd: RAX now points to the actual (non-forwarded) array
     // Array header: [tag:8][flags:8][count:16] packed in first 4 bytes
-    // Elements start at offset 4: [elem0:4][elem1:4]...
+    // Array slot at +4 stores expando companion pointer (compressed or 0).
+    // Elements start at offset 8: [elem0:4][elem1:4]...
     buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)    // RDI = header word (32-bit, zero-extended)
     buf.Emit(X64.shrImm Reg.RDI 16)                   // RDI = element count (upper 16 bits)
 
@@ -2112,11 +2113,11 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.jeRel32 0)                           // JE .zero_len (patch later)
 
     // Push array elements in reverse order: args[len-1]..args[0]
-    // Element i is at [RAX + 4 + i*4], 32-bit sign-extended to 64-bit
+    // Element i is at [RAX + 8 + i*4], 32-bit sign-extended to 64-bit
     // Start from i = len-1, go down to 0
     // R8 = loop counter (starts at len-1)
-    // R9 = base of elements (RAX + 4)
-    buf.Emit(X64.addImm32 Reg.RAX 4)                 // RAX = base of elements
+    // R9 = base of elements (RAX + 8)
+    buf.Emit(X64.addImm32 Reg.RAX 8)                 // RAX = base of elements
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.subImm32 Reg.R8 1)                  // R8 = len - 1
 
@@ -2459,8 +2460,6 @@ let initHeapState () =
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     // Initialize console output buffer
     Js.Runtime.Context.initConsoleOutput()
-    // Clear per-run array expando table (arrayOffset + propHash -> value)
-    Js.Runtime.Context.initArrayExpandoTable()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.

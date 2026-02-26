@@ -286,36 +286,6 @@ let readCtx32 (offset: int) : int32 = Marshal.ReadInt32(contextPtr + nativeint o
 let writeCtx32 (offset: int) (value: int32) = Marshal.WriteInt32(contextPtr + nativeint offset, value)
 
 // ============================================================================
-// Array expando table (non-index properties on arrays)
-// ============================================================================
-
-[<Literal>]
-let ArrayExpandoEntrySize = 24  // [arrayOff:i64][propHash:i64][value:i64]
-
-[<Literal>]
-let ArrayExpandoCapacity = 8192  // must stay power-of-two
-
-let mutable private arrayExpandoTablePtr = 0n
-
-let private ensureArrayExpandoTableAllocated () =
-    if arrayExpandoTablePtr = 0n then
-        let totalBytes = ArrayExpandoCapacity * ArrayExpandoEntrySize
-        arrayExpandoTablePtr <- Marshal.AllocHGlobal(totalBytes)
-
-let initArrayExpandoTable () =
-    let totalBytes = ArrayExpandoCapacity * ArrayExpandoEntrySize
-    ensureArrayExpandoTableAllocated()
-    for i in 0..totalBytes-1 do
-        Marshal.WriteByte(arrayExpandoTablePtr + nativeint i, 0uy)
-
-let getArrayExpandoTableBase () : int64 =
-    ensureArrayExpandoTableAllocated()
-    int64 arrayExpandoTablePtr
-
-let getArrayExpandoTableMask () : int64 =
-    int64 (ArrayExpandoCapacity - 1)
-
-// ============================================================================
 // Inline Cache Data Structures
 // ============================================================================
 

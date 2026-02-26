@@ -1404,19 +1404,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (argImp, _, env') = compileExpr env arg
         (HL.Op(IShrU W64, [HL.Load(W32, argImp); HL.Lit (HL.LInt 16L)]), TInt64, env')
 
-    // Arr.get: int64 → int64 → int64 (load32 at offset 4 + i*4)
+    // Arr.get: int64 → int64 → int64 (load32 at offset 8 + i*4)
     | Call(None, mi, [aExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
         let (iImp, _, env'') = compileExpr env' iExpr
-        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
+        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
         (HL.Load(W32, addr), TInt64, env'')
 
-    // Arr.set: int64 → int64 → int64 → unit (store32 at offset 4 + i*4)
+    // Arr.set: int64 → int64 → int64 → unit (store32 at offset 8 + i*4)
     | Call(None, mi, [aExpr; iExpr; vExpr]) when mi.Name = "set" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
         let (iImp, _, env'') = compileExpr env' iExpr
         let (vImp, _, env''') = compileExpr env'' vExpr
-        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
+        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
         (HL.Store(W32, addr, vImp), TInt64, env''')
 
     // Arr.setLength: int64 → int64 → unit (update upper 16 bits of header)
@@ -1428,7 +1428,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let newHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nImp; HL.Lit (HL.LInt 16L)])])
         (HL.Store(W32, aImp, newHeader), TInt64, env'')
 
-    // Arr.create: int64 → int64 (alloc + write uniform header, return absolute ptr)
+    // Arr.create: int64 → int64 (alloc + write uniform header + expando ptr, return absolute ptr)
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
         let (countImp, _, env') = compileExpr env countExpr
         let v = "__arr_alloc"
@@ -1436,15 +1436,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
         (HL.Let([v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var v, header),
-                HL.Var v)), TInt64, env')
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt 0L)),
+                    HL.Var v))), TInt64, env')
 
-    // Arr.finish: int64 → int64 (read len from header, align(4+len*4), bump alloc, return offset)
+    // Arr.finish: int64 → int64 (read len from header, align(8+len*4), bump alloc, return offset)
     // Only bumps alloc pointer forward — never backward.  This prevents arr_push
     // from overwriting objects allocated after the array.
     | Call(None, mi, [aExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
         let len = HL.Op(IShrU W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 16L)])
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let newEnd = HL.Op(IAdd W64, [aImp; aligned])
         let v = "__arrfin_cur"
@@ -1465,8 +1466,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (lenImp, _, e5) = compileExpr e4 lenExpr
         let iVar = "__arrcopy_i"
         let endVar = "__arrcopy_len"
-        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
-        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
+        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
+        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var iVar]); HL.Lit (HL.LInt 4L)])])])
         let copyOne = HL.Store(W32, dstAddr, HL.Load(W32, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var iVar; HL.Var endVar]),
