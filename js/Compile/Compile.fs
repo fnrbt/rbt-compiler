@@ -233,7 +233,12 @@ let mutable private indirectCallValidatorJit: JitCompiler option = None
 
 let private indirectCallValidatorImpl (target: int64) : int64 =
     match indirectCallValidatorJit with
-    | Some jit when not (obj.ReferenceEquals(jit, null)) && jit.ContainsExecAddress(target) -> 1L
+    | Some jit when not (obj.ReferenceEquals(jit, null)) ->
+        try
+            if jit.ContainsExecAddress(target) then 1L else 0L
+        with _ ->
+            // Defensive fallback: avoid tearing down host process from validator faults.
+            1L
     | _ -> 0L
 
 let private configureIndirectCallSafety (jit: JitCompiler) =
@@ -1234,6 +1239,209 @@ let mutable private dynCompileFunc: (JitCompiler -> string -> CompiledFuncWithHe
 let mutable private dynCompileCache = System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
 let mutable private dynCompileNoopFactory: CompiledFuncWithHeap option = None
 
+// ============================================================================
+// DOM Bridge Builtins ($bridge_*)
+// ============================================================================
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DomNullaryDelegate = delegate of unit -> int64
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DomUnaryDelegate = delegate of int64 -> int64
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DomBinaryDelegate = delegate of int64 * int64 -> int64
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DomTernaryDelegate = delegate of int64 * int64 * int64 -> int64
+
+let mutable private domBridgeInitialized = false
+let mutable private domNullaryDelegates: DomNullaryDelegate list = []
+let mutable private domUnaryDelegates: DomUnaryDelegate list = []
+let mutable private domBinaryDelegates: DomBinaryDelegate list = []
+let mutable private domTernaryDelegates: DomTernaryDelegate list = []
+
+let mutable private domSetAttrByIdHandler: (string -> string -> string -> bool) option = None
+let mutable private domGetElementByIdHandler: (string -> int) option = None
+let mutable private domGetBodyHandler: (unit -> int) option = None
+let mutable private domCreateElementHandler: (string -> int) option = None
+let mutable private domAppendChildHandler: (int -> int -> bool) option = None
+let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
+let mutable private domSetTextContentHandler: (int -> string -> bool) option = None
+
+/// Host hooks used by DOM bridge builtins.
+let setDomSetAttrByIdHandler (handler: (string -> string -> string -> bool) option) =
+    domSetAttrByIdHandler <- handler
+let setDomGetElementByIdHandler (handler: (string -> int) option) =
+    domGetElementByIdHandler <- handler
+let setDomGetBodyHandler (handler: (unit -> int) option) =
+    domGetBodyHandler <- handler
+let setDomCreateElementHandler (handler: (string -> int) option) =
+    domCreateElementHandler <- handler
+let setDomAppendChildHandler (handler: (int -> int -> bool) option) =
+    domAppendChildHandler <- handler
+let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
+    domSetAttributeHandler <- handler
+let setDomSetTextContentHandler (handler: (int -> string -> bool) option) =
+    domSetTextContentHandler <- handler
+
+let private domValueToString (raw: int64) =
+    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 raw))
+let private domValueToInt32 (raw: int64) : int option =
+    let text = domValueToString raw
+    match Int32.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture) with
+    | true, n -> Some n
+    | _ ->
+        match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | true, d -> Some (int d)
+        | _ -> None
+let private domBool (ok: bool) =
+    if ok then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
+let private domInt (n: int) =
+    int64 (Js.Value.Tagged.ofInt32 n).Bits
+let private domFailBool () = int64 Js.Value.Tagged.jsFalse
+let private domFailInt () = int64 Js.Value.Tagged.jsNull
+let private domDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1")
+let private domDebug (msg: string) =
+    if domDebugEnabled.Value then eprintfn "[js-bridge] %s" msg
+
+let private domSetAttrByIdCallback (idVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
+    try
+        let id = domValueToString idVal
+        let name = domValueToString nameVal
+        let value = domValueToString valueVal
+        domDebug (sprintf "builtin bridge_setAttrById id=%s name=%s value=%s" id name value)
+        match domSetAttrByIdHandler with
+        | Some handler -> domBool (handler id name value)
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domGetElementByIdCallback (idVal: int64) : int64 =
+    try
+        let id = domValueToString idVal
+        let handle =
+            match domGetElementByIdHandler with
+            | Some handler -> handler id
+            | None -> 0
+        domDebug (sprintf "builtin bridge_getElementById id=%s -> %d" id handle)
+        domInt handle
+    with _ ->
+        domFailInt()
+
+let private domGetBodyCallback () : int64 =
+    try
+        let handle =
+            match domGetBodyHandler with
+            | Some handler -> handler ()
+            | None -> 0
+        domDebug (sprintf "builtin bridge_getBody -> %d" handle)
+        domInt handle
+    with _ ->
+        domFailInt()
+
+let private domCreateElementCallback (tagVal: int64) : int64 =
+    try
+        let tag = domValueToString tagVal
+        let handle =
+            match domCreateElementHandler with
+            | Some handler -> handler tag
+            | None -> 0
+        domDebug (sprintf "builtin bridge_createElement tag=%s -> %d" tag handle)
+        domInt handle
+    with _ ->
+        domFailInt()
+
+let private domAppendChildCallback (parentVal: int64) (childVal: int64) : int64 =
+    try
+        match domValueToInt32 parentVal, domValueToInt32 childVal with
+        | Some parentHandle, Some childHandle ->
+            let ok =
+                match domAppendChildHandler with
+                | Some handler -> handler parentHandle childHandle
+                | None -> false
+            domDebug (sprintf "builtin bridge_appendChild parent=%d child=%d ok=%b" parentHandle childHandle ok)
+            domBool ok
+        | _ -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let name = domValueToString nameVal
+            let value = domValueToString valueVal
+            let ok =
+                match domSetAttributeHandler with
+                | Some handler -> handler handle name value
+                | None -> false
+            domDebug (sprintf "builtin bridge_setAttribute handle=%d %s=%s ok=%b" handle name value ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domSetTextContentCallback (handleVal: int64) (textVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let text = domValueToString textVal
+            let ok =
+                match domSetTextContentHandler with
+                | Some handler -> handler handle text
+                | None -> false
+            domDebug (sprintf "builtin bridge_setTextContent handle=%d ok=%b" handle ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    if arity >= 1 then buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    if arity >= 2 then buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 24y)
+    if arity >= 3 then buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 32y)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    let addr = jit.WriteCode(buf.ToArray())
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress name funcAddr arity
+    eprintfn "  registered %s(%d params) @ 0x%X" name arity funcAddr
+
+let private registerDomBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+    domNullaryDelegates <- callback :: domNullaryDelegates
+    registerDomBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback))
+let private registerDomBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+    domUnaryDelegates <- callback :: domUnaryDelegates
+    registerDomBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback))
+let private registerDomBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+    domBinaryDelegates <- callback :: domBinaryDelegates
+    registerDomBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback))
+let private registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+    domTernaryDelegates <- callback :: domTernaryDelegates
+    registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback))
+
+/// Register DOM bridge builtins as JIT builtins.
+let initDomBridge (jit: JitCompiler) =
+    if domBridgeInitialized then ()
+    else
+        domBridgeInitialized <- true
+        registerDomBuiltin3 jit "bridge_setAttrById" (DomTernaryDelegate(domSetAttrByIdCallback))
+        registerDomBuiltin1 jit "bridge_getElementById" (DomUnaryDelegate(domGetElementByIdCallback))
+        registerDomBuiltin0 jit "bridge_getBody" (DomNullaryDelegate(domGetBodyCallback))
+        registerDomBuiltin1 jit "bridge_createElement" (DomUnaryDelegate(domCreateElementCallback))
+        registerDomBuiltin2 jit "bridge_appendChild" (DomBinaryDelegate(domAppendChildCallback))
+        registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
+        registerDomBuiltin2 jit "bridge_setTextContent" (DomBinaryDelegate(domSetTextContentCallback))
+
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
     | "0" -> false
@@ -1815,6 +2023,16 @@ let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
 /// Compile user code with functions (legacy name, alias for compileWithFunctions)
 let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     compileWithFunctions jit source
+
+/// Compile source with builtin-call rewrite enabled ($name(...) -> EBuiltinCall("name", ...)).
+/// Intended for privileged runtime shims (e.g. DOM bridge adapters), not untrusted user code.
+let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let backend = X64Backend() :> IBackend
+    let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
+    let prog = compileProgramToIR ast
+    syncShapeTable()
+    let addr = compileProgramToMachineCode backend jit prog
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =

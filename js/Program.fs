@@ -41,6 +41,8 @@ let private ensureJitInitialized() =
         Js.Compile.Compile.initLazyCompilation jit
         // Initialize dynamic compilation (new Function("...") support)
         Js.Compile.Compile.initDynCompile jit
+        // Register minimal DOM bridge builtin(s) used by browser script execution.
+        Js.Compile.Compile.initDomBridge jit
         // Initialize TypeError throw stub (property access on null/undefined)
         Js.Compile.Compile.initTypeErrorThrow jit
         let t2 = sw.ElapsedMilliseconds
@@ -90,6 +92,14 @@ let run (code: string) : JsValue =
                     let chars = [| for ci in 0 .. min (len16 - 1) 20 -> char (System.Runtime.InteropServices.Marshal.ReadInt16(elemPtr + 4n + nativeint (ci * 2))) |]
                     eprintfn "    string=\"%s\"" (System.String(chars))
     v
+
+/// Run JS code with builtin-call rewrite enabled.
+/// Used by privileged runtime shims that intentionally call $builtins.
+let runWithBuiltinAccess (code: string) : JsValue =
+    let jit = ensureJitInitialized()
+    let func = compileWithBuiltinAccess jit code
+    let result = runWithHeap func
+    JsValue.FromBits(int32 result)
 
 let private safeTopLevelDisplay (v: JsValue) : string option =
     let bits = v.Bits

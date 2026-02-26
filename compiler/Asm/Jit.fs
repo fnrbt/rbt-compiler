@@ -11,6 +11,7 @@ open Js.Asm.Memory
 type JitCompiler(regionSize: int) =
     let segments = ResizeArray<DualMappedRegion>()
     do segments.Add(new DualMappedRegion(regionSize))
+    let syncRoot = obj()
 
     let mutable activeSegment = 0
 
@@ -21,11 +22,12 @@ type JitCompiler(regionSize: int) =
             activeSegment <- segments.Count - 1
 
     let writeBlock (code: byte[]) : DualMappedRegion * int * nativeint =
-        ensureCapacity code.Length
-        let seg = segments.[activeSegment]
-        let startOffset = seg.Position
-        let execAddr = seg.Write(code)
-        (seg, startOffset, execAddr)
+        lock syncRoot (fun () ->
+            ensureCapacity code.Length
+            let seg = segments.[activeSegment]
+            let startOffset = seg.Position
+            let execAddr = seg.Write(code)
+            (seg, startOffset, execAddr))
 
     /// Indirect-call guard base for codegen.
     /// Segmented code heaps are non-contiguous, so range guarding is disabled.
@@ -36,16 +38,17 @@ type JitCompiler(regionSize: int) =
 
     /// Return true when `addr` points into emitted executable code.
     member _.ContainsExecAddress(addr: int64) : bool =
-        let mutable found = false
-        let mutable i = 0
-        while (not found) && i < segments.Count do
-            let seg = segments.[i]
-            let startAddr = int64 seg.ExecPtr
-            let endAddr = startAddr + int64 seg.Position
-            if addr >= startAddr && addr < endAddr then
-                found <- true
-            i <- i + 1
-        found
+        lock syncRoot (fun () ->
+            let mutable found = false
+            let mutable i = 0
+            while (not found) && i < segments.Count do
+                let seg = segments.[i]
+                let startAddr = int64 seg.ExecPtr
+                let endAddr = startAddr + int64 seg.Position
+                if addr >= startAddr && addr < endAddr then
+                    found <- true
+                i <- i + 1
+            found)
 
     /// Write code bytes and return the executable address
     member _.WriteCode(code: byte[]) : nativeint =
@@ -79,5 +82,6 @@ type JitCompiler(regionSize: int) =
 
     interface IDisposable with
         member _.Dispose() =
-            for seg in segments do
-                (seg :> IDisposable).Dispose()
+            lock syncRoot (fun () ->
+                for seg in segments do
+                    (seg :> IDisposable).Dispose())
