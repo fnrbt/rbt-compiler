@@ -1264,7 +1264,9 @@ let mutable private domGetBodyHandler: (unit -> int) option = None
 let mutable private domCreateElementHandler: (string -> int) option = None
 let mutable private domCreateTextNodeHandler: (string -> int) option = None
 let mutable private domAppendChildHandler: (int -> int -> bool) option = None
+let mutable private domRemoveChildHandler: (int -> int -> bool) option = None
 let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
+let mutable private domRemoveAttributeHandler: (int -> string -> bool) option = None
 let mutable private domSetStyleHandler: (int -> string -> string -> bool) option = None
 let mutable private domSetTextContentHandler: (int -> string -> bool) option = None
 let mutable private domSetInnerHtmlHandler: (int -> string -> bool) option = None
@@ -1283,8 +1285,12 @@ let setDomCreateTextNodeHandler (handler: (string -> int) option) =
     domCreateTextNodeHandler <- handler
 let setDomAppendChildHandler (handler: (int -> int -> bool) option) =
     domAppendChildHandler <- handler
+let setDomRemoveChildHandler (handler: (int -> int -> bool) option) =
+    domRemoveChildHandler <- handler
 let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
     domSetAttributeHandler <- handler
+let setDomRemoveAttributeHandler (handler: (int -> string -> bool) option) =
+    domRemoveAttributeHandler <- handler
 let setDomSetStyleHandler (handler: (int -> string -> string -> bool) option) =
     domSetStyleHandler <- handler
 let setDomSetTextContentHandler (handler: (int -> string -> bool) option) =
@@ -1387,6 +1393,20 @@ let private domAppendChildCallback (parentVal: int64) (childVal: int64) : int64 
     with _ ->
         domFailBool()
 
+let private domRemoveChildCallback (parentVal: int64) (childVal: int64) : int64 =
+    try
+        match domValueToInt32 parentVal, domValueToInt32 childVal with
+        | Some parentHandle, Some childHandle ->
+            let ok =
+                match domRemoveChildHandler with
+                | Some handler -> handler parentHandle childHandle
+                | None -> false
+            domDebug (sprintf "builtin bridge_removeChild parent=%d child=%d ok=%b" parentHandle childHandle ok)
+            domBool ok
+        | _ -> domFailBool()
+    with _ ->
+        domFailBool()
+
 let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
     try
         match domValueToInt32 handleVal with
@@ -1398,6 +1418,21 @@ let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVa
                 | Some handler -> handler handle name value
                 | None -> false
             domDebug (sprintf "builtin bridge_setAttribute handle=%d %s=%s ok=%b" handle name value ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domRemoveAttributeCallback (handleVal: int64) (nameVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let name = domValueToString nameVal
+            let ok =
+                match domRemoveAttributeHandler with
+                | Some handler -> handler handle name
+                | None -> false
+            domDebug (sprintf "builtin bridge_removeAttribute handle=%d name=%s ok=%b" handle name ok)
             domBool ok
         | None -> domFailBool()
     with _ ->
@@ -1507,7 +1542,9 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin1 jit "bridge_createElement" (DomUnaryDelegate(domCreateElementCallback))
         registerDomBuiltin1 jit "bridge_createTextNode" (DomUnaryDelegate(domCreateTextNodeCallback))
         registerDomBuiltin2 jit "bridge_appendChild" (DomBinaryDelegate(domAppendChildCallback))
+        registerDomBuiltin2 jit "bridge_removeChild" (DomBinaryDelegate(domRemoveChildCallback))
         registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
+        registerDomBuiltin2 jit "bridge_removeAttribute" (DomBinaryDelegate(domRemoveAttributeCallback))
         registerDomBuiltin3 jit "bridge_setStyle" (DomTernaryDelegate(domSetStyleCallback))
         registerDomBuiltin2 jit "bridge_setTextContent" (DomBinaryDelegate(domSetTextContentCallback))
         registerDomBuiltin2 jit "bridge_setInnerHTML" (DomBinaryDelegate(domSetInnerHtmlCallback))
