@@ -1272,8 +1272,11 @@ let mutable private domReplaceChildHandler: (int -> int -> int -> bool) option =
 let mutable private domContainsHandler: (int -> int -> bool) option = None
 let mutable private domGetNextSiblingHandler: (int -> int) option = None
 let mutable private domGetPreviousSiblingHandler: (int -> int) option = None
+let mutable private domGetFirstChildHandler: (int -> int) option = None
+let mutable private domGetLastChildHandler: (int -> int) option = None
 let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
 let mutable private domGetAttributeHandler: (int -> string -> string option) option = None
+let mutable private domHasAttributeHandler: (int -> string -> bool) option = None
 let mutable private domRemoveAttributeHandler: (int -> string -> bool) option = None
 let mutable private domAddClassHandler: (int -> string -> bool) option = None
 let mutable private domHasClassHandler: (int -> string -> bool) option = None
@@ -1316,10 +1319,16 @@ let setDomGetNextSiblingHandler (handler: (int -> int) option) =
     domGetNextSiblingHandler <- handler
 let setDomGetPreviousSiblingHandler (handler: (int -> int) option) =
     domGetPreviousSiblingHandler <- handler
+let setDomGetFirstChildHandler (handler: (int -> int) option) =
+    domGetFirstChildHandler <- handler
+let setDomGetLastChildHandler (handler: (int -> int) option) =
+    domGetLastChildHandler <- handler
 let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
     domSetAttributeHandler <- handler
 let setDomGetAttributeHandler (handler: (int -> string -> string option) option) =
     domGetAttributeHandler <- handler
+let setDomHasAttributeHandler (handler: (int -> string -> bool) option) =
+    domHasAttributeHandler <- handler
 let setDomRemoveAttributeHandler (handler: (int -> string -> bool) option) =
     domRemoveAttributeHandler <- handler
 let setDomAddClassHandler (handler: (int -> string -> bool) option) =
@@ -1547,6 +1556,34 @@ let private domGetPreviousSiblingCallback (handleVal: int64) : int64 =
     with _ ->
         domFailInt()
 
+let private domGetFirstChildCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let childHandle =
+                match domGetFirstChildHandler with
+                | Some handler -> handler handle
+                | None -> 0
+            domDebug (sprintf "builtin bridge_firstChild handle=%d -> %d" handle childHandle)
+            domInt childHandle
+        | None -> domFailInt()
+    with _ ->
+        domFailInt()
+
+let private domGetLastChildCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let childHandle =
+                match domGetLastChildHandler with
+                | Some handler -> handler handle
+                | None -> 0
+            domDebug (sprintf "builtin bridge_lastChild handle=%d -> %d" handle childHandle)
+            domInt childHandle
+        | None -> domFailInt()
+    with _ ->
+        domFailInt()
+
 let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
     try
         match domValueToInt32 handleVal with
@@ -1582,6 +1619,21 @@ let private domGetAttributeCallback (handleVal: int64) (nameVal: int64) : int64 
         | None -> domFailInt()
     with _ ->
         domFailInt()
+
+let private domHasAttributeCallback (handleVal: int64) (nameVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let name = domValueToString nameVal
+            let ok =
+                match domHasAttributeHandler with
+                | Some handler -> handler handle name
+                | None -> false
+            domDebug (sprintf "builtin bridge_hasAttribute handle=%d name=%s ok=%b" handle name ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
 
 let private domRemoveAttributeCallback (handleVal: int64) (nameVal: int64) : int64 =
     try
@@ -1747,6 +1799,7 @@ let private domSetInnerHtmlCallback (handleVal: int64) (htmlVal: int64) : int64 
     with _ ->
         domFailBool()
 
+
 let private domQuerySelectorCallback (selectorVal: int64) : int64 =
     try
         let selector = domValueToString selectorVal
@@ -1813,8 +1866,11 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin2 jit "bridge_contains" (DomBinaryDelegate(domContainsCallback))
         registerDomBuiltin1 jit "bridge_nextSibling" (DomUnaryDelegate(domGetNextSiblingCallback))
         registerDomBuiltin1 jit "bridge_previousSibling" (DomUnaryDelegate(domGetPreviousSiblingCallback))
+        registerDomBuiltin1 jit "bridge_firstChild" (DomUnaryDelegate(domGetFirstChildCallback))
+        registerDomBuiltin1 jit "bridge_lastChild" (DomUnaryDelegate(domGetLastChildCallback))
         registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
         registerDomBuiltin2 jit "bridge_getAttribute" (DomBinaryDelegate(domGetAttributeCallback))
+        registerDomBuiltin2 jit "bridge_hasAttribute" (DomBinaryDelegate(domHasAttributeCallback))
         registerDomBuiltin2 jit "bridge_removeAttribute" (DomBinaryDelegate(domRemoveAttributeCallback))
         registerDomBuiltin2 jit "bridge_addClass" (DomBinaryDelegate(domAddClassCallback))
         registerDomBuiltin2 jit "bridge_hasClass" (DomBinaryDelegate(domHasClassCallback))

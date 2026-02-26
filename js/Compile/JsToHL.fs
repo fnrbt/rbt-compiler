@@ -479,9 +479,7 @@ let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: 
     [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; HL.Const nameOffset; value]))
      HL.Set(setterTmp,
         HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
-              // Temporary safety fallback: avoid native accessor-setter trampoline path.
-              // Returning undefined preserves expression shape while preventing crashes.
-              HL.Const 3L,
+              HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
               HL.Const 3L))]
 
 /// Emit key-to-string conversion for dynamic property access.
@@ -505,8 +503,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
     keyPre @ [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; strKey; value]))
               HL.Set(setterTmp,
                 HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
-                      // Temporary safety fallback: avoid native accessor-setter trampoline path.
-                      HL.Const 3L,
+                      HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
                       HL.Const 3L))]
 
 /// Read a global variable from globalThis via IC
