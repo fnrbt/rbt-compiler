@@ -1262,9 +1262,13 @@ let mutable private domSetAttrByIdHandler: (string -> string -> string -> bool) 
 let mutable private domGetElementByIdHandler: (string -> int) option = None
 let mutable private domGetBodyHandler: (unit -> int) option = None
 let mutable private domCreateElementHandler: (string -> int) option = None
+let mutable private domCreateTextNodeHandler: (string -> int) option = None
 let mutable private domAppendChildHandler: (int -> int -> bool) option = None
 let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
+let mutable private domSetStyleHandler: (int -> string -> string -> bool) option = None
 let mutable private domSetTextContentHandler: (int -> string -> bool) option = None
+let mutable private domSetInnerHtmlHandler: (int -> string -> bool) option = None
+let mutable private domQuerySelectorHandler: (string -> int) option = None
 
 /// Host hooks used by DOM bridge builtins.
 let setDomSetAttrByIdHandler (handler: (string -> string -> string -> bool) option) =
@@ -1275,12 +1279,20 @@ let setDomGetBodyHandler (handler: (unit -> int) option) =
     domGetBodyHandler <- handler
 let setDomCreateElementHandler (handler: (string -> int) option) =
     domCreateElementHandler <- handler
+let setDomCreateTextNodeHandler (handler: (string -> int) option) =
+    domCreateTextNodeHandler <- handler
 let setDomAppendChildHandler (handler: (int -> int -> bool) option) =
     domAppendChildHandler <- handler
 let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
     domSetAttributeHandler <- handler
+let setDomSetStyleHandler (handler: (int -> string -> string -> bool) option) =
+    domSetStyleHandler <- handler
 let setDomSetTextContentHandler (handler: (int -> string -> bool) option) =
     domSetTextContentHandler <- handler
+let setDomSetInnerHtmlHandler (handler: (int -> string -> bool) option) =
+    domSetInnerHtmlHandler <- handler
+let setDomQuerySelectorHandler (handler: (string -> int) option) =
+    domQuerySelectorHandler <- handler
 
 let private domValueToString (raw: int64) =
     Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 raw))
@@ -1349,6 +1361,18 @@ let private domCreateElementCallback (tagVal: int64) : int64 =
     with _ ->
         domFailInt()
 
+let private domCreateTextNodeCallback (textVal: int64) : int64 =
+    try
+        let text = domValueToString textVal
+        let handle =
+            match domCreateTextNodeHandler with
+            | Some handler -> handler text
+            | None -> 0
+        domDebug (sprintf "builtin bridge_createTextNode -> %d" handle)
+        domInt handle
+    with _ ->
+        domFailInt()
+
 let private domAppendChildCallback (parentVal: int64) (childVal: int64) : int64 =
     try
         match domValueToInt32 parentVal, domValueToInt32 childVal with
@@ -1379,6 +1403,22 @@ let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVa
     with _ ->
         domFailBool()
 
+let private domSetStyleCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let name = domValueToString nameVal
+            let value = domValueToString valueVal
+            let ok =
+                match domSetStyleHandler with
+                | Some handler -> handler handle name value
+                | None -> false
+            domDebug (sprintf "builtin bridge_setStyle handle=%d %s=%s ok=%b" handle name value ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
 let private domSetTextContentCallback (handleVal: int64) (textVal: int64) : int64 =
     try
         match domValueToInt32 handleVal with
@@ -1393,6 +1433,33 @@ let private domSetTextContentCallback (handleVal: int64) (textVal: int64) : int6
         | None -> domFailBool()
     with _ ->
         domFailBool()
+
+let private domSetInnerHtmlCallback (handleVal: int64) (htmlVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let html = domValueToString htmlVal
+            let ok =
+                match domSetInnerHtmlHandler with
+                | Some handler -> handler handle html
+                | None -> false
+            domDebug (sprintf "builtin bridge_setInnerHTML handle=%d ok=%b" handle ok)
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domQuerySelectorCallback (selectorVal: int64) : int64 =
+    try
+        let selector = domValueToString selectorVal
+        let handle =
+            match domQuerySelectorHandler with
+            | Some handler -> handler selector
+            | None -> 0
+        domDebug (sprintf "builtin bridge_querySelector selector=%s -> %d" selector handle)
+        domInt handle
+    with _ ->
+        domFailInt()
 
 let private registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) =
     let buf = CodeBuffer()
@@ -1438,9 +1505,13 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin1 jit "bridge_getElementById" (DomUnaryDelegate(domGetElementByIdCallback))
         registerDomBuiltin0 jit "bridge_getBody" (DomNullaryDelegate(domGetBodyCallback))
         registerDomBuiltin1 jit "bridge_createElement" (DomUnaryDelegate(domCreateElementCallback))
+        registerDomBuiltin1 jit "bridge_createTextNode" (DomUnaryDelegate(domCreateTextNodeCallback))
         registerDomBuiltin2 jit "bridge_appendChild" (DomBinaryDelegate(domAppendChildCallback))
         registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
+        registerDomBuiltin3 jit "bridge_setStyle" (DomTernaryDelegate(domSetStyleCallback))
         registerDomBuiltin2 jit "bridge_setTextContent" (DomBinaryDelegate(domSetTextContentCallback))
+        registerDomBuiltin2 jit "bridge_setInnerHTML" (DomBinaryDelegate(domSetInnerHtmlCallback))
+        registerDomBuiltin1 jit "bridge_querySelector" (DomUnaryDelegate(domQuerySelectorCallback))
 
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
