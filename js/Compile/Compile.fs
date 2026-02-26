@@ -1275,6 +1275,9 @@ let mutable private domGetPreviousSiblingHandler: (int -> int) option = None
 let mutable private domGetParentNodeHandler: (int -> int) option = None
 let mutable private domGetFirstChildHandler: (int -> int) option = None
 let mutable private domGetLastChildHandler: (int -> int) option = None
+let mutable private domIsElementHandler: (int -> bool) option = None
+let mutable private domGetNodeTypeHandler: (int -> int) option = None
+let mutable private domGetTagNameHandler: (int -> string option) option = None
 let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
 let mutable private domGetAttributeHandler: (int -> string -> string option) option = None
 let mutable private domHasAttributeHandler: (int -> string -> bool) option = None
@@ -1326,6 +1329,12 @@ let setDomGetFirstChildHandler (handler: (int -> int) option) =
     domGetFirstChildHandler <- handler
 let setDomGetLastChildHandler (handler: (int -> int) option) =
     domGetLastChildHandler <- handler
+let setDomIsElementHandler (handler: (int -> bool) option) =
+    domIsElementHandler <- handler
+let setDomGetNodeTypeHandler (handler: (int -> int) option) =
+    domGetNodeTypeHandler <- handler
+let setDomGetTagNameHandler (handler: (int -> string option) option) =
+    domGetTagNameHandler <- handler
 let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
     domSetAttributeHandler <- handler
 let setDomGetAttributeHandler (handler: (int -> string -> string option) option) =
@@ -1597,6 +1606,46 @@ let private domGetLastChildCallback (handleVal: int64) : int64 =
                 | None -> 0
             domDebug (sprintf "builtin bridge_lastChild handle=%d -> %d" handle childHandle)
             domInt childHandle
+        | None -> domFailInt()
+    with _ ->
+        domFailInt()
+
+let private domIsElementCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let ok =
+                match domIsElementHandler with
+                | Some handler -> handler handle
+                | None -> false
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domGetNodeTypeCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let nodeType =
+                match domGetNodeTypeHandler with
+                | Some handler -> handler handle
+                | None -> 0
+            domInt nodeType
+        | None -> domFailInt()
+    with _ ->
+        domFailInt()
+
+let private domGetTagNameCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            match domGetTagNameHandler with
+            | Some handler ->
+                match handler handle with
+                | Some tag -> domString tag
+                | None -> domFailInt()
+            | None -> domFailInt()
         | None -> domFailInt()
     with _ ->
         domFailInt()
@@ -1886,6 +1935,9 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin1 jit "bridge_parentNode" (DomUnaryDelegate(domGetParentNodeCallback))
         registerDomBuiltin1 jit "bridge_firstChild" (DomUnaryDelegate(domGetFirstChildCallback))
         registerDomBuiltin1 jit "bridge_lastChild" (DomUnaryDelegate(domGetLastChildCallback))
+        registerDomBuiltin1 jit "bridge_isElement" (DomUnaryDelegate(domIsElementCallback))
+        registerDomBuiltin1 jit "bridge_getNodeType" (DomUnaryDelegate(domGetNodeTypeCallback))
+        registerDomBuiltin1 jit "bridge_getTagName" (DomUnaryDelegate(domGetTagNameCallback))
         registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
         registerDomBuiltin2 jit "bridge_getAttribute" (DomBinaryDelegate(domGetAttributeCallback))
         registerDomBuiltin2 jit "bridge_hasAttribute" (DomBinaryDelegate(domHasAttributeCallback))
