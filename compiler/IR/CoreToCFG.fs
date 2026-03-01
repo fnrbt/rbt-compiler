@@ -6,6 +6,7 @@ module Js.IR.CoreToCFG
 
 open Js.IR.Types
 open Js.IR.CfgIR
+open Js.IR.Ident
 
 module C = Js.IR.Core
 
@@ -16,9 +17,9 @@ module C = Js.IR.Core
 type FreshGen() =
     let mutable varCounter = 0
     let mutable blockCounter = 0
-    member _.FreshVar(prefix: string) =
+    member _.FreshVar(prefix: string) : Ident =
         varCounter <- varCounter + 1
-        sprintf "%s_%d" prefix varCounter
+        Ident.gen (sprintf "%s_%d" prefix varCounter)
     member _.FreshBlock() =
         let id = blockCounter
         blockCounter <- blockCounter + 1
@@ -61,7 +62,7 @@ type BlockBuilder(gen: FreshGen) =
 // ============================================================================
 
 /// Collect all variable references in a Core.Expr
-let rec private freeVarsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+let rec private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
     | C.EVar v -> Set.add v acc
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> acc
@@ -80,7 +81,7 @@ let rec private freeVarsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a e -> freeVarsExpr e a) acc
 
 /// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
-let private freeVarsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> * Set<string> =
+let private freeVarsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> * Set<Ident> =
     match s with
     | C.SLet(v, e) ->
         (freeVarsExpr e acc, Set.singleton v)
@@ -95,7 +96,7 @@ let private freeVarsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> * Set<stri
     | C.SStoreBox(b, v) -> (freeVarsExpr v (freeVarsExpr b acc), Set.empty)
 
 /// Collect all variables defined (SLet/SSet targets) in a term (conservative over-approximation)
-let rec private definedVarsTerm (t: C.Term) : Set<string> =
+let rec private definedVarsTerm (t: C.Term) : Set<Ident> =
     match t with
     | C.THalt _ -> Set.empty
     | C.TSeq(stmts, term) ->
@@ -115,7 +116,7 @@ let rec private definedVarsTerm (t: C.Term) : Set<string> =
     | _ -> Set.empty
 
 /// Collect free variables in a Core.Term (variables used but not bound locally)
-let rec private freeVarsTerm (t: C.Term) (bound: Set<string>) : Set<string> =
+let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
     | C.TSeq(stmts, term) ->
@@ -162,10 +163,10 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<string>) : Set<string> =
         Set.union eFree (freeVarsTerm cont (Set.add rv bound))
 
 /// Compute free variables of a Core.FunDef (vars used in body but not in params)
-let private funDefFreeVars (funs: C.FunDef list) : Map<string, Set<string>> =
+let private funDefFreeVars (funs: C.FunDef list) : Map<Ident, Set<Ident>> =
     // Only SLet introduces a local binding. SSet mutates an existing binding
     // and must not be treated as a local definition when computing captures.
-    let rec letDefinedVarsTerm (t: C.Term) : Set<string> =
+    let rec letDefinedVarsTerm (t: C.Term) : Set<Ident> =
         match t with
         | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ -> Set.empty
         | C.TSeq(stmts, term) ->
@@ -199,7 +200,7 @@ let private funDefFreeVars (funs: C.FunDef list) : Map<string, Set<string>> =
 // ============================================================================
 
 /// Collect all SLet-defined variable names in a Core.Term
-let rec private collectSLetVarsTerm (t: C.Term) : Set<string> =
+let rec private collectSLetVarsTerm (t: C.Term) : Set<Ident> =
     match t with
     | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ -> Set.empty
     | C.TSeq(stmts, term) ->
@@ -220,7 +221,7 @@ let rec private collectSLetVarsTerm (t: C.Term) : Set<string> =
         Set.add rv (collectSLetVarsTerm cont)
 
 /// Rename variables in a Core.Expr according to a renaming map
-let rec private renameExpr (m: Map<string, string>) (e: C.Expr) : C.Expr =
+let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
     let re = renameExpr m
     match e with
     | C.EVar v -> C.EVar(Map.tryFind v m |> Option.defaultValue v)
@@ -244,7 +245,7 @@ let rec private renameExpr (m: Map<string, string>) (e: C.Expr) : C.Expr =
     | C.ELoadBox v -> C.ELoadBox(re v)
 
 /// Rename variables in a Core.Stmt
-let private renameStmt (m: Map<string, string>) (s: C.Stmt) : C.Stmt =
+let private renameStmt (m: Map<Ident, Ident>) (s: C.Stmt) : C.Stmt =
     let re = renameExpr m
     let rv v = Map.tryFind v m |> Option.defaultValue v
     match s with
@@ -258,7 +259,7 @@ let private renameStmt (m: Map<string, string>) (s: C.Stmt) : C.Stmt =
     | C.SStoreBox(b, v) -> C.SStoreBox(re b, re v)
 
 /// Rename variables in a Core.Term
-let rec private renameTerm (m: Map<string, string>) (t: C.Term) : C.Term =
+let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
     let re = renameExpr m
     let rt = renameTerm m
     let rv v = Map.tryFind v m |> Option.defaultValue v
@@ -287,11 +288,11 @@ let private prefixLocalVars (gen: FreshGen) (body: C.Term) : C.Term =
     let locals = collectSLetVarsTerm body
     if Set.isEmpty locals then body
     else
-        let m = locals |> Set.fold (fun acc v -> Map.add v (gen.FreshVar(v)) acc) Map.empty
+        let m = locals |> Set.fold (fun acc v -> Map.add v (gen.FreshVar(Ident.name v)) acc) Map.empty
         renameTerm m body
 
 /// Collect all EFuncAddr name references in a Core.Expr
-let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
     | C.EFuncAddr name -> Set.add name acc
     | C.ECall(f, args) | C.EClosureCall(f, args) ->
@@ -308,7 +309,7 @@ let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<string>) : Set<string
     | _ -> acc
 
 /// Collect all EFuncAddr name references in a Core.Stmt
-let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
+let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     match s with
     | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectFuncAddrsExpr e acc
     | C.SStore(_, p, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr p acc)
@@ -318,7 +319,7 @@ let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
     | C.SStoreBox(b, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr b acc)
 
 /// Collect all EFuncAddr name references in a Core.Term
-let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> collectFuncAddrsExpr e acc
     | C.TSeq(stmts, term) ->
@@ -338,7 +339,7 @@ let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<string>) : Set<string
     | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
 
 /// Collect all EMakeClosure target names in a Core.Expr
-let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
     | C.EMakeClosure(name, caps) ->
         caps |> List.fold (fun a x -> collectClosureTargetsExpr x a) (Set.add name acc)
@@ -356,7 +357,7 @@ let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<string>) : Set<s
     | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
 
 /// Collect all EMakeClosure target names in a Core.Stmt
-let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
+let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     match s with
     | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectClosureTargetsExpr e acc
     | C.SStore(_, p, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr p acc)
@@ -366,7 +367,7 @@ let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<string>) : Set<strin
     | C.SStoreBox(b, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr b acc)
 
 /// Collect all EMakeClosure target names in a Core.Term
-let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> collectClosureTargetsExpr e acc
     | C.TSeq(stmts, term) ->
@@ -386,7 +387,7 @@ let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<string>) : Set<s
     | C.TYield(e, _, _, k) -> collectClosureTargetsTerm k (collectClosureTargetsExpr e acc)
 
 /// Collect direct label calls ECall(EFuncAddr name, ...)
-let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<string>) : Set<string> =
+let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
     | C.ECall(C.EFuncAddr name, args) ->
         args |> List.fold (fun a x -> collectDirectCallsExpr x a) (Set.add name acc)
@@ -404,7 +405,7 @@ let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<string>) : Set<stri
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
     | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
 
-let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> =
+let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     match s with
     | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectDirectCallsExpr e acc
     | C.SStore(_, p, v) -> collectDirectCallsExpr v (collectDirectCallsExpr p acc)
@@ -413,7 +414,7 @@ let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<string>) : Set<string> 
     | C.SJsArraySet(arr, i, v) -> collectDirectCallsExpr v (collectDirectCallsExpr i (collectDirectCallsExpr arr acc))
     | C.SStoreBox(b, v) -> collectDirectCallsExpr v (collectDirectCallsExpr b acc)
 
-let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> collectDirectCallsExpr e acc
     | C.TSeq(stmts, term) ->
@@ -435,7 +436,7 @@ let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<string>) : Set<stri
 /// Like collectDirectCallsTerm but does NOT recurse into nested LetRec function
 /// bodies. Those functions get compiled separately and can't reach inline
 /// dispatch blocks, so their calls shouldn't influence the inline classification.
-let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<string>) : Set<string> =
+let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
     | C.THalt e -> collectDirectCallsExpr e acc
     | C.TSeq(stmts, term) ->
@@ -459,8 +460,8 @@ let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<string>) : S
 // ============================================================================
 
 type CtrlFrame =
-    | BlockFrame of breakTarget: BlockId * resultVar: string
-    | LoopFrame of loopHead: BlockId * breakTarget: BlockId * resultVar: string
+    | BlockFrame of breakTarget: BlockId * resultVar: Ident
+    | LoopFrame of loopHead: BlockId * breakTarget: BlockId * resultVar: Ident
 
 // ============================================================================
 // Try region tracking
@@ -477,9 +478,9 @@ type TryInfo = {
 type LetRecBinding = {
     EntryBlock: BlockId
     DispatchBlock: BlockId
-    RetAddrVar: string
-    RetValVar: string
-    Params: string list
+    RetAddrVar: Ident
+    RetValVar: Ident
+    Params: Ident list
     CallSites: ResizeArray<int64 * BlockId>
 }
 
@@ -490,7 +491,7 @@ type LetRecBinding = {
 /// When inside a LetRec function body, Return should set the return value
 /// variable and jump to the dispatch block instead of emitting TReturn.
 type LetRecReturnInfo = {
-    RetValVar: string
+    RetValVar: Ident
     DispatchBlock: BlockId
 }
 
@@ -500,27 +501,27 @@ type ConvertCtx = {
     CtrlStack: CtrlFrame list
     TryStack: TryInfo list
     ExtraFunctions: ResizeArray<CoreFunDef>
-    LetRecBindings: Map<string, LetRecBinding>
+    LetRecBindings: Map<Ident, LetRecBinding>
     /// Lambda-lifted functions: name → list of extra capture params to pass at call sites
-    LambdaLifted: Map<string, string list>
+    LambdaLifted: Map<Ident, Ident list>
     /// When set, we're inside a LetRec function body — Return redirects here
     LetRecReturn: LetRecReturnInfo option
     /// Renamed extracted functions: original name → unique name (prevents label collisions
     /// when multiple LetRec scopes define functions with the same name, e.g. inner "get")
-    FuncRenames: Map<string, string>
+    FuncRenames: Map<Ident, Ident>
     /// Track all function names already used as code labels to detect collisions
-    UsedFuncNames: System.Collections.Generic.HashSet<string>
+    UsedFuncNames: System.Collections.Generic.HashSet<Ident>
 }
 
 /// Resolve a function name through the rename map
-let private resolveFunc (ctx: ConvertCtx) (name: string) =
+let private resolveFunc (ctx: ConvertCtx) (name: Ident) =
     match Map.tryFind name ctx.FuncRenames with Some n -> n | None -> name
 
 /// Get a unique label name for an extracted function, renaming only on collision
-let private uniqueFuncLabel (ctx: ConvertCtx) (name: string) : string =
+let private uniqueFuncLabel (ctx: ConvertCtx) (name: Ident) : Ident =
     if ctx.UsedFuncNames.Add(name) then name  // first use — no collision
     else  // collision — generate unique name
-        let unique = ctx.Gen.FreshVar(name + "$u")
+        let unique = ctx.Gen.FreshVar(Ident.name name + "$u")
         ctx.UsedFuncNames.Add(unique) |> ignore
         unique
 
@@ -556,7 +557,7 @@ and exprToAtomSimple (e: C.Expr) : Atom option =
     | _ -> None
 
 /// Emit a Core.Expr as a CfgIR statement that binds the result to `r`.
-and emitExprAsStmt (ctx: ConvertCtx) (r: string) (e: C.Expr) : unit =
+and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
     let bb = ctx.Builder
     match e with
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ ->
@@ -899,7 +900,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     capturableInlineCandidates |> List.map (fun f ->
                         let callees = collectFuncAddrsTerm f.Body Set.empty |> Set.intersect inlineNames
                         (f.Name, callees)) |> Map.ofList
-                let rec reachable (visited: Set<string>) (node: string) : Set<string> =
+                let rec reachable (visited: Set<Ident>) (node: Ident) : Set<Ident> =
                     if Set.contains node visited then visited
                     else
                         let visited = Set.add node visited
@@ -1007,17 +1008,18 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             // collisions with hoisted variables in the enclosing function.
             // E.g. function push(val) { ... } where the enclosing function
             // also has var val — both produce SSet("val", ...) in the CFG.
-            let paramRenameMap = System.Collections.Generic.Dictionary<string, Map<string, string>>()
+            let paramRenameMap = System.Collections.Generic.Dictionary<Ident, Map<Ident, Ident>>()
             let bindingInfos =
                 capturableInline |> List.map (fun f ->
-                    let freshParams = f.Params |> List.map (fun p -> bb.FreshVar(f.Name + "_p_" + p))
+                    let fName = Ident.name f.Name
+                    let freshParams = f.Params |> List.map (fun p -> bb.FreshVar(fName + "_p_" + Ident.name p))
                     let renameMap = List.zip f.Params freshParams |> Map.ofList
                     paramRenameMap.[f.Name] <- renameMap
                     let info = {
                         EntryBlock = bb.NewBlock()
                         DispatchBlock = bb.NewBlock()
-                        RetAddrVar = bb.FreshVar(f.Name + "_ra")
-                        RetValVar = bb.FreshVar(f.Name + "_rv")
+                        RetAddrVar = bb.FreshVar(fName + "_ra")
+                        RetValVar = bb.FreshVar(fName + "_rv")
                         Params = freshParams
                         CallSites = ResizeArray()
                     }
@@ -1043,7 +1045,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let localVars = collectSLetVarsTerm f.Body
                 let localRename = localVars |> Set.fold (fun acc v ->
                     if Map.containsKey v paramRename then acc  // param already renamed
-                    else Map.add v (ctx.Gen.FreshVar(v)) acc) paramRename
+                    else Map.add v (ctx.Gen.FreshVar(Ident.name v)) acc) paramRename
                 let renamedBody = if Map.isEmpty localRename then f.Body else renameTerm localRename f.Body
                 let result = convertTerm bodyCtx renamedBody
                 bb.Emit(SSet(info.RetValVar, result))
@@ -1083,7 +1085,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     | C.TTry(body, exnVar, handler) ->
         let joinBlock = bb.NewBlock()
         let resultVar = bb.FreshVar("try_r")
-        let resultBoxVar = resultVar + "_box"
+        let resultBoxVar = bb.FreshVar("try_r_box")
         let handlerBlock = bb.NewBlock()
 
         // Allocate box for try result (needed because both try body and handler assign it,
@@ -1117,7 +1119,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 if payload.IsEmpty then AInt 0L
                 else exprToAtom ctx (List.head payload)
             // Store exception value to context field for handler to read
-            bb.Emit(SBuiltin("_exn_store", "store_exn_value", [payloadVal]))
+            bb.Emit(SBuiltin(Ident.gen "_exn_store", "store_exn_value", [payloadVal]))
             // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
             bb.Emit(SPopCatch)
             bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())
@@ -1154,7 +1156,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
         LambdaLifted = Map.empty
         LetRecReturn = None
         FuncRenames = Map.empty
-        UsedFuncNames = System.Collections.Generic.HashSet<string>()
+        UsedFuncNames = System.Collections.Generic.HashSet<Ident>()
     }
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
@@ -1177,7 +1179,7 @@ let convert (m: C.Module) : CoreModule =
         LambdaLifted = Map.empty
         LetRecReturn = None
         FuncRenames = Map.empty
-        UsedFuncNames = System.Collections.Generic.HashSet<string>()
+        UsedFuncNames = System.Collections.Generic.HashSet<Ident>()
     }
     let mainResult = convertTerm ctx m.Main
     let _ = bb.Finish(THalt mainResult)

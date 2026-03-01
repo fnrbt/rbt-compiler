@@ -8,6 +8,7 @@ module Js.IR.LowerToLowIR
 
 open Js.IR.Types
 open Js.IR.Linearity
+open Js.IR.Ident
 module Low = Js.IR.LowIR
 
 // ============================================================================
@@ -75,26 +76,26 @@ let private reserveFuncTableSlot (funcName: string) : int64 =
 type LowerCtx = {
     /// Name of current function (for diagnostics)
     FuncName: string
-    /// Map from string variable names to virtual registers
-    Vars: System.Collections.Generic.Dictionary<string, Low.VReg>
+    /// Map from Ident variable names to virtual registers
+    Vars: System.Collections.Generic.Dictionary<Ident, Low.VReg>
     /// Next available virtual register
     mutable NextVReg: int
     /// Pending continuations (for inlining)
-    PendingConts: System.Collections.Generic.Dictionary<string, string list * LExpr>
+    PendingConts: System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>
     /// Loop continuations (use Label/Goto instead of inlining)
     /// Maps cont name -> (label name, param vregs)
-    LoopConts: System.Collections.Generic.Dictionary<string, string * Low.VReg list>
+    LoopConts: System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>
     /// Lifted continuations (AwaitResume/Escaping) that become functions
     /// These will be added to the program's function list
     LiftedConts: ResizeArray<Low.FunDef>
     /// Closure-converted continuations: these have a closure value bound
     /// and should be called via LClosureCall, not inlined
     /// Maps continuation name -> number of parameters (excluding env)
-    ClosureConts: System.Collections.Generic.Dictionary<string, int>
+    ClosureConts: System.Collections.Generic.Dictionary<Ident, int>
     /// When true, internal closure/continuation calls use JsCallIndirect convention
     JsCallConvention: bool
-    /// When true, current function has __env param (closure-converted).
-    /// js_arg_count/js_args_base must adjust to exclude the __env slot.
+    /// When true, current function has env param (closure-converted).
+    /// js_arg_count/js_args_base must adjust to exclude the env slot.
     mutable HasEnvParam: bool
     /// VRegs allocated as fallback for undefined variables (need initialization)
     UninitVRegs: ResizeArray<Low.VReg>
@@ -105,7 +106,7 @@ type LowerCtx = {
 }
 
 /// Check if an expression contains AppCont to a specific continuation
-let rec containsAppCont (contName: string) (e: LExpr) : bool =
+let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     match e with
     | LAppCont(name, _) -> name = contName
     | LLetVal(_, _, body) -> containsAppCont contName body
@@ -141,7 +142,7 @@ let rec containsAppCont (contName: string) (e: LExpr) : bool =
     | LThrow _ | LRethrow _ | LHalt _ -> false
 
 /// Count how many times a continuation name appears in AppCont calls within an expression
-let rec countAppCont (contName: string) (e: LExpr) : int =
+let rec countAppCont (contName: Ident) (e: LExpr) : int =
     match e with
     | LAppCont(name, _) -> if name = contName then 1 else 0
     | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
@@ -205,8 +206,8 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
     let rec scan (e: LExpr) =
         match e with
         | LLetCont(name, pars, _, contBody, body) ->
-            if ctx.CatchHandlerConts.Contains(name) && not (ctx.LoopConts.ContainsKey(name)) then
-                let labelName = sprintf "join_%s" name
+            if ctx.CatchHandlerConts.Contains(Ident.toLabel name) && not (ctx.LoopConts.ContainsKey(name)) then
+                let labelName = sprintf "join_%s" (Ident.toLabel name)
                 let paramVregs = pars |> List.map (fun p ->
                     let v = ctx.NextVReg
                     ctx.NextVReg <- ctx.NextVReg + 1
@@ -239,21 +240,19 @@ let fresh (ctx: LowerCtx) : Low.VReg =
     ctx.NextVReg <- ctx.NextVReg + 1
     v
 
-let getVar (ctx: LowerCtx) (name: string) : Low.VReg =
+let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
     match ctx.Vars.TryGetValue(name) with
     | true, v -> v
     | false, _ ->
         // Variable not found - this indicates a bug in linearization
         // (variable used before being defined)
-        eprintfn "WARNING: Variable '%s' used but not defined in func '%s' (allocating VReg %d)" name ctx.FuncName ctx.NextVReg
-        eprintfn "  [DEBUG] Known vars: %s" (ctx.Vars.Keys |> Seq.filter (fun k -> k.StartsWith("i_")) |> Seq.truncate 20 |> String.concat ", ")
-        eprintfn "  [DEBUG] Stack trace: %s" (System.Environment.StackTrace.Split('\n') |> Array.truncate 10 |> String.concat " | ")
+        eprintfn "WARNING: Variable '%s' used but not defined in func '%s'" (Ident.toLabel name) ctx.FuncName
         let v = fresh ctx
         ctx.Vars.[name] <- v
         ctx.UninitVRegs.Add(v)
         v
 
-let bindVar (ctx: LowerCtx) (name: string) : Low.VReg =
+let bindVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
     let v = fresh ctx
     ctx.Vars.[name] <- v
     v
@@ -324,13 +323,17 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             cur <- body
 
         | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
-            let contName = name.Substring(11) // e.g. "K_B3"
+            let contLabel = name.Substring(11) // e.g. "K_B3$1" (Ident.toLabel of handler cont)
             let _ = bindVar ctx var
-            match ctx.LoopConts.TryGetValue(contName) with
-            | true, (handlerLabel, _) ->
-                frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
-            | false, _ ->
-                failwithf "push_catch references unknown handler continuation: %s" contName
+            // Find LoopConts entry whose Ident.toLabel matches the push_catch string
+            let mutable found = false
+            for kv in ctx.LoopConts do
+                if not found && Ident.toLabel kv.Key = contLabel then
+                    let (handlerLabel, _) = kv.Value
+                    frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
+                    found <- true
+            if not found then
+                failwithf "push_catch references unknown handler continuation: %s" contLabel
             cur <- body
 
         | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
@@ -401,7 +404,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let closureSize = ClosureLayout.size numCaptures
             let allocPtrReg = fresh ctx
             let newAllocPtrReg = fresh ctx
-            let smiIdx = reserveFuncTableSlot funcName
+            let smiIdx = reserveFuncTableSlot (Ident.toLabel funcName)
             let headerVal = 3L ||| (0x42L <<< 8) ||| ((2L + int64 numCaptures) <<< 16)
             // Pre-compute capture atoms
             let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
@@ -425,7 +428,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
         | LLetEnvGet(var, slot, body) ->
             let vreg = bindVar ctx var
-            let envReg = getVar ctx "__env"
+            let envReg = getVar ctx (Ident.gen "env")
             // Load capture from closure env (adds R14 on-the-fly, no absolute on stack)
             frames.Add(fun b ->
                 Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
@@ -477,7 +480,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
         | LLetFuncAddr(var, funcName, body) ->
             let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetFuncAddr(vreg, funcName, b)); cur <- body
+            frames.Add(fun b -> Low.LetFuncAddr(vreg, Ident.toLabel funcName, b)); cur <- body
 
         | LLetICGet(var, obj, propHash, icDataAddr, body) ->
             let vreg = bindVar ctx var
@@ -487,14 +490,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         | LCall(var, func, args, body) ->
             let vreg = bindVar ctx var
             let argAtoms = lowerValues ctx args
+            let funcLabel = Ident.toLabel func
             if ctx.JsCallConvention then
                 match argAtoms with
                 | thisAtom :: restArgAtoms ->
-                    frames.Add(fun b -> Low.JsCall(vreg, func, thisAtom, restArgAtoms, b)); cur <- body
+                    frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisAtom, restArgAtoms, b)); cur <- body
                 | [] ->
-                    frames.Add(fun b -> Low.Call(vreg, func, argAtoms, b)); cur <- body
+                    frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b)); cur <- body
             else
-                frames.Add(fun b -> Low.Call(vreg, func, argAtoms, b)); cur <- body
+                frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b)); cur <- body
 
         | LCallIndirect(var, addr, args, body) ->
             let vreg = bindVar ctx var
@@ -553,13 +557,14 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     match e with
     | LLetCont(name, pars, kind, contBody, body) ->
+        let nameLabel = Ident.toLabel name
         match kind with
         | Linearity.OneShot ->
             if ctx.ForceOneShotLabels then
                 let labelName =
                     match ctx.LoopConts.TryGetValue(name) with
                     | true, (existingLabel, _) -> existingLabel
-                    | _ -> sprintf "join_%s" name
+                    | _ -> sprintf "join_%s" nameLabel
                 let paramVregs =
                     match ctx.LoopConts.TryGetValue(name) with
                     | true, (_, regs) -> regs
@@ -570,35 +575,35 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 let lowContBody = lower ctx contBody
                 let lowBody = lower ctx body
                 Low.MultiLabel([
-                    (sprintf "__body_%s" name, [], lowBody)
+                    (sprintf "__body_%s" nameLabel, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
             else
             // Force handler continuations to MultiLabel (implicit use from PushCatch)
-            if ctx.CatchHandlerConts.Contains(name) then
+            if ctx.CatchHandlerConts.Contains(nameLabel) then
                 // LoopConts entry was pre-registered by preRegisterHandlerConts.
                 // If not (shouldn't happen), register now.
                 if not (ctx.LoopConts.ContainsKey(name)) then
-                    let labelName = sprintf "join_%s" name
+                    let labelName = sprintf "join_%s" nameLabel
                     let paramVregs = pars |> List.map (bindVar ctx)
                     ctx.LoopConts.[name] <- (labelName, paramVregs)
                 let (labelName, paramVregs) = ctx.LoopConts.[name]
                 let lowContBody = lower ctx contBody
                 let lowBody = lower ctx body
                 Low.MultiLabel([
-                    (sprintf "__body_%s" name, [], lowBody)
+                    (sprintf "__body_%s" nameLabel, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
             // OneShot (administrative): represent as explicit join labels.
             // This avoids repeated full-tree continuation-use scans on large functions.
             else
-                let labelName = sprintf "join_%s" name
+                let labelName = sprintf "join_%s" nameLabel
                 let paramVregs = pars |> List.map (bindVar ctx)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
                 let lowContBody = lower ctx contBody
                 let lowBody = lower ctx body
                 Low.MultiLabel([
-                    (sprintf "__body_%s" name, [], lowBody)
+                    (sprintf "__body_%s" nameLabel, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
 
@@ -609,13 +614,13 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             // Create a fresh context for the continuation function
             // First parameter is 'env' (the closure pointer), rest are the actual params
             let contCtx = {
-                FuncName = ctx.FuncName + "/" + name
-                Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
+                FuncName = ctx.FuncName + "/" + nameLabel
+                Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
                 NextVReg = 0
-                PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
-                LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+                PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
+                LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
                 LiftedConts = ctx.LiftedConts  // Share lifted conts collection
-                ClosureConts = System.Collections.Generic.Dictionary<string, int>()  // Fresh for nested
+                ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()  // Fresh for nested
                 JsCallConvention = ctx.JsCallConvention
                 HasEnvParam = false
                 UninitVRegs = ResizeArray<Low.VReg>()
@@ -631,7 +636,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
             // Add to lifted functions
             let contFun: Low.FunDef = {
-                Name = name
+                Name = nameLabel
                 Params = List.length pars
                 ThisParam = false
                 Body = lowContBody
@@ -702,7 +707,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     bindParams pars args
                 | false, _ ->
                     // Unknown continuation - shouldn't happen in well-formed CPS
-                    failwithf "Unknown continuation: %s" cont
+                    failwithf "Unknown continuation: %s" (Ident.toLabel cont)
 
     | LIf(cond, thn, els) ->
         let condAtom = lowerValue ctx cond
@@ -772,28 +777,29 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     let liftedConts = ResizeArray<Low.FunDef>()
 
     let lowerFun (f: LFunDef) : Low.FunDef =
+        let fNameLabel = Ident.toLabel f.Name
         let ctx = {
-            FuncName = f.Name
-            Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
+            FuncName = fNameLabel
+            Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
             NextVReg = 0
-            PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
-            LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+            PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
+            LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
             LiftedConts = liftedConts
-            ClosureConts = System.Collections.Generic.Dictionary<string, int>()
+            ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
             JsCallConvention = jsCallConvention
             HasEnvParam = false
             UninitVRegs = ResizeArray<Low.VReg>()
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
         }
-        // When JsCallConvention and first param is __this:
-        // param 0 (__this) comes from [RBP+16], params 1+ from [RBP+32+]
-        let hasThisParam = jsCallConvention && not (List.isEmpty f.Params) && f.Params.Head = "__this"
-        let hasEnvParam = hasThisParam && f.Params.Length >= 2 && f.Params.[1] = "__env"
+        // When JsCallConvention and first param is gen "this":
+        // param 0 (this) comes from [RBP+16], params 1+ from [RBP+32+]
+        let hasThisParam = jsCallConvention && not (List.isEmpty f.Params) && f.Params.Head = Ident.gen "this"
+        let hasEnvParam = hasThisParam && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
         ctx.HasEnvParam <- hasEnvParam
         if hasThisParam then
-            // __this gets vreg 0 (loaded from [RBP+16] by codegen prologue)
-            ctx.Vars.["__this"] <- 0
+            // gen "this" gets vreg 0 (loaded from [RBP+16] by codegen prologue)
+            ctx.Vars.[Ident.gen "this"] <- 0
             // Remaining params get vregs 1, 2, ... (loaded from [RBP+32+] by prologue)
             f.Params.Tail |> List.iteri (fun i p -> ctx.Vars.[p] <- i + 1)
             ctx.NextVReg <- List.length f.Params
@@ -802,19 +808,19 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             ctx.NextVReg <- List.length f.Params
         preRegisterHandlerConts ctx f.Body
         let body = lower ctx f.Body
-        { Low.Name = f.Name
+        { Low.Name = fNameLabel
           Low.Params = List.length f.Params
           Low.ThisParam = hasThisParam
           Low.Body = prependUninitInits ctx body }
 
     let mainCtx = {
         FuncName = "<main>"
-        Vars = System.Collections.Generic.Dictionary<string, Low.VReg>()
+        Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
         NextVReg = 0
-        PendingConts = System.Collections.Generic.Dictionary<string, string list * LExpr>()
-        LoopConts = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+        PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
+        LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
         LiftedConts = liftedConts
-        ClosureConts = System.Collections.Generic.Dictionary<string, int>()
+        ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
         JsCallConvention = jsCallConvention
         HasEnvParam = false
         UninitVRegs = ResizeArray<Low.VReg>()
@@ -827,25 +833,11 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         if totalFuncs > 200 then
             eprintfn "[lower] lowering %d functions..." totalFuncs
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let mutable nextLogMs = 500L
         prog.Functions
         |> List.mapi (fun i f ->
-            let fiStart = sw.ElapsedMilliseconds
-            if totalFuncs > 200 then
-                if i > 0 && i % 100 = 0 then
-                    eprintfn "[lower] funcs %d/%d (%dms)" i totalFuncs sw.ElapsedMilliseconds
-                let now = sw.ElapsedMilliseconds
-                if now >= nextLogMs then
-                    eprintfn "[lower] at func %d/%d name=%s (%dms)" i totalFuncs f.Name now
-                    nextLogMs <- now + 500L
-                if i >= 580 then
-                    eprintfn "[lower] enter func %d/%d name=%s" i totalFuncs f.Name
-            let lowered = lowerFun f
-            if totalFuncs > 200 then
-                let fiDur = sw.ElapsedMilliseconds - fiStart
-                if fiDur >= 200L then
-                    eprintfn "[lower] slow-func %d/%d name=%s dur=%dms" i totalFuncs f.Name fiDur
-            lowered)
+            if totalFuncs > 200 && i > 0 && i % 100 = 0 then
+                eprintfn "[lower] funcs %d/%d (%dms)" i totalFuncs sw.ElapsedMilliseconds
+            lowerFun f)
     preRegisterHandlerConts mainCtx prog.Main
     if prog.Functions.Length > 200 then
         eprintfn "[lower] lowering main..."

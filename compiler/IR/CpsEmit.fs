@@ -4,6 +4,7 @@
 module Js.IR.CpsEmit
 
 open Js.IR.Types
+open Js.IR.Ident
 open Js.IR.CfgIR
 open Js.IR.SSA
 open Js.IR.Dominators
@@ -15,9 +16,9 @@ open Js.IR.CpsConvert
 
 type private CpsGen() =
     let mutable counter = 0
-    member _.Fresh(prefix: string) =
+    member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
-        sprintf "%s_%d" prefix counter
+        Ident.gen (sprintf "%s_%d" prefix counter)
 
 // ============================================================================
 // Atom → CpsValue conversion
@@ -40,8 +41,8 @@ let private atomsToValues (atoms: Atom list) : CpsValue list =
 // Block naming
 // ============================================================================
 
-let private contName (bid: BlockId) : string =
-    sprintf "K_B%d" bid
+let private contName (bid: BlockId) : Ident =
+    Ident.gen (sprintf "K_B%d" bid)
 
 // ============================================================================
 // Detect loop headers (blocks with back-edge predecessors)
@@ -68,7 +69,7 @@ let private callGen = CpsGen()
 let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     match s with
     | SLet(vars, expr) ->
-        let v = if vars.IsEmpty then "_unused" else List.head vars
+        let v = if vars.IsEmpty then Ident.gen "_unused" else List.head vars
         let contBody = body
         match expr with
         | EAtom a ->
@@ -167,15 +168,15 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
                         body)))
         CpsLetCont(kResume, [r], AwaitResume,
             throwCheckBody,
-            CpsLetPrim("_ysc", CpsBuiltin "gen_save_cont",
+            CpsLetPrim(Ident.gen "_ysc", CpsBuiltin "gen_save_cont",
                 [CpsVar genState; CpsVar kResume],
                 CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsLetPrim("_pc", CpsBuiltin (sprintf "push_catch:%s" (contName handlerBlock)), [], CpsAppCont(k, [])))
+        CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_pc", CpsBuiltin (sprintf "push_catch:%s" (Ident.toLabel (contName handlerBlock))), [], CpsAppCont(k, [])))
     | SPopCatch ->
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsLetPrim("_popc", CpsBuiltin "pop_catch", [], CpsAppCont(k, [])))
+        CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_popc", CpsBuiltin "pop_catch", [], CpsAppCont(k, [])))
 
 // ============================================================================
 // Emit statements as a chain, followed by the terminator CPS
@@ -220,7 +221,7 @@ let private emitTerm (ssa: SSACFG) (bid: BlockId) (t: Term) : CpsExpr =
 // ============================================================================
 
 /// Collect all continuation definitions: name -> (kind, contBody, params)
-let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * string list> =
+let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ident list> =
     let mutable defs = Map.empty
     let worklist = System.Collections.Generic.Stack<CpsExpr>()
     worklist.Push(e)
@@ -257,7 +258,7 @@ let private collectContDefs (e: CpsExpr) : Map<string, LambdaKind * CpsExpr * st
     defs
 
 /// Collect AppCont targets in an expression
-let private collectAppContTargets (e: CpsExpr) : Set<string> =
+let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
     let mutable targets = Set.empty
     let worklist = System.Collections.Generic.Stack<CpsExpr>()
     worklist.Push(e)
@@ -295,14 +296,14 @@ let private collectAppContTargets (e: CpsExpr) : Set<string> =
 /// Compute the set of continuations that must become Escaping.
 /// A cont must escape if referenced via AppCont from inside a lifted body (AwaitResume/Escaping).
 /// Computed transitively via fixed-point.
-let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string list>) : Set<string> =
+let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident list>) : Set<Ident> =
     let mutable mustEscape = Set.empty
     let mutable changed = true
     while changed do
         changed <- false
         for KeyValue(name, (kind, contBody, _)) in defs do
             if kind = AwaitResume || kind = Escaping || Set.contains name mustEscape then
-                let localDefs =
+                let localDefs : Set<Ident> =
                     let mutable local = Set.empty
                     let wl = System.Collections.Generic.Stack<CpsExpr>()
                     wl.Push(contBody)
@@ -345,7 +346,7 @@ let private computeMustEscape (defs: Map<string, LambdaKind * CpsExpr * string l
 
 /// Rewrite CPS tree: promote must-escape conts to Escaping, convert their AppCont to ClosureCall
 /// Uses iterative traversal for linear chains to avoid stack overflow.
-let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr =
+let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr =
     // Collect linear chain of "wrap body" frames, then rebuild iteratively
     let frames = ResizeArray<CpsExpr -> CpsExpr>()
     let mutable cur = e
@@ -383,7 +384,7 @@ let rec private rewriteEscaping (mustEscape: Set<string>) (e: CpsExpr) : CpsExpr
     let mutable result =
         match cur with
         | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
-            let retVar = sprintf "_esc_%s" cont
+            let retVar = Ident.gen (sprintf "_esc_%s" (Ident.toLabel cont))
             let k = callGen.Fresh("K_app")
             // Prepend undefined thisArg: LClosureCall consumes the first arg as thisArg,
             // but continuation args don't include one (unlike regular JS closure calls).

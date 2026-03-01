@@ -4,6 +4,7 @@ module Js.IR.Pipeline
 
 open Js.IR.CfgIR
 open Js.IR.CpsConvert
+open Js.IR.Ident
 
 module HL = Js.IR.HighLang
 
@@ -37,7 +38,7 @@ let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
 // ============================================================================
 
 /// Compile a single function's Core blocks through CFG → SSA → CPS
-let private compileFunctionBlocks (name: string) (params: Var list) (entry: BlockId)
+let private compileFunctionBlocks (name: Ident) (params: Var list) (entry: BlockId)
                                   (blocks: CoreBlock list) : CpsFunDef =
     // Build CFG
     let cfg = CFG.buildCFG name params entry blocks
@@ -61,7 +62,7 @@ let private compileFunctionBlocks (name: string) (params: Var list) (entry: Bloc
 
 /// Compile main blocks (not wrapped in a function)
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
-    let cfg = CFG.buildCFG "__main" [] entry blocks
+    let cfg = CFG.buildCFG (Ident.gen "main") [] entry blocks
               |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
@@ -123,19 +124,19 @@ let dumpPipeline (m: HL.Module) : unit =
                   |> CFG.computePreds
         let cfgF = BoxingDecision.analyzeAndRewrite cfgF
                   |> CFG.computePreds
-        printfn "=== CFG: %s ===" f.Name
+        printfn "=== CFG: %s ===" (Ident.toLabel f.Name)
         printfn "%s" (CFG.prettyCFG cfgF)
         printfn ""
 
         let dom = Dominators.computeDominators cfgF
                   |> Dominators.computeDomFrontiers cfgF
         let ssa = SSA.constructSSA cfgF dom
-        printfn "=== SSA: %s ===" f.Name
+        printfn "=== SSA: %s ===" (Ident.toLabel f.Name)
         printfn "%s" (SSA.prettySSACFG ssa)
         printfn ""
 
     // Dump main
-    let mainCfg = CFG.buildCFG "__main" [] cfg.MainEntry cfg.MainBlocks
+    let mainCfg = CFG.buildCFG (Ident.gen "main") [] cfg.MainEntry cfg.MainBlocks
                   |> addCatchExnEdges
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds

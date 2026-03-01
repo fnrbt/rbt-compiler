@@ -122,7 +122,7 @@ let compileQuotation (backend: IBackend) (bodyExpr: Expr) : byte[] =
     let (paramNames, impStmt) = compileFunctionBody bodyExpr
     // Wrap in a LetRec function definition
     let hlModule: HL.Module = {
-        Main = HL.LetRec([("lambda", paramNames, None, impStmt)], HL.Return [HL.Const 0L])
+        Main = HL.LetRec([(Js.IR.Ident.gen "lambda", paramNames |> List.map Js.IR.Ident.gen, None, impStmt)], HL.Return [HL.Const 0L])
     }
     let lowProg = transformProgramToLowIR hlModule
     // Get the function and compile it

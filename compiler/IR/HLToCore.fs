@@ -8,6 +8,7 @@
 module Js.IR.HLToCore
 
 open Js.IR.Types
+open Js.IR.Ident
 module HL = Js.IR.HighLang
 module C = Js.IR.Core
 
@@ -17,23 +18,23 @@ module C = Js.IR.Core
 
 type FreshGen() =
     let mutable counter = 0
-    let mutable knownFunctions = Set.empty<string>
-    let mutable declaredVars = Set.empty<string>
-    let scopeStack = System.Collections.Generic.Stack<Set<string> * Set<string>>()
-    member _.Fresh(prefix: string) =
+    let mutable knownFunctions = Set.empty<Ident>
+    let mutable declaredVars = Set.empty<Ident>
+    let scopeStack = System.Collections.Generic.Stack<Set<Ident> * Set<Ident>>()
+    member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
-        sprintf "%s_%d" prefix counter
+        Ident.gen (sprintf "%s_%d" prefix counter)
     member _.KnownFunctions = knownFunctions
-    member _.AddKnownFunction(name: string) =
+    member _.AddKnownFunction(name: Ident) =
         knownFunctions <- Set.add name knownFunctions
     /// Track a variable as declared (via HL.Let or function param).
     /// Removes the name from knownFunctions so params shadow letrec names.
-    member _.DeclareVar(name: string) =
+    member _.DeclareVar(name: Ident) =
         declaredVars <- Set.add name declaredVars
         knownFunctions <- Set.remove name knownFunctions
     /// Check if a variable is declared (HL.Let, param, or LetRec function name).
     /// HL.Set to an undeclared variable should emit SLet (first definition).
-    member _.IsDeclared(name: string) =
+    member _.IsDeclared(name: Ident) =
         declaredVars.Contains(name) || knownFunctions.Contains(name)
     /// Push current scope (before entering a function body)
     member _.PushScope() = scopeStack.Push((declaredVars, knownFunctions))
@@ -224,7 +225,7 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.Lambda _ -> e
 
 /// Lift a single arg: if it has control flow, bind to a temp var
-and liftArg (gen: FreshGen) (e: HL.Expr) : HL.Expr * (string * HL.Expr) list =
+and liftArg (gen: FreshGen) (e: HL.Expr) : HL.Expr * (Ident * HL.Expr) list =
     let e' = liftCF gen e
     if hasControlFlow e' then
         let tmp = gen.Fresh("_cf")
@@ -233,12 +234,12 @@ and liftArg (gen: FreshGen) (e: HL.Expr) : HL.Expr * (string * HL.Expr) list =
         (e', [])
 
 /// Lift a list of args
-and liftArgs (gen: FreshGen) (args: HL.Expr list) : HL.Expr list * (string * HL.Expr) list =
+and liftArgs (gen: FreshGen) (args: HL.Expr list) : HL.Expr list * (Ident * HL.Expr) list =
     let results = args |> List.map (liftArg gen)
     results |> List.map fst, results |> List.collect snd
 
 /// Wrap bindings around an expression
-and wrapBinds (binds: (string * HL.Expr) list) (e: HL.Expr) : HL.Expr =
+and wrapBinds (binds: (Ident * HL.Expr) list) (e: HL.Expr) : HL.Expr =
     match binds with
     | [] -> e
     | (name, rhs) :: rest -> HL.Let([name], rhs, wrapBinds rest e)
@@ -674,7 +675,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
 /// Convert HL Try/Catch to Core TTry
 and convertTry (gen: FreshGen) (body: HL.Expr)
-               (catches: (int * string list * HL.Expr) list)
+               (catches: (int * Ident list * HL.Expr) list)
                (catchAll: HL.Expr option) : C.Term =
     let exnVar = gen.Fresh("_exn")
     let bodyTerm = convertTerm gen body
@@ -697,8 +698,8 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
     let preDefs = allBindVars |> List.map (fun name -> C.SLet(name, C.EUndefined))
     wrapStmts preDefs tryTerm
 
-and convertCatchChain (gen: FreshGen) (catches: (int * string list * HL.Expr) list)
-                      (catchAll: HL.Expr option) (tagVar: string) : C.Term =
+and convertCatchChain (gen: FreshGen) (catches: (int * Ident list * HL.Expr) list)
+                      (catchAll: HL.Expr option) (tagVar: Ident) : C.Term =
     match catches with
     | [] ->
         match catchAll with

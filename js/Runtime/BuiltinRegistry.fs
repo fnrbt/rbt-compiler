@@ -73,7 +73,7 @@ let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * Metho
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
     let rec rw e =
         match e with
-        | HL.Builtin(name, args) when Set.contains name names -> HL.Call(HL.Var name, List.map rw args)
+        | HL.Builtin(name, args) when Set.contains name names -> HL.Call(HL.Var (Js.IR.Ident.gen name), List.map rw args)
         | HL.Builtin(name, args) -> HL.Builtin(name, List.map rw args)
         | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> e
         | HL.Let(ns, v, b) -> HL.Let(ns, rw v, rw b)
@@ -126,7 +126,9 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
                if seen.[name] = i then yield pendingBuiltins.[i] |]
     let nameSet = deduped |> Array.map (fun (name, _, _, _) -> name) |> Set.ofArray
     let letrecBindings = deduped |> Array.map (fun (name, pars, body, _) ->
-        (name, pars, None, rewriteBuiltinCalls nameSet body)) |> Array.toList
+        let genName = Js.IR.Ident.gen name
+        let genPars = pars |> List.map Js.IR.Ident.gen
+        (genName, genPars, None, rewriteBuiltinCalls nameSet body)) |> Array.toList
     let hlModule: HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }
@@ -137,7 +139,8 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
     let codeBase = jitCompiler.WriteCode(code)
     for (name, pars, _, mi) in deduped do
-        let offset = Map.tryFind name labelOffsets |> Option.defaultValue 0
+        let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
+        let offset = Map.tryFind labelName labelOffsets |> Option.defaultValue 0
         let addr = int64 codeBase + int64 offset
         let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi }
         builtinsByName <- Map.add name builtin builtinsByName
@@ -5505,13 +5508,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
         define "obj_create" <@ fun (proto: Val) ->
             // Allocate a fresh object with inline slot capacity.
-            // [header:4][shapeId:4][slots:62*4] = 256 bytes, slotCount=63
+            // [header:4][shapeId:4][slots:14*4] = 64 bytes, slotCount=14
             let objAddr = allocPtr()
-            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (63L <<< 16))) |> ignore  // slotCount=63 for 256-byte alloc
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore  // slotCount=126 for 512-byte alloc
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
-            // Zero-initialize all property slots (offsets 8-255)
+            // Zero-initialize all property slots (offsets 8-511)
             let mutable zi = 8L
-            while zi < 256L do
+            while zi < 512L do
                 store64i (objAddr + zi) 0L |> ignore
                 zi <- zi + 8L
             // slot 0 = [[Prototype]]
@@ -5522,7 +5525,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (objAddr + 8L) 2 |> ignore  // null prototype
             else
                 store32i (objAddr + 8L) 2 |> ignore  // default to null
-            allocPtrSet (objAddr + 256L) |> ignore
+            allocPtrSet (objAddr + 512L) |> ignore
             toOffset objAddr
         @>
 
@@ -5531,11 +5534,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
         define "obj_create_default" <@ fun (dummy: Val) ->
             let objAddr = allocPtr()
-            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (63L <<< 16))) |> ignore  // slotCount=63 for 256-byte alloc
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore  // slotCount=126 for 512-byte alloc
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
-            // Zero-initialize all property slots (offsets 8-255)
+            // Zero-initialize all property slots (offsets 8-63)
             let mutable zi2 = 8L
-            while zi2 < 256L do
+            while zi2 < 512L do
                 store64i (objAddr + zi2) 0L |> ignore
                 zi2 <- zi2 + 8L
             // slot 0 = Object.prototype from runtime context
@@ -5544,7 +5547,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (objAddr + 8L) (int32 objProto) |> ignore
             else
                 store32i (objAddr + 8L) 2 |> ignore  // null until prelude sets it up
-            allocPtrSet (objAddr + 256L) |> ignore
+            allocPtrSet (objAddr + 512L) |> ignore
             toOffset objAddr
         @>
 

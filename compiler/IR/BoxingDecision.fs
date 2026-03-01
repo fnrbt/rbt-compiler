@@ -6,6 +6,7 @@ module Js.IR.BoxingDecision
 
 open Js.IR.CfgIR
 open Js.IR.CFG
+open Js.IR.Ident
 
 // ============================================================================
 // Analysis: collect reads and writes
@@ -126,8 +127,9 @@ let decideBoxing (cfg: FunCFG) : Set<Var> =
 let rewriteAtom (boxed: Set<Var>) (v: Var) (a: Atom) (acc: Stmt list) : Atom * Stmt list =
     match a with
     | AVar x when Set.contains x boxed ->
-        let tmp = x + "_unbox"
-        (AVar tmp, SLet([tmp], ELoadBox(AVar(x + "_box"))) :: acc)
+        let tmp = Ident.gen (Ident.name x + "_unbox")
+        let boxVar = Ident.gen (Ident.name x + "_box")
+        (AVar tmp, SLet([tmp], ELoadBox(AVar boxVar)) :: acc)
     | _ -> (a, acc)
 
 /// Rewrite the CFG: for each boxed variable:
@@ -141,12 +143,15 @@ let rewrite (cfg: FunCFG) (boxed: Set<Var>) : FunCFG =
             match s with
             | SSet(v, a) when Set.contains v boxed ->
                 // Mutation → store into box
-                [SStoreBox(AVar(v + "_box"), a)]
+                let boxVar = Ident.gen (Ident.name v + "_box")
+                [SStoreBox(AVar boxVar, a)]
             | SLet([v], expr) when Set.contains v boxed ->
                 // Initial definition → allocate box
                 // First emit the original let to get the value, then box it
-                [SLet([v + "_init"], expr)
-                 SLet([v + "_box"], EAllocBox(AVar(v + "_init")))]
+                let initVar = Ident.gen (Ident.name v + "_init")
+                let boxVar = Ident.gen (Ident.name v + "_box")
+                [SLet([initVar], expr)
+                 SLet([boxVar], EAllocBox(AVar initVar))]
             | _ -> [s]
 
         let blocks' =

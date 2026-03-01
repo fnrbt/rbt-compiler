@@ -9,6 +9,8 @@ open Js.Runtime.Context
 module Builtins = Js.Runtime.Builtins
 module NetRuntime = Js.Runtime.NetRuntime
 open Js.IR.Types
+open Js.IR.Ident
+module Id = Js.IR.Ident
 module HL = Js.IR.HighLang
 
 // ============================================================================
@@ -205,8 +207,8 @@ type CompileCtx = {
     FreshCounter: int ref
     /// All names declared in the current scope (for hoisting detection)
     DeclaredVars: Set<string>
-    /// Block-scope renames: JS name → HL name (for let/const alpha-renaming)
-    Renames: Map<string, string>
+    /// Block-scope renames: JS name → HL Ident (for let/const alpha-renaming)
+    Renames: Map<string, Ident>
     /// Vars from enclosing function scopes (NOT global scope).
     /// Only these propagate into inner function contexts.
     FunctionScopeVars: Set<string>
@@ -217,7 +219,7 @@ type CompileCtx = {
     /// For-loop increment expression for unlabeled continue
     ForLoopIncr: HL.Expr option
     /// Accumulated LetRec bindings (name, params, rest, body)
-    Functions: ResizeArray<string * string list * string option * HL.Expr>
+    Functions: ResizeArray<Ident * Ident list * Ident option * HL.Expr>
     /// When true, suppress globalThis assignment for top-level vars
     SuppressGlobalVarAssign: bool
     /// Top-level var names that live on globalThis (reads/writes go through IC/obj_set_prop)
@@ -229,28 +231,28 @@ type CompileCtx = {
     /// Shape registry for IC pre-registration
     Shapes: ShapeRegistryAdapter
     /// In async function context: Some(promiseVar)
-    AsyncPromiseVar: string option
+    AsyncPromiseVar: Ident option
     /// In generator function context: Some(genStateVar)
-    GeneratorStateVar: string option
+    GeneratorStateVar: Ident option
     /// Function parameter counts for rest param handling
     FunctionParamCounts: System.Collections.Generic.Dictionary<string, int>
     /// Functions with rest params: funcName -> rest start index
     RestParamFunctions: System.Collections.Generic.Dictionary<string, int>
 }
 
-let private fresh (ctx: CompileCtx) (prefix: string) =
+let private fresh (ctx: CompileCtx) (prefix: string) : Ident =
     ctx.FreshCounter.Value <- ctx.FreshCounter.Value + 1
-    sprintf "%s_%d" prefix ctx.FreshCounter.Value
+    Id.gen (sprintf "%s_%d" prefix ctx.FreshCounter.Value)
 
 /// Heap-tagged values (tag=000, non-zero) are not GC-stable as compile-time constants.
 let private isGcStableGlobalConst (value: int64) : bool =
     value = 0L || ((value &&& 7L) <> 0L)
 
 /// Resolve a JS variable name through the block-scope rename map
-let private resolveName (ctx: CompileCtx) (name: string) =
+let private resolveName (ctx: CompileCtx) (name: string) : Ident =
     match Map.tryFind name ctx.Renames with
     | Some freshName -> freshName
-    | None -> name
+    | None -> Id.src name
 
 /// Get current globals from prelude store
 let private getPreludeGlobals () : Map<string, int64> =
@@ -361,9 +363,9 @@ let private emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
     let tmp = fresh ctx "gs"
     let globalThisObj =
         if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-        else HL.Var "__globalThis"
+        else HL.Var (Id.gen "globalThis")
     [HL.Set(tmp, HL.Builtin("obj_set_prop",
-        [globalThisObj; HL.Const nameOffset; HL.Var name]))]
+        [globalThisObj; HL.Const nameOffset; HL.Var (Id.src name)]))]
 
 
 /// Emit promise allocation for async functions
@@ -395,7 +397,7 @@ let private getFuncTableSmi (ctx: CompileCtx) (funcName: string) : int64 =
     (int64 idx <<< 3) ||| 1L
 
 /// Emit rest parameter prologue
-let private emitRestParamPrologue (ctx: CompileCtx) (restVarName: string) (skipCount: int) : HL.Expr list =
+let private emitRestParamPrologue (ctx: CompileCtx) (restVarName: Ident) (skipCount: int) : HL.Expr list =
     let rawArgc = fresh ctx "rawArgc"
     let argsBase = fresh ctx "argsBase"
     let smiUserArgc = fresh ctx "smiUserArgc"
@@ -510,7 +512,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
 let private emitGlobalVarRead (ctx: CompileCtx) (name: string) : HL.Expr * HL.Expr list =
     let globalThisObj =
         if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-        else HL.Var "__globalThis"
+        else HL.Var (Id.gen "globalThis")
     let (v, vpre) = emitPropGet ctx globalThisObj name
     (v, vpre)
 
@@ -520,7 +522,7 @@ let private emitGlobalVarWrite (ctx: CompileCtx) (name: string) (value: HL.Expr)
     let tmp = fresh ctx "gs"
     let globalThisObj =
         if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-        else HL.Var "__globalThis"
+        else HL.Var (Id.gen "globalThis")
     [HL.Set(tmp, HL.Builtin("obj_set_prop",
         [globalThisObj; HL.Const nameOffset; value]))]
 
@@ -564,7 +566,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EString str -> emitStringAlloc ctx str
 
-    | EThis -> (HL.Var "__this", [])
+    | EThis -> (HL.Var (Id.gen "this"), [])
 
     // --- Variables ---
     | EVar name ->
@@ -580,7 +582,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                     // Global variable: read from globalThis
                     emitGlobalVarRead ctx name
                 elif Set.contains name ctx.DeclaredVars then
-                    (HL.Var name, [])
+                    (HL.Var (Id.src name), [])
                 else
                     // Free variable: read from globalThis
                     emitGlobalVarRead ctx name
@@ -689,20 +691,20 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     // --- Await ---
     | EAwait inner ->
         let (e, pre) = compileExpr ctx inner
-        let asyncPromise = match ctx.AsyncPromiseVar with Some ap -> ap | None -> "__asyncPromise"
+        let asyncPromise = match ctx.AsyncPromiseVar with Some ap -> ap | None -> Id.gen "asyncPromise"
         (HL.Await(e, asyncPromise), pre)
 
     // --- Yield ---
     | EYield inner ->
         let (e, pre) = compileExpr ctx inner
-        let genState = match ctx.GeneratorStateVar with Some gs -> gs | None -> "__genState"
+        let genState = match ctx.GeneratorStateVar with Some gs -> gs | None -> Id.gen "genState"
         (HL.Yield(e, genState), pre)
 
     | EYieldStar inner ->
         // yield* expr desugars to: iterate inner, yield each value, return final value
         // Implemented directly at HL level to avoid AST re-compilation issues
         let (iterExpr, iterPre) = compileExpr ctx inner
-        let genState = match ctx.GeneratorStateVar with Some gs -> gs | None -> "__genState"
+        let genState = match ctx.GeneratorStateVar with Some gs -> gs | None -> Id.gen "genState"
         let iterVar = fresh ctx "ysi"
         let ysVal = fresh ctx "ysv"
         let nextMethodVar = fresh ctx "ysm"
@@ -768,7 +770,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     // --- Builtin call (prelude $ syntax) ---
     | EBuiltinCall("this_arg", []) ->
         // $this_arg() → read __this from calling convention
-        (HL.Var "__this", [])
+        (HL.Var (Id.gen "this"), [])
 
     | EBuiltinCall(name, args) ->
         let compiledArgs = args |> List.map (compileExpr ctx)
@@ -1033,10 +1035,11 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
             else
                 let oldVal = fresh ctx "old"
                 let newVal = fresh ctx "new"
+                let srcName = Id.src name
                 let pre = [
-                    HL.Set(oldVal, HL.Var name)
+                    HL.Set(oldVal, HL.Var srcName)
                     HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
-                    HL.Set(name, HL.Var newVal)
+                    HL.Set(srcName, HL.Var newVal)
                 ]
                 if isPre then (HL.Var newVal, pre)
                 else (HL.Var oldVal, pre)
@@ -1119,7 +1122,8 @@ and private compileAssign (ctx: CompileCtx) (target: Expr) (value: Expr) : HL.Ex
             let tmp = fresh ctx "gsv"
             (HL.Var tmp, pre @ [HL.Set(tmp, v)] @ emitGlobalVarWrite ctx name (HL.Var tmp))
         else
-            (HL.Var name, pre @ [HL.Set(name, v)])
+            let srcName = Id.src name
+            (HL.Var srcName, pre @ [HL.Set(srcName, v)])
     | EProperty(obj, prop) ->
         let (o, pre1) = compileExpr ctx obj
         let (v, pre2) = compileExpr ctx value
@@ -1164,8 +1168,9 @@ and private compileCompoundAssign (ctx: CompileCtx) (op: CompoundOp) (target: Ex
                 let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
                 (HL.Var newVal, rpre @ readPre @ [HL.Set(oldVal, readExpr)] @ opPre @ [HL.Set(newVal, opExpr)] @ emitGlobalVarWrite ctx name (HL.Var newVal))
             else
+                let srcName = Id.src name
                 let (opExpr, opPre) = compileBinaryOpDirect ctx binOp (HL.Var oldVal) rhs
-                (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var name)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(name, HL.Var newVal)])
+                (HL.Var newVal, rpre @ [HL.Set(oldVal, HL.Var srcName)] @ opPre @ [HL.Set(newVal, opExpr); HL.Set(srcName, HL.Var newVal)])
 
     | EProperty(obj, prop) ->
         let (o, pre1) = compileExpr ctx obj
@@ -1545,21 +1550,23 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
             else
                 (parms, None)
 
-    // All JS functions take __this as first parameter
-    let allParams = "__this" :: cleanParms
+    // All JS functions take __this as first parameter (gen "this" = compiler-generated)
+    let allParams = Id.gen "this" :: (cleanParms |> List.map Id.src)
 
     // Record param count for the function
-    let funcName = match name with Some n -> n | None -> fresh ctx "anon"
+    let funcName = match name with Some n -> Id.src n| None -> fresh ctx "anon"
+    let funcLabel = Id.toLabel funcName
 
-    ctx.FunctionParamCounts.[funcName] <- cleanParms.Length
+    ctx.FunctionParamCounts.[funcLabel] <- cleanParms.Length
+    let restParamId = restParam |> Option.map Id.src
     match restParam with
-    | Some _ -> ctx.RestParamFunctions.[funcName] <- cleanParms.Length
+    | Some _ -> ctx.RestParamFunctions.[funcLabel] <- cleanParms.Length
     | None -> ()
 
     if isGenerator then
         // compileGeneratorFunction adds to ctx.Functions (hoisted); undo for expressions
         let countBefore = ctx.Functions.Count
-        let _ = compileGeneratorFunction ctx funcName allParams cleanParms restParam body
+        let _ = compileGeneratorFunction ctx funcName allParams cleanParms restParamId body
         // Remove the hoisted binding and wrap in inline LetRec instead
         if ctx.Functions.Count > countBefore then
             let binding = ctx.Functions.[ctx.Functions.Count - 1]
@@ -1578,14 +1585,15 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // Only propagate FunctionScopeVars (not global DeclaredVars) so inner functions
     // access globals via globalThis rather than capturing them as free variables.
     // ownVarJsNames = JS names locally declared (params, var, body-level let/const)
-    let ownVarJsNames = Set.union (Set.ofList allParams)
+    let paramJsNames = allParams |> List.map Id.name |> Set.ofList
+    let restJsName = match restParam with Some r -> Set.singleton r | None -> Set.empty
+    let ownVarJsNames = Set.union paramJsNames
                             (Set.union bodyDeclared
-                                (Set.union bodyLetConst
-                                    (match restParam with Some r -> Set.singleton r | None -> Set.empty)))
+                                (Set.union bodyLetConst restJsName))
     // ownVars = HL names (for DeclaredVars/FunctionScopeVars). Includes fresh HL names
     // from parent Renames for captured block-scoped variables.
     let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
-    let capturedHlNames = capturedRenames |> Map.toList |> List.map snd |> Set.ofList
+    let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
     let innerCtx = { ctx with
@@ -1601,7 +1609,7 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
                         GeneratorStateVar = None }
 
     // Compile function body
-    let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync false
+    let bodyExpr = compileBody innerCtx body restParamId cleanParms.Length isAsync false
 
     // Hoist var declarations and body-level let/const to the top of the function body.
     // Use HL.Let so these are properly bound — HL.Set must always target bound variables.
@@ -1612,17 +1620,17 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
         if List.isEmpty innerFuncs then bodyExpr
         else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
     let withLetConst =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) bodyLetConstNames innerBody
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) bodyLetConstNames innerBody
     let fullBody =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames withLetConst
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) varHoistNames withLetConst
 
     // Emit inline LetRec at the use site (NOT hoisted to enclosing function).
     // This ensures ClosureConvert places EMakeClosure where captured vars are in scope.
     // Function DECLARATIONS are hoisted separately via compileFunctionDecl.
-    (HL.LetRec([(funcName, allParams, restParam, fullBody)], HL.Var funcName), [])
+    (HL.LetRec([(funcName, allParams, restParamId, fullBody)], HL.Var funcName), [])
 
 /// Compile generator function: creates outer wrapper that returns {next, return, throw} iterator
-and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allParams: string list) (cleanParms: string list) (restParam: string option) (body: Stmt list) : HL.Expr * HL.Expr list =
+and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allParams: Ident list) (cleanParms: string list) (restParam: Ident option) (body: Stmt list) : HL.Expr * HL.Expr list =
     let gsVar = fresh ctx "genState"
     let bodyFuncName = fresh ctx "gen_body"
     let nextFuncName = fresh ctx "gen_next"
@@ -1635,17 +1643,19 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
 
     // The body function needs its OWN genState variable name, distinct from gsVar.
     let bodyGsVar = fresh ctx "bodyGS"
-    let bodyExtraParams = bodyGsVar :: cleanParms
-    let bodyParams = ["__this"; "_genInput"] @ bodyExtraParams
-    let ownVarJsNames = Set.union (Set.ofList bodyParams) (Set.union bodyDeclared bodyLetConst)
+    let bodyExtraParams : Ident list = bodyGsVar :: (cleanParms |> List.map Id.src)
+    let bodyParams : Ident list = [Id.gen "this"; Id.gen "genInput"] @ bodyExtraParams
+    let bodyParamJsNames = bodyParams |> List.map Id.name |> Set.ofList
+    let ownVarJsNames = Set.union bodyParamJsNames (Set.union bodyDeclared bodyLetConst)
     let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
-    let capturedHlNames = capturedRenames |> Map.toList |> List.map snd |> Set.ofList
+    let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let bodyOwnVars = Set.union ownVarJsNames capturedHlNames
     let bodyFuncScope = Set.union ctx.FunctionScopeVars bodyOwnVars
+    let bodyGsLabel = Id.toLabel bodyGsVar
     let bodyCtx = { ctx with
-                      DeclaredVars = Set.union bodyFuncScope (Set.singleton bodyGsVar)
+                      DeclaredVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
                       Renames = capturedRenames
-                      FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsVar)
+                      FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
                       GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
                       LoopDepth = 0
                       Labels = Map.empty
@@ -1664,10 +1674,10 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
         if List.isEmpty bodyInnerFuncs then bodyExpr
         else HL.LetRec(bodyInnerFuncs |> List.rev, bodyExpr)
     let bodyWithLetConst =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) bodyLetConstNames bodyWithFuncs
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) bodyLetConstNames bodyWithFuncs
     let fullBodyExpr =
         HL.seqList [
-            List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames bodyWithLetConst
+            List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) varHoistNames bodyWithLetConst
         ]
 
     // Helpers for building {value, done} iterator result objects
@@ -1715,7 +1725,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
                 HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L]), HL.Const 0L)
                 // Call continuation closure — [thisArg, resumeValue]
                 // LClosureCall inserts closure as __env automatically
-                HL.Set(resultVar, HL.Call(HL.Var contOffVar, [jsUndefined; HL.Var "nextInput"]))
+                HL.Set(resultVar, HL.Call(HL.Var contOffVar, [jsUndefined; HL.Var (Id.gen "nextInput")]))
             ] @ doneStmts @ irStmts @ [HL.Return [irObj]])
 
         // Helper: emit first-call code (call body function)
@@ -1724,7 +1734,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
         let firstCallCode =
             let (doneExpr, doneStmts) = emitDoneCheck()
             let (irObj, irStmts) = emitIterResult (HL.Var resultVar2) doneExpr
-            let bodyCallArgs = [jsUndefined; jsUndefined; HL.Var gsVar] @ (cleanParms |> List.map (fun p -> HL.Var p))
+            let bodyCallArgs = [jsUndefined; jsUndefined; HL.Var gsVar] @ (cleanParms |> List.map (fun p -> HL.Var (Id.src p)))
             HL.seqList ([
                 // Tentatively mark done before calling body.
                 // If body yields, gen_save_cont restores active status.
@@ -1753,7 +1763,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
 
     // === Build return function body ===
     let returnBody =
-        let (irObj, irStmts) = emitIterResult (HL.Var "retVal") (HL.Const(SpecialValues.trueValue()))
+        let (irObj, irStmts) = emitIterResult (HL.Var (Id.gen "retVal")) (HL.Const(SpecialValues.trueValue()))
         let doneTmp = fresh ctx "_grd"
         HL.seqList ([
             HL.Set(doneTmp, HL.Builtin("gen_set_done", [HL.Var gsVar]))
@@ -1781,7 +1791,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
                         HL.seqList [
                             // Store error in throwPending (offset 16)
                             HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 16L]),
-                                     HL.Op(IAnd W64, [HL.Var "throwErr"; HL.Const 0xFFFFFFFFL]))
+                                     HL.Op(IAnd W64, [HL.Var (Id.gen "throwErr"); HL.Const 0xFFFFFFFFL]))
                             // Tentatively mark done
                             HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L]), HL.Const 9L)
                             HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L]), HL.Const 0L)
@@ -1815,25 +1825,25 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
 
     // Register param counts for inner functions
     // body takes _genInput + gsVar + cleanParms as non-this params
-    ctx.FunctionParamCounts.[bodyFuncName] <- 1 + bodyExtraParams.Length
-    ctx.FunctionParamCounts.[nextFuncName] <- 1
-    ctx.FunctionParamCounts.[returnFuncName] <- 1
-    ctx.FunctionParamCounts.[throwFuncName] <- 1
+    ctx.FunctionParamCounts.[Id.toLabel bodyFuncName] <- 1 + bodyExtraParams.Length
+    ctx.FunctionParamCounts.[Id.toLabel nextFuncName] <- 1
+    ctx.FunctionParamCounts.[Id.toLabel returnFuncName] <- 1
+    ctx.FunctionParamCounts.[Id.toLabel throwFuncName] <- 1
 
     // [Symbol.iterator]() => this — makes generators conformant iterator protocol
     let symIterFuncName = fresh ctx "gen_symIter"
-    let symIterBody = HL.Return [HL.Var "__this"]
-    ctx.FunctionParamCounts.[symIterFuncName] <- 0
+    let symIterBody = HL.Return [HL.Var (Id.gen "this")]
+    ctx.FunctionParamCounts.[Id.toLabel symIterFuncName] <- 0
     let symIterPropOff = getPermanentPropString "@@1"  // Symbol.iterator internal key
 
     let outerBody = HL.seqList [
         HL.Set(gsVar, HL.Builtin("gen_create", [HL.Const 0L]))
         HL.LetRec([
             (bodyFuncName, bodyParams, None, fullBodyExpr)
-            (nextFuncName, ["__this"; "nextInput"], None, nextBody)
-            (returnFuncName, ["__this"; "retVal"], None, returnBody)
-            (throwFuncName, ["__this"; "throwErr"], None, throwBody)
-            (symIterFuncName, ["__this"], None, symIterBody)
+            (nextFuncName, [Id.gen "this"; Id.gen "nextInput"], None, nextBody)
+            (returnFuncName, [Id.gen "this"; Id.gen "retVal"], None, returnBody)
+            (throwFuncName, [Id.gen "this"; Id.gen "throwErr"], None, throwBody)
+            (symIterFuncName, [Id.gen "this"], None, symIterBody)
         ],
         HL.seqList [
             HL.Set(objTmp, HL.Builtin("obj_create_default", [HL.Const 0L]))
@@ -1851,7 +1861,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: string) (allPa
     (HL.Var funcName, [])
 
 /// Compile function body statements
-and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: string option) (normalParamCount: int) (isAsync: bool) (isGenerator: bool) : HL.Expr =
+and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: Ident option) (normalParamCount: int) (isAsync: bool) (isGenerator: bool) : HL.Expr =
     // Prologue: rest param handling
     let restPrologue =
         match restParam with
@@ -1947,9 +1957,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             match init with
             | Some expr ->
                 let (v, pre) = compileExpr ctx expr
-                HL.seqList (pre @ [HL.Set(name, v)])
+                HL.seqList (pre @ [HL.Set(Id.src name, v)])
             | None ->
-                HL.Set(name, jsUndefined)
+                HL.Set(Id.src name, jsUndefined)
 
     | SLet(name, init) ->
         let hlName = resolveName ctx name
@@ -1979,11 +1989,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         else
             // Generate fresh names for block-scoped let/const (alpha-renaming for shadowing)
             let freshNames = letNames |> List.map (fun name -> (name, fresh ctx name))
-            let freshNameSet = freshNames |> List.map snd |> Set.ofList
+            let freshLabelSet = freshNames |> List.map (snd >> Id.toLabel) |> Set.ofList
             let newRenames = freshNames |> List.fold (fun m (jsName, hlName) -> Map.add jsName hlName m) ctx.Renames
             let ctx = { ctx with Renames = newRenames
-                                 DeclaredVars = Set.union ctx.DeclaredVars freshNameSet
-                                 FunctionScopeVars = Set.union ctx.FunctionScopeVars freshNameSet }
+                                 DeclaredVars = Set.union ctx.DeclaredVars freshLabelSet
+                                 FunctionScopeVars = Set.union ctx.FunctionScopeVars freshLabelSet }
             let compiled = stmts |> List.map (compileStmt ctx)
             let body = HL.seqList compiled
             List.foldBack (fun (_, hlName) acc -> HL.Let([hlName], jsUndefined, acc)) freshNames body
@@ -2054,9 +2064,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             // Two variables: loopName (bridge across iterations) and iterName (per-iteration copy)
             let loopName = fresh ctx (jsName + "_loop")
             let iterName = fresh ctx jsName
-            let allFresh = Set.ofList [loopName; iterName]
-            let baseCtx = { ctx with DeclaredVars = Set.union ctx.DeclaredVars allFresh
-                                     FunctionScopeVars = Set.union ctx.FunctionScopeVars allFresh }
+            let allFreshLabels = Set.ofList [Id.toLabel loopName; Id.toLabel iterName]
+            let baseCtx = { ctx with DeclaredVars = Set.union ctx.DeclaredVars allFreshLabels
+                                     FunctionScopeVars = Set.union ctx.FunctionScopeVars allFreshLabels }
             // Init: compile with i → loopName (sets initial value on loop bridge var)
             let initCtx = { baseCtx with Renames = Map.add jsName loopName baseCtx.Renames }
             let initCode = match init with Some s -> compileStmt initCtx s | None -> HL.seqList []
@@ -2101,10 +2111,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (hlVarName, ctx) =
             if isLetConst then
                 let fn = fresh ctx varName
+                let fnLabel = Id.toLabel fn
                 (fn, { ctx with Renames = Map.add varName fn ctx.Renames
-                                DeclaredVars = Set.add fn ctx.DeclaredVars
-                                FunctionScopeVars = Set.add fn ctx.FunctionScopeVars })
-            else (varName, ctx)
+                                DeclaredVars = Set.add fnLabel ctx.DeclaredVars
+                                FunctionScopeVars = Set.add fnLabel ctx.FunctionScopeVars })
+            else (Id.src varName, ctx)
         let (o, opre) = compileExpr ctx obj
         let iterTmp = fresh ctx "iter"
         let lenTmp = fresh ctx "len"
@@ -2122,7 +2133,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     [HL.Set(freshName, valExpr)]
                 | None ->
                 if Set.contains varName ctx.DeclaredVars && not (Set.contains varName ctx.GlobalVarNames) then
-                    [HL.Set(varName, valExpr)]
+                    [HL.Set(Id.src varName, valExpr)]
                 else
                     // Global or undeclared: write through globalThis
                     let valTmp = fresh ctx "fival"
@@ -2153,10 +2164,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (hlVarName, ctx) =
             if isLetConst then
                 let fn = fresh ctx varName
+                let fnLabel = Id.toLabel fn
                 (fn, { ctx with Renames = Map.add varName fn ctx.Renames
-                                DeclaredVars = Set.add fn ctx.DeclaredVars
-                                FunctionScopeVars = Set.add fn ctx.FunctionScopeVars })
-            else (varName, ctx)
+                                DeclaredVars = Set.add fnLabel ctx.DeclaredVars
+                                FunctionScopeVars = Set.add fnLabel ctx.FunctionScopeVars })
+            else (Id.src varName, ctx)
         let (iter, ipre) = compileExpr ctx iterable
         let arrTmp = fresh ctx "arr"
         let lenTmp = fresh ctx "len"
@@ -2301,7 +2313,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         // Wrap try/catch/finally bodies with HL.Let for block-scoped let/const
         let wrapLetConst stmts code =
             let names = collectDirectLetConst stmts
-            List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) names code
+            List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) names code
         let tryLetConst = collectDirectLetConst tryBody |> Set.ofList
         let tryCtx = if tryLetConst.IsEmpty then ctx
                      else { ctx with DeclaredVars = Set.union ctx.DeclaredVars tryLetConst
@@ -2316,11 +2328,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             //   1. Before each return in the try/catch bodies
             //   2. The exception handler (before rethrowing)
             //   3. The normal completion path
-            let finFuncName = fresh ctx "__fin"
+            let finFuncName = fresh ctx "fin"
             // Keep JS function calling convention consistent: helper functions
-            // must use "__this" as their first parameter.
-            let finThisParam = "__this"
-            let finExnVar = fresh ctx "__finEx"
+            // must use gen "this" as their first parameter.
+            let finThisParam = Id.gen "this"
+            let finExnVar = fresh ctx "finEx"
 
             // Compile finally body
             let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
@@ -2339,7 +2351,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | HL.Return values ->
                     let retVal = match values with [v] -> v | [] -> jsUndefined | _ -> List.head values
                     // Evaluate retVal first, then call finally, then return
-                    let tmp = fresh ctx "__retv"
+                    let tmp = fresh ctx "retv"
                     HL.Let([tmp], retVal,
                         HL.Seq(finCall, HL.Return [HL.Var tmp]))
                 | HL.LetRec(bindings, body) ->
@@ -2369,19 +2381,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                                                    FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
                     let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
                     HL.Try(transformReturns tryCode,
-                           [(0, [exnVar], transformReturns catchCode)], None)
+                           [(0, [Id.src exnVar], transformReturns catchCode)], None)
                 else
                     // try { BODY } finally { FIN } (no catch clause)
                     transformReturns tryCode
 
-            // Outer: try { inner } catch(__finEx) { __fin(); rethrow }
+            // Outer: try { inner } catch(finEx) { fin(); rethrow }
             let outerHandler =
                 HL.Seq(finCall, HL.Throw(0, [HL.Var finExnVar]))
             let outerTry = HL.Try(innerCode, [(0, [finExnVar], outerHandler)], None)
 
-            // letrec __fin(__this) = FIN; undefined in
-            //   try { inner } catch(__e) { __fin(); throw __e }
-            //   __fin()  // normal completion
+            // letrec fin(this) = FIN; undefined in
+            //   try { inner } catch(e) { fin(); throw e }
+            //   fin()  // normal completion
             HL.LetRec(
                 [(finFuncName, [finThisParam], None, HL.Seq(finallyCode, jsUndefined))],
                 HL.Seq(outerTry, finCall))
@@ -2393,7 +2405,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                            else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
                                            FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
             let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
-            HL.Try(tryCode, [(0, [exnVar], catchCode)], None)
+            HL.Try(tryCode, [(0, [Id.src exnVar], catchCode)], None)
 
     // --- Label ---
     | SLabel(label, inner) ->
@@ -2425,7 +2437,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SExport _ -> HL.seqList []
     | SExportDefault expr ->
         let (v, pre) = compileExpr ctx expr
-        HL.seqList (pre @ [HL.Set("default", v)])
+        HL.seqList (pre @ [HL.Set(Id.src"default", v)])
 
 /// Compile a function declaration as a LetRec binding
 and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string list) (body: Stmt list) (isAsync: bool) (isGenerator: bool) : HL.Expr =
@@ -2441,16 +2453,18 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
             else
                 (parms, None)
 
-    let allParams = "__this" :: cleanParms
+    let allParams = Id.gen "this" :: (cleanParms |> List.map Id.src)
+    let funcNameId = Id.src name
 
     ctx.FunctionParamCounts.[name] <- cleanParms.Length
+    let restParamId = restParam |> Option.map Id.src
     match restParam with
     | Some _ -> ctx.RestParamFunctions.[name] <- cleanParms.Length
     | None -> ()
 
     // Generator declarations use compileGeneratorFunction (same as generator expressions)
     if isGenerator then
-        compileGeneratorFunction ctx name allParams cleanParms restParam body |> ignore
+        compileGeneratorFunction ctx funcNameId allParams cleanParms restParamId body |> ignore
         HL.seqList []
     else
 
@@ -2460,12 +2474,13 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
 
     // Create inner context — inherit parent Renames for captured block-scoped vars,
     // but remove entries shadowed by local declarations
-    let ownVarJsNames = Set.union (Set.ofList allParams)
+    let paramJsNames = allParams |> List.map Id.name |> Set.ofList
+    let restJsName = match restParam with Some r -> Set.singleton r | None -> Set.empty
+    let ownVarJsNames = Set.union paramJsNames
                             (Set.union bodyDeclared
-                                (Set.union bodyLetConst
-                                    (match restParam with Some r -> Set.singleton r | None -> Set.empty)))
+                                (Set.union bodyLetConst restJsName))
     let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
-    let capturedHlNames = capturedRenames |> Map.toList |> List.map snd |> Set.ofList
+    let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
     let innerCtx = { ctx with
@@ -2481,7 +2496,7 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
                         GeneratorStateVar = None }
 
     // Compile function body
-    let bodyExpr = compileBody innerCtx body restParam cleanParms.Length isAsync false
+    let bodyExpr = compileBody innerCtx body restParamId cleanParms.Length isAsync false
 
     // Hoist var declarations and body-level let/const to the top of the function body.
     let innerFuncs = List.ofSeq innerCtx.Functions
@@ -2491,12 +2506,12 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
         if List.isEmpty innerFuncs then bodyExpr
         else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
     let withLetConst =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) bodyLetConstNames innerBody
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) bodyLetConstNames innerBody
     let fullBody =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) varHoistNames withLetConst
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) varHoistNames withLetConst
 
     // Add to parent's Functions list
-    ctx.Functions.Add((name, allParams, restParam, fullBody))
+    ctx.Functions.Add((funcNameId, allParams, restParamId, fullBody))
 
     // Function declarations in JS evaluate to undefined
     HL.seqList []
@@ -2626,15 +2641,11 @@ let compileProgramToIR (program: Program) : HL.Module =
     let declaredVars = Set.union declaredVars topLetConst
 
     // Collect top-level var names that live on globalThis
+    // Must recurse into all compound statements (try/if/for/while/switch)
+    // because var declarations hoist to function scope in JS
     let globalVarNames =
         if suppressGlobalVarAssign then Set.empty
-        else
-            mainStmts |> List.collect (function
-                | SVar(name, _) -> [name]
-                | SBlock(stmts) | SSeq(stmts) ->
-                    stmts |> List.choose (function SVar(n, _) -> Some n | _ -> None)
-                | _ -> [])
-            |> Set.ofList
+        else collectVarHoistNames mainStmts |> Set.ofList
 
     // Initialize context
     let ctx = { ctx with DeclaredVars = declaredVars; SuppressGlobalVarAssign = suppressGlobalVarAssign; GlobalVarNames = globalVarNames }
@@ -2670,8 +2681,8 @@ let compileProgramToIR (program: Program) : HL.Module =
                 | other -> compileMainStmt other
             HL.seqList(restCompiled @ [lastCompiled])
 
-    // Set __this to globalThis for top-level 'this' references
-    let globalThisInit = [HL.Set("__this", HL.Builtin("load_global_this", []))]
+    // Set gen "this" to globalThis for top-level 'this' references
+    let globalThisInit = [HL.Set(Id.gen "this", HL.Builtin("load_global_this", []))]
 
     // Build main body
     let mainBody = HL.seqList (globalThisInit @ funcInitCode @ globalSets @ [compileMainStmts mainStmts])
@@ -2699,15 +2710,15 @@ let compileProgramToIR (program: Program) : HL.Module =
         else HL.LetRec(funcs, mainBody)
     // Wrap with HL.Let for locally-bound names (let/const first, then var hoists)
     let withLetConst =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) topLetConstNames mainWithFuncs
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) topLetConstNames mainWithFuncs
     let withVarHoists =
-        List.foldBack (fun name acc -> HL.Let([name], jsUndefined, acc)) localVarHoists withLetConst
+        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) localVarHoists withLetConst
     let withGlobalHoists =
         if globalVarHoistCode.IsEmpty then withVarHoists
         else HL.seqList(globalVarHoistCode @ [withVarHoists])
-    // Declare __globalThis once at function top — GC forwards this stack slot automatically
+    // Declare globalThis once at function top — GC forwards this stack slot automatically
     let withGlobalThisDecl =
-        HL.Let(["__globalThis"], HL.Builtin("load_global_this", []), withGlobalHoists)
+        HL.Let([Id.gen "globalThis"], HL.Builtin("load_global_this", []), withGlobalHoists)
     { HL.Main = withGlobalThisDecl }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
@@ -2729,8 +2740,8 @@ let compileProgram (program: Program) : HL.Expr =
                     HL.seqList(pre @ [HL.Return [e]])
                 | other -> compileStmt ctx other
             HL.seqList(restCompiled @ [lastCompiled])
-    // Declare __globalThis once — GC forwards this stack slot automatically
-    HL.Let(["__globalThis"], HL.Builtin("load_global_this", []), compileWithReturn program)
+    // Declare globalThis once — GC forwards this stack slot automatically
+    HL.Let([Id.gen "globalThis"], HL.Builtin("load_global_this", []), compileWithReturn program)
 
 /// Compile to expression (legacy API)
 let compileToExpr (program: Program) : HL.Expr =

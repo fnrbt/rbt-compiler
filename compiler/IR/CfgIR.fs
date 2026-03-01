@@ -4,6 +4,7 @@
 module Js.IR.CfgIR
 
 open Js.IR.Types
+open Js.IR.Ident
 
 // ============================================================================
 // Block identifiers
@@ -15,7 +16,7 @@ type BlockId = int
 // Variables
 // ============================================================================
 
-type Var = string
+type Var = Ident
 
 // ============================================================================
 // Atomic values (no computation)
@@ -44,11 +45,11 @@ type Expr =
     | EJsArrayGet of Atom * Atom
     | EJsNewArray of Atom list
     | EJsNewObject of (string * Atom) list
-    | EFuncAddr of string
+    | EFuncAddr of Ident
     | EICGet of Atom * int64 * int64
     | EAllocBox of Atom               // after boxing decision
     | ELoadBox of Atom                 // after boxing decision
-    | EMakeClosure of string * Atom list   // after closure conversion
+    | EMakeClosure of Ident * Atom list   // after closure conversion
     | EEnvGet of int                       // after closure conversion
 
 // ============================================================================
@@ -63,13 +64,13 @@ type Stmt =
     | SJsPropSetDyn of Atom * Atom * Atom
     | SJsArraySet of Atom * Atom * Atom
     | SStoreBox of Atom * Atom
-    | SCall of Var * string * Atom list
+    | SCall of Var * Ident * Atom list
     | SCallIndirect of Var * Atom * Atom list
     | SClosureCall of Var * Atom * Atom list
     | SBuiltin of Var * string * Atom list
     | SIntrinsic of Var * Intrinsic * Atom list
-    | SAwait of Var * Atom * string
-    | SYield of Var * Atom * string   // resultVar, yieldedValue, genStateVar
+    | SAwait of Var * Atom * Ident
+    | SYield of Var * Atom * Ident   // resultVar, yieldedValue, genStateVar
     // Runtime catch frame push/pop (for cross-function throws like IC TypeError)
     | SPushCatch of handlerBlock: BlockId
     | SPopCatch
@@ -96,7 +97,7 @@ type CoreBlock = {
 }
 
 type CoreFunDef = {
-    Name: string
+    Name: Ident
     Params: Var list
     Blocks: CoreBlock list
     Entry: BlockId
@@ -120,7 +121,7 @@ let prettyAtom (a: Atom) : string =
     | AString s -> sprintf "\"%s\"" s
     | ANull -> "null"
     | AUndefined -> "undefined"
-    | AVar v -> v
+    | AVar v -> Ident.toLabel v
 
 let prettyExpr (e: Expr) : string =
     let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
@@ -136,31 +137,31 @@ let prettyExpr (e: Expr) : string =
     | EJsNewObject props ->
         let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyAtom v)) |> String.concat ", "
         sprintf "{ %s }" ps
-    | EFuncAddr name -> sprintf "&%s" name
+    | EFuncAddr name -> sprintf "&%s" (Ident.toLabel name)
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyAtom obj) h ic
     | EAllocBox a -> sprintf "alloc_box(%s)" (prettyAtom a)
     | ELoadBox a -> sprintf "load_box(%s)" (prettyAtom a)
-    | EMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" f (atoms caps)
+    | EMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" (Ident.toLabel f) (atoms caps)
     | EEnvGet slot -> sprintf "env_get(%d)" slot
 
 let prettyStmt (s: Stmt) : string =
     let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
     match s with
     | SLet(vars, expr) ->
-        sprintf "let %s = %s" (String.concat ", " vars) (prettyExpr expr)
-    | SSet(v, a) -> sprintf "%s := %s" v (prettyAtom a)
+        sprintf "let %s = %s" (vars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr expr)
+    | SSet(v, a) -> sprintf "%s := %s" (Ident.toLabel v) (prettyAtom a)
     | SStore(w, ptr, v) -> sprintf "store[%A](%s, %s)" w (prettyAtom ptr) (prettyAtom v)
     | SJsPropSet(obj, prop, v) -> sprintf "%s.%s = %s" (prettyAtom obj) prop (prettyAtom v)
     | SJsPropSetDyn(obj, key, v) -> sprintf "%s[%s] = %s" (prettyAtom obj) (prettyAtom key) (prettyAtom v)
     | SJsArraySet(arr, idx, v) -> sprintf "%s[%s] = %s" (prettyAtom arr) (prettyAtom idx) (prettyAtom v)
     | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyAtom b) (prettyAtom v)
-    | SCall(r, f, args) -> sprintf "let %s = call %s(%s)" r f (atoms args)
-    | SCallIndirect(r, addr, args) -> sprintf "let %s = call_indirect(%s)(%s)" r (prettyAtom addr) (atoms args)
-    | SClosureCall(r, clo, args) -> sprintf "let %s = closure_call(%s)(%s)" r (prettyAtom clo) (atoms args)
-    | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" r name (atoms args)
-    | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" r intr (atoms args)
-    | SAwait(r, p, ap) -> sprintf "let %s = await(%s, %s)" r (prettyAtom p) ap
-    | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" r (prettyAtom v) gs
+    | SCall(r, f, args) -> sprintf "let %s = call %s(%s)" (Ident.toLabel r) (Ident.toLabel f) (atoms args)
+    | SCallIndirect(r, addr, args) -> sprintf "let %s = call_indirect(%s)(%s)" (Ident.toLabel r) (prettyAtom addr) (atoms args)
+    | SClosureCall(r, clo, args) -> sprintf "let %s = closure_call(%s)(%s)" (Ident.toLabel r) (prettyAtom clo) (atoms args)
+    | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" (Ident.toLabel r) name (atoms args)
+    | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" (Ident.toLabel r) intr (atoms args)
+    | SAwait(r, p, ap) -> sprintf "let %s = await(%s, %s)" (Ident.toLabel r) (prettyAtom p) (Ident.toLabel ap)
+    | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" (Ident.toLabel r) (prettyAtom v) (Ident.toLabel gs)
     | SPushCatch(hb) -> sprintf "push_catch(B%d)" hb
     | SPopCatch -> "pop_catch"
 
@@ -183,7 +184,7 @@ let prettyBlock (b: CoreBlock) : string =
 
 let prettyFun (f: CoreFunDef) : string =
     let blocks = f.Blocks |> List.map prettyBlock |> String.concat "\n"
-    sprintf "fun %s(%s) entry=B%d\n%s" f.Name (String.concat ", " f.Params) f.Entry blocks
+    sprintf "fun %s(%s) entry=B%d\n%s" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel |> String.concat ", ") f.Entry blocks
 
 let prettyModule (m: CoreModule) : string =
     let funs = m.Functions |> List.map prettyFun |> String.concat "\n\n"

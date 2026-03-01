@@ -31,6 +31,7 @@
 
     <!-- .NET runtime helpers (globalThis, global store, display) -->
     <Compile Include="Runtime\NetRuntime.fs" />
+    <Compile Include="Runtime\StructuredClone.fs" />
 
     <Compile Include="Runtime\TypedRuntime.fs" />
     <Compile Include="Runtime\TypedPtrExamples.fs" />
@@ -45,6 +46,7 @@
     <Compile Include="Compile\ModuleLoader.fs" />
     <Compile Include="Compile\JsToHL.fs" />
     <Compile Include="Compile\Compile.fs" />
+    <Compile Include="Compile\BridgeClass.fs" />
 
     <!-- Prelude: bootstrap global objects -->
     <Compile Include="Runtime\Prelude.fs" />

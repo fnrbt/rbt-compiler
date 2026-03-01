@@ -5,6 +5,7 @@ module Js.IR.SSA
 open Js.IR.CfgIR
 open Js.IR.CFG
 open Js.IR.Dominators
+open Js.IR.Ident
 
 // ============================================================================
 // SSA types
@@ -30,7 +31,7 @@ type SSABlock = {
 
 /// SSA-transformed function CFG
 type SSACFG = {
-    Name: string
+    Name: Ident
     Params: Var list
     Entry: BlockId
     Blocks: Map<BlockId, SSABlock>
@@ -52,7 +53,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
-        sprintf "%s_phi%d" v counter
+        Ident.gen (sprintf "%s_phi%d" (Ident.name v) counter)
 
     // Collect all variables that have definitions (SLet or SSet)
     // Also include function parameters as definitions at the entry block
@@ -111,19 +112,19 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
-        sprintf "%s_%d" v counter
+        Ident.gen (sprintf "%s_%d" (Ident.name v) counter)
 
     // Per-variable stack of current SSA name
-    let stacks = System.Collections.Generic.Dictionary<Var, Var list>()
-    let pushVar (v: Var) (ssaName: Var) =
+    let stacks = System.Collections.Generic.Dictionary<Ident, Ident list>()
+    let pushVar (v: Ident) (ssaName: Ident) =
         if stacks.ContainsKey(v) then
             stacks.[v] <- ssaName :: stacks.[v]
         else
             stacks.[v] <- [ssaName]
-    let popVar (v: Var) =
+    let popVar (v: Ident) =
         if stacks.ContainsKey(v) && not stacks.[v].IsEmpty then
             stacks.[v] <- List.tail stacks.[v]
-    let currentName (v: Var) : Var =
+    let currentName (v: Ident) : Ident =
         if stacks.ContainsKey(v) && not stacks.[v].IsEmpty then
             List.head stacks.[v]
         else
@@ -344,7 +345,7 @@ let constructSSA (cfg: FunCFG) (dom: DomInfo) : SSACFG =
 let prettyPhi (phi: Phi) : string =
     let args = phi.Args |> Map.toList |> List.map (fun (bid, a) ->
         sprintf "B%d: %s" bid (CfgIR.prettyAtom a)) |> String.concat ", "
-    sprintf "%s = phi(%s)" phi.Result args
+    sprintf "%s = phi(%s)" (Ident.toLabel phi.Result) args
 
 let prettySSABlock (b: SSABlock) : string =
     let phis = b.Phis |> List.map (fun p -> "    " + prettyPhi p) |> String.concat "\n"
@@ -361,4 +362,4 @@ let prettySSABlock (b: SSABlock) : string =
 let prettySSACFG (ssa: SSACFG) : string =
     let blocks = ssa.Blocks |> Map.toList |> List.sortBy fst
                  |> List.map (snd >> prettySSABlock) |> String.concat "\n\n"
-    sprintf "fun %s(%s) entry=B%d\n%s" ssa.Name (String.concat ", " ssa.Params) ssa.Entry blocks
+    sprintf "fun %s(%s) entry=B%d\n%s" (Ident.toLabel ssa.Name) (ssa.Params |> List.map Ident.toLabel |> String.concat ", ") ssa.Entry blocks

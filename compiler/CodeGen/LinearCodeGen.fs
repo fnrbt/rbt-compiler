@@ -3,6 +3,7 @@ module Js.IR.LinearCodeGen
 
 open System.Collections.Generic
 open Js.IR.Types
+open Js.IR.Ident
 open Js.IR.LinearCps
 open Js.Asm.Encoding
 open Js.Asm.StructuredAsm
@@ -28,7 +29,7 @@ type Context = {
     /// Stack of available virtual registers
     mutable FreeRegs: int list
     /// Variable to location mapping
-    VarLoc: Dictionary<string, Location>
+    VarLoc: Dictionary<Ident, Location>
     /// Stack offset for spills
     mutable NextStackOffset: int
     /// Counter for generating unique label names
@@ -36,7 +37,7 @@ type Context = {
 }
 
 /// Allocate register or stack slot for variable
-let allocate (ctx: Context) (var: string) : Location =
+let allocate (ctx: Context) (var: Ident) : Location =
     match ctx.FreeRegs with
     | r :: rest ->
         // Use free register
@@ -53,7 +54,7 @@ let allocate (ctx: Context) (var: string) : Location =
         loc
 
 /// Free variable's location (after single use)
-let free (ctx: Context) (var: string) : unit =
+let free (ctx: Context) (var: Ident) : unit =
     match ctx.VarLoc.TryGetValue(var) with
     | true, InReg r ->
         // Push register back onto free stack
@@ -84,7 +85,7 @@ let loadValue (ctx: Context) (value: Value) : S =
             else
                 Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
         | false, _ ->
-            failwithf "Variable %s not allocated" x
+            failwithf "Variable %s not allocated" (Ident.toLabel x)
 
 /// Store RAX to location
 let storeToLoc (ctx: Context) (loc: Location) : S =
@@ -121,7 +122,7 @@ let loadToReg (ctx: Context) (value: Value) (dest: Reg) : S =
             else
                 Instr(movRegMemDisp32 dest Reg.RBP offset)
         | false, _ ->
-            failwithf "Variable %s not allocated" x
+            failwithf "Variable %s not allocated" (Ident.toLabel x)
 
 /// Compile primitive operation using actual allocated locations
 let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
@@ -627,9 +628,10 @@ let rec compile (ctx: Context) (expr: Expr) : S =
         ]
 
     | LetCont(name, params, cbody, body) ->
+        let nameLabel = Ident.toLabel name
         LabelBlock [
-            ("after_" + name, compile ctx body)
-            (name,
+            ("after_" + nameLabel, compile ctx body)
+            (nameLabel,
                 seqList [
                     // Parameters passed: first in RAX, rest on stack
                     match params with
@@ -656,14 +658,15 @@ let rec compile (ctx: Context) (expr: Expr) : S =
         ]
 
     | AppCont(cont, args) ->
+        let contLabel = Ident.toLabel cont
         match args with
         | [] ->
-            Goto cont
+            Goto contLabel
         | [arg] ->
             seqList [
                 loadValue ctx arg
                 (match arg with Var v -> free ctx v; Nil | _ -> Nil)
-                Goto cont
+                Goto contLabel
             ]
         | _ ->
             // Multiple args: first in RAX, rest on stack

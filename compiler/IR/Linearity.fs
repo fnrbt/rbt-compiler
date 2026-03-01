@@ -6,6 +6,7 @@
 /// After this pass, each variable is used exactly once.
 module Js.IR.Linearity
 
+open Js.IR.Ident
 open Js.IR.CpsConvert
 
 // ============================================================================
@@ -21,7 +22,7 @@ type LambdaKind =
 /// Linear CPS values
 type LValue =
     | LConst of int64
-    | LVar of string
+    | LVar of Ident
 
 /// Linear CPS primitives
 type LPrim =
@@ -33,55 +34,55 @@ type LPrim =
 /// Linear CPS expressions
 type LExpr =
     // Bind value
-    | LLetVal of var: string * value: LValue * body: LExpr
+    | LLetVal of var: Ident * value: LValue * body: LExpr
 
     // Primitive operation
-    | LLetPrim of var: string * prim: LPrim * args: LValue list * body: LExpr
+    | LLetPrim of var: Ident * prim: LPrim * args: LValue list * body: LExpr
 
     // Linearity management
-    | LLetDup of var1: string * var2: string * source: LValue * body: LExpr
-    | LDrop of var: string * body: LExpr
+    | LLetDup of var1: Ident * var2: Ident * source: LValue * body: LExpr
+    | LDrop of var: Ident * body: LExpr
 
     // Memory operations
-    | LLetLoad of var: string * width: Js.IR.Types.Width * ptr: LValue * body: LExpr
+    | LLetLoad of var: Ident * width: Js.IR.Types.Width * ptr: LValue * body: LExpr
     | LStore of width: Js.IR.Types.Width * ptr: LValue * value: LValue * body: LExpr
 
     // Box operations (will lower to memory)
-    | LLetAllocBox of var: string * initial: LValue * body: LExpr
-    | LLetLoadBox of var: string * box: LValue * body: LExpr
+    | LLetAllocBox of var: Ident * initial: LValue * body: LExpr
+    | LLetLoadBox of var: Ident * box: LValue * body: LExpr
     | LStoreBox of box: LValue * value: LValue * body: LExpr
 
     // Closure operations (will lower to memory)
-    | LLetMakeClosure of var: string * funcName: string * captures: LValue list * body: LExpr
-    | LLetEnvGet of var: string * slot: int * body: LExpr
+    | LLetMakeClosure of var: Ident * funcName: Ident * captures: LValue list * body: LExpr
+    | LLetEnvGet of var: Ident * slot: int * body: LExpr
 
     // JS structural
-    | LLetJsPropGet of var: string * obj: LValue * prop: string * body: LExpr
+    | LLetJsPropGet of var: Ident * obj: LValue * prop: string * body: LExpr
     | LJsPropSet of obj: LValue * prop: string * value: LValue * body: LExpr
-    | LLetJsPropGetDyn of var: string * obj: LValue * key: LValue * body: LExpr
+    | LLetJsPropGetDyn of var: Ident * obj: LValue * key: LValue * body: LExpr
     | LJsPropSetDyn of obj: LValue * key: LValue * value: LValue * body: LExpr
-    | LLetJsArrayGet of var: string * arr: LValue * idx: LValue * body: LExpr
+    | LLetJsArrayGet of var: Ident * arr: LValue * idx: LValue * body: LExpr
     | LJsArraySet of arr: LValue * idx: LValue * value: LValue * body: LExpr
-    | LLetJsNewArray of var: string * elems: LValue list * body: LExpr
-    | LLetJsNewObject of var: string * props: (string * LValue) list * body: LExpr
-    | LLetFuncAddr of var: string * funcName: string * body: LExpr
-    | LLetICGet of var: string * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
+    | LLetJsNewArray of var: Ident * elems: LValue list * body: LExpr
+    | LLetJsNewObject of var: Ident * props: (string * LValue) list * body: LExpr
+    | LLetFuncAddr of var: Ident * funcName: Ident * body: LExpr
+    | LLetICGet of var: Ident * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
 
     // Continuation definition and application
-    | LLetCont of name: string * params: string list * kind: LambdaKind * contBody: LExpr * body: LExpr
-    | LAppCont of cont: string * args: LValue list
+    | LLetCont of name: Ident * params: Ident list * kind: LambdaKind * contBody: LExpr * body: LExpr
+    | LAppCont of cont: Ident * args: LValue list
 
     // Conditional
     | LIf of cond: LValue * thn: LExpr * els: LExpr
 
     // Calls
-    | LCall of var: string * func: string * args: LValue list * body: LExpr
-    | LCallIndirect of var: string * addr: LValue * args: LValue list * body: LExpr
-    | LClosureCall of var: string * closure: LValue * args: LValue list * body: LExpr
+    | LCall of var: Ident * func: Ident * args: LValue list * body: LExpr
+    | LCallIndirect of var: Ident * addr: LValue * args: LValue list * body: LExpr
+    | LClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
 
     // Exception handling
     | LTry of body: LExpr
-           * catches: (int * string list * LExpr) list
+           * catches: (int * Ident list * LExpr) list
            * catchAll: LExpr option
     | LThrow of tag: int * payload: LValue list
     | LRethrow of depth: int
@@ -93,8 +94,8 @@ type LExpr =
 
 /// Linear function definition
 type LFunDef = {
-    Name: string
-    Params: string list
+    Name: Ident
+    Params: Ident list
     Body: LExpr
 }
 
@@ -109,7 +110,7 @@ type LProgram = {
 // ============================================================================
 
 /// Collect free variables in an LExpr
-let rec freeVarsL (e: LExpr) : Set<string> =
+let rec freeVarsL (e: LExpr) : Set<Ident> =
     let freeValue v =
         match v with
         | LVar x -> Set.singleton x
@@ -259,9 +260,9 @@ let rec private containsEnvGet (e: LExpr) : bool =
 
 /// Count uses of each variable in an expression using a single mutable dictionary.
 /// Iterative walk to avoid stack overflows on long cons-shaped CPS terms.
-let countUses (e: CpsExpr) : Map<string, int> =
-    let counts = System.Collections.Generic.Dictionary<string, int>()
-    let inline addUse (var: string) =
+let countUses (e: CpsExpr) : Map<Ident, int> =
+    let counts = System.Collections.Generic.Dictionary<Ident, int>()
+    let inline addUse (var: Ident) =
         match counts.TryGetValue(var) with
         | true, n -> counts.[var] <- n + 1
         | _ -> counts.[var] <- 1
@@ -375,27 +376,27 @@ let countUses (e: CpsExpr) : Map<string, int> =
 
 type FreshGen() =
     let mutable counter = 0
-    member _.Fresh(prefix: string) =
+    member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
-        sprintf "%s_%d" prefix counter
+        Ident.gen (sprintf "%s_%d" prefix counter)
 
 /// Context for linearization
 type LinearCtx = {
     Fresh: FreshGen
     /// Map from original var to list of available copies
     /// When empty, var has been consumed
-    Copies: Map<string, string list>
+    Copies: Map<Ident, Ident list>
     /// Functions hoisted out of CpsLetRec during linearization.
     HoistedFuns: ResizeArray<LFunDef>
 }
 
 /// Get a copy of a variable (consumes one copy)
-let getCopy (ctx: LinearCtx) (var: string) : string * LinearCtx =
+let getCopy (ctx: LinearCtx) (var: Ident) : Ident * LinearCtx =
     match Map.tryFind var ctx.Copies with
     | Some (copy :: rest) ->
         copy, { ctx with Copies = Map.add var rest ctx.Copies }
     | Some [] ->
-        failwithf "Variable %s already consumed (no copies left)" var
+        failwithf "Variable %s already consumed (no copies left)" (Ident.toLabel var)
     | None ->
         // Not tracked, use as-is (external variable)
         var, ctx
@@ -430,7 +431,7 @@ let linearizePrim (p: CpsPrim) : LPrim =
 let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
     linearizeWithCounts ctx (countUses e) e
 
-and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsExpr) : LExpr =
+and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<Ident, int>) (e: CpsExpr) : LExpr =
     let applyStack (result: LExpr) (stack: (LinearCtx * (LExpr -> LExpr)) list) : LExpr =
         let mutable res = result
         let mutable remaining = stack
@@ -664,12 +665,12 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
                         curStack <- (curCtx, frame) :: curStack
                         curExpr <- body
                     else
-                        // Must use "__env" to match LowerToLowIR's LLetEnvGet which
-                        // always reads the env from a variable named "__env".
-                        let envParam = "__env"
+                        // Must use gen "env" to match LowerToLowIR's LLetEnvGet which
+                        // always reads the env from a variable named gen "env".
+                        let envParam = Ident.gen "env"
                         let envParams = envParam :: pars
 
-                        let rec addEnvGets (slot: int) (fvs: string list) (innerBody: LExpr) : LExpr =
+                        let rec addEnvGets (slot: int) (fvs: Ident list) (innerBody: LExpr) : LExpr =
                             match fvs with
                             | [] -> innerBody
                             | fv :: rest ->
@@ -762,7 +763,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: Map<string, int>) (e: CpsEx
 
 /// Create copies for a variable based on use count
 /// Returns: list of copy names, updated context, wrapper function
-and createCopies (ctx: LinearCtx) (var: string) (uses: int) : string list * LinearCtx * (LExpr -> LExpr) =
+and createCopies (ctx: LinearCtx) (var: Ident) (uses: int) : Ident list * LinearCtx * (LExpr -> LExpr) =
     match uses with
     | 0 ->
         // Not used - will need Drop
@@ -811,25 +812,25 @@ let linearizeProgram (prog: CpsProgram) : LProgram =
 let rec prettyValue (v: LValue) : string =
     match v with
     | LConst n -> string n
-    | LVar x -> x
+    | LVar x -> Ident.toLabel x
 
 let rec prettyExpr (indent: string) (e: LExpr) : string =
     let i = indent + "  "
     match e with
     | LLetVal(x, v, body) ->
-        sprintf "%slet %s = %s\n%s" indent x (prettyValue v) (prettyExpr indent body)
+        sprintf "%slet %s = %s\n%s" indent (Ident.toLabel x) (prettyValue v) (prettyExpr indent body)
     | LLetPrim(x, _, args, body) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = prim(%s)\n%s" indent x argsStr (prettyExpr indent body)
+        sprintf "%slet %s = prim(%s)\n%s" indent (Ident.toLabel x) argsStr (prettyExpr indent body)
     | LLetDup(x1, x2, src, body) ->
-        sprintf "%slet (%s, %s) = dup(%s)\n%s" indent x1 x2 (prettyValue src) (prettyExpr indent body)
+        sprintf "%slet (%s, %s) = dup(%s)\n%s" indent (Ident.toLabel x1) (Ident.toLabel x2) (prettyValue src) (prettyExpr indent body)
     | LDrop(x, body) ->
-        sprintf "%sdrop %s\n%s" indent x (prettyExpr indent body)
+        sprintf "%sdrop %s\n%s" indent (Ident.toLabel x) (prettyExpr indent body)
     | LLetCont(name, pars, kind, contBody, body) ->
         let kindStr = match kind with OneShot -> "oneshot" | AwaitResume -> "await-resume" | Escaping -> "escaping"
-        sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr name (String.concat ", " pars) (prettyExpr i contBody) indent (prettyExpr indent body)
+        sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i contBody) indent (prettyExpr indent body)
     | LAppCont(cont, args) ->
-        sprintf "%s%s(%s)" indent cont (args |> List.map prettyValue |> String.concat ", ")
+        sprintf "%s%s(%s)" indent (Ident.toLabel cont) (args |> List.map prettyValue |> String.concat ", ")
     | LIf(c, t, e) ->
         sprintf "%sif %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
     | LHalt v ->
@@ -837,47 +838,47 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
     | LStore(width, ptr, value, body) ->
         sprintf "%sstore[%A] %s <- %s\n%s" indent width (prettyValue ptr) (prettyValue value) (prettyExpr indent body)
     | LLetLoad(x, width, ptr, body) ->
-        sprintf "%slet %s = load[%A] %s\n%s" indent x width (prettyValue ptr) (prettyExpr indent body)
+        sprintf "%slet %s = load[%A] %s\n%s" indent (Ident.toLabel x) width (prettyValue ptr) (prettyExpr indent body)
     | LLetAllocBox(x, init, body) ->
-        sprintf "%slet %s = allocbox(%s)\n%s" indent x (prettyValue init) (prettyExpr indent body)
+        sprintf "%slet %s = allocbox(%s)\n%s" indent (Ident.toLabel x) (prettyValue init) (prettyExpr indent body)
     | LLetLoadBox(x, box, body) ->
-        sprintf "%slet %s = loadbox(%s)\n%s" indent x (prettyValue box) (prettyExpr indent body)
+        sprintf "%slet %s = loadbox(%s)\n%s" indent (Ident.toLabel x) (prettyValue box) (prettyExpr indent body)
     | LStoreBox(box, value, body) ->
         sprintf "%sstorebox %s <- %s\n%s" indent (prettyValue box) (prettyValue value) (prettyExpr indent body)
     | LCall(x, func, args, body) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = call %s(%s)\n%s" indent x func argsStr (prettyExpr indent body)
+        sprintf "%slet %s = call %s(%s)\n%s" indent (Ident.toLabel x) (Ident.toLabel func) argsStr (prettyExpr indent body)
     | LCallIndirect(x, addr, args, body) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = call_indirect %s(%s)\n%s" indent x (prettyValue addr) argsStr (prettyExpr indent body)
+        sprintf "%slet %s = call_indirect %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue addr) argsStr (prettyExpr indent body)
     | LLetFuncAddr(x, funcName, body) ->
-        sprintf "%slet %s = &%s\n%s" indent x funcName (prettyExpr indent body)
+        sprintf "%slet %s = &%s\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (prettyExpr indent body)
     | LLetMakeClosure(x, funcName, caps, body) ->
-        sprintf "%slet %s = closure(%s, [%s])\n%s" indent x funcName (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+        sprintf "%slet %s = closure(%s, [%s])\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetJsNewObject(x, props, body) ->
         let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
-        sprintf "%slet %s = { %s }\n%s" indent x propsStr (prettyExpr indent body)
+        sprintf "%slet %s = { %s }\n%s" indent (Ident.toLabel x) propsStr (prettyExpr indent body)
     | LLetJsPropGet(x, obj, prop, body) ->
-        sprintf "%slet %s = %s.%s\n%s" indent x (prettyValue obj) prop (prettyExpr indent body)
+        sprintf "%slet %s = %s.%s\n%s" indent (Ident.toLabel x) (prettyValue obj) prop (prettyExpr indent body)
     | LLetJsPropGetDyn(x, obj, key, body) ->
-        sprintf "%slet %s = %s[%s]\n%s" indent x (prettyValue obj) (prettyValue key) (prettyExpr indent body)
+        sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue obj) (prettyValue key) (prettyExpr indent body)
     | LJsPropSet(obj, prop, v, body) ->
         sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
     | LJsPropSetDyn(obj, key, v, body) ->
         sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
     | LLetJsArrayGet(x, arr, idx, body) ->
-        sprintf "%slet %s = %s[%s]\n%s" indent x (prettyValue arr) (prettyValue idx) (prettyExpr indent body)
+        sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue arr) (prettyValue idx) (prettyExpr indent body)
     | LJsArraySet(arr, idx, v, body) ->
         sprintf "%s%s[%s] = %s\n%s" indent (prettyValue arr) (prettyValue idx) (prettyValue v) (prettyExpr indent body)
     | LLetJsNewArray(x, elems, body) ->
-        sprintf "%slet %s = [%s]\n%s" indent x (elems |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+        sprintf "%slet %s = [%s]\n%s" indent (Ident.toLabel x) (elems |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetICGet(x, obj, propHash, _, body) ->
-        sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent x (prettyValue obj) propHash (prettyExpr indent body)
+        sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent (Ident.toLabel x) (prettyValue obj) propHash (prettyExpr indent body)
     | LTry(body, catches, catchAll) ->
         let catchesStr =
             catches
             |> List.map (fun (tag, pars, h) ->
-                sprintf "%scatch #%d (%s) =\n%s" indent tag (String.concat ", " pars) (prettyExpr i h))
+                sprintf "%scatch #%d (%s) =\n%s" indent tag (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i h))
             |> String.concat "\n"
         let catchAllStr =
             match catchAll with
@@ -885,7 +886,7 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
             | None -> ""
         sprintf "%stry =\n%s\n%s%s" indent (prettyExpr i body) catchesStr catchAllStr
     | LClosureCall(x, clo, args, body) ->
-        sprintf "%slet %s = closure_call %s(%s)\n%s" indent x (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+        sprintf "%slet %s = closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetEnvGet(x, slot, body) ->
-        sprintf "%slet %s = env[%d]\n%s" indent x slot (prettyExpr indent body)
+        sprintf "%slet %s = env[%d]\n%s" indent (Ident.toLabel x) slot (prettyExpr indent body)
     | _ -> sprintf "%s<unhandled>" indent

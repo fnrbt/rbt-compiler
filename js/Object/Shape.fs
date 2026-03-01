@@ -110,6 +110,29 @@ type ShapeRegistry() =
         if jitShapeCount > nextCounter then
             nextCounter <- jitShapeCount
 
+    /// Reset the counter to a checkpoint value (can go backwards).
+    /// Also removes all managed shapes with counter >= the reset value,
+    /// and clears their transition entries from parent shapes.
+    /// Used by resetForNavigation to prevent shape table accumulation.
+    member _.ResetCounter(targetCount: int64) =
+        nextCounter <- targetCount
+        // Remove all shapes whose counter (top bits of ID) >= targetCount
+        let toRemove = ResizeArray<int64>()
+        for kvp in shapes do
+            let counter = kvp.Key >>> 8
+            if counter >= targetCount then
+                toRemove.Add(kvp.Key)
+        for id in toRemove do
+            match shapes.TryGetValue(id) with
+            | true, shape ->
+                // Remove from parent's transition table
+                match shape.Parent, shape.PropertyName with
+                | Some parent, Some propName ->
+                    parent.Transitions.Remove(propName) |> ignore
+                | _ -> ()
+                shapes.Remove(id) |> ignore
+            | _ -> ()
+
     /// Get the current counter value (next table index that would be allocated).
     /// Used by syncShapeTable to set ShapeCount correctly.
     member _.NextCounter = nextCounter

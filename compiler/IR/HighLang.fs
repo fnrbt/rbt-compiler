@@ -4,6 +4,7 @@
 module Js.IR.HighLang
 
 open Js.IR.Types
+open Js.IR.Ident
 
 // ============================================================================
 // Literals
@@ -24,13 +25,13 @@ type Literal =
 type Expr =
     // Values
     | Lit of Literal
-    | Var of string
+    | Var of Ident
 
     // Bindings
-    | Let of names:string list * value:Expr * body:Expr   // multi-value binding
-    | Set of name:string * value:Expr                      // mutation, returns assigned value
-    | LetRec of bindings:(string * string list * string option * Expr) list * body:Expr  // mutual recursion (name, params, rest, body)
-    | Lambda of params:string list * rest:string option * body:Expr
+    | Let of names:Ident list * value:Expr * body:Expr   // multi-value binding
+    | Set of name:Ident * value:Expr                      // mutation, returns assigned value
+    | LetRec of bindings:(Ident * Ident list * Ident option * Expr) list * body:Expr  // mutual recursion (name, params, rest, body)
+    | Lambda of params:Ident list * rest:Ident option * body:Expr
 
     // Sequence (binary)
     | Seq of Expr * Expr
@@ -69,7 +70,7 @@ type Expr =
     // Exceptions (WASM-style)
     | Throw of tag:int * payload:Expr list
     | Try of body:Expr
-           * catches:(int * string list * Expr) list    // (tag, bindings, handler)
+           * catches:(int * Ident list * Expr) list    // (tag, bindings, handler)
            * catchAll:Expr option
     | Rethrow of depth:int                              // depth into catch stack
 
@@ -77,10 +78,10 @@ type Expr =
     | ICGet of obj:Expr * propHash:int64 * icDataAddr:int64  // inline cache get
 
     // Async/await
-    | Await of promise:Expr * asyncPromise:string       // await promise; asyncPromise is the async function's own promise to return if pending
+    | Await of promise:Expr * asyncPromise:Ident       // await promise; asyncPromise is the async function's own promise to return if pending
 
     // Generators
-    | Yield of value:Expr * generatorState:string       // yield value; generatorState is the generator's state variable
+    | Yield of value:Expr * generatorState:Ident       // yield value; generatorState is the generator's state variable
 
 // ============================================================================
 // Module structure
@@ -98,10 +99,13 @@ type Module = {
 let lit n = Lit(LInt n)
 
 /// Create a variable reference
-let var s = Var s
+let var s = Var(src s)
 
 /// Create a single-value let binding
 let letVal name value body = Let([name], value, body)
+
+/// Create a variable reference from an Ident
+let varId id = Var id
 
 /// Create a sequence from a list (right-associative, iterative to avoid stack overflow)
 let seqList = function
@@ -166,19 +170,19 @@ let rec prettyPrint (expr: Expr) : string =
     | Lit(LString s) -> sprintf "\"%s\"" s
     | Lit LNull -> "null"
     | Lit LUndefined -> "undefined"
-    | Var v -> v
+    | Var v -> Ident.toLabel v
     | Let(names, value, body) ->
-        sprintf "let %s = %s in\n%s" (String.concat ", " names) (prettyPrint value) (prettyPrint body)
+        sprintf "let %s = %s in\n%s" (names |> List.map Ident.toLabel |> String.concat ", ") (prettyPrint value) (prettyPrint body)
     | Set(name, value) ->
-        sprintf "%s := %s" name (prettyPrint value)
+        sprintf "%s := %s" (Ident.toLabel name) (prettyPrint value)
     | LetRec(bindings, body) ->
         let bindStr = bindings |> List.map (fun (n, ps, rest, b) ->
-            let restStr = rest |> Option.map (sprintf ", ...%s") |> Option.defaultValue ""
-            sprintf "%s(%s%s) = %s" n (String.concat ", " ps) restStr (prettyPrint b))
+            let restStr = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
+            sprintf "%s(%s%s) = %s" (Ident.toLabel n) (ps |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint b))
         sprintf "letrec %s in\n%s" (String.concat " and " bindStr) (prettyPrint body)
     | Lambda(params, rest, body) ->
-        let restStr = rest |> Option.map (sprintf ", ...%s") |> Option.defaultValue ""
-        sprintf "fun(%s%s) -> %s" (String.concat ", " params) restStr (prettyPrint body)
+        let restStr = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
+        sprintf "fun(%s%s) -> %s" (params |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint body)
     | Seq(a, b) ->
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
     | If(c, t, e) ->
@@ -227,7 +231,7 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "throw #%d (%s)" tag (payload |> List.map prettyPrint |> String.concat ", ")
     | Try(body, catches, catchAll) ->
         let catchStr = catches |> List.map (fun (tag, bindings, handler) ->
-            sprintf "catch #%d (%s) -> %s" tag (String.concat ", " bindings) (prettyPrint handler))
+            sprintf "catch #%d (%s) -> %s" tag (bindings |> List.map Ident.toLabel |> String.concat ", ") (prettyPrint handler))
         let catchAllStr = catchAll |> Option.map (fun h -> sprintf "catch_all -> %s" (prettyPrint h)) |> Option.defaultValue ""
         sprintf "try {\n  %s\n} %s %s" (indent (prettyPrint body)) (String.concat " " catchStr) catchAllStr
     | Rethrow d ->
@@ -235,16 +239,16 @@ let rec prettyPrint (expr: Expr) : string =
     | ICGet(obj, propHash, icDataAddr) ->
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
     | Await(promise, asyncPromise) ->
-        sprintf "await %s (asyncPromise=%s)" (prettyPrint promise) asyncPromise
+        sprintf "await %s (asyncPromise=%s)" (prettyPrint promise) (Ident.toLabel asyncPromise)
     | Yield(value, genState) ->
-        sprintf "yield %s (genState=%s)" (prettyPrint value) genState
+        sprintf "yield %s (genState=%s)" (prettyPrint value) (Ident.toLabel genState)
 
 // ============================================================================
 // Analysis: find modified variables
 // ============================================================================
 
 /// Find all variables that are modified (Set) in an expression
-let rec modifiedVars (expr: Expr) : Set<string> =
+let rec modifiedVars (expr: Expr) : Set<Ident> =
     match expr with
     | Lit _ | Var _ -> Set.empty
     | Let(_, value, body) -> Set.union (modifiedVars value) (modifiedVars body)
@@ -288,9 +292,9 @@ let rec modifiedVars (expr: Expr) : Set<string> =
 
 /// Find all free variables in an expression (referenced but not locally bound).
 /// Iterative to stay stack-safe on deeply nested JS-generated HL trees.
-let freeVars (expr: Expr) : Set<string> =
+let freeVars (expr: Expr) : Set<Ident> =
     let mutable free = Set.empty
-    let work = System.Collections.Generic.Stack<Expr * Set<string>>()
+    let work = System.Collections.Generic.Stack<Expr * Set<Ident>>()
     work.Push(expr, Set.empty)
 
     while work.Count > 0 do

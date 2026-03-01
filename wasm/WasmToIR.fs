@@ -5,6 +5,7 @@ module WasmEngine.ToIR
 open Js.IR.Types  // Width types: W8, W32, W64
 module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
+module Ident = Js.IR.Ident
 
 // ============================================================================
 // Compile-Time Partial Evaluation
@@ -24,9 +25,9 @@ type Context = {
     /// Expression stack (top = head) - the key insight is we track Expr, not variables
     Stack: HL.Expr list
     /// Local variable names
-    Locals: string list
+    Locals: Js.IR.Ident.Ident list
     /// Global variable names
-    Globals: string list
+    Globals: Js.IR.Ident.Ident list
     /// Memory base pointer expression
     MemBase: HL.Expr
     /// Function table base pointer expression (for call_indirect)
@@ -517,7 +518,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         // Check if calling imported function or defined function
         if funcIdx < ctx.NumImportedFuncs then
             // Calling an import - use stub
-            let funcName = sprintf "__wasm_import_%d" funcIdx
+            let funcName = Ident.gen (sprintf "__wasm_import_%d" funcIdx)
             let typeIdx = ctx.ImportFuncTypes.[funcIdx]
             let funcType = ctx.FuncTypes.[typeIdx]
             let arity = funcType.Params.Length
@@ -533,7 +534,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         else
             // Calling defined function
             let actualIdx = funcIdx - ctx.NumImportedFuncs
-            let funcName = sprintf "__wasm_func_%d" actualIdx
+            let funcName = Ident.gen (sprintf "__wasm_func_%d" actualIdx)
             let typeIdx = ctx.FuncTypeIndices.[actualIdx]
             let funcType = ctx.FuncTypes.[typeIdx]
             let arity = funcType.Params.Length
@@ -619,13 +620,13 @@ and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
 // ============================================================================
 
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : string * string list * string option * HL.Expr =
+let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
     // Create local variable names
-    let paramLocals = funcType.Params |> List.mapi (fun i _ -> sprintf "param_%d" i)
+    let paramLocals = funcType.Params |> List.mapi (fun i _ -> Ident.gen (sprintf "param_%d" i))
     let bodyLocalCount = func.Locals |> List.sumBy (fun l -> l.Count)
-    let bodyLocals = [0..bodyLocalCount-1] |> List.map (fun i -> sprintf "local_%d" i)
+    let bodyLocals = [0..bodyLocalCount-1] |> List.map (fun i -> Ident.gen (sprintf "local_%d" i))
     let allLocals = paramLocals @ bodyLocals
 
     // Count imported globals
@@ -635,8 +636,8 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : string * s
 
     // Create global variable names (imported + defined)
     let globals =
-        let imported = [0..numImportedGlobals-1] |> List.map (fun i -> sprintf "global_import_%d" i)
-        let defined = m.Globals |> List.mapi (fun i _ -> sprintf "global_%d" i)
+        let imported = [0..numImportedGlobals-1] |> List.map (fun i -> Ident.gen (sprintf "global_import_%d" i))
+        let defined = m.Globals |> List.mapi (fun i _ -> Ident.gen (sprintf "global_%d" i))
         imported @ defined
 
     // Get imported function type indices
@@ -652,8 +653,8 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : string * s
         Stack = []
         Locals = allLocals
         Globals = globals
-        MemBase = HL.Var "mem_base"
-        FuncTable = HL.Var "func_table"
+        MemBase = HL.Var (Ident.gen "mem_base")
+        FuncTable = HL.Var (Ident.gen "func_table")
         FuncTypes = m.Types
         FuncTypeIndices = m.Functions
         ImportFuncTypes = importFuncTypes
@@ -667,7 +668,7 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : string * s
 
     // Initialize imported globals to 0 (stubs)
     let importedGlobalNames =
-        [0..numImportedGlobals-1] |> List.map (fun i -> sprintf "global_import_%d" i)
+        [0..numImportedGlobals-1] |> List.map (fun i -> Ident.gen (sprintf "global_import_%d" i))
 
     // Initialize locals and imported globals to 0 and wrap body
     let withLocals =
@@ -682,22 +683,22 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : string * s
         else
             HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
-    (sprintf "__wasm_func_%d" funcIdx,
-     "mem_base" :: paramLocals,  // Memory base + params
+    (Ident.gen (sprintf "__wasm_func_%d" funcIdx),
+     Ident.gen "mem_base" :: paramLocals,  // Memory base + params
      None,
      finalBody)
 
 /// Generate stub functions for imports (return 0) as LetRec-compatible tuples
-let generateImportStubs (m: Wasm.Module) : (string * string list * string option * HL.Expr) list =
+let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr) list =
     let mutable idx = 0
     m.Imports |> List.choose (fun imp ->
         match imp.Desc with
         | Wasm.ImportFunc typeIdx ->
             let funcType = m.Types.[typeIdx]
             let paramNames =
-                "mem_base" :: (funcType.Params |> List.mapi (fun i _ -> sprintf "param_%d" i))
+                Ident.gen "mem_base" :: (funcType.Params |> List.mapi (fun i _ -> Ident.gen (sprintf "param_%d" i)))
             let stub =
-                (sprintf "__wasm_import_%d" idx,
+                (Ident.gen (sprintf "__wasm_import_%d" idx),
                  paramNames,
                  None,
                  HL.Return [HL.Const 0L])
@@ -724,7 +725,7 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
         | Some startIdx ->
             let funcType = m.Types.[m.Functions.[startIdx]]
             let args = HL.Const 0L :: (testArgs |> List.map HL.Const)
-            HL.Return [HL.Call(HL.Var(sprintf "__wasm_func_%d" startIdx), args)]
+            HL.Return [HL.Call(HL.Var(Ident.gen (sprintf "__wasm_func_%d" startIdx)), args)]
         | None ->
             // Find first exported function
             match m.Exports |> List.tryPick (fun e ->
@@ -734,9 +735,9 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
                 let actualIdx = exportedIdx - numImportedFuncs
                 let funcName =
                     if exportedIdx < numImportedFuncs then
-                        sprintf "__wasm_import_%d" exportedIdx
+                        Ident.gen (sprintf "__wasm_import_%d" exportedIdx)
                     else
-                        sprintf "__wasm_func_%d" actualIdx
+                        Ident.gen (sprintf "__wasm_func_%d" actualIdx)
                 // mem_base + test arguments
                 let args = HL.Const 0L :: (testArgs |> List.map HL.Const)
                 HL.Return [HL.Call(HL.Var funcName, args)]

@@ -3145,6 +3145,29 @@ let computeFrameSize (ctx: AllocCtx) (initialStackOffset: int) : int =
     if usedBytes <= 0 then 0
     else (usedBytes + 15) &&& ~~~15
 
+/// Generate stack allocation with page probing for large frames.
+/// For frames > 4KB, we need to touch each page sequentially so the OS can
+/// grow the stack and the guard page is never skipped over.
+/// For small frames, a single SUB RSP is fine.
+let genStackAlloc (frameSize: int) : S =
+    if frameSize <= 0 then Nil
+    elif frameSize <= 4096 then
+        Instr(X64.subImm32 Reg.RSP frameSize)
+    else
+        // For large frames, allocate in 4KB page increments and touch each page
+        // so the OS has a chance to extend the stack mapping.
+        let pages = frameSize / 4096
+        let remainder = frameSize % 4096
+        seqList [
+            for _ in 1 .. pages do
+                Instr(X64.subImm32 Reg.RSP 4096)
+                // test [rsp], rsp — touch the new page (read access triggers guard)
+                Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |])
+            if remainder > 0 then
+                Instr(X64.subImm32 Reg.RSP remainder)
+                Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |])
+        ]
+
 /// Generate zero-init instructions for all stack slots.
 /// Zeroes from initialStackOffset down to (ctx.StackOffset + 8).
 let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) : S =
@@ -3189,7 +3212,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
+        genStackAlloc frameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         // Store entry RBP in context for GC stack scanning
@@ -3228,7 +3251,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
+        genStackAlloc frameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
@@ -3283,7 +3306,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let prologue = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
-        if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
+        genStackAlloc frameSize
         genZeroInit ctx initialStackOffset
         saveEntryExnChain ctx
     ]
@@ -3479,7 +3502,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let prologue = seqList [
                 Instr(X64.push Reg.RBP)
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
-                if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
+                genStackAlloc frameSize
                 genZeroInit ctx initialStackOffset
                 saveEntryExnChain ctx
             ]
@@ -3508,7 +3531,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        if mainFrameSize2 > 0 then Instr(X64.subImm32 Reg.RSP mainFrameSize2) else Nil
+        genStackAlloc mainFrameSize2
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
@@ -3684,7 +3707,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             let prologue = seqList [
                 Instr(X64.push Reg.RBP)
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
-                if frameSize > 0 then Instr(X64.subImm32 Reg.RSP frameSize) else Nil
+                genStackAlloc frameSize
                 genZeroInit ctx initialStackOffset
                 saveEntryExnChain ctx
             ]
@@ -3711,7 +3734,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        if mainFrameSize > 0 then Instr(X64.subImm32 Reg.RSP mainFrameSize) else Nil
+        genStackAlloc mainFrameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP

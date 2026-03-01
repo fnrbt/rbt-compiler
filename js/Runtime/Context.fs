@@ -49,11 +49,11 @@ type ShapeHeader =
 let MaxPropsPerShape = 32
 
 /// Maximum usable property descriptors per shape block (before link slot)
-/// Block layout: 16-byte header + 2047 descriptors; last descriptor slot is reserved as overflow link.
-let MaxPropsPerBlock = 2046
+/// Block layout: 16-byte header + 255 descriptors; last descriptor slot is reserved as overflow link.
+let MaxPropsPerBlock = 254
 
-/// Size of each shape block in bytes: 16-byte header + 2047 PropDescriptor slots (2047 x 16 = 32752)
-let ShapeBlockSize = 32768
+/// Size of each shape block in bytes: 16-byte header + 255 PropDescriptor slots (255 x 16 = 4080)
+let ShapeBlockSize = 4096
 
 /// Size of shape descriptor in bytes: one shape block
 let ShapeDescriptorSize = ShapeBlockSize

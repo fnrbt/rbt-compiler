@@ -11,6 +11,7 @@
 module Js.IR.CpsPipeline
 
 open Js.IR.Types
+open Js.IR.Ident
 
 module HL = Js.IR.HighLang
 module CPS = Js.IR.CpsConvert
@@ -50,9 +51,9 @@ module EhRuntime =
 
     /// Generate code to push a handler frame
     /// ctx: context pointer, handlerAddr: label to jump to, tagMask: caught tags
-    let pushHandler (ctx: string) (handlerAddr: string) (tagMask: int64) : HL.Expr =
-        let frame = "eh_frame"
-        let prev = "eh_prev"
+    let pushHandler (ctx: Ident) (handlerAddr: Ident) (tagMask: int64) : HL.Expr =
+        let frame = Ident.gen "eh_frame"
+        let prev = Ident.gen "eh_prev"
         HL.seqList [
             // Allocate frame on stack (bump allocator or use stack)
             HL.Let([frame], HL.Builtin("AllocEhFrame", []), HL.Var frame)
@@ -73,9 +74,9 @@ module EhRuntime =
         ]
 
     /// Generate code to pop a handler frame (normal completion)
-    let popHandler (ctx: string) : HL.Expr =
-        let frame = "eh_frame"
-        let prev = "eh_prev"
+    let popHandler (ctx: Ident) : HL.Expr =
+        let frame = Ident.gen "eh_frame"
+        let prev = Ident.gen "eh_prev"
         HL.seqList [
             // Load current handler
             HL.Let([frame], HL.Load(W64, HL.Op(IAdd W64, [HL.Var ctx; HL.lit ActiveHandlerCtxOffset])), HL.Var frame)
@@ -89,12 +90,12 @@ module EhRuntime =
 
     /// Generate code to throw an exception
     /// ctx: context pointer, tag: exception tag, payload: exception value
-    let throwExn (ctx: string) (tag: int) (payload: string) : HL.Expr =
-        let handler = "eh_handler"
-        let tagMask = "eh_tag_mask"
-        let handlerAddr = "eh_addr"
-        let framePtr = "eh_fp"
-        let checkLoop = "eh_check"
+    let throwExn (ctx: Ident) (tag: int) (payload: Ident) : HL.Expr =
+        let handler = Ident.gen "eh_handler"
+        let tagMask = Ident.gen "eh_tag_mask"
+        let handlerAddr = Ident.gen "eh_addr"
+        let framePtr = Ident.gen "eh_fp"
+        let checkLoop = Ident.gen "eh_check"
         HL.seqList [
             // Load active handler
             HL.Let([handler], HL.Load(W64, HL.Op(IAdd W64, [HL.Var ctx; HL.lit ActiveHandlerCtxOffset])), HL.Var handler)
@@ -248,8 +249,8 @@ let isPure (op: HL.Expr) : bool =
 
 /// Example: try { f() } catch { g() }
 let exampleTryCatch () =
-    let body = HL.Call(HL.Var "f", [])
-    let catchHandler = HL.Call(HL.Var "g", [])
+    let body = HL.Call(HL.Var (Ident.src "f"), [])
+    let catchHandler = HL.Call(HL.Var (Ident.src "g"), [])
     let tryExpr = HL.Try(body, [(0, [], catchHandler)], None)
     let m = { HL.Main = tryExpr }
     dumpPipeline m
@@ -257,13 +258,13 @@ let exampleTryCatch () =
 /// Example: loop with break
 let exampleLoop () =
     let body =
-        HL.If(HL.Op(ICmp(W64, Lt), [HL.Var "x"; HL.lit 10L]),
+        HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.src "x"); HL.lit 10L]),
             HL.seqList [
-                HL.Set("x", HL.Op(IAdd W64, [HL.Var "x"; HL.lit 1L]))
+                HL.Set(Ident.src "x", HL.Op(IAdd W64, [HL.Var (Ident.src "x"); HL.lit 1L]))
                 HL.Continue 0
             ],
-            HL.Break(0, [HL.Var "x"]))
-    let loop = HL.Let(["x"], HL.lit 0L, HL.Loop(body))
+            HL.Break(0, [HL.Var (Ident.src "x")]))
+    let loop = HL.Let([Ident.src "x"], HL.lit 0L, HL.Loop(body))
     let m = { HL.Main = loop }
     dumpPipeline m
 
@@ -274,16 +275,16 @@ let exampleClosure () =
     // inc(); inc(); inc()
     let incBody =
         HL.seqList [
-            HL.Set("counter", HL.Op(IAdd W64, [HL.Var "counter"; HL.lit 1L]))
-            HL.Var "counter"
+            HL.Set(Ident.src "counter", HL.Op(IAdd W64, [HL.Var (Ident.src "counter"); HL.lit 1L]))
+            HL.Var (Ident.src "counter")
         ]
     let expr =
-        HL.Let(["counter"], HL.lit 0L,
-            HL.Let(["inc"], HL.Lambda([], None, incBody),
+        HL.Let([Ident.src "counter"], HL.lit 0L,
+            HL.Let([Ident.src "inc"], HL.Lambda([], None, incBody),
                 HL.seqList [
-                    HL.Call(HL.Var "inc", [])
-                    HL.Call(HL.Var "inc", [])
-                    HL.Call(HL.Var "inc", [])
+                    HL.Call(HL.Var (Ident.src "inc"), [])
+                    HL.Call(HL.Var (Ident.src "inc"), [])
+                    HL.Call(HL.Var (Ident.src "inc"), [])
                 ]))
     let m = { HL.Main = expr }
     dumpPipeline m

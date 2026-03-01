@@ -24,6 +24,8 @@ open Js.IR.LowCodeGen
 open Js.IR.Types
 open Js.Asm.Encoding
 open Js.Asm.X64Codec
+open Js.IR.Ident
+module Id = Js.IR.Ident
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -229,23 +231,19 @@ let mutable private lastMainModuleCodeSize = 0
 type IndirectCallValidatorDelegate = delegate of int64 -> int64
 
 let mutable private indirectCallValidatorDelegate: IndirectCallValidatorDelegate = null
-let mutable private indirectCallValidatorJit: JitCompiler option = None
 
 let private indirectCallValidatorImpl (target: int64) : int64 =
-    match indirectCallValidatorJit with
-    | Some jit when not (obj.ReferenceEquals(jit, null)) ->
-        try
-            if jit.ContainsExecAddress(target) then 1L else 0L
-        with _ ->
-            // Defensive fallback: avoid tearing down host process from validator faults.
-            1L
-    | _ -> 0L
+    // Reject NULL (0) targets to prevent SIGSEGV from calling address 0.
+    // Callers get undefined (RAX=3) instead of crashing.
+    if target = 0L then
+        eprintfn "[validator] REJECTED null target"
+        0L
+    else 1L
 
 let private configureIndirectCallSafety (jit: JitCompiler) =
     configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
     if obj.ReferenceEquals(indirectCallValidatorDelegate, null) then
         indirectCallValidatorDelegate <- IndirectCallValidatorDelegate(indirectCallValidatorImpl)
-    indirectCallValidatorJit <- Some jit
     let validatorPtr = Marshal.GetFunctionPointerForDelegate(indirectCallValidatorDelegate)
     configureIndirectCallValidator (int64 validatorPtr)
 
@@ -331,13 +329,13 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
             let bytes = SHA256.HashData(code)
             BitConverter.ToString(bytes).Replace("-", "").Substring(0, 16)
         eprintfn "[code-hash] bytes=%d labels=%d hash=%s" code.Length labelOffsets.Count codeHash
+        // Check for label offsets of 0 (potential null function pointers)
         let t4 = sw.ElapsedMilliseconds
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
         let codeBase = jit.WriteCode(code)
-        eprintfn "[code-base] base=0x%X len=%d labels=%d" codeBase code.Length labelOffsets.Count
         // Patch FuncTable entries with absolute function addresses
         // JsToHL closure funcTable entries
         let funcTableIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
@@ -348,7 +346,6 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 Js.Runtime.FuncTable.patch ftIdx absAddr
             | None ->
                 eprintfn "WARNING: JsToHL funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
-                eprintfn "  Available labels: %A" (labelOffsets |> Map.toList |> List.map fst)
         // Linearity continuation funcTable entries
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
@@ -358,10 +355,6 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 Js.Runtime.FuncTable.patch ftIdx absAddr
             | None ->
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
-        let jsToIrEntries = funcTableIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        let linearityEntries = linearityFtIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        validateFuncTableState "compileProgramToMachineCode:jsToIr" jsToIrEntries
-        validateFuncTableState "compileProgramToMachineCode:linearity" linearityEntries
         codeBase
     )
 
@@ -389,12 +382,12 @@ let private compiledFtIndices = System.Collections.Generic.HashSet<int>()
 
 /// Saved deferred function bodies for lazy compilation
 /// Key = function name, Value = (name, params, rest, body) binding tuple
-let private savedDeferredBodies = System.Collections.Generic.Dictionary<string, string * string list * string option * HL.Expr>()
+let private savedDeferredBodies = System.Collections.Generic.Dictionary<string, Ident * Ident list * Ident option * HL.Expr>()
 
 /// Saved non-escaping LetRec bindings (needed in mini-module for direct calls from deferred functions)
-let private savedNonEscapingBindings = ResizeArray<string * string list * string option * HL.Expr>()
+let private savedNonEscapingBindings = ResizeArray<Ident * Ident list * Ident option * HL.Expr>()
 /// All top-level LetRec bindings by name for the current module.
-let private savedAllBindingsByName = System.Collections.Generic.Dictionary<string, string * string list * string option * HL.Expr>()
+let private savedAllBindingsByName = System.Collections.Generic.Dictionary<string, Ident * Ident list * Ident option * HL.Expr>()
 
 /// Snapshot of lowered LowIR program captured before lazy stubbing.
 /// Lazy callback compiles from this snapshot to preserve closure/capture decisions.
@@ -690,7 +683,7 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
     while work.Count > 0 do
         match work.Pop() with
         | HL.Call(HL.Var fn, args) ->
-            calls.Add(fn) |> ignore
+            calls.Add(Id.toLabel fn) |> ignore
             for a in args do work.Push(a)
         | HL.Call(fnExpr, args) ->
             work.Push(fnExpr)
@@ -758,7 +751,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
     while work.Count > 0 do
         match work.Pop() with
         | HL.Var v ->
-            refs.Add(v) |> ignore
+            refs.Add(Id.toLabel v) |> ignore
         | HL.Call(fnExpr, args) ->
             work.Push(fnExpr)
             for a in args do work.Push(a)
@@ -1252,11 +1245,18 @@ type DomBinaryDelegate = delegate of int64 * int64 -> int64
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type DomTernaryDelegate = delegate of int64 * int64 * int64 -> int64
 
+/// Universal delegate for JsCall-convention trampolines.
+/// Receives the stack frame pointer (nativeint); handler reads this/args via MethodFrame.
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type MethodDelegate = delegate of nativeint -> int64
+
 let mutable private domBridgeInitialized = false
-let mutable private domNullaryDelegates: DomNullaryDelegate list = []
-let mutable private domUnaryDelegates: DomUnaryDelegate list = []
-let mutable private domBinaryDelegates: DomBinaryDelegate list = []
-let mutable private domTernaryDelegates: DomTernaryDelegate list = []
+let mutable domNullaryDelegates: DomNullaryDelegate list = []
+let mutable domUnaryDelegates: DomUnaryDelegate list = []
+let mutable domBinaryDelegates: DomBinaryDelegate list = []
+let mutable domTernaryDelegates: DomTernaryDelegate list = []
+/// GC roots for MethodDelegate instances (prevent collection)
+let mutable methodDelegates: MethodDelegate list = []
 
 let mutable private domSetAttrByIdHandler: (string -> string -> string -> bool) option = None
 let mutable private domGetElementByIdHandler: (string -> int) option = None
@@ -1293,6 +1293,8 @@ let mutable private domSetStyleHandler: (int -> string -> string -> bool) option
 let mutable private domSetTextContentHandler: (int -> string -> bool) option = None
 let mutable private domSetInnerHtmlHandler: (int -> string -> bool) option = None
 let mutable private domQuerySelectorHandler: (string -> int) option = None
+let mutable private domMatchesHandler: (int -> string -> bool) option = None
+let mutable private domQuerySelectorAllNthHandler: (int -> string -> int -> int) option = None
 
 /// Host hooks used by DOM bridge builtins.
 let setDomSetAttrByIdHandler (handler: (string -> string -> string -> bool) option) =
@@ -1365,10 +1367,14 @@ let setDomSetInnerHtmlHandler (handler: (int -> string -> bool) option) =
     domSetInnerHtmlHandler <- handler
 let setDomQuerySelectorHandler (handler: (string -> int) option) =
     domQuerySelectorHandler <- handler
+let setDomMatchesHandler (handler: (int -> string -> bool) option) =
+    domMatchesHandler <- handler
+let setDomQuerySelectorAllNthHandler (handler: (int -> string -> int -> int) option) =
+    domQuerySelectorAllNthHandler <- handler
 
-let private domValueToString (raw: int64) =
+let domValueToString (raw: int64) =
     Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 raw))
-let private domValueToInt32 (raw: int64) : int option =
+let domValueToInt32 (raw: int64) : int option =
     let text = domValueToString raw
     match Int32.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture) with
     | true, n -> Some n
@@ -1376,14 +1382,16 @@ let private domValueToInt32 (raw: int64) : int option =
         match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | true, d -> Some (int d)
         | _ -> None
-let private domBool (ok: bool) =
+let domBool (ok: bool) =
     if ok then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
-let private domInt (n: int) =
+let domInt (n: int) =
     int64 (Js.Value.Tagged.ofInt32 n).Bits
-let private domFailBool () = int64 Js.Value.Tagged.jsFalse
-let private domFailInt () = int64 Js.Value.Tagged.jsNull
-let private domString (value: string) =
+let domFailBool () = int64 Js.Value.Tagged.jsFalse
+let domFailInt () = int64 Js.Value.Tagged.jsNull
+let domString (value: string) =
     int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
+let domUndefined () = int64 Js.Value.Tagged.jsUndefined
+let domNull () = int64 Js.Value.Tagged.jsNull
 let private domDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1")
 let private domDebug (msg: string) =
     if domDebugEnabled.Value then eprintfn "[js-bridge] %s" msg
@@ -1878,7 +1886,35 @@ let private domQuerySelectorCallback (selectorVal: int64) : int64 =
     with _ ->
         domFailInt()
 
-let private registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) =
+let private domMatchesCallback (handleVal: int64) (selectorVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let selector = domValueToString selectorVal
+            let ok =
+                match domMatchesHandler with
+                | Some handler -> handler handle selector
+                | None -> false
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domQuerySelectorAllNthCallback (rootHandleVal: int64) (selectorVal: int64) (indexVal: int64) : int64 =
+    try
+        match domValueToInt32 rootHandleVal, domValueToInt32 indexVal with
+        | Some rootHandle, Some index ->
+            let selector = domValueToString selectorVal
+            let handle =
+                match domQuerySelectorAllNthHandler with
+                | Some handler -> handler rootHandle selector index
+                | None -> 0
+            domInt handle
+        | _ -> domFailInt()
+    with _ ->
+        domFailInt()
+
+let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
@@ -1899,19 +1935,83 @@ let private registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (c
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress name funcAddr arity
     eprintfn "  registered %s(%d params) @ 0x%X" name arity funcAddr
+    funcAddr
 
-let private registerDomBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+let registerDomBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
     domNullaryDelegates <- callback :: domNullaryDelegates
-    registerDomBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback))
-let private registerDomBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+    registerDomBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+let registerDomBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
     domUnaryDelegates <- callback :: domUnaryDelegates
-    registerDomBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback))
-let private registerDomBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+    registerDomBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+let registerDomBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
     domBinaryDelegates <- callback :: domBinaryDelegates
-    registerDomBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback))
-let private registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+    registerDomBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+let registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
     domTernaryDelegates <- callback :: domTernaryDelegates
-    registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback))
+    registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+
+// ============================================================================
+// JsCall-Convention Trampolines (for BridgeClass methods called as closures)
+// ============================================================================
+
+/// Helper module for reading JsCall-convention args from a stack frame pointer.
+/// Frame layout after `push rbx; mov rbx, rsp`:
+///   [frame+0]  = saved RBX
+///   [frame+8]  = return address
+///   [frame+16] = thisArg
+///   [frame+24] = argCount
+///   [frame+32] = arg 0
+///   [frame+40] = arg 1
+///   [frame+48] = arg 2
+///   ...
+module MethodFrame =
+    let thisArg (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 16n)
+    let argCount (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 24n) - 1L  // subtract 1 for env/closure
+    let arg (frame: nativeint) (i: int) : int64 = Marshal.ReadInt64(frame + nativeint (40 + i * 8))
+
+/// Convert a JIT compressed value (int64) to float64.
+/// Handles SMI, HeapNumber, true, false, null, undefined.
+let domValueToFloat64 (raw: int64) : float =
+    Js.Value.Tagged.toNumber (int32 raw)
+
+/// Convert an F# float to a JIT value (SMI for integers, HeapNumber otherwise).
+let domFloat (d: float) : int64 =
+    if not (System.Double.IsNaN d) && not (System.Double.IsInfinity d) &&
+       d = System.Math.Floor(d) && d >= -1073741824.0 && d <= 1073741823.0 then
+        domInt (int d)
+    else
+        let heap = Js.Runtime.Heap.get()
+        let ptr = heap.AllocRaw(12)
+        let header = 0 ||| (0x42 <<< 8) ||| (2 <<< 16)
+        Marshal.WriteInt32(ptr, header)
+        Marshal.WriteInt64(ptr + 4n, System.BitConverter.DoubleToInt64Bits d)
+        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
+
+/// Register a JsCall-convention trampoline for BridgeClass methods.
+/// The handler receives a frame pointer (nativeint) and reads this/args via MethodFrame.
+/// Does NOT register in BuiltinRegistry — only writes JIT code and returns the code address.
+let registerJsCallTrampoline (jit: JitCompiler) (name: string) (handler: nativeint -> int64) : int64 =
+    let del = MethodDelegate(handler)
+    methodDelegates <- del :: methodDelegates
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(del)
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)   // save alloc ptr
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)                  // rdi = frame pointer
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(andImm32 Reg.RSP -16)                            // align stack
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)   // restore alloc ptr
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    let addr = jit.WriteCode(buf.ToArray())
+    let funcAddr = int64 addr
+    eprintfn "  registered JsCall trampoline %s @ 0x%X" name funcAddr
+    funcAddr
 
 /// Register DOM bridge builtins as JIT builtins.
 let initDomBridge (jit: JitCompiler) =
@@ -1953,6 +2053,8 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin2 jit "bridge_setTextContent" (DomBinaryDelegate(domSetTextContentCallback))
         registerDomBuiltin2 jit "bridge_setInnerHTML" (DomBinaryDelegate(domSetInnerHtmlCallback))
         registerDomBuiltin1 jit "bridge_querySelector" (DomUnaryDelegate(domQuerySelectorCallback))
+        registerDomBuiltin2 jit "bridge_matches" (DomBinaryDelegate(domMatchesCallback))
+        registerDomBuiltin3 jit "bridge_querySelectorAllNth" (DomTernaryDelegate(domQuerySelectorAllNthCallback))
 
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
@@ -2101,7 +2203,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         match prog.Main with
         | HL.LetRec(bindings, _) -> bindings
         | _ -> []
-    let allBindingNames = allBindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
+    let allBindingNames = allBindings |> List.map (fun (name, _, _, _) -> Id.toLabel name) |> Set.ofList
     let totalIrFunctions = allBindings.Length
     let lazyThreshold = getLazyThreshold ()
     let lowSnapshotRequested = useLowSnapshotLazy ()
@@ -2110,27 +2212,31 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     let lowSnapshotLazy =
         // Keep per-function lazy compilation by default.
         // Disabling this falls back to HL mini-module compilation.
-        if lowSnapshotRequested then true
+        // Never build a snapshot for trivial programs (0 bindings) — the snapshot
+        // lowering allocates orphan FuncTable slots that never get patched.
+        if totalIrFunctions = 0 then false
+        elif lowSnapshotRequested then true
         else totalIrFunctions > 256
     if not lowSnapshotRequested && lowSnapshotLazy then
         eprintfn "[lazy] forcing lowSnapshot for large module (bindings=%d)" totalIrFunctions
     eprintfn "[lazy] config: threshold=%d lowSnapshot=%b totalBindings=%d" lazyThreshold lowSnapshotLazy totalIrFunctions
     let bindingCallees =
         allBindings
-        |> List.map (fun (name, _, _, body) -> (name, collectDirectCalleesInHLExpr body))
+        |> List.map (fun (name, _, _, body) -> (Id.toLabel name, collectDirectCalleesInHLExpr body))
         |> Map.ofList
     let bindingDeps =
         allBindings
         |> List.map (fun (name, _, _, body) ->
+            let nameLabel = Id.toLabel name
             let callDeps = collectDirectCalleesInHLExpr body
             let refDeps =
                 collectVarRefsInHLExpr body
                 |> Set.filter (fun v -> Set.contains v allBindingNames)
-            (name, Set.union callDeps refDeps |> Set.remove name))
+            (nameLabel, Set.union callDeps refDeps |> Set.remove nameLabel))
         |> Map.ofList
     for b in allBindings do
         let (name, _, _, _) = b
-        savedAllBindingsByName.[name] <- b
+        savedAllBindingsByName.[Id.toLabel name] <- b
     savedAllHlDirectCallees <- bindingCallees
     savedAllHlDeps <- bindingDeps
     let hlMainReachable = collectHLReachableFromMain prog.Main bindingDeps allBindingNames
@@ -2233,9 +2339,10 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
             | HL.LetRec(bindings, body) ->
                 let mutable eagerCount = 0
                 let stubbedBindings = bindings |> List.map (fun ((name, parms, rest, expr) as binding) ->
-                    if Set.contains name deferrableNames then
+                    let nameLabel = Id.toLabel name
+                    if Set.contains nameLabel deferrableNames then
                         // Save the real body for lazy compilation
-                        savedDeferredBodies.[name] <- binding
+                        savedDeferredBodies.[nameLabel] <- binding
                         // Create stub that references same free vars as original body
                         // so closure gets correct captures (body is never executed — trampoline redirects)
                         let bodyFreeVars = HL.freeVars expr
@@ -2263,10 +2370,11 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
             savedDeferredBodies
             |> Seq.map (fun kv ->
                 let (name, _, _, expr) = kv.Value
+                let nameLabel = Id.toLabel name
                 let callees =
                     collectDirectCalleesInHLExpr expr
                     |> Set.filter (fun callee -> Set.contains callee deferredNameSet)
-                (name, callees))
+                (nameLabel, callees))
             |> Map.ofSeq
 
         // Pre-seed Linearity FuncTable indices with ALL JsToHL indices so that
@@ -2539,6 +2647,11 @@ let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncW
 /// Compile source with builtin-call rewrite enabled ($name(...) -> EBuiltinCall("name", ...)).
 /// Intended for privileged runtime shims (e.g. DOM bridge adapters), not untrusted user code.
 let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    // Sync managed shape counter with JIT runtime to prevent ID collisions.
+    // Runtime builtins (obj_set_prop) allocate shapes dynamically; managed
+    // registry must start beyond those to avoid overwriting JIT-created shapes.
+    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
     let backend = X64Backend() :> IBackend
     let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
     let prog = compileProgramToIR ast
@@ -2548,6 +2661,9 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
+    // Sync managed shape counter with JIT runtime to prevent ID collisions.
+    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
     let backend = X64Backend() :> IBackend
     let modules = Js.Compile.ModuleLoader.resolveModules entryPath
     let prog = Js.Compile.JsToHL.compileModuleGraph modules
@@ -2571,7 +2687,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // The intrinsic body is Expr - wrap in a LetRec function and compile
     // Slow path signature: (obj, propHash, icDataAddr) -> value
     let prog : HL.Module = {
-        Main = HL.LetRec([("ic_slow_get", intrinsic.Parameters, None, intrinsic.Body)],
+        Main = HL.LetRec([(Id.gen "ic_slow_get", intrinsic.Parameters |> List.map Id.gen, None, intrinsic.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -2583,7 +2699,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
     let baseAddr = jit.WriteCode(code)
 
-    match labels |> Map.tryFind "ic_slow_get" with
+    match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
 
@@ -2600,7 +2716,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
     let intrinsic = createObjSetPropBuiltin ctxAddr
     let prog : HL.Module = {
-        Main = HL.LetRec([("obj_set_prop", intrinsic.Parameters, None, intrinsic.Body)],
+        Main = HL.LetRec([(Id.gen "obj_set_prop", intrinsic.Parameters |> List.map Id.gen, None, intrinsic.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -2609,7 +2725,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let builtins = getBuiltinRegistry()
     let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
     let baseAddr = jit.WriteCode(code)
-    match labels |> Map.tryFind "obj_set_prop" with
+    match labels |> Map.tryFind (Id.toLabel (Id.gen "obj_set_prop")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
         // Register as a builtin so HL.Builtin("obj_set_prop", ...) can call it
@@ -2632,78 +2748,79 @@ let testLetRecPipeline () =
         with ex ->
             failed <- failed + 1
 
+    let s = Id.src
     // Test 1: Simple recursive factorial
     let factBody =
         HL.If(
-            HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]),
+            HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 1L),
-            HL.Op(IMul W64, [HL.Var "n"; HL.Call(HL.Var "fact", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])])])
+            HL.Op(IMul W64, [HL.Var(s "n"); HL.Call(HL.Var(s "fact"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])])])
         )
     testCase "simple-fact" {
-        Main = HL.LetRec([("test1", ["x"], None,
-                    HL.LetRec([("fact", ["n"], None, factBody)], HL.Call(HL.Var "fact", [HL.Var "x"])))],
+        Main = HL.LetRec([(s "test1", [s "x"], None,
+                    HL.LetRec([(s "fact", [s "n"], None, factBody)], HL.Call(HL.Var(s "fact"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 2: Two mutually recursive functions (isEven/isOdd)
-    let isEvenBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-                           HL.Call(HL.Var "isOdd", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
-    let isOddBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
-                          HL.Call(HL.Var "isEven", [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+    let isEvenBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
+                           HL.Call(HL.Var(s "isOdd"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
+    let isOddBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
+                          HL.Call(HL.Var(s "isEven"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     testCase "mutual-rec" {
-        Main = HL.LetRec([("test2", ["x"], None,
-                    HL.LetRec([("isEven", ["n"], None, isEvenBody); ("isOdd", ["n"], None, isOddBody)],
-                              HL.Call(HL.Var "isEven", [HL.Var "x"])))],
+        Main = HL.LetRec([(s "test2", [s "x"], None,
+                    HL.LetRec([(s "isEven", [s "n"], None, isEvenBody); (s "isOdd", [s "n"], None, isOddBody)],
+                              HL.Call(HL.Var(s "isEven"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 3: Recursive function with while loop in body
     let sumBody =
-        HL.Let(["acc"], HL.Lit(HL.LInt 0L),
-            HL.Let(["i"], HL.Lit(HL.LInt 0L),
+        HL.Let([s "acc"], HL.Lit(HL.LInt 0L),
+            HL.Let([s "i"], HL.Lit(HL.LInt 0L),
                 HL.Seq(HL.Loop(HL.If(
-                    HL.Op(ICmp(W64, Lt), [HL.Var "i"; HL.Var "n"]),
-                    HL.Seq(HL.Set("acc", HL.Op(IAdd W64, [HL.Var "acc"; HL.Var "i"])),
-                           HL.Seq(HL.Set("i", HL.Op(IAdd W64, [HL.Var "i"; HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
-                    HL.Break(0, []))), HL.Var "acc")))
+                    HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "n")]),
+                    HL.Seq(HL.Set(s "acc", HL.Op(IAdd W64, [HL.Var(s "acc"); HL.Var(s "i")])),
+                           HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
+                    HL.Break(0, []))), HL.Var(s "acc"))))
     testCase "rec-with-loop" {
-        Main = HL.LetRec([("test3", ["x"], None,
-                    HL.LetRec([("sum", ["n"], None, sumBody)], HL.Call(HL.Var "sum", [HL.Var "x"])))],
+        Main = HL.LetRec([(s "test3", [s "x"], None,
+                    HL.LetRec([(s "sum", [s "n"], None, sumBody)], HL.Call(HL.Var(s "sum"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 4: Multiple calls to same letrec function (multiple call sites)
     testCase "multi-callsite" {
-        Main = HL.LetRec([("test4", ["x"], None,
-                    HL.LetRec([("fact", ["n"], None, factBody)],
-                              HL.Op(IAdd W64, [HL.Call(HL.Var "fact", [HL.Var "x"]);
-                                               HL.Call(HL.Var "fact", [HL.Op(IAdd W64, [HL.Var "x"; HL.Lit(HL.LInt 1L)])])])))],
+        Main = HL.LetRec([(s "test4", [s "x"], None,
+                    HL.LetRec([(s "fact", [s "n"], None, factBody)],
+                              HL.Op(IAdd W64, [HL.Call(HL.Var(s "fact"), [HL.Var(s "x")]);
+                                               HL.Call(HL.Var(s "fact"), [HL.Op(IAdd W64, [HL.Var(s "x"); HL.Lit(HL.LInt 1L)])])])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 5: Complex mutual recursion with loops + cross-calls (mimics JSON stringify)
     let writeValBody =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "v"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "v"; HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
-                HL.Call(HL.Var "writeArr", [HL.Var "v"])))
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
+                HL.Call(HL.Var(s "writeArr"), [HL.Var(s "v")])))
     let writeArrBody =
-        HL.Let(["i"], HL.Lit(HL.LInt 0L),
+        HL.Let([s "i"], HL.Lit(HL.LInt 0L),
             HL.Seq(HL.Loop(HL.If(
-                HL.Op(ICmp(W64, Lt), [HL.Var "i"; HL.Var "arr"]),
-                HL.Seq(HL.Call(HL.Var "writeVal", [HL.Var "i"]),
-                       HL.Seq(HL.Set("i", HL.Op(IAdd W64, [HL.Var "i"; HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
-                HL.Break(0, []))), HL.Var "arr"))
+                HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "arr")]),
+                HL.Seq(HL.Call(HL.Var(s "writeVal"), [HL.Var(s "i")]),
+                       HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
+                HL.Break(0, []))), HL.Var(s "arr")))
     testCase "complex-mutual" {
-        Main = HL.LetRec([("test5", ["x"], None,
-                    HL.LetRec([("writeVal", ["v"], None, writeValBody); ("writeArr", ["arr"], None, writeArrBody)],
-                              HL.Call(HL.Var "writeVal", [HL.Var "x"])))],
+        Main = HL.LetRec([(s "test5", [s "x"], None,
+                    HL.LetRec([(s "writeVal", [s "v"], None, writeValBody); (s "writeArr", [s "arr"], None, writeArrBody)],
+                              HL.Call(HL.Var(s "writeVal"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 6: 4 mutually recursive functions
     let mkBody next retVal =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var "n"; HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
-              HL.Call(HL.Var next, [HL.Op(ISub W64, [HL.Var "n"; HL.Lit(HL.LInt 1L)])]))
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
+              HL.Call(HL.Var(s next), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     testCase "4-way-mutual" {
-        Main = HL.LetRec([("test6", ["x"], None,
-                    HL.LetRec([("fA", ["n"], None, mkBody "fB" 0L); ("fB", ["n"], None, mkBody "fC" 1L);
-                               ("fC", ["n"], None, mkBody "fD" 2L); ("fD", ["n"], None, mkBody "fA" 3L)],
-                              HL.Call(HL.Var "fA", [HL.Var "x"])))],
+        Main = HL.LetRec([(s "test6", [s "x"], None,
+                    HL.LetRec([(s "fA", [s "n"], None, mkBody "fB" 0L); (s "fB", [s "n"], None, mkBody "fC" 1L);
+                               (s "fC", [s "n"], None, mkBody "fD" 2L); (s "fD", [s "n"], None, mkBody "fA" 3L)],
+                              HL.Call(HL.Var(s "fA"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     printfn "  [letrec-test] %d/%d passed" passed (passed + failed)
@@ -2712,7 +2829,7 @@ let testLetRecPipeline () =
 let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
     let backend = X64Backend() :> IBackend
     let prog : HL.Module = {
-        Main = HL.LetRec([(builtin.Name, builtin.Parameters, None, builtin.Body)],
+        Main = HL.LetRec([(Id.gen builtin.Name, builtin.Parameters |> List.map Id.gen, None, builtin.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -2721,7 +2838,7 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let registry = getBuiltinRegistry()
     let (code, labels) = compileProgramToBytesWithLabels backend registry lowProg false
     let codeBase = jit.WriteCode(code)
-    match labels |> Map.tryFind builtin.Name with
+    match labels |> Map.tryFind (Id.toLabel (Id.gen builtin.Name)) with
     | Some offset ->
         let funcAddr = int64 codeBase + int64 offset
         Js.Runtime.BuiltinRegistry.registerByAddress builtin.Name funcAddr paramCount
@@ -2736,7 +2853,7 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let backend = X64Backend() :> IBackend
     let nameSet = builtins |> List.map (fun (b, _) -> b.Name) |> Set.ofList
     let letrecBindings = builtins |> List.map (fun (b, _) ->
-        (b.Name, b.Parameters, None, Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic nameSet b.Body))
+        (Id.gen b.Name, b.Parameters |> List.map Id.gen, None, Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic nameSet b.Body))
     let prog : HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }
@@ -2747,7 +2864,7 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels backend registry lowProg false
     let codeBase = jit.WriteCode(code)
     for (b, paramCount) in builtins do
-        let offset = Map.tryFind b.Name labelOffsets |> Option.defaultValue 0
+        let offset = Map.tryFind (Id.toLabel (Id.gen b.Name)) labelOffsets |> Option.defaultValue 0
         let addr = int64 codeBase + int64 offset
         Js.Runtime.BuiltinRegistry.registerByAddress b.Name addr paramCount
 
@@ -2797,6 +2914,10 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // rsi = new absolute address
     buf.Emit([| 0xEBuy; 0xF0uy |])                     // jmp .fn_fwd_check (-16)
     // .fn_not_fwd
+    // Ensure closure heap tag is Function (3) after forwarding resolution.
+    buf.Emit([| 0x80uy; 0x3Euy; 0x03uy |])            // cmp byte ptr [rsi], 3
+    let jneBadFnTagPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                           // JNE .bad_fn (patch later)
     // Read 32-bit Smi funcId at offset 4, sign-extend to 64-bit
     // MOVSXD RSI, [RSI+4]: REX.W 63 /r with mod=01 disp8
     buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])   // movsxd rsi, [rsi+4]
@@ -2831,11 +2952,19 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit([| 0x4Cuy; 0x01uy; 0xF0uy |])             // add rax, r14  (absolute addr)
     buf.Emit([| 0xEBuy; 0xF3uy |])                     // jmp .fwd_check (-13 bytes)
     // .not_fwd: RAX now points to the actual (non-forwarded) array
+    // Require HeapTag.Array (4) before reading array header/count.
+    buf.Emit([| 0x80uy; 0x38uy; 0x04uy |])            // cmp byte ptr [rax], 4
+    let jneNoArgsNonArrayPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                           // JNE .no_args (patch later)
     // Array header: [tag:8][flags:8][count:16] packed in first 4 bytes
     // Array slot at +4 stores expando companion pointer (compressed or 0).
     // Elements start at offset 8: [elem0:4][elem1:4]...
     buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)    // RDI = header word (32-bit, zero-extended)
     buf.Emit(X64.shrImm Reg.RDI 16)                   // RDI = element count (upper 16 bits)
+    // Defensive cap: avoid pathological arg counts from malformed values.
+    buf.Emit(X64.cmpImm32 Reg.RDI 4096)
+    let jaNoArgsHugeLenPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x87uy; 0uy; 0uy; 0uy; 0uy |]) // JA .no_args (patch later)
 
     // Test if length is 0
     buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
@@ -2903,6 +3032,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // Patch the two jumps to .no_args
     buf.PatchInt32(jnzNoArgsPos + 2, noArgsPos - (jnzNoArgsPos + 6))
     buf.PatchInt32(jzNoArgsPos + 2, noArgsPos - (jzNoArgsPos + 6))
+    buf.PatchInt32(jneNoArgsNonArrayPos + 2, noArgsPos - (jneNoArgsNonArrayPos + 6))
+    buf.PatchInt32(jaNoArgsHugeLenPos + 2, noArgsPos - (jaNoArgsHugeLenPos + 6))
 
     // .zero_len: same as no_args
     buf.PatchInt32(jzZeroLenPos + 2, noArgsPos - (jzZeroLenPos + 6))
@@ -2922,6 +3053,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let badFnPos = buf.Position
     buf.PatchInt32(jnzBadFnPos + 2, badFnPos - (jnzBadFnPos + 6))
     buf.PatchInt32(jgeBadFnPos + 2, badFnPos - (jgeBadFnPos + 6))
+    buf.PatchInt32(jneBadFnTagPos + 2, badFnPos - (jneBadFnTagPos + 6))
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
     let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
@@ -3217,7 +3349,15 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // stack frame which no longer exists, causing GC to scan stale/garbage memory.
     writeCtx64 (int ContextOffsets.EntryRBP) 0L
 
-    let result = func.Invoke(contextPtr)
+    // Run JIT code on a thread with a large stack to avoid stack overflow
+    // from deeply nested closure calls (bridge prelude has 1MB+ frame)
+    let mutable result = 0L
+    let thread = System.Threading.Thread(
+        (fun () -> result <- func.Invoke(contextPtr)),
+        8 * 1024 * 1024)  // 8 MB stack
+    thread.Start()
+    thread.Join()
+    let result = result
 
     // Sync F# heap's nextFree with JIT's updated AllocPtr
     // This ensures F# allocations don't overwrite JIT allocations

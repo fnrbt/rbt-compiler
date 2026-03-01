@@ -91,7 +91,9 @@ type Heap(size: int) =
         let fromBase = this.FromSpaceBase()
         let offset = int (jitAllocPtr - fromBase)
         if offset >= 8 && offset <= spaceSize then
-            nextFree <- offset
+            // Valid pointer in current from-space; only advance (never go backwards)
+            if offset >= nextFree then
+                nextFree <- offset
         else
             // Check if GC flipped the semispaces
             let otherBase = this.ToSpaceBase()
@@ -99,7 +101,7 @@ type Heap(size: int) =
             if otherOffset >= 8 && otherOffset <= spaceSize then
                 currentSpace <- 1 - currentSpace
                 nextFree <- otherOffset
-            else
+            elif offset <> 0 then
                 eprintfn "WARNING: Invalid JIT allocPtr 0x%X (fromBase=0x%X, offset=%d)" jitAllocPtr fromBase offset
 
     /// Flip spaces (called after GC)

@@ -9,6 +9,7 @@
 /// A contified function becomes a join point (OneShot continuation) compiled as a goto.
 module Js.IR.Contification
 
+open Js.IR.Ident
 open Js.IR.CpsConvert
 
 // ============================================================================
@@ -16,14 +17,14 @@ open Js.IR.CpsConvert
 // ============================================================================
 
 /// Compute strongly connected components in topological order (dependencies first).
-let private computeSCCs (nodes: string list) (successors: string -> string list) : string list list =
+let private computeSCCs (nodes: Ident list) (successors: Ident -> Ident list) : Ident list list =
     let mutable indexCounter = 0
-    let indices = System.Collections.Generic.Dictionary<string, int>()
-    let lowlinks = System.Collections.Generic.Dictionary<string, int>()
-    let onStack = System.Collections.Generic.HashSet<string>()
-    let stack = System.Collections.Generic.Stack<string>()
-    let result = ResizeArray<string list>()
-    let nodeSet = System.Collections.Generic.HashSet<string>(nodes)
+    let indices = System.Collections.Generic.Dictionary<Ident, int>()
+    let lowlinks = System.Collections.Generic.Dictionary<Ident, int>()
+    let onStack = System.Collections.Generic.HashSet<Ident>()
+    let stack = System.Collections.Generic.Stack<Ident>()
+    let result = ResizeArray<Ident list>()
+    let nodeSet = System.Collections.Generic.HashSet<Ident>(nodes)
 
     let rec strongconnect v =
         indices.[v] <- indexCounter
@@ -41,7 +42,7 @@ let private computeSCCs (nodes: string list) (successors: string -> string list)
                     lowlinks.[v] <- min lowlinks.[v] indices.[w]
 
         if lowlinks.[v] = indices.[v] then
-            let scc = ResizeArray<string>()
+            let scc = ResizeArray<Ident>()
             let mutable popping = true
             while popping do
                 let w = stack.Pop()
@@ -65,13 +66,13 @@ type private FunInfo = {
     Escapes: bool
     AllCallsTail: bool
     HasCalls: bool
-    CalleeSet: Set<string>
+    CalleeSet: Set<Ident>
     /// Who calls this function: None = body, Some name = function in group
-    Callers: Set<string option>
+    Callers: Set<Ident option>
 }
 
 /// Collect continuations that are a direct "halt with param" shape.
-let private collectHaltConts (expr: CpsExpr) : Set<string> =
+let private collectHaltConts (expr: CpsExpr) : Set<Ident> =
     let mutable haltConts = Set.empty
     let worklist = System.Collections.Generic.Stack<CpsExpr>()
     worklist.Push(expr)
@@ -112,14 +113,14 @@ let private collectHaltConts (expr: CpsExpr) : Set<string> =
     haltConts
 
 /// Analyze a CpsLetRec group for escape, tail-call, and call-graph information.
-let private analyzeGroup (haltConts: Set<string>) (funs: CpsFunDef list) (body: CpsExpr) : Map<string, FunInfo> =
+let private analyzeGroup (haltConts: Set<Ident>) (funs: CpsFunDef list) (body: CpsExpr) : Map<Ident, FunInfo> =
     let names = funs |> List.map (fun f -> f.Name) |> Set.ofList
     let paramCounts = funs |> List.map (fun f -> f.Name, f.Params.Length) |> Map.ofList
-    let escaped = System.Collections.Generic.HashSet<string>()
-    let nonTail = System.Collections.Generic.HashSet<string>()
-    let called = System.Collections.Generic.HashSet<string>()
-    let callGraph = System.Collections.Generic.Dictionary<string, Set<string>>()
-    let callers = System.Collections.Generic.Dictionary<string, Set<string option>>()
+    let escaped = System.Collections.Generic.HashSet<Ident>()
+    let nonTail = System.Collections.Generic.HashSet<Ident>()
+    let called = System.Collections.Generic.HashSet<Ident>()
+    let callGraph = System.Collections.Generic.Dictionary<Ident, Set<Ident>>()
+    let callers = System.Collections.Generic.Dictionary<Ident, Set<Ident option>>()
 
     for f in funs do
         callGraph.[f.Name] <- Set.empty
@@ -132,11 +133,11 @@ let private analyzeGroup (haltConts: Set<string>) (funs: CpsFunDef list) (body: 
 
     let checkValues (vs: CpsValue list) = for v in vs do checkValue v
 
-    let addCaller (f: string) (source: string option) =
+    let addCaller (f: Ident) (source: Ident option) =
         if callers.ContainsKey(f) then
             callers.[f] <- callers.[f] |> Set.add source
 
-    let rec walk (enclosing: string option) (e: CpsExpr) =
+    let rec walk (enclosing: Ident option) (e: CpsExpr) =
         match e with
         | CpsAppFun(f, args, cont) ->
             checkValues args
@@ -222,21 +223,21 @@ let private analyzeGroup (haltConts: Set<string>) (funs: CpsFunDef list) (body: 
 // Rename all bindings to fresh names to avoid clashes.
 
 let mutable private freshCounter = 0
-let private fresh (prefix: string) =
+let private fresh (prefix: string) : Ident =
     freshCounter <- freshCounter + 1
-    sprintf "%s$%d" prefix freshCounter
+    Ident.gen (sprintf "%s$%d" prefix freshCounter)
 
-let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsExpr =
-    let m = System.Collections.Generic.Dictionary<string, string>()
+let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr =
+    let m = System.Collections.Generic.Dictionary<Ident, Ident>()
 
-    let rename (v: string) = match m.TryGetValue(v) with true, n -> n | _ -> v
+    let rename (v: Ident) = match m.TryGetValue(v) with true, n -> n | _ -> v
 
     let renameVal (v: CpsValue) =
         match v with CpsVar n -> CpsVar(rename n) | c -> c
 
     let renameVals vs = vs |> List.map renameVal
 
-    let bind (v: string) = let n = fresh v in m.[v] <- n; n
+    let bind (v: Ident) = let n = fresh (Ident.name v) in m.[v] <- n; n
 
     let newPars = pars |> List.map bind
 
@@ -336,7 +337,7 @@ let private renameBody (pars: string list) (body: CpsExpr) : string list * CpsEx
 
 /// Replace CpsAppFun(f, args, k) → CpsAppCont(f, args)
 /// for all f in the contifiable set, but only when k is a halt continuation.
-let private rewriteCalls (haltConts: Set<string>) (contifiable: Set<string>) (expr: CpsExpr) : CpsExpr =
+let private rewriteCalls (haltConts: Set<Ident>) (contifiable: Set<Ident>) (expr: CpsExpr) : CpsExpr =
     let rec walk (e: CpsExpr) =
         match e with
         | CpsAppFun(f, args, k) when contifiable.Contains(f) && haltConts.Contains(k) ->

@@ -169,7 +169,7 @@ let compileToProgram (expr: Expr) : HL.Module =
         // Use context-aware compilation for function bodies (they may call other local funcs)
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
         let (stmt, _) = compileStmtWithCtx ctx lf.Body
-        (lf.Name, allParams |> List.map (fun p -> p.Name), None, stmt)
+        (Js.IR.Ident.gen lf.Name, allParams |> List.map (fun p -> Js.IR.Ident.gen p.Name), None, stmt)
     )
 
     // Compile main expression with local function context
@@ -204,7 +204,7 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
             |> Map.ofList
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
         let (stmt, _) = compileStmtWithCtx ctx lf.Body
-        (lf.Name, allParams |> List.map (fun p -> p.Name), None, stmt)
+        (Js.IR.Ident.gen lf.Name, allParams |> List.map (fun p -> Js.IR.Ident.gen p.Name), None, stmt)
     )
 
     // Compile main function body
@@ -216,7 +216,7 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
     let (mainBody, _) = compileStmtWithCtx mainCtx lifted.Main
 
     // The named function itself as a LetRec binding
-    let mainFunBinding = (name, parameters |> List.map (fun p -> p.Name), None, mainBody)
+    let mainFunBinding = (Js.IR.Ident.gen name, parameters |> List.map (fun p -> Js.IR.Ident.gen p.Name), None, mainBody)
     let allBindings = mainFunBinding :: localFunDefs
 
     { Main = HL.LetRec(allBindings, HL.Return [HL.Lit(HL.LInt 0L)]) }

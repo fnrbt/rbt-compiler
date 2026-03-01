@@ -16,8 +16,35 @@ open Js.Asm.Jit
 // Global JIT compiler for test runner
 let mutable private globalTestJit: JitCompiler option = None
 
+// Checkpoint state — saved after prelude init, restored before each navigation.
+// This prevents shape table accumulation across page loads (32K+ shapes × 32KB = OOM).
+let mutable private checkpointAllocPtr: nativeint = 0n
+let mutable private checkpointShapeCount: int64 = 0L
+let mutable private checkpointValidityCell: int64 = 0L
+let mutable private checkpointSaved = false
+
+// Cached compiled bridge prelude delegate — compiled once, re-executed on each navigation.
+let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap option = None
+
+/// Reset JS runtime to post-prelude state.
+/// Call before compiling/running each page's bridge prelude + scripts.
+/// Preserves prelude objects (Object.prototype, globalThis, etc.) on the heap
+/// while freeing all objects from the previous navigation.
+let resetForNavigation () =
+    if not checkpointSaved then () // Not yet initialized
+    else
+        // Reset heap allocation pointer to just after prelude objects
+        Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) checkpointAllocPtr
+        // Reset shape counter so new shapes reuse the same IDs
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
+        // Reset validity cells
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
+        // Sync heap's managed state with the restored pointer
+        let heap = Js.Runtime.Heap.get()
+        heap.SyncWithJitAllocPtr(checkpointAllocPtr)
+
 /// Initialize JIT and heap for tests
-let private ensureJitInitialized() =
+let ensureJitInitialized() =
     match globalTestJit with
     | Some jit -> jit
     | None ->
@@ -28,7 +55,9 @@ let private ensureJitInitialized() =
             Js.Runtime.Heap.init(1024 * 1024 * 1024)  // 1GB heap (512MB per semispace)
         initHeapState()
         Js.Compile.Compile.initializeGC()
-        let jit = new JitCompiler(32 * 1024 * 1024)  // 32 MB
+        // Browser-mode inline scripts can trigger many dynamic compiles in one process.
+        // Keep a larger executable region to avoid JIT code-space exhaustion.
+        let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
         let t0 = sw.ElapsedMilliseconds
 
         // Initialize builtin registry (all builtins compiled in one batch)
@@ -57,9 +86,14 @@ let private ensureJitInitialized() =
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
             t0 (t1-t0) (t2-t1) (t3-t2) t3
 
-        // Diagnostic: show heap usage after init
+        // Save checkpoint after prelude init — restored before each page navigation.
+        // Sync heap state so checkpoint captures the correct allocation pointer.
         let heap = Js.Runtime.Heap.get()
-        eprintfn "[heap] used=%d/%d bytes (%.1f%%)" heap.Used heap.SpaceSize (float heap.Used / float heap.SpaceSize * 100.0)
+        heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
+        checkpointAllocPtr <- Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
+        checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
+        checkpointSaved <- true
 
         globalTestJit <- Some jit
         jit
@@ -68,36 +102,40 @@ let private ensureJitInitialized() =
 let run (code: string) : JsValue =
     let jit = ensureJitInitialized()
     let func = compileWithFunctions jit code
+    // Ensure shape table has room for runtime shape allocation
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = runWithHeap func
-    eprintfn "  [DEBUG] raw64=0x%016X raw32=0x%08X int32=%d" result (uint32 (int32 result)) (int32 result)
-    let v = JsValue.FromBits(int32 result)
-    // Debug: if result is an array, dump its elements
-    if v.IsArray then
-        let ptr = v.ToPointer()
-        let header = System.Runtime.InteropServices.Marshal.ReadInt32(ptr)
-        let length = header >>> 16
-        eprintfn "  [ARRAY-DEBUG] ptr=0x%X heapTag=%d length=%d" (int64 ptr) (header &&& 0xFF) length
-        for i in 0 .. min (length - 1) 4 do
-            let elemBits = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n + nativeint (i * 4))
-            let elemTag = elemBits &&& 7
-            eprintfn "  [ARRAY-ELEM %d] bits=0x%08X tag=%d" i elemBits elemTag
-            if elemTag = 0 && elemBits <> 0 then
-                // Heap pointer - read heap tag
-                let elemPtr = nativeint (Js.Value.Tagged.heapAbsolute elemBits)
-                let heapTag = System.Runtime.InteropServices.Marshal.ReadByte(elemPtr)
-                let header32 = System.Runtime.InteropServices.Marshal.ReadInt32(elemPtr)
-                let len16 = header32 >>> 16
-                eprintfn "    heapTag=%d headerLen=%d absPtr=0x%X" heapTag len16 (int64 elemPtr)
-                if heapTag = 1uy then  // String
-                    let chars = [| for ci in 0 .. min (len16 - 1) 20 -> char (System.Runtime.InteropServices.Marshal.ReadInt16(elemPtr + 4n + nativeint (ci * 2))) |]
-                    eprintfn "    string=\"%s\"" (System.String(chars))
-    v
+    JsValue.FromBits(int32 result)
 
 /// Run JS code with builtin-call rewrite enabled.
 /// Used by privileged runtime shims that intentionally call $builtins.
 let runWithBuiltinAccess (code: string) : JsValue =
     let jit = ensureJitInitialized()
     let func = compileWithBuiltinAccess jit code
+    // Ensure shape table has room for runtime shape allocation.
+    // The bridge prelude can create ~700 shapes at runtime; use generous buffer.
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    let result = runWithHeap func
+    JsValue.FromBits(int32 result)
+
+/// Run the bridge prelude (compiled once, cached, re-executed on each navigation).
+/// Must call resetForNavigation() before this to reset heap state.
+let runBridgePrelude (code: string) : JsValue =
+    let jit = ensureJitInitialized()
+    let func =
+        match cachedBridgePrelude with
+        | Some cached -> cached
+        | None ->
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+            let compiled = compileWithBuiltinAccess jit code
+            eprintfn "[bridge-prelude] compiled in %dms" sw.ElapsedMilliseconds
+            cachedBridgePrelude <- Some compiled
+            compiled
+    // Ensure shape table has room for runtime shape allocation
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = runWithHeap func
     JsValue.FromBits(int32 result)
 
@@ -197,15 +235,6 @@ let runTest (name: string) (code: string) (expected: string option) =
     try
         let result = run code
         let resultStr = valueToString result
-        if resultStr = "" then
-            eprintfn "  [EMPTY-RESULT] bits=0x%08X IsObj=%b IsStr=%b IsFn=%b IsBool=%b IsSmi=%b IsArr=%b" result.Bits result.IsObject result.IsString result.IsFunction result.IsBool (Js.Value.Tagged.isSmi result.Bits) result.IsArray
-            if result.IsString then
-                let ptr = result.ToPointer()
-                let len = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n)
-                eprintfn "  [STRING-DEBUG] ptr=%A strlen=%d" ptr len
-                if len > 0 && len < 100 then
-                    let chars = [| for i in 0..len-1 -> char (System.Runtime.InteropServices.Marshal.ReadByte(ptr + 8n + nativeint i)) |]
-                    eprintfn "  [STRING-CHARS] '%s'" (System.String(chars))
         match expected with
         | Some exp when resultStr = exp ->
             printfn "[PASS] -> %s" resultStr

@@ -3,6 +3,7 @@
 module Js.IR.LowIR
 
 open Js.IR.Types
+open Js.IR.Ident
 
 /// Virtual register
 type VReg = int
@@ -126,20 +127,20 @@ type Program = {
 
 /// Lower Linear CPS to Low IR with initial variable mapping
 /// Eliminates: LetDup (becomes copy), string-based variables (becomes VRegs)
-let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr =
+let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
     let mutable nextVReg = initVars |> List.map snd |> function | [] -> 0 | xs -> (List.max xs) + 1
     let fresh() = let v = nextVReg in nextVReg <- nextVReg + 1; v
 
-    let vars = System.Collections.Generic.Dictionary<string, VReg>()
+    let vars = System.Collections.Generic.Dictionary<Ident, VReg>()
     initVars |> List.iter (fun (name, vreg) -> vars.[name] <- vreg)
-    let constants = System.Collections.Generic.Dictionary<string, int64>()
+    let constants = System.Collections.Generic.Dictionary<Ident, int64>()
 
     // Track current loop continuation for loop detection
-    let mutable currentLoopCont : (string * string list * VReg list) option = None
+    let mutable currentLoopCont : (Ident * Ident list * VReg list) option = None
 
     // Track pending continuations that should be inlined when AppCont is encountered
     // Maps: continuation name -> (params, cbody)
-    let pendingConts = System.Collections.Generic.Dictionary<string, string list * LinearCps.Expr>()
+    let pendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LinearCps.Expr>()
 
     let atomOf = function
         | LinearCps.Const n -> Lit n
@@ -192,7 +193,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
         | LinearCps.Call(v, func, args, body) ->
             let r = fresh()
             vars.[v] <- r
-            Call(r, func, List.map atomOf args, lowerWithCont go contName contParams contBody body)
+            Call(r, Ident.toLabel func, List.map atomOf args, lowerWithCont go contName contParams contBody body)
         | LinearCps.CallIndirect(v, addr, args, body) ->
             let r = fresh()
             vars.[v] <- r
@@ -225,7 +226,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                     r)
                 let savedLoopCont = currentLoopCont
                 currentLoopCont <- Some (k, kParams, paramVregs)
-                let loopLabel = sprintf "loop_%s" k
+                let loopLabel = sprintf "loop_%s" (Ident.toLabel k)
                 let rec buildInits vregs args cont =
                     match vregs, args with
                     | [], [] -> cont
@@ -315,7 +316,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
         | LinearCps.Call(v, func, args, body) ->
             let r = fresh()
             vars.[v] <- r
-            Call(r, func, List.map atomOf args, go body)
+            Call(r, Ident.toLabel func, List.map atomOf args, go body)
 
         | LinearCps.CallIndirect(v, addr, args, body) ->
             let r = fresh()
@@ -330,7 +331,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
         | LinearCps.JsCall(v, func, thisArg, args, body) ->
             let r = fresh()
             vars.[v] <- r
-            JsCall(r, func, atomOf thisArg, List.map atomOf args, go body)
+            JsCall(r, Ident.toLabel func, atomOf thisArg, List.map atomOf args, go body)
 
         | LinearCps.JsCallIndirect(v, addr, thisArg, args, body) ->
             let r = fresh()
@@ -367,7 +368,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
         | LinearCps.LetFuncAddr(v, funcName, body) ->
             let r = fresh()
             vars.[v] <- r
-            LetFuncAddr(r, funcName, go body)
+            LetFuncAddr(r, Ident.toLabel funcName, go body)
 
         | LinearCps.LetJsArgCount(v, body) ->
             let r = fresh()
@@ -383,7 +384,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
 
         | LinearCps.Throw(contLabel, value) ->
             // Throw jumps to exception continuation with value
-            Throw(contLabel, atomOf value)
+            Throw(Ident.toLabel contLabel, atomOf value)
 
         | LinearCps.PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             // Lower both body and after-body
@@ -488,7 +489,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                 currentLoopCont <- Some (k, contParams, paramVregs)
 
                 // Initialize loop variables and wrap body in a Label
-                let loopLabel = sprintf "loop_%s" k
+                let loopLabel = sprintf "loop_%s" (Ident.toLabel k)
                 let rec buildInits vregs args cont =
                     match vregs, args with
                     | [], [] -> cont
@@ -586,7 +587,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
                         // Use Label to define the exception handler
                         // Body comes first, then the labeled continuation
                         // Throw will jump to the label
-                        let contLabel = sprintf "exn_%s" k
+                        let contLabel = sprintf "exn_%s" (Ident.toLabel k)
                         Label(contLabel, go cbody)
                         // TODO: This needs more work - we need to emit body then label
                         // For now, just emit body (exception handling incomplete)
@@ -598,7 +599,7 @@ let lowerWithVars (initVars: (string * VReg) list) (cps: LinearCps.Expr) : Expr 
             match currentLoopCont with
             | Some (loopK, loopParams, loopVregs) when k = loopK ->
                 // This is a loop-back! Reassign loop variables and jump
-                let loopLabel = sprintf "loop_%s" k
+                let loopLabel = sprintf "loop_%s" (Ident.toLabel k)
                 let rec buildReassigns vregs args cont =
                     match vregs, args with
                     | [], [] -> cont
@@ -627,7 +628,7 @@ let lowerProgram (cpsProg: LinearCps.Program) : Program =
                 cpsFunc.Params |> List.mapi (fun i param -> (param, i))
 
             // Lower body with parameters in scope
-            { FunDef.Name = cpsFunc.Name
+            { FunDef.Name = Ident.toLabel cpsFunc.Name
               Params = List.length cpsFunc.Params
               ThisParam = false
               Body = lowerWithVars paramVars cpsFunc.Body })
@@ -645,7 +646,7 @@ let lowerFunction (cpsFunc: LinearCps.FunDef) : FunDef =
         cpsFunc.Params |> List.mapi (fun i param -> (param, i))
 
     // Lower body with parameters in scope
-    { FunDef.Name = cpsFunc.Name
+    { FunDef.Name = Ident.toLabel cpsFunc.Name
       Params = List.length cpsFunc.Params
       ThisParam = false
       Body = lowerWithVars paramVars cpsFunc.Body }

@@ -281,11 +281,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         // Auto-create function.prototype lazily
                         // 1. Allocate prototype object (empty, with Object.prototype as __proto__)
                         let protoAllocPtr = load64i(ctxAddr + allocPtrOffset1)
-                        store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (63L <<< 16))) |> ignore  // slotCount=63 for 256-byte alloc
+                        store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore  // slotCount=126 for 512-byte alloc
                         store32i (protoAllocPtr + 4L) (int32 protoBaseShapeId1) |> ignore  // HAS_PROTO shape
                         // Zero-initialize all property slots
                         let mutable pzi = 8L
-                        while pzi < 256L do
+                        while pzi < 512L do
                             store64i (protoAllocPtr + pzi) 0L |> ignore
                             pzi <- pzi + 8L
                         let objProtoVal = load64i(ctxAddr + objectProtoOffset)
@@ -295,7 +295,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             store32i (protoAllocPtr + 8L) 2 |> ignore  // null
                         let hb1 = load64i(ctxAddr + heapBaseOffset)
                         let protoObjOff1 = protoAllocPtr - hb1
-                        let afterProto = protoAllocPtr + 256L  // same size as obj_create
+                        let afterProto = protoAllocPtr + 512L  // same size as obj_create
                         // 2. Allocate companion object with pre-registered {prototype:slot0} shape
                         store32i afterProto (int32 (2L ||| (0x42L <<< 8) ||| (companionSlots1 <<< 16))) |> ignore  // header
                         store32i (afterProto + 4L) (int32 funcProtoCompShapeId1) |> ignore  // shape
@@ -360,7 +360,13 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             else
 
             // Fallthrough: regular object (tag=2 Object, tag=4 Array, etc.) — own property scan
-            let ptr = obj + QMarkers.heapBase()
+            let mutable ptr = obj + QMarkers.heapBase()
+            // Follow forwarding pointers (tag=7) for relocated objects
+            let mutable fwdHdr = int64 (load32i ptr) &&& 0xFFL
+            while fwdHdr = 7L do
+                let fwdAddr = int64 (load32i(ptr + 4L))
+                ptr <- fwdAddr + QMarkers.heapBase()
+                fwdHdr <- int64 (load32i ptr) &&& 0xFFL
             let shapeIdRaw = int64 (load32i(ptr + 4L))  // shapeId at offset 4 (after uniform header)
 
             // Shape table lookup
@@ -436,7 +442,13 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             walking <- 0L  // proto is null or not a heap pointer
                         else
                             let hb = load64i(ctxAddr + heapBaseOffset)
-                            let nextAbs = pVal + hb
+                            let mutable nextAbs = pVal + hb
+                            // Follow forwarding pointers on prototype objects
+                            let mutable prFwdH = int64 (load32i nextAbs) &&& 0xFFL
+                            while prFwdH = 7L do
+                                let prFwd = int64 (load32i(nextAbs + 4L))
+                                nextAbs <- prFwd + hb
+                                prFwdH <- int64 (load32i nextAbs) &&& 0xFFL
                             let nextSID = int64 (load32i(nextAbs + 4L))
                             let nextTI = nextSID >>> 8
                             let nextDescA = shapeTableBase + nextTI * shapeDescSize
@@ -1383,7 +1395,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 
             // 2. Read current shape
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let absPtr = obj + QMarkers.heapBase()
+            let mutable absPtr = rawAbsPtr  // already followed forwarding pointers
             let curShapeId = int64 (load32i(absPtr + 4L))
             let curTableIdx = curShapeId >>> 8
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
@@ -1553,13 +1565,32 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 if cachedChildIdx >= 0L then
                     // Transition cache hit: reuse existing child shape
                     let childShapeId = (cachedChildIdx <<< 8) ||| heapTagObject
-                    store32i(absPtr + 4L) (int32 childShapeId) |> ignore
                     let oldCellIdxC = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
                     if oldCellIdxC > 0L then
                         store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdxC) 0 |> ignore
                         ()
                     let hasProtoSlotC = int64 (load32i(curDescAddr + flagsFieldOffset)) &&& 1L
                     let slotIdxC = curPropCount + hasProtoSlotC
+                    // Relocate object if slot exceeds allocated capacity
+                    let curCapC = (int64 (load32i absPtr)) >>> 16
+                    if slotIdxC >= curCapC then
+                        let newCapC = if curCapC * 2L > slotIdxC + 1L then curCapC * 2L else slotIdxC + 17L
+                        let newObjSizeC = (8L + newCapC * 4L + 7L) &&& ~~~7L
+                        let oldObjSizeC = 8L + curCapC * 4L
+                        let newAbsPtrC = load64i(ctxAddr + allocPtrOffset)
+                        let mutable rci = 0L
+                        while rci < oldObjSizeC do
+                            store32i(newAbsPtrC + rci) (load32i(absPtr + rci)) |> ignore
+                            rci <- rci + 4L
+                        while rci < newObjSizeC do
+                            store32i(newAbsPtrC + rci) 0 |> ignore
+                            rci <- rci + 4L
+                        store32i newAbsPtrC (int32 (2L ||| (0x42L <<< 8) ||| (newCapC <<< 16))) |> ignore
+                        store32i absPtr 7 |> ignore
+                        store32i(absPtr + 4L) (int32 (newAbsPtrC - load64i(ctxAddr + heapBaseOffset))) |> ignore
+                        store64i(ctxAddr + allocPtrOffset) (newAbsPtrC + newObjSizeC) |> ignore
+                        absPtr <- newAbsPtrC
+                    store32i(absPtr + 4L) (int32 childShapeId) |> ignore
                     store32i(absPtr + 8L + slotIdxC * 4L) (int32 value) |> ignore
                     value
                 else
@@ -1636,6 +1667,26 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 store64i(newPropDesc + descNameHashOffset) hash |> ignore
                 store32i(newPropDesc + descSlotIndexOffset) (int32 newSlotIdx) |> ignore
                 store32i(newPropDesc + descNameStrOffset) (int32 nameStr) |> ignore
+
+                // Relocate object if slot exceeds allocated capacity
+                let curCapN = (int64 (load32i absPtr)) >>> 16
+                if newSlotIdx >= curCapN then
+                    let newCapN = if curCapN * 2L > newSlotIdx + 1L then curCapN * 2L else newSlotIdx + 17L
+                    let newObjSizeN = (8L + newCapN * 4L + 7L) &&& ~~~7L
+                    let oldObjSizeN = 8L + curCapN * 4L
+                    let newAbsPtrN = load64i(ctxAddr + allocPtrOffset)
+                    let mutable rci2 = 0L
+                    while rci2 < oldObjSizeN do
+                        store32i(newAbsPtrN + rci2) (load32i(absPtr + rci2)) |> ignore
+                        rci2 <- rci2 + 4L
+                    while rci2 < newObjSizeN do
+                        store32i(newAbsPtrN + rci2) 0 |> ignore
+                        rci2 <- rci2 + 4L
+                    store32i newAbsPtrN (int32 (2L ||| (0x42L <<< 8) ||| (newCapN <<< 16))) |> ignore
+                    store32i absPtr 7 |> ignore
+                    store32i(absPtr + 4L) (int32 (newAbsPtrN - load64i(ctxAddr + heapBaseOffset))) |> ignore
+                    store64i(ctxAddr + allocPtrOffset) (newAbsPtrN + newObjSizeN) |> ignore
+                    absPtr <- newAbsPtrN
 
                 // Update object's shape
                 store32i(absPtr + 4L) (int32 newShapeId) |> ignore
@@ -2114,7 +2165,13 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) ->
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
-                let absPtr = obj + QMarkers.heapBase()
+                let mutable absPtr = obj + QMarkers.heapBase()
+                // Follow forwarding pointers
+                let mutable fwdTagK = int64 (load32i absPtr) &&& 0xFFL
+                while fwdTagK = 7L do
+                    let fwdK = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwdK + QMarkers.heapBase()
+                    fwdTagK <- int64 (load32i absPtr) &&& 0xFFL
                 let heapTag = load8i absPtr
                 // For functions (tag=3), redirect to companion object
                 let actualObj =
@@ -2124,7 +2181,13 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         else 0L  // no companion, return empty
                     else obj
                 if actualObj <> 0L then
-                    let actualAbsPtr = actualObj + QMarkers.heapBase()
+                    let mutable actualAbsPtr = actualObj + QMarkers.heapBase()
+                    // Follow forwarding pointers on actual object
+                    let mutable fwdTagA = int64 (load32i actualAbsPtr) &&& 0xFFL
+                    while fwdTagA = 7L do
+                        let fwdA = int64 (load32i(actualAbsPtr + 4L))
+                        actualAbsPtr <- fwdA + QMarkers.heapBase()
+                        fwdTagA <- int64 (load32i actualAbsPtr) &&& 0xFFL
                     let actualHeapTag = load8i actualAbsPtr
                     if actualHeapTag = 2L then
                         let shapeId = int64 (load32i(actualAbsPtr + 4L))
@@ -2168,7 +2231,13 @@ let createObjValuesBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) ->
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
-                let absPtr = obj + QMarkers.heapBase()
+                let mutable absPtr = obj + QMarkers.heapBase()
+                // Follow forwarding pointers
+                let mutable fwdTagV = int64 (load32i absPtr) &&& 0xFFL
+                while fwdTagV = 7L do
+                    let fwdV = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwdV + QMarkers.heapBase()
+                    fwdTagV <- int64 (load32i absPtr) &&& 0xFFL
                 let heapTag = load8i absPtr
                 if heapTag = 2L then
                     let shapeId = int64 (load32i(absPtr + 4L))
@@ -2213,7 +2282,13 @@ let createObjEntriesBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) ->
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
-                let absPtr = obj + QMarkers.heapBase()
+                let mutable absPtr = obj + QMarkers.heapBase()
+                // Follow forwarding pointers
+                let mutable fwdTagE = int64 (load32i absPtr) &&& 0xFFL
+                while fwdTagE = 7L do
+                    let fwdE = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwdE + QMarkers.heapBase()
+                    fwdTagE <- int64 (load32i absPtr) &&& 0xFFL
                 let heapTag = load8i absPtr
                 if heapTag = 2L then
                     let shapeId = int64 (load32i(absPtr + 4L))
@@ -2268,7 +2343,13 @@ let createObjAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) : Builtin =
         fun (target: int64) (source: int64) ->
             let tag = source &&& 7L
             if tag = 0L && source <> 0L then
-                let absPtr = source + QMarkers.heapBase()
+                let mutable absPtr = source + QMarkers.heapBase()
+                // Follow forwarding pointers
+                let mutable fwdTagAs = int64 (load32i absPtr) &&& 0xFFL
+                while fwdTagAs = 7L do
+                    let fwdAs = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwdAs + QMarkers.heapBase()
+                    fwdTagAs <- int64 (load32i absPtr) &&& 0xFFL
                 let heapTag = load8i absPtr
                 if heapTag = 2L then
                     let shapeId = int64 (load32i(absPtr + 4L))
@@ -2327,11 +2408,16 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
             let hash = hashLoop 0L (~~~0x340d631b7bdddcdaL)
 
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let rawAbsPtr = obj + QMarkers.heapBase()
+            // Follow forwarding pointers (tag=7) for relocated objects
+            let mutable rawAbsPtr = obj + QMarkers.heapBase()
+            let mutable headerTag0 = int64 (load32i rawAbsPtr) &&& 0xFFL
+            while headerTag0 = 7L do
+                let fwd0 = int64 (load32i(rawAbsPtr + 4L))
+                rawAbsPtr <- fwd0 + QMarkers.heapBase()
+                headerTag0 <- int64 (load32i rawAbsPtr) &&& 0xFFL
             // For functions (tag=3), redirect to companion object
             let absPtr =
-                let headerTag = int64 (load32i rawAbsPtr) &&& 0xFFL
-                if headerTag = 3L then
+                if headerTag0 = 3L then
                     let companionRaw = int64 (load32i(rawAbsPtr + 8L))
                     if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
                         companionRaw + QMarkers.heapBase()
@@ -2449,7 +2535,13 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 let hash = hashLoop 0L (~~~0x340d631b7bdddcdaL)
 
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                let absPtr = obj + QMarkers.heapBase()
+                // Follow forwarding pointers (tag=7) for relocated objects
+                let mutable absPtr = obj + QMarkers.heapBase()
+                let mutable hdrTag = int64 (load32i absPtr) &&& 0xFFL
+                while hdrTag = 7L do
+                    let fwd = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwd + QMarkers.heapBase()
+                    hdrTag <- int64 (load32i absPtr) &&& 0xFFL
                 let curShapeId = int64 (load32i(absPtr + 4L))
                 let curTableIdx = curShapeId >>> 8
                 let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize

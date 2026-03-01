@@ -3,6 +3,7 @@
 module Js.IR.CFG
 
 open Js.IR.Types
+open Js.IR.Ident
 open Js.IR.CfgIR
 
 // ============================================================================
@@ -23,7 +24,7 @@ type Block = {
 // ============================================================================
 
 type FunCFG = {
-    Name: string
+    Name: Ident
     Params: Var list
     Entry: BlockId
     Blocks: Map<BlockId, Block>
@@ -95,7 +96,7 @@ let blockDefs (b: CoreBlock) : Var list =
 /// Build a FunCFG from a list of CoreBlocks.
 /// handlerStack: maps block IDs to their active exception handler (if inside a try).
 /// For now, exception edges are set to None (populated by addExnEdges).
-let buildCFG (name: string) (params: Var list) (entry: BlockId)
+let buildCFG (name: Ident) (params: Var list) (entry: BlockId)
              (coreBlocks: CoreBlock list) : FunCFG =
     let blocks =
         coreBlocks |> List.map (fun cb ->
@@ -269,4 +270,4 @@ let prettyBlock (b: Block) : string =
 let prettyCFG (cfg: FunCFG) : string =
     let blocks = cfg.Blocks |> Map.toList |> List.sortBy fst
                  |> List.map (snd >> prettyBlock) |> String.concat "\n\n"
-    sprintf "fun %s(%s) entry=B%d\n%s" cfg.Name (String.concat ", " cfg.Params) cfg.Entry blocks
+    sprintf "fun %s(%s) entry=B%d\n%s" (Ident.toLabel cfg.Name) (cfg.Params |> List.map Ident.toLabel |> String.concat ", ") cfg.Entry blocks

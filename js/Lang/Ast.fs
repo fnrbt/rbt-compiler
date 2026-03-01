@@ -290,11 +290,26 @@ and stmtFreeVars (stmt: Stmt) : string list =
 
 /// Rewrite $name calls to EBuiltinCall nodes (prelude-only AST pass)
 /// Converts ECall(EVar "$name", args) → EBuiltinCall("name", args)
+let private isLegacyBuiltinName (name: string) =
+    // Legacy prelude path: __arr_alloc, __promise_create, etc.
+    // Keep compatibility for lowercase snake-case names only and avoid
+    // rewriting arbitrary helper identifiers such as __bridgeFoo.
+    if name.Length <= 2 then false
+    else
+        let mutable ok = true
+        let mutable i = 2
+        while ok && i < name.Length do
+            let c = name.[i]
+            if not ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_') then
+                ok <- false
+            i <- i + 1
+        ok
+
 let rec private rewriteExpr (expr: Expr) : Expr =
     match expr with
     | ECall(EVar name, args) when name.Length > 1 && name.[0] = '$' ->
         EBuiltinCall(name.Substring(1), args |> List.map rewriteExpr)
-    | ECall(EVar name, args) when name.Length > 2 && name.[0] = '_' && name.[1] = '_' && name.[2] <> '_' ->
+    | ECall(EVar name, args) when name.Length > 2 && name.[0] = '_' && name.[1] = '_' && isLegacyBuiltinName name ->
         EBuiltinCall(name.Substring(2), args |> List.map rewriteExpr)
     | ECall(fn, args) -> ECall(rewriteExpr fn, args |> List.map rewriteExpr)
     | ENew(ctor, args) -> ENew(rewriteExpr ctor, args |> List.map rewriteExpr)
