@@ -13,6 +13,7 @@ open Js.Runtime.NetRuntime
 /// Defines global objects that user code can access
 /// Methods delegate to __ builtins compiled as native intrinsics
 let private preludeSource = """
+(function(g) {
 var __ArrayProto = {};
 __ArrayProto.push = function(...items) {
     var self = $this_arg();
@@ -811,23 +812,26 @@ _PromProto.then = function(onFulfilled, onRejected) {
     child.__proto__ = _PromProto;
     var state = self.__state;
     if (state === 0) {
-        var val = self.__value;
-        if (typeof onFulfilled === 'function') {
-            _promRes(child, onFulfilled(val));
-        } else {
-            _promRes(child, val);
-        }
+        $microtask_enqueue(function() {
+            var val = self.__value;
+            if (typeof onFulfilled === 'function') {
+                _promRes(child, onFulfilled(val));
+            } else {
+                _promRes(child, val);
+            }
+        });
     }
     if (state === 2) {
-        var reason = self.__value;
-        if (typeof onRejected === 'function') {
-            _promRes(child, onRejected(reason));
-        } else {
-            _promRej(child, reason);
-        }
+        $microtask_enqueue(function() {
+            var reason = self.__value;
+            if (typeof onRejected === 'function') {
+                _promRes(child, onRejected(reason));
+            } else {
+                _promRej(child, reason);
+            }
+        });
     }
     if (state === 1) {
-        // Pending — register child promise
         if (self.__children === undefined) self.__children = [];
         self.__children.push(child);
     }
@@ -1158,202 +1162,110 @@ WeakSet.prototype.delete = function(value) {
 var __compiledCount = function() { return $lazy_compiled_count(); };
 var __TypeErrorNullObj = new TypeError("Cannot read properties of null");
 var __TypeErrorUndefinedObj = new TypeError("Cannot read properties of undefined");
-
-var __globals = {
-    Array: Array,
-    Math: Math,
-    Number: Number,
-    Boolean: Boolean,
-    String: String,
-    Object: Object,
-    Symbol: Symbol,
-    JSON: JSON,
-    console: console,
-    Date: Date,
-    Promise: Promise,
-    Function: Function,
-    Map: Map,
-    Set: Set,
-    RegExp: RegExp,
-    WeakMap: WeakMap,
-    WeakSet: WeakSet,
-    Error: Error,
-    TypeError: TypeError,
-    RangeError: RangeError,
-    SyntaxError: SyntaxError,
-    ReferenceError: ReferenceError,
-    URIError: URIError,
-    EvalError: EvalError,
-    isNaN: isNaN,
-    isFinite: isFinite,
-    parseInt: parseInt,
-    parseFloat: parseFloat,
-    __FunctionProto: __FunctionProto,
-    __StringProto: __StringProto,
-    __NumberProto: __NumberProto,
-    __BooleanProto: __BooleanProto,
-    __ArrayProto: __ArrayProto,
-    __ObjectProto: __ObjectProto,
-    __RegExpProto: __RegExpProto,
-    __PromiseProto: _PromProto,
-    _PromProto: _PromProto,
-    _promRes: _promRes,
-    _promRej: _promRej,
-    _pendingPromise: _pendingPromise,
-    _promResolveCb: _promResolveCb,
-    _promRejectCb: _promRejectCb,
-    __compiledCount: __compiledCount,
-    __TypeErrorNullObj: __TypeErrorNullObj,
-    __TypeErrorUndefinedObj: __TypeErrorUndefinedObj
+var queueMicrotask = function(cb) {
+    if (typeof cb === 'function') $microtask_enqueue(cb);
 };
-__globals
+
+// NaN and Infinity
+g.NaN = 0/0;
+g.Infinity = 1/0;
+
+// Public globals on globalThis
+g.Array = Array; g.Math = Math; g.Number = Number; g.Boolean = Boolean;
+g.String = String; g.Object = Object; g.Symbol = Symbol; g.JSON = JSON;
+g.console = console; g.Date = Date; g.Promise = Promise; g.Function = Function;
+g.Map = Map; g.Set = Set; g.RegExp = RegExp;
+g.WeakMap = WeakMap; g.WeakSet = WeakSet;
+g.Error = Error; g.TypeError = TypeError; g.RangeError = RangeError;
+g.SyntaxError = SyntaxError; g.ReferenceError = ReferenceError;
+g.URIError = URIError; g.EvalError = EvalError;
+g.isNaN = isNaN; g.isFinite = isFinite;
+g.parseInt = parseInt; g.parseFloat = parseFloat;
+g.queueMicrotask = queueMicrotask;
+g.__compiledCount = __compiledCount;
+
+// Promise internals on globalThis (needed by bridge/runtime)
+g._PromProto = _PromProto; g._promRes = _promRes; g._promRej = _promRej;
+g._pendingPromise = _pendingPromise; g._promResolveCb = _promResolveCb;
+g._promRejectCb = _promRejectCb;
+
+// Prototype internals on globalThis (needed by bridge prelude)
+g.__ArrayProto = __ArrayProto; g.__StringProto = __StringProto;
+g.__NumberProto = __NumberProto; g.__BooleanProto = __BooleanProto;
+g.__ObjectProto = __ObjectProto; g.__FunctionProto = __FunctionProto;
+g.__RegExpProto = __RegExpProto;
+
+// TypeError objects on globalThis (needed by bridge)
+g.__TypeErrorNullObj = __TypeErrorNullObj;
+g.__TypeErrorUndefinedObj = __TypeErrorUndefinedObj;
+
+// Store prototypes and prebuilt objects in runtime context
+$context_set("string_proto", __StringProto);
+$context_set("number_proto", __NumberProto);
+$context_set("boolean_proto", __BooleanProto);
+$context_set("function_proto", __FunctionProto);
+$context_set("array_proto", __ArrayProto);
+$context_set("object_proto", __ObjectProto);
+$context_set("regexp_proto", __RegExpProto);
+$context_set("type_error_null", __TypeErrorNullObj);
+$context_set("type_error_undefined", __TypeErrorUndefinedObj);
+
+// globalThis aliases
+g.globalThis = g; g.self = g; g.global = g;
+g.undefined = undefined;
+})(this)
 """
 
-/// Compiled prelude state
-type PreludeState = {
-    /// Array constructor/prototype
-    ArrayConstructor: int64
-    ArrayPrototype: int64
-    /// Promise constructor
-    PromiseConstructor: int64
-    /// Math object
-    MathObject: int64
-}
-
-/// Helper to set a float property on a global object
-let private setGlobalFloatProp (globalName: string) (propName: string) (value: float) =
-    match Js.Runtime.NetRuntime.tryGetGlobal globalName with
-    | Some addr ->
-        let ptr = nativeint (Js.Value.Tagged.heapAbsolute (int32 addr))
-        let numValue = Js.Runtime.Heap.allocNumber value
-        Js.Object.JsObject.setProperty ptr propName numValue |> ignore
-    | None -> ()
-
 /// Load and compile the prelude
-/// Returns the global bindings created by the prelude
+/// The prelude IIFE sets globals on globalThis directly and uses $context_set
+/// to store prototypes in the runtime context. After execution, load() populates
+/// the globalStore for compiler const-folding.
 let load (jit: Js.Asm.Jit.JitCompiler) : unit =
-    // Parse and analyze
-    let ast = Js.Lang.Parser.parse preludeSource
-
     // Compile with builtin access ($ syntax → EBuiltinCall rewrite)
     let func = compilePrelude jit preludeSource
 
-    // Run to initialize globals - returns the __globals object
-    let result = runWithHeap func
+    // Run prelude — the IIFE sets everything up on globalThis and context
+    let _result = runWithHeap func
 
-    // Check what we got back (raw 32-bit tagged value in int64)
-    let tag = result &&& 7L
+    // Sync alloc pointer after prelude execution (JIT may have bumped it)
+    let heap = Js.Runtime.Heap.get()
+    heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
 
-    if tag = 0L && result <> 0L then
-        // Got the globals object - convert heap offset to absolute pointer
-        let globalsPtr = nativeint (Js.Compile.Compile.jitValueToAbsolute result)
+    // Populate globalStore from globalThis for compiler const-folding
+    let mutable registered = 0
 
-        // Helper to get property value
-        let getGlobalProp name =
-            let value = Js.Object.JsObject.getProperty globalsPtr name
-            int64 value.Bits
+    // Read all public globals from globalThis into globalStore
+    let globalNames =
+        ["Array"; "Math"; "Number"; "Boolean"; "String"; "Object"; "Symbol"; "JSON";
+         "console"; "Date"; "Promise"; "Function"; "Map"; "Set"; "RegExp";
+         "WeakMap"; "WeakSet"; "Error"; "TypeError"; "RangeError"; "SyntaxError";
+         "ReferenceError"; "URIError"; "EvalError";
+         "isNaN"; "isFinite"; "parseInt"; "parseFloat";
+         "queueMicrotask"; "__compiledCount";
+         "_PromProto"; "_promRes"; "_promRej";
+         "_pendingPromise"; "_promResolveCb"; "_promRejectCb";
+         "__ArrayProto"; "__StringProto"; "__NumberProto"; "__BooleanProto";
+         "__ObjectProto"; "__FunctionProto"; "__RegExpProto";
+         "__TypeErrorNullObj"; "__TypeErrorUndefinedObj"]
+    for name in globalNames do
+        let value = Js.Runtime.NetRuntime.getGlobalProperty name
+        if int32 value <> Js.Value.Tagged.jsUndefined then
+            Js.Runtime.NetRuntime.setGlobal name value
+            registered <- registered + 1
 
-        // Extract and register each global object
-        let globalNames = Js.Compile.JsToHL.getGlobalNames()
-        let mutable registered = 0
-        for name in globalNames do
-            let value = getGlobalProp name
-            if int32 value <> Js.Value.Tagged.jsUndefined then
-                Js.Runtime.NetRuntime.setGlobal name value
-                registered <- registered + 1
+    // Set globalThis/self/global in globalStore (already on globalThis from IIFE)
+    let globalThisOff = Js.Runtime.NetRuntime.getGlobalThis()
+    Js.Runtime.NetRuntime.setGlobal "globalThis" globalThisOff
+    Js.Runtime.NetRuntime.setGlobal "self" globalThisOff
+    Js.Runtime.NetRuntime.setGlobal "global" globalThisOff
 
-        // Set Math constants to actual float values (JIT uses integer placeholders)
-        setGlobalFloatProp "Math" "PI" System.Math.PI
-        setGlobalFloatProp "Math" "E" System.Math.E
-        setGlobalFloatProp "Math" "LN2" (System.Math.Log 2.0)
-        setGlobalFloatProp "Math" "LN10" (System.Math.Log 10.0)
-        setGlobalFloatProp "Math" "LOG2E" (System.Math.Log(System.Math.E, 2.0))
-        setGlobalFloatProp "Math" "LOG10E" (System.Math.Log10 System.Math.E)
-        setGlobalFloatProp "Math" "SQRT2" (System.Math.Sqrt 2.0)
-        setGlobalFloatProp "Math" "SQRT1_2" (System.Math.Sqrt 0.5)
+    // NaN and Infinity are set by the prelude IIFE on globalThis
+    // Read them back into globalStore
+    let nanVal = Js.Runtime.NetRuntime.getGlobalProperty "NaN"
+    if int32 nanVal <> Js.Value.Tagged.jsUndefined then
+        Js.Runtime.NetRuntime.setGlobal "NaN" nanVal
+    let infVal = Js.Runtime.NetRuntime.getGlobalProperty "Infinity"
+    if int32 infVal <> Js.Value.Tagged.jsUndefined then
+        Js.Runtime.NetRuntime.setGlobal "Infinity" infVal
 
-        // Set Number constants to actual float values
-        setGlobalFloatProp "Number" "MAX_SAFE_INTEGER" 9007199254740991.0
-        setGlobalFloatProp "Number" "MIN_SAFE_INTEGER" -9007199254740991.0
-        setGlobalFloatProp "Number" "EPSILON" 2.220446049250313e-16
-        setGlobalFloatProp "Number" "NaN" System.Double.NaN
-        setGlobalFloatProp "Number" "POSITIVE_INFINITY" System.Double.PositiveInfinity
-        setGlobalFloatProp "Number" "NEGATIVE_INFINITY" System.Double.NegativeInfinity
-
-        // Set NaN and Infinity as global bindings
-        let nanValue = Js.Runtime.Heap.allocNumber System.Double.NaN
-        Js.Runtime.NetRuntime.setGlobal "NaN" (int64 nanValue.Bits)
-        let infValue = Js.Runtime.Heap.allocNumber System.Double.PositiveInfinity
-        Js.Runtime.NetRuntime.setGlobal "Infinity" (int64 infValue.Bits)
-
-        // Store prototype addresses in RuntimeContext for IC slow path primitive dispatch
-        let fnProtoValue = getGlobalProp "__FunctionProto"
-        if int32 fnProtoValue <> Js.Value.Tagged.jsUndefined && (fnProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr) fnProtoValue
-            printfn "  Function.prototype stored at offset %d" fnProtoValue
-
-        let strProtoValue = getGlobalProp "__StringProto"
-        if int32 strProtoValue <> Js.Value.Tagged.jsUndefined && (strProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.StringProtoAddr) strProtoValue
-
-        let numProtoValue = getGlobalProp "__NumberProto"
-        if int32 numProtoValue <> Js.Value.Tagged.jsUndefined && (numProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumberProtoAddr) numProtoValue
-
-        let boolProtoValue = getGlobalProp "__BooleanProto"
-        if int32 boolProtoValue <> Js.Value.Tagged.jsUndefined && (boolProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.BooleanProtoAddr) boolProtoValue
-
-        let arrProtoValue = getGlobalProp "__ArrayProto"
-        if int32 arrProtoValue <> Js.Value.Tagged.jsUndefined && (arrProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ArrayProtoAddr) arrProtoValue
-
-        let objProtoValue = getGlobalProp "__ObjectProto"
-        if int32 objProtoValue <> Js.Value.Tagged.jsUndefined && (objProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr) objProtoValue
-
-        let regexpProtoValue = getGlobalProp "__RegExpProto"
-        if int32 regexpProtoValue <> Js.Value.Tagged.jsUndefined && (regexpProtoValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegExpProtoAddr) regexpProtoValue
-
-        // Prebuilt TypeError objects used by native throw trampoline.
-        let typeErrorNullValue = getGlobalProp "__TypeErrorNullObj"
-        if int32 typeErrorNullValue <> Js.Value.Tagged.jsUndefined && (typeErrorNullValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.TypeErrorNullValue) typeErrorNullValue
-
-        let typeErrorUndefValue = getGlobalProp "__TypeErrorUndefinedObj"
-        if int32 typeErrorUndefValue <> Js.Value.Tagged.jsUndefined && (typeErrorUndefValue &&& 7L) = 0L then
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue) typeErrorUndefValue
-
-        // Populate globalThis with all registered globals
-        // globalThis is the object at ContextOffsets.GlobalThis
-        for name in globalNames do
-            match Js.Runtime.NetRuntime.tryGetGlobal name with
-            | Some value ->
-                Js.Runtime.NetRuntime.setGlobalProperty name value
-            | None -> ()
-        // Also set NaN, Infinity, undefined on globalThis
-        Js.Runtime.NetRuntime.setGlobalProperty "NaN" (int64 nanValue.Bits)
-        Js.Runtime.NetRuntime.setGlobalProperty "Infinity" (int64 infValue.Bits)
-        Js.Runtime.NetRuntime.setGlobalProperty "undefined" (int64 Js.Value.Tagged.jsUndefined)
-        // Set globalThis as its own property and register it as a global
-        let globalThisOff = Js.Runtime.NetRuntime.getGlobalThis()
-        Js.Runtime.NetRuntime.setGlobalProperty "globalThis" globalThisOff
-        Js.Runtime.NetRuntime.setGlobal "globalThis" globalThisOff
-        // Set self and global as aliases for globalThis (needed by lodash/UMD modules)
-        Js.Runtime.NetRuntime.setGlobalProperty "self" globalThisOff
-        Js.Runtime.NetRuntime.setGlobal "self" globalThisOff
-        Js.Runtime.NetRuntime.setGlobalProperty "global" globalThisOff
-        Js.Runtime.NetRuntime.setGlobal "global" globalThisOff
-
-        printfn "  Prelude loaded (%d globals)" registered
-    else
-        printfn "  Prelude failed to return globals object (tag=%d)" tag
-
-/// Check if a name is a global (defined by prelude)
-/// Delegates to JsToHL.isPreludeGlobal — single source of truth
-let isGlobal = Js.Compile.JsToHL.isPreludeGlobal
-
-/// Get the full list of global names defined by the prelude
-/// Delegates to JsToHL.getGlobalNames — single source of truth
-let getGlobalNames = Js.Compile.JsToHL.getGlobalNames
+    printfn "  Prelude loaded (%d globals)" registered

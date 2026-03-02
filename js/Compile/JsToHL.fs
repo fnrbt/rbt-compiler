@@ -17,36 +17,8 @@ module HL = Js.IR.HighLang
 // Global Name Registry
 // ============================================================================
 
-/// Global names defined by the prelude (not captured by closures)
-/// This is the single source of truth — Prelude.isGlobal delegates here
-let isPreludeGlobal (name: string) : bool =
-    match name with
-    | "Array" | "Promise" | "Math" | "Object" | "console" -> true
-    | "parseInt" | "parseFloat" | "Number" | "String" | "Symbol" | "Function" | "Boolean" -> true
-    | "JSON" | "Date" | "isNaN" | "isFinite" | "Map" | "Set" | "WeakMap" | "WeakSet" | "RegExp" -> true
-    | "Error" | "TypeError" | "RangeError" | "SyntaxError" -> true
-    | "ReferenceError" | "URIError" | "EvalError" -> true
-    | "NaN" | "Infinity" -> true
-    | "undefined" | "null" | "true" | "false" -> true
-    | "globalThis" | "self" | "global" -> true
-    | "__compiledCount" -> true
-    | _ -> false
-
-/// Get the full list of global names for prelude registration
-let getGlobalNames () : string list =
-    ["Array"; "Promise"; "Math"; "Object"; "console";
-     "parseInt"; "parseFloat"; "Number"; "String"; "Symbol"; "Function"; "Boolean";
-     "JSON"; "Date"; "isNaN"; "isFinite"; "Map"; "Set"; "WeakMap"; "WeakSet"; "RegExp";
-     "Error"; "TypeError"; "RangeError"; "SyntaxError";
-     "ReferenceError"; "URIError"; "EvalError";
-     "NaN"; "Infinity";
-     "globalThis"; "self"; "global";
-     "__compiledCount";
-     "_PromProto"; "_promRes"; "_promRej";
-     "_pendingPromise"; "_promResolveCb"; "_promRejectCb";
-     "__ArrayProto"; "__StringProto"; "__NumberProto"; "__BooleanProto";
-     "__ObjectProto"; "__FunctionProto";
-     "__TypeErrorNullObj"; "__TypeErrorUndefinedObj"]
+// Global Name Registry removed — globals now live on globalThis and are
+// discovered dynamically from the globalStore (NetRuntime).
 
 // ============================================================================
 // Special Values (tagged value representation)
@@ -220,8 +192,6 @@ type CompileCtx = {
     ForLoopIncr: HL.Expr option
     /// Accumulated LetRec bindings (name, params, rest, body)
     Functions: ResizeArray<Ident * Ident list * Ident option * HL.Expr>
-    /// When true, suppress globalThis assignment for top-level vars
-    SuppressGlobalVarAssign: bool
     /// Top-level var names that live on globalThis (reads/writes go through IC/obj_set_prop)
     GlobalVarNames: Set<string>
     /// Global values from prelude (Array, Math, etc.)
@@ -256,12 +226,7 @@ let private resolveName (ctx: CompileCtx) (name: string) : Ident =
 
 /// Get current globals from prelude store
 let private getPreludeGlobals () : Map<string, int64> =
-    getGlobalNames()
-    |> List.choose (fun name ->
-        match Js.Runtime.NetRuntime.tryGetGlobal name with
-        | Some value -> Some (name, value)
-        | None -> None)
-    |> Map.ofList
+    Js.Runtime.NetRuntime.getGlobalStore()
 
 let private makeCtx () =
     { FreshCounter = ref 0
@@ -272,7 +237,6 @@ let private makeCtx () =
       Labels = Map.empty
       ForLoopIncr = None
       Functions = ResizeArray()
-      SuppressGlobalVarAssign = false
       GlobalVarNames = Set.empty
       Globals = getPreludeGlobals()
       FuncTableIndices = System.Collections.Generic.Dictionary()
@@ -2603,9 +2567,6 @@ let mutable private lastFuncTableIndices: Map<string, int> = Map.empty
 /// Get the FuncTable indices from the last compileProgramToIR call
 let getLastFuncTableIndices () = lastFuncTableIndices
 
-/// When true, suppress emitting obj_set_prop(globalThis, ...) for top-level vars
-let mutable suppressGlobalVarAssign = false
-
 /// Compile JS program to IR Module (functions + main)
 let compileProgramToIR (program: Program) : HL.Module =
     let ctx = makeCtx ()
@@ -2643,20 +2604,16 @@ let compileProgramToIR (program: Program) : HL.Module =
     // Collect top-level var names that live on globalThis
     // Must recurse into all compound statements (try/if/for/while/switch)
     // because var declarations hoist to function scope in JS
-    let globalVarNames =
-        if suppressGlobalVarAssign then Set.empty
-        else collectVarHoistNames mainStmts |> Set.ofList
+    let globalVarNames = collectVarHoistNames mainStmts |> Set.ofList
 
     // Initialize context
-    let ctx = { ctx with DeclaredVars = declaredVars; SuppressGlobalVarAssign = suppressGlobalVarAssign; GlobalVarNames = globalVarNames }
+    let ctx = { ctx with DeclaredVars = declaredVars; GlobalVarNames = globalVarNames }
 
     // Compile function declarations
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)
 
     // Emit globalThis assignment for top-level functions
-    let globalFuncNames =
-        if suppressGlobalVarAssign then []
-        else funcNames |> Set.toList
+    let globalFuncNames = funcNames |> Set.toList
     let globalSets =
         if globalFuncNames.IsEmpty then []
         else

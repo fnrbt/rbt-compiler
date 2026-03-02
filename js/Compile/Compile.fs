@@ -2647,17 +2647,13 @@ let initTypeErrorThrow (jit: JitCompiler) =
     eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
 /// Compile prelude source: parse → rewrite $builtins → compile
-/// Suppresses globalThis var assignments (the runtime populates globalThis
-/// after prelude execution via Prelude.load). Prelude functions access globals
-/// via globalThis at call time — safe because prelude methods are defined but
-/// not called during prelude execution.
+/// The prelude is an IIFE(globalThis) — top-level var assigns to globalThis
+/// are part of the prelude's own setup, not suppressed.
 let compilePrelude (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
     let ast = parse source
     let ast = Js.Lang.Ast.rewriteBuiltins ast
-    Js.Compile.JsToHL.suppressGlobalVarAssign <- true
     let prog = compileProgramToIR ast
-    Js.Compile.JsToHL.suppressGlobalVarAssign <- false
     syncShapeTable()
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -3272,6 +3268,102 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     printfn "  compiled invoke_accessor_getter (%d bytes) @ 0x%X" code.Length funcAddr
     funcAddr
 
+/// Cached delegate for calling microtask closures from managed code
+let mutable private microtaskCallerDelegate: CompiledFuncWithHeap option = None
+
+/// Hand-assembled call_microtask(contextPtr) trampoline
+/// Sets up R14/R12 from contextPtr, then calls invoke_accessor_getter to dispatch
+/// the closure stored in AccessorGetterFn. Saves AllocPtr back after call.
+let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    // Prologue — match the main entry exactly
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    // Set up R14 (heapBase) and R12 (allocPtr) from context struct — same as main entry prologue
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)  // R14 = [contextPtr + 48] = HeapBase
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)    // R12 = [contextPtr + 0] = AllocPtr
+
+    // Read closure (AccessorGetterFn) and thisArg (AccessorThisObj) from context via R14
+    let fnDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let thisDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)     // RBX = closure heap offset
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)   // RCX = thisArg
+
+    // Save RSP in R15 for stack cleanup
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Validate closure offset: must be tag-0 heap pointer with offset < guard
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzSkipPos = buf.Position
+    buf.Emit(X64.jneRel32 0)              // JNE → skip (patch later)
+    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)
+    let jgeSkipPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])  // JGE → skip (patch later)
+
+    // Resolve closure: follow forwarding pointers
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)  // RSI = absolute address of closure
+    // .fwd_check: cmp byte [rsi], 7
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])
+    buf.Emit([| 0x75uy; 0x0Buy |])  // jne .not_fwd (+11)
+    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)  // ebx = forwarded heap offset
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    buf.Emit([| 0xEBuy; 0xF0uy |])  // jmp .fwd_check (-16)
+    // .not_fwd: extract funcId and lookup code pointer
+    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])  // movsxd rsi, [rsi+4] — funcId
+    buf.Emit(andImm32 Reg.RSI -8)   // RSI = funcId & ~7 = idx * 8
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
+    buf.Emit(movRegMem Reg.RSI Reg.RSI)  // RSI = code pointer
+
+    // Call the closure: push closure, argCount=1, thisArg
+    buf.Emit(X64.push Reg.RBX)           // closure (env)
+    buf.Emit(X64.movImm64 Reg.RAX 1UL)
+    buf.Emit(X64.push Reg.RAX)           // argCount = 1
+    buf.Emit(X64.push Reg.RCX)           // thisArg
+    buf.Emit(callReg Reg.RSI)            // call closure
+
+    // .skip (for invalid closure)
+    let skipPos = buf.Position
+    buf.PatchInt32(jnzSkipPos + 2, skipPos - (jnzSkipPos + 6))
+    buf.PatchInt32(jgeSkipPos + 2, skipPos - (jgeSkipPos + 6))
+
+    // Restore RSP from R15
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+
+    // Save updated R12 (AllocPtr) back to context[0]
+    // contextPtr = R14 - ctxSize + 0 = R14 - 304. AllocPtr at offset 0.
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    // Epilogue
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    printfn "  compiled call_microtask (%d bytes) @ 0x%X" code.Length funcAddr
+    // Cache the delegate
+    microtaskCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
 /// Initialize GC — must be called after heap is initialized, before any compilation
 let initializeGC () =
     Js.Runtime.Gc.initGcTrampoline()
@@ -3306,6 +3398,7 @@ let initializeIC (jit: JitCompiler) =
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
     compileInvokeAccessorGetter jit |> ignore
     compileInvokeAccessorSetter jit |> ignore
+    compileMicrotaskCaller jit |> ignore
     // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
     let toPrimStrAddr = compileSingleBuiltin jit (createToPrimitiveStringBuiltin ctxAddr) 1
     // Set toPrimStr address in LowCodeGen for JsAdd slow path to call directly
@@ -3412,13 +3505,13 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
 
     // Process microtask queue (promise continuations)
     // Queue node layout: [callback:8][arg:8][next:8]
+    // Callback is a closure heap offset (Val), dispatched via call_microtask trampoline
     let mutable iterations = 0
     let maxIterations = 10000  // Prevent infinite loops
     while readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n && iterations < maxIterations do
         iterations <- iterations + 1
         let nodePtr = readCtx(int ContextOffsets.MicrotaskQueueHead)
-        let callback = Marshal.ReadInt64(nodePtr, 0)
-        let arg = Marshal.ReadInt64(nodePtr, 8)
+        let callback = Marshal.ReadInt64(nodePtr, 0)  // closure heap offset (Val)
         let next = Marshal.ReadInt64(nodePtr, 16)
 
         // Update queue head
@@ -3426,12 +3519,22 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
         if next = 0L then
             writeCtx(int ContextOffsets.MicrotaskQueueTail) 0n
 
-        // Call the callback with the argument
-        // Callback signature: (contextPtr: nativeint, arg: int64) -> int64
+        // Call the closure via call_microtask trampoline
+        // Set closure in AccessorGetterFn, thisArg=undefined in AccessorThisObj
         if callback <> 0L then
-            let callbackPtr = nativeint callback
-            let callbackDelegate = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(callbackPtr)
-            callbackDelegate.Invoke(contextPtr) |> ignore
+            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorGetterFn), callback)
+            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorThisObj), 5L) // undefined
+            writeCtx64 (int ContextOffsets.EntryRBP) 0L
+            match microtaskCallerDelegate with
+            | Some caller ->
+                let thread = System.Threading.Thread(
+                    (fun () -> caller.Invoke(contextPtr) |> ignore),
+                    8 * 1024 * 1024)
+                thread.Start()
+                thread.Join()
+            | None -> ()
+    // Sync heap after microtask callbacks may have allocated
+    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
 
     // Flush console output buffer
     let consPos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
