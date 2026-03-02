@@ -126,14 +126,22 @@
 - [x] Math: abs, max, min, floor, ceil, round, trunc, sign, pow, sqrt, cbrt, log, log2, log10, exp, sin, cos, tan, atan2, hypot, random, PI, E, LN2, LN10, LOG2E, LOG10E, SQRT2, SQRT1_2
 - [x] Number: isNaN, isFinite, isInteger, parseInt, parseFloat, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, EPSILON, NaN, POSITIVE_INFINITY, NEGATIVE_INFINITY
 - [x] JSON.stringify, JSON.parse (simplified)
-- [x] Date.now()
+- [x] Date: Full constructor (0-arg/string/ms/parts), prototype methods, Date.now/parse/UTC
 - [x] console.log, console.warn, console.error
 - [x] parseInt(), isNaN(), isFinite()
+- [x] Symbol: Symbol(), Symbol.for/keyFor, well-known symbols (iterator, toPrimitive, etc.)
+- [x] Proxy: new Proxy(target, handler) with get/set/has traps
+- [x] Reflect: get, set, has, deleteProperty, ownKeys, apply, construct, defineProperty
+- [x] encodeURIComponent, decodeURIComponent, encodeURI, decodeURI
+- [x] TextEncoder, TextDecoder (UTF-8)
+- [x] URLSearchParams (parsing, get/set/append/delete/forEach/toString)
+- [x] fetch() with POST/PUT/headers support
+- [x] WebSocket (open, send, close, events)
+- [x] FormData, Blob, File
+- [x] WebAssembly.instantiate, Module, Instance, validate
 
 ## Future
-- [ ] Symbol type
 - [ ] Promise constructor, Promise.all/race
 - [ ] WeakMap/WeakSet
-- [ ] Proxy/Reflect
 - [ ] setTimeout/setInterval
 - [ ] String + number runtime coercion (when both types unknown at compile time)
