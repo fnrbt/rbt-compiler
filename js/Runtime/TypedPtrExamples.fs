@@ -48,13 +48,13 @@ module Operators =
 
     /// Array push - operator style
     let arrayPush (arrPtr: Ptr<JsArrayHeader>) (value: int32) : int32 =
-        let len = (arrPtr .*-> (fun h -> h.Length)).i  // .i for deref
+        let len = JsArray.length arrPtr
         let newLen = len + 1
         // Store element
         let elemsBase = (arrPtr .+. Sizes.ArrayHeader) |> cast<JsArrayHeader, JsArrayElem>
         (elemsBase .+. (int64 len * Sizes.ArrayElem)) .*-> (fun e -> e.Value) *<- value
         // Update length
-        (arrPtr .*-> (fun h -> h.Length)) *<- newLen
+        JsArray.setLength arrPtr newLen
         newLen
 
     /// Copy array range - operator style
@@ -74,8 +74,8 @@ module Operators =
 module Mixed =
     /// String comparison - mixed style for readability
     let stringEquals (s1: Ptr<JsStringHeader>) (s2: Ptr<JsStringHeader>) : bool =
-        let len1 = s1 .*-> (fun h -> h.Length) |> deref
-        let len2 = s2 .*-> (fun h -> h.Length) |> deref
+        let len1 = JsString.length s1
+        let len2 = JsString.length s2
         if len1 <> len2 then false
         else
             let chars1 = s1 .+. Sizes.StringHeader |> cast<JsStringHeader, JsStringChar>

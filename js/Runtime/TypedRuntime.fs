@@ -6,12 +6,12 @@ open Js.QuoteLang.TypedPtr
 
 // ============================================================================
 // Array Operations
-// Layout: [tag:4][len:4][elem0:4][elem1:4]...
+// Layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elem0:4][elem1:4]...
 // ============================================================================
 
-/// Get array length
+/// Get array length (from packed header bits 16-31)
 let arrayLen (arrPtr: Ptr<JsArrayHeader>) : int32 =
-    arrPtr |> fieldPtr (fun h -> h.Length) |> deref
+    JsArray.length arrPtr
 
 /// Get pointer to array element i
 let arrayElemPtr (arrPtr: Ptr<JsArrayHeader>) (i: int64) : Ptr<JsArrayElem> =
@@ -62,12 +62,12 @@ let objectSetSlot (objPtr: Ptr<JsObjectHeader>) (i: int64) (v: int32) : unit =
 
 // ============================================================================
 // String Operations
-// Layout: [tag:4][len:4][char0:1][char1:1]...
+// Layout: [packed:4 = tag:8|magic:8|length:16][char0:2][char1:2]...
 // ============================================================================
 
-/// Get string length
+/// Get string length (from packed header bits 16-31)
 let stringLen (strPtr: Ptr<JsStringHeader>) : int32 =
-    strPtr |> fieldPtr (fun h -> h.Length) |> deref
+    JsString.length strPtr
 
 /// Get pointer to string character i
 let stringCharPtr (strPtr: Ptr<JsStringHeader>) (i: int64) : Ptr<JsStringChar> =
@@ -143,9 +143,8 @@ let arrayPush (arrPtr: Ptr<JsArrayHeader>) (value: int32) : int32 =
     let newLen = len + 1
     // Store new element
     arraySet arrPtr (int64 len) value
-    // Update length
-    let lenPtr = arrPtr |> fieldPtr (fun h -> h.Length)
-    store lenPtr newLen
+    // Update length in packed header
+    JsArray.setLength arrPtr newLen
     newLen
 
 // ============================================================================
@@ -158,9 +157,8 @@ let arrayPop (arrPtr: Ptr<JsArrayHeader>) : int32 =
     if len > 0 then
         let newLen = len - 1
         let value = arrayGet arrPtr (int64 newLen)
-        // Update length
-        let lenPtr = arrPtr |> fieldPtr (fun h -> h.Length)
-        store lenPtr newLen
+        // Update length in packed header
+        JsArray.setLength arrPtr newLen
         value
     else
         0  // undefined

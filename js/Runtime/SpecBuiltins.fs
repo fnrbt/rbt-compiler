@@ -425,11 +425,10 @@ let register () =
         <@ allocNumber @>
         <@ fun (bits: int64) ->
             let addr = allocPtr()
-            allocPtrSet (addr + Sizes.NumberHeader + Sizes.NumberValue) |> ignore  // Advance alloc pointer
-            // Write header via accessor module: tag=0, padding=0
+            allocPtrSet (addr + 16L) |> ignore  // Advance alloc pointer (4 tag + 8 float64 = 12, aligned to 16)
+            // Write header via accessor module: tag=0
             let hdr = JsNumber.header addr
             (hdr .*-> fun h -> h.Tag) *<- 0
-            (hdr .*-> fun h -> h.Padding) *<- 0
             // Write float64 bits
             JsNumber.setBits hdr bits
             toOffset addr  // Return as offset from heap base (int32)

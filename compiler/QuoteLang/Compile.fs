@@ -854,7 +854,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // JsArray.elems: Ptr<JsArrayHeader> -> Arr<JsArrayElem>
     | Call(None, mi, [hdrExpr]) when mi.Name = "elems" && mi.DeclaringType.Name = "JsArray" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        // Elements start after 8-byte header (tag:4 + length:4)
+        // Elements start after 8-byte header (packed:4 + companion:4)
         let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
@@ -864,23 +864,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
-    // JsArray.tag: Ptr<JsArrayHeader> -> int32
+    // JsArray.tag: Ptr<JsArrayHeader> -> int32 (low byte of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsArray" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        (HL.Load(W32, hdrImp), TInt32, env')  // Tag is at offset 0
+        (HL.Load(W8, hdrImp), TInt32, env')  // Tag is byte 0 of packed header
 
-    // JsArray.length: Ptr<JsArrayHeader> -> int32
+    // JsArray.length: Ptr<JsArrayHeader> -> int32 (bits 16-31 of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsArray" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // Length at offset 4
-        (HL.Load(W32, lenAddr), TInt32, env')
+        let headerWord = HL.Load(W32, hdrImp)  // Packed header at offset 0
+        (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 16L)]), TInt32, env')
 
-    // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit
+    // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit (update bits 16-31 of packed header)
     | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "JsArray" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (lenImp, _, env'') = compileExpr env' lenExpr
-        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
-        (HL.Store(W32, lenAddr, lenImp), TInt64, env'')
+        // Read current header, clear length bits, OR in new length
+        let curHeader = HL.Load(W32, hdrImp)
+        let cleared = HL.Op(IAnd W64, [curHeader; HL.Lit (HL.LInt 0xFFFFL)])
+        let shiftedLen = HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])
+        let newHeader = HL.Op(IOr W64, [cleared; shiftedLen])
+        (HL.Store(W32, hdrImp, newHeader), TInt64, env'')
 
     // JsString.header: int64 -> Ptr<JsStringHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsString" ->
@@ -890,25 +894,25 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // JsString.chars: Ptr<JsStringHeader> -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr]) when mi.Name = "chars" && mi.DeclaringType.Name = "JsString" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])  // StringHeader = 8 bytes
+        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // StringHeader = 4 bytes (packed)
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.charsN: Ptr<JsStringHeader> -> int64 -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "charsN" && mi.DeclaringType.Name = "JsString" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // StringHeader = 4 bytes (packed)
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
-    // JsString.tag: Ptr<JsStringHeader> -> int32
+    // JsString.tag: Ptr<JsStringHeader> -> int32 (low byte of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsString" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        (HL.Load(W32, hdrImp), TInt32, env')
+        (HL.Load(W8, hdrImp), TInt32, env')  // Tag is byte 0 of packed header
 
-    // JsString.length: Ptr<JsStringHeader> -> int32
+    // JsString.length: Ptr<JsStringHeader> -> int32 (bits 16-31 of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsString" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let lenAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
-        (HL.Load(W32, lenAddr), TInt32, env')
+        let headerWord = HL.Load(W32, hdrImp)  // Packed header at offset 0
+        (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 16L)]), TInt32, env')
 
     // JsNumber.header: int64 -> Ptr<JsNumberHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsNumber" ->
@@ -918,20 +922,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // JsNumber.valuePtr: Ptr<JsNumberHeader> -> Ptr<JsNumberValue>
     | Call(None, mi, [hdrExpr]) when mi.Name = "valuePtr" && mi.DeclaringType.Name = "JsNumber" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let valAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])  // NumberHeader = 8 bytes
+        let valAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // NumberHeader = 4 bytes (tag only)
         (valAddr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberValue>), env')
 
     // JsNumber.bits: Ptr<JsNumberHeader> -> int64
     | Call(None, mi, [hdrExpr]) when mi.Name = "bits" && mi.DeclaringType.Name = "JsNumber" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
         (HL.Load(W64, bitsAddr), TInt64, env')
 
     // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit
     | Call(None, mi, [hdrExpr; bitsExpr]) when mi.Name = "setBits" && mi.DeclaringType.Name = "JsNumber" ->
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (bitsImp, _, env'') = compileExpr env' bitsExpr
-        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
         (HL.Store(W64, bitsAddr, bitsImp), TInt64, env'')
 
     // ========================================================================

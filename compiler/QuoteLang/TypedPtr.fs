@@ -87,11 +87,11 @@ type Ptr<'T> with
 // JS Heap Structure Definitions
 // ============================================================================
 
-/// JS Array header: [tag:4][len:4]
+/// JS Array header: [packed:4 = tag:8|magic:8|length:16][companion:4]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsArrayHeader =
-    val mutable Tag: int32
-    val mutable Length: int32
+    val mutable Packed: uint32      // [tag:8|magic:8|length:16]
+    val mutable Companion: int32    // Companion/expando pointer
 
 /// JS Array element (compressed pointer)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
@@ -108,22 +108,20 @@ type JsObjectHeader =
 type JsObjectSlot =
     val mutable Value: int32
 
-/// JS String header: [tag:4][len:4]
+/// JS String header: [packed:4 = tag:8|magic:8|length:16]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsStringHeader =
-    val mutable Tag: int32
-    val mutable Length: int32
+    val mutable Packed: uint32      // [tag:8|magic:8|length:16]
 
 /// JS String character (UTF-16 code unit)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=2)>]
 type JsStringChar =
     val mutable Char: uint16
 
-/// JS Number header: [tag:4][padding:4] then float64 at offset 8
+/// JS Number header: [tag:4] then float64 at offset 4
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsNumberHeader =
     val mutable Tag: int32
-    val mutable Padding: int32
 
 /// JS Number value (float64)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
@@ -193,9 +191,9 @@ module Sizes =
     let ArrayElem = 4L     // sizeOf<JsArrayElem>()
     let ObjectHeader = 4L  // sizeOf<JsObjectHeader>()
     let ObjectSlot = 4L    // sizeOf<JsObjectSlot>()
-    let StringHeader = 8L  // sizeOf<JsStringHeader>()
+    let StringHeader = 4L  // sizeOf<JsStringHeader>() - packed header only
     let StringChar = 2L    // sizeOf<JsStringChar>()
-    let NumberHeader = 8L  // sizeOf<JsNumberHeader>()
+    let NumberHeader = 4L  // sizeOf<JsNumberHeader>()
     let NumberValue = 8L   // sizeOf<JsNumberValue>()
     // Runtime-internal (64-bit)
     let ArgumentsHeader = 16L  // sizeOf<ArgumentsHeader>()
@@ -209,19 +207,19 @@ module Sizes =
 
 /// Offset constants for heap object field access (legacy - prefer accessor modules below)
 module Offsets =
-    // String layout: [tag:4][length:4][bytes...]
-    let StringLength = 4L      // Offset to string length field
-    let StringData = 8L        // Offset to string data (bytes)
+    // String layout: [packed:4 = tag:8|magic:8|length:16][chars...]
+    let StringLength = 0L      // Length is packed in header word (bits 16-31)
+    let StringData = 4L        // Offset to string data (UTF-16 code units)
 
     // Object layout: [shapeId:4][slots...]
     let ObjectSlots = 4L       // Offset to first slot
 
-    // Array layout: [tag:4][length:4][elements...]
-    let ArrayLength = 4L       // Offset to array length field
-    let ArrayData = 8L         // Offset to array elements
+    // Array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]
+    let ArrayLength = 0L       // Length is packed in header word (bits 16-31)
+    let ArrayData = 8L         // Offset to array elements (after companion)
 
-    // Number layout: [tag:4][padding:4][float64:8]
-    let NumberBits = 8L        // Offset to float64 bits
+    // Number layout: [tag:4][float64:8]
+    let NumberBits = 4L        // Offset to float64 bits
 
 // ============================================================================
 // Type-Safe Accessor Modules
@@ -241,55 +239,63 @@ module JsObject =
     let inline shapeId (hdr: Ptr<JsObjectHeader>) : int32 =
         (hdr .*-> fun h -> h.ShapeId) |> deref
 
-/// JS Array accessors: [tag:4][length:4][elem0:4][elem1:4]...
+/// JS Array accessors: [packed:4 = tag:8|magic:8|length:16][companion:4][elem0:4]...
 module JsArray =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsArrayHeader> = ptr p
 
-    /// Get elements array from header (uses length from header)
+    /// Get elements array from header (uses length from packed header)
     let inline elems (hdr: Ptr<JsArrayHeader>) : Arr<JsArrayElem> =
-        let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        let len = int64 (packed >>> 16)
         arr (raw hdr + Sizes.ArrayHeader) len
 
     /// Get elements array with explicit length
     let inline elemsN (hdr: Ptr<JsArrayHeader>) (n: int64) : Arr<JsArrayElem> =
         arr (raw hdr + Sizes.ArrayHeader) n
 
-    /// Get tag from header
+    /// Get tag from packed header (low 8 bits)
     let inline tag (hdr: Ptr<JsArrayHeader>) : int32 =
-        (hdr .*-> fun h -> h.Tag) |> deref
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        int32 (packed &&& 0xFFu)
 
-    /// Get length from header
+    /// Get length from packed header (bits 16-31)
     let inline length (hdr: Ptr<JsArrayHeader>) : int32 =
-        (hdr .*-> fun h -> h.Length) |> deref
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        int32 (packed >>> 16)
 
-    /// Set length in header
+    /// Set length in packed header (preserve tag+magic in bits 0-15)
     let inline setLength (hdr: Ptr<JsArrayHeader>) (len: int32) : unit =
-        (hdr .*-> fun h -> h.Length) *<- len
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        let newPacked = (packed &&& 0xFFFFu) ||| (uint32 len <<< 16)
+        (hdr .*-> fun h -> h.Packed) *<- newPacked
 
-/// JS String accessors: [tag:4][length:4][char0:1][char1:1]...
+/// JS String accessors: [packed:4 = tag:8|magic:8|length:16][char0:2][char1:2]...
 module JsString =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsStringHeader> = ptr p
 
-    /// Get chars array from header (uses length from header)
+    /// Get chars array from header (uses length from packed header)
     let inline chars (hdr: Ptr<JsStringHeader>) : Arr<JsStringChar> =
-        let len = int64 ((hdr .*-> fun h -> h.Length) |> deref)
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        let len = int64 (packed >>> 16)
         arr (raw hdr + Sizes.StringHeader) len
 
     /// Get chars array with explicit length
     let inline charsN (hdr: Ptr<JsStringHeader>) (n: int64) : Arr<JsStringChar> =
         arr (raw hdr + Sizes.StringHeader) n
 
-    /// Get tag from header (heap type tag)
+    /// Get tag from packed header (low 8 bits)
     let inline tag (hdr: Ptr<JsStringHeader>) : int32 =
-        (hdr .*-> fun h -> h.Tag) |> deref
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        int32 (packed &&& 0xFFu)
 
-    /// Get length from header
+    /// Get length from packed header (bits 16-31)
     let inline length (hdr: Ptr<JsStringHeader>) : int32 =
-        (hdr .*-> fun h -> h.Length) |> deref
+        let packed = (hdr .*-> fun h -> h.Packed) |> deref
+        int32 (packed >>> 16)
 
-/// JS Number accessors: [tag:4][padding:4][bits:8]
+/// JS Number accessors: [tag:4][bits:8]
 module JsNumber =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsNumberHeader> = ptr p

@@ -268,6 +268,37 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // =========================================================================
+        // Microtask queue enqueue
+        // =========================================================================
+
+        // Enqueue a closure onto the native microtask queue (context offsets 120/128)
+        // Allocates a 24-byte queue node: [callback:8][arg:8][next:8]
+        define "microtask_enqueue" <@ fun (closure: Val) ->
+            let nodeAddr = allocPtr()
+            allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
+            store64i (nodeAddr + 0L) (int64 closure) |> ignore   // Callback = closure heap offset
+            store64i (nodeAddr + 8L) 0L |> ignore                // Arg (unused)
+            store64i (nodeAddr + 16L) 0L |> ignore               // Next = null
+            let ctx = contextBase()
+            let tailNode = load64i (ctx + QueueOffsets.Tail)
+            if tailNode = 0L then
+                store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
+                store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+            else
+                store64i (tailNode + 16L) nodeAddr |> ignore     // old tail.Next = new node
+                store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+            3  // undefined
+        @>
+
+        // =========================================================================
+        // Context field setter ($context_set resolves slot name at compile time)
+        // =========================================================================
+        define "context_set" <@ fun (offset: Val) (value: Val) ->
+            store64i (contextBase() + int64 offset) (int64 value) |> ignore
+            3  // undefined
+        @>
+
+        // =========================================================================
         // Strict equality builtin (reference equality only for now)
         // =========================================================================
 
@@ -282,10 +313,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let tag = v &&& 7
             if tag = 0 && v <> 0 then
                 let abs = toAbsolute v
-                let ht = load8i abs
-                if ht = 0L then
+                let ht = int64 (JsString.tag (JsString.header abs))  // heap tag byte
+                if ht = 0L then  // HeapTag.Number
                     // Heap number - check for NaN
-                    let bits = Num.bits abs
+                    let bits = JsNumber.bits (JsNumber.header abs)
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& 0x000FFFFFFFFFFFFFL
                     if exp = 0x7FFL && man <> 0L then 4  // NaN: not equal to itself
@@ -303,8 +334,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if tagA = 0 && tagB = 0 && a <> 0 && b <> 0 then
                 let absA = toAbsolute a
                 let absB = toAbsolute b
-                let htA = load8i absA
-                let htB = load8i absB
+                let htA = int64 (JsString.tag (JsString.header absA))  // heap tag byte
+                let htB = int64 (JsString.tag (JsString.header absB))
                 if htA = 1L && htB = 1L then
                     // Both strings: compare content byte-by-byte
                     let lenA = Str.length absA
@@ -319,8 +350,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if eq = 1L then 5 else 4
                 elif htA = 0L && htB = 0L then
                     // Both heap numbers: compare double bits
-                    let bitsA = Num.bits absA
-                    let bitsB = Num.bits absB
+                    let bitsA = JsNumber.bits (JsNumber.header absA)
+                    let bitsB = JsNumber.bits (JsNumber.header absB)
                     if bitsA = bitsB then
                         // Check for NaN (NaN !== NaN per JS spec)
                         let exp = (bitsA >>> 52) &&& 0x7FFL
@@ -334,9 +365,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // HeapNumber vs Smi: convert Smi to float64 bits and compare
             elif tagA = 0 && a <> 0 && tagB = 1 then
                 let absA = toAbsolute a
-                let htA = load8i absA
-                if htA = 0L then
-                    let bitsA = Num.bits absA
+                let htA = int64 (JsString.tag (JsString.header absA))
+                if htA = 0L then  // HeapTag.Number
+                    let bitsA = JsNumber.bits (JsNumber.header absA)
                     let bitsB = FloatI.fromInt (b >>> 3)
                     if bitsA = bitsB then 5
                     // +0.0 === -0.0
@@ -345,9 +376,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else 4  // non-number heap object vs Smi
             elif tagB = 0 && b <> 0 && tagA = 1 then
                 let absB = toAbsolute b
-                let htB = load8i absB
-                if htB = 0L then
-                    let bitsB = Num.bits absB
+                let htB = int64 (JsString.tag (JsString.header absB))
+                if htB = 0L then  // HeapTag.Number
+                    let bitsB = JsNumber.bits (JsNumber.header absB)
                     let bitsA = FloatI.fromInt (a >>> 3)
                     if bitsA = bitsB then 5
                     elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
@@ -368,9 +399,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let tag = a &&& 7
                 if tag = 0 && a <> 0 then
                     let abs = toAbsolute a
-                    let ht = load8i abs
-                    if ht = 0L then
-                        let bits = Num.bits abs
+                    let ht = int64 (JsString.tag (JsString.header abs))  // heap tag byte
+                    if ht = 0L then  // HeapTag.Number
+                        let bits = JsNumber.bits (JsNumber.header abs)
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& 0x000FFFFFFFFFFFFFL
                         if exp = 0x7FFL && man <> 0L then 4  // NaN !== NaN
@@ -398,12 +429,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if tagA2 = 1 && tagB2 = 1 then 4
                         else
                             // Determine heap types for each side (if heap pointer)
-                            let htA = if tagA2 = 0 && a2 <> 0 then load8i (toAbsolute a2) else -1L
-                            let htB = if tagB2 = 0 && b2 <> 0 then load8i (toAbsolute b2) else -1L
+                            let htA = if tagA2 = 0 && a2 <> 0 then int64 (JsString.tag (JsString.header (toAbsolute a2))) else -1L
+                            let htB = if tagB2 = 0 && b2 <> 0 then int64 (JsString.tag (JsString.header (toAbsolute b2))) else -1L
                             // HeapNum(0) vs HeapNum(0)
                             if htA = 0L && htB = 0L then
-                                let bitsA = Num.bits (toAbsolute a2)
-                                let bitsB = Num.bits (toAbsolute b2)
+                                let bitsA = JsNumber.bits (JsNumber.header (toAbsolute a2))
+                                let bitsB = JsNumber.bits (JsNumber.header (toAbsolute b2))
                                 if bitsA = bitsB then
                                     let exp = (bitsA >>> 52) &&& 0x7FFL
                                     let man = bitsA &&& 0x000FFFFFFFFFFFFFL
@@ -412,7 +443,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 else 4
                             // HeapNum vs Smi
                             elif htA = 0L && tagB2 = 1 then
-                                let bitsA = Num.bits (toAbsolute a2)
+                                let bitsA = JsNumber.bits (JsNumber.header (toAbsolute a2))
                                 let bitsB = FloatI.fromInt (b2 >>> 3)
                                 if bitsA = bitsB then 5
                                 elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
@@ -420,7 +451,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // Smi vs HeapNum
                             elif tagA2 = 1 && htB = 0L then
                                 let bitsA = FloatI.fromInt (a2 >>> 3)
-                                let bitsB = Num.bits (toAbsolute b2)
+                                let bitsB = JsNumber.bits (JsNumber.header (toAbsolute b2))
                                 if bitsA = bitsB then 5
                                 elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
                                 else 4
@@ -602,7 +633,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Get array shape: 0 = small (inline), 1 = large (trie)
         define "arr_shape" <@ fun (arr: Val) ->
             let a = Arr.open_ arr
-            let tag = load8i a
+            let tag = int64 (JsArray.tag (JsArray.header a))
             tag - 4L  // 4 -> 0 (small), 5 -> 1 (large)
         @>
 
@@ -1596,6 +1627,125 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // JS + operator slow path: handles string concat and float add
         // Called when at least one operand is not a Smi
         define "js_add_slow" <@ fun (a: Val) (b: Val) ->
+            // Local helper: convert HeapNumber (absolute ptr) → string (absolute ptr)
+            let rec numToAbsStr (absPtr: int64) : int64 =
+                let bits = Num.bits absPtr
+                let sign = (bits >>> 63) &&& 1L
+                let exp = (bits >>> 52) &&& 0x7FFL
+                let man = bits &&& 0x000FFFFFFFFFFFFFL
+                if exp = 0x7FFL then
+                    if man <> 0L then Str.open_ (Str.literal "NaN")
+                    elif sign = 1L then Str.open_ (Str.literal "-Infinity")
+                    else Str.open_ (Str.literal "Infinity")
+                elif exp = 0L && man = 0L then
+                    if sign = 1L then Str.open_ (Str.literal "-0")
+                    else Str.open_ (Str.literal "0")
+                else
+                    let e = exp - 1023L
+                    let fullMan = (1L <<< 52) ||| man
+                    if e >= 52L then
+                        // Large integer: no fractional part
+                        let mutable intVal = fullMan <<< int (e - 52L)
+                        let mutable digitCount = 0L
+                        let mutable tmp = intVal
+                        while tmp > 0L do
+                            digitCount <- digitCount + 1L
+                            tmp <- tmp / 10L
+                        let strLen = if sign = 1L then digitCount + 1L else digitCount
+                        let s = Str.create strLen
+                        let mutable pos = strLen - 1L
+                        while intVal > 0L do
+                            Str.set s pos (intVal % 10L + 48L)
+                            intVal <- intVal / 10L
+                            pos <- pos - 1L
+                        if sign = 1L then Str.set s 0L 45L
+                        Str.open_ (Str.finish s)
+                    elif e >= 0L then
+                        let fracBits = 52L - e
+                        let fracMask = (1L <<< int fracBits) - 1L
+                        let intPart = fullMan >>> int fracBits
+                        let fracPart = fullMan &&& fracMask
+                        let mutable absIntVal = intPart
+                        let mutable intDigitCount = 0L
+                        let mutable tmp = absIntVal
+                        if tmp = 0L then intDigitCount <- 1L
+                        else
+                            while tmp > 0L do
+                                intDigitCount <- intDigitCount + 1L
+                                tmp <- tmp / 10L
+                        if fracPart = 0L then
+                            let strLen = if sign = 1L then intDigitCount + 1L else intDigitCount
+                            let s = Str.create strLen
+                            let mutable pos = strLen - 1L
+                            let mutable n = absIntVal
+                            if n = 0L then Str.set s pos 48L
+                            else
+                                while n > 0L do
+                                    Str.set s pos (n % 10L + 48L)
+                                    n <- n / 10L
+                                    pos <- pos - 1L
+                            if sign = 1L then Str.set s 0L 45L
+                            Str.open_ (Str.finish s)
+                        else
+                            // Has fractional part
+                            let mutable fracDigits = 0L
+                            let mutable fracVal = fracPart
+                            let mutable fracBuf = allocPtr()
+                            let maxFracDigits = 15L
+                            while fracDigits < maxFracDigits && fracVal > 0L do
+                                fracVal <- fracVal * 10L
+                                let digit = fracVal >>> int fracBits
+                                store8i (fracBuf + 100L + fracDigits) (int32 digit) |> ignore
+                                fracVal <- fracVal &&& fracMask
+                                fracDigits <- fracDigits + 1L
+                            let mutable trimmed = fracDigits
+                            while trimmed > 1L && (int64 (load8i(fracBuf + 100L + trimmed - 1L))) = 0L do
+                                trimmed <- trimmed - 1L
+                            let intStart = if sign = 1L then 1L else 0L
+                            let totalLen = intStart + intDigitCount + 1L + trimmed
+                            let s = Str.create totalLen
+                            if sign = 1L then Str.set s 0L 45L
+                            let mutable pos = intStart + intDigitCount - 1L
+                            let mutable n = absIntVal
+                            if n = 0L then Str.set s intStart 48L
+                            else
+                                while n > 0L do
+                                    Str.set s pos (n % 10L + 48L)
+                                    n <- n / 10L
+                                    pos <- pos - 1L
+                            Str.set s (intStart + intDigitCount) 46L
+                            let mutable fi = 0L
+                            while fi < trimmed do
+                                Str.set s (intStart + intDigitCount + 1L + fi) (int64 (load8i(fracBuf + 100L + fi)) + 48L)
+                                fi <- fi + 1L
+                            Str.open_ (Str.finish s)
+                    else
+                        // |value| < 1.0 (negative exponent)
+                        let totalShift = 52L - e
+                        let mutable fracVal = fullMan
+                        let mutable fracDigits = 0L
+                        let fracBuf = allocPtr()
+                        let maxFracDigits = 17L
+                        while fracDigits < maxFracDigits && fracVal > 0L do
+                            fracVal <- fracVal * 10L
+                            let digit = fracVal >>> int totalShift
+                            store8i (fracBuf + 100L + fracDigits) (int32 digit) |> ignore
+                            fracVal <- fracVal &&& ((1L <<< int totalShift) - 1L)
+                            fracDigits <- fracDigits + 1L
+                        let mutable trimmed = fracDigits
+                        while trimmed > 1L && (int64 (load8i(fracBuf + 100L + trimmed - 1L))) = 0L do
+                            trimmed <- trimmed - 1L
+                        let intStart = if sign = 1L then 1L else 0L
+                        let totalLen = intStart + 1L + 1L + trimmed
+                        let s = Str.create totalLen
+                        if sign = 1L then Str.set s 0L 45L
+                        Str.set s intStart 48L
+                        Str.set s (intStart + 1L) 46L
+                        let mutable fi = 0L
+                        while fi < trimmed do
+                            Str.set s (intStart + 2L + fi) (int64 (load8i(fracBuf + 100L + fi)) + 48L)
+                            fi <- fi + 1L
+                        Str.open_ (Str.finish s)
             let tagA = a &&& 7
             let tagB = b &&& 7
             // Check if either operand is a heap string
@@ -1640,27 +1790,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif tagA = 0 && a <> 0 then
                     let htA2 = load8i (toAbsolute a)
                     if htA2 = 0L then
-                        // HeapNumber: convert float to string (simplified)
-                        let bits = Num.bits (toAbsolute a)
-                        let n = FloatI.toInt bits
-                        let isNeg = n < 0L
-                        let mutable nn = if isNeg then -n else n
-                        let mutable dc = 0L
-                        let mutable tmp = nn
-                        if tmp = 0L then dc <- 1L
-                        else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                        let sl = if isNeg then dc + 1L else dc
-                        let ns = Str.create sl
-                        let mutable pos = sl - 1L
-                        if nn = 0L then Str.set ns 0L 48L
-                        else while nn > 0L do Str.set ns pos (nn % 10L + 48L); nn <- nn / 10L; pos <- pos - 1L
-                        if isNeg then Str.set ns 0L 45L
-                        strA <- ns
-                        let totalA = 8L + sl
-                        let alignA = (totalA + 7L) &&& -8L
-                        allocPtrSet (ns + alignA) |> ignore
+                        strA <- numToAbsStr (toAbsolute a)
                     else
-                        // Object/Array/Function: "[object Object]" etc
                         strA <- Str.open_ (Str.literal "[object Object]")
                 else
                     strA <- Str.open_ (Str.literal "undefined")
@@ -1693,26 +1824,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif tagB = 0 && b <> 0 then
                     let htB2 = load8i (toAbsolute b)
                     if htB2 = 0L then
-                        let bits = Num.bits (toAbsolute b)
-                        let n = FloatI.toInt bits
-                        let isNeg = n < 0L
-                        let mutable nn = if isNeg then -n else n
-                        let mutable dc = 0L
-                        let mutable tmp = nn
-                        if tmp = 0L then dc <- 1L
-                        else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                        let sl = if isNeg then dc + 1L else dc
-                        let ns = Str.create sl
-                        let mutable pos = sl - 1L
-                        if nn = 0L then Str.set ns 0L 48L
-                        else while nn > 0L do Str.set ns pos (nn % 10L + 48L); nn <- nn / 10L; pos <- pos - 1L
-                        if isNeg then Str.set ns 0L 45L
-                        strB <- ns
-                        let totalB = 8L + sl
-                        let alignB = (totalB + 7L) &&& -8L
-                        allocPtrSet (ns + alignB) |> ignore
+                        strB <- numToAbsStr (toAbsolute b)
                     else
-                        // Object/Array/Function: "[object Object]" (TODO: call toString)
                         strB <- Str.open_ (Str.literal "[object Object]")
                 else
                     strB <- Str.open_ (Str.literal "undefined")
@@ -2558,8 +2671,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if tag = 1 then value  // Already Smi
             elif tag = 0 && value <> 0 then
                 let abs = toAbsolute value
-                let ht = load8i abs
-                if ht = 1L then
+                let ht = int64 (JsString.tag (JsString.header abs))  // heap tag byte
+                if ht = 1L then  // HeapTag.String
                     // String: parse as number (with whitespace trimming)
                     let s = abs
                     let len = Str.length s
