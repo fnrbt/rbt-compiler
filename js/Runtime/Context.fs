@@ -227,6 +227,16 @@ let mutable validityCellPtr =
     for i in 0..validityCellSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
     p
 
+/// Get validity cell capacity/size (for per-tab save)
+let getValidityCellCapacity () = validityCellCapacity
+let getValidityCellSize () = validityCellSize
+
+/// Set validity cell state (for per-tab restore)
+let setValidityCellState (ptr: nativeint) (cap: int) (sz: int) =
+    validityCellPtr <- ptr
+    validityCellCapacity <- cap
+    validityCellSize <- sz
+
 /// Ensure validity cell array has capacity for at least neededBytes
 let ensureValidityCellCapacity (neededBytes: int) =
     if neededBytes > validityCellSize then

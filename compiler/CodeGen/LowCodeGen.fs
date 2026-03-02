@@ -1242,6 +1242,292 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(subRegReg Reg.RAX Reg.RDX)
         ]
 
+    // f64 rounding — SSE4.1 roundsd (ceil=0x0A, floor=0x09, trunc=0x0B, nearest=0x08)
+    | LowIntrinsic(intr), [bits]
+        when (match intr with FloatCeil | FloatFloor | FloatTrunc | FloatNearest -> true | _ -> false) ->
+        let mode = match intr with FloatNearest -> 0x08uy | FloatFloor -> 0x09uy | FloatCeil -> 0x0Auy | FloatTrunc -> 0x0Buy | _ -> 0x08uy
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(roundsdXmm Xmm.Xmm0 Xmm.Xmm0 mode)
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // f64 min/max — inline SSE
+    | LowIntrinsic(FloatMin), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            Instr(minsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | LowIntrinsic(FloatMax), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(movqXmmReg Xmm.Xmm1 Reg.RCX)
+            Instr(maxsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // ========== f32 (single-precision) intrinsics ==========
+    // f32 values: 32-bit float bit pattern in low 32 bits of int64
+
+    // f32 arithmetic — inline SSE single-precision
+    | LowIntrinsic(intr), [a; b]
+        when (match intr with Float32Add | Float32Sub | Float32Mul | Float32Div -> true | _ -> false) ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
+            (match intr with
+             | Float32Add -> Instr(addssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+             | Float32Sub -> Instr(subssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+             | Float32Mul -> Instr(mulssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+             | Float32Div -> Instr(divssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+             | _ -> Nil)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // f32 sqrt
+    | LowIntrinsic(Float32Sqrt), [bits] ->
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(sqrtssXmm Xmm.Xmm0 Xmm.Xmm0)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // f32 convert from int
+    | LowIntrinsic(Float32FromInt), [n] ->
+        seqList [
+            loadAtomTo ctx n Reg.RAX
+            Instr(cvtsi2ssXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // f32 truncate to int
+    | LowIntrinsic(Float32ToInt), [bits] ->
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(cvttss2siRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // f32 compare: -1 if a<b, 0 if equal, 1 if a>b
+    | LowIntrinsic(Float32Cmp), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
+            Instr(ucomiss Xmm.Xmm0 Xmm.Xmm1)
+            Instr(seta Reg.RAX)
+            Instr(movzxRegByte Reg.RAX Reg.RAX)
+            Instr(setb Reg.RDX)
+            Instr(movzxRegByte Reg.RDX Reg.RDX)
+            Instr(subRegReg Reg.RAX Reg.RDX)
+        ]
+
+    // f32 rounding — SSE4.1 roundss
+    | LowIntrinsic(intr), [bits]
+        when (match intr with Float32Ceil | Float32Floor | Float32Trunc | Float32Nearest -> true | _ -> false) ->
+        let mode = match intr with Float32Nearest -> 0x08uy | Float32Floor -> 0x09uy | Float32Ceil -> 0x0Auy | Float32Trunc -> 0x0Buy | _ -> 0x08uy
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(roundssXmm Xmm.Xmm0 Xmm.Xmm0 mode)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // f32 min/max
+    | LowIntrinsic(Float32Min), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
+            Instr(minssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+    | LowIntrinsic(Float32Max), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(movdXmmReg32 Xmm.Xmm1 Reg.RCX)
+            Instr(maxssXmmXmm Xmm.Xmm0 Xmm.Xmm1)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // Float conversions
+    | LowIntrinsic(Float32ToFloat64), [bits] ->
+        // f32 bits → promote to f64 bits
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movdXmmReg32 Xmm.Xmm0 Reg.RAX)
+            Instr(cvtss2sdXmm Xmm.Xmm0 Xmm.Xmm0)
+            Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+        ]
+    | LowIntrinsic(Float64ToFloat32), [bits] ->
+        // f64 bits → demote to f32 bits
+        seqList [
+            loadAtomTo ctx bits Reg.RAX
+            Instr(movqXmmReg Xmm.Xmm0 Reg.RAX)
+            Instr(cvtsd2ssXmm Xmm.Xmm0 Xmm.Xmm0)
+            Instr(movdReg32Xmm Reg.RAX Xmm.Xmm0)
+        ]
+
+    // ========== Integer bit operations ==========
+
+    // CLZ (count leading zeros) — use BSR + adjustment
+    | LowIntrinsic(IClz W32), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            LabelBlock [
+                ("clz32_chk", seqList [Instr(X64.testRegReg Reg.RAX Reg.RAX); Br(Cond.CZero(Reg.RAX), "clz32_zero", "clz32_nz")])
+                ("clz32_zero", seqList [Instr(X64.movImm64 Reg.RAX 32UL); Goto("clz32_done")])
+                ("clz32_nz", seqList [Instr(bsrRegReg32 Reg.RAX Reg.RAX); Instr(X64.movImm64 Reg.RCX 31UL); Instr(subRegReg Reg.RCX Reg.RAX); Instr(X64.movRegReg Reg.RAX Reg.RCX); Goto("clz32_done")])
+                ("clz32_done", Nil)
+            ]
+        ]
+    | LowIntrinsic(IClz W64), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            LabelBlock [
+                ("clz64_chk", seqList [Instr(X64.testRegReg Reg.RAX Reg.RAX); Br(Cond.CZero(Reg.RAX), "clz64_zero", "clz64_nz")])
+                ("clz64_zero", seqList [Instr(X64.movImm64 Reg.RAX 64UL); Goto("clz64_done")])
+                ("clz64_nz", seqList [Instr(bsrRegReg Reg.RAX Reg.RAX); Instr(X64.movImm64 Reg.RCX 63UL); Instr(subRegReg Reg.RCX Reg.RAX); Instr(X64.movRegReg Reg.RAX Reg.RCX); Goto("clz64_done")])
+                ("clz64_done", Nil)
+            ]
+        ]
+
+    // CTZ (count trailing zeros) — use BSF
+    | LowIntrinsic(ICtz W32), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            LabelBlock [
+                ("ctz32_chk", seqList [Instr(X64.testRegReg Reg.RAX Reg.RAX); Br(Cond.CZero(Reg.RAX), "ctz32_zero", "ctz32_nz")])
+                ("ctz32_zero", seqList [Instr(X64.movImm64 Reg.RAX 32UL); Goto("ctz32_done")])
+                ("ctz32_nz", seqList [Instr(bsfRegReg32 Reg.RAX Reg.RAX); Goto("ctz32_done")])
+                ("ctz32_done", Nil)
+            ]
+        ]
+    | LowIntrinsic(ICtz W64), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            LabelBlock [
+                ("ctz64_chk", seqList [Instr(X64.testRegReg Reg.RAX Reg.RAX); Br(Cond.CZero(Reg.RAX), "ctz64_zero", "ctz64_nz")])
+                ("ctz64_zero", seqList [Instr(X64.movImm64 Reg.RAX 64UL); Goto("ctz64_done")])
+                ("ctz64_nz", seqList [Instr(bsfRegReg Reg.RAX Reg.RAX); Goto("ctz64_done")])
+                ("ctz64_done", Nil)
+            ]
+        ]
+
+    // POPCNT
+    | LowIntrinsic(IPopcnt W32), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            Instr(popcntRegReg32 Reg.RAX Reg.RAX)
+        ]
+    | LowIntrinsic(IPopcnt W64), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            Instr(popcntRegReg Reg.RAX Reg.RAX)
+        ]
+    | LowIntrinsic(IPopcnt _), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            Instr(popcntRegReg Reg.RAX Reg.RAX)
+        ]
+
+    // ROL/ROR
+    | LowIntrinsic(IRotl W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx b Reg.RCX
+            loadAtomTo ctx a Reg.RAX
+            Instr(rolRegCl32 Reg.RAX)
+        ]
+    | LowIntrinsic(IRotl W64), [a; b] ->
+        seqList [
+            loadAtomTo ctx b Reg.RCX
+            loadAtomTo ctx a Reg.RAX
+            Instr(rolRegCl Reg.RAX)
+        ]
+    | LowIntrinsic(IRotl _), [a; b] ->
+        seqList [
+            loadAtomTo ctx b Reg.RCX
+            loadAtomTo ctx a Reg.RAX
+            Instr(rolRegCl Reg.RAX)
+        ]
+    | LowIntrinsic(IRotr W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx b Reg.RCX
+            loadAtomTo ctx a Reg.RAX
+            Instr(rorRegCl32 Reg.RAX)
+        ]
+    | LowIntrinsic(IRotr W64), [a; b] ->
+        seqList [
+            loadAtomTo ctx b Reg.RCX
+            loadAtomTo ctx a Reg.RAX
+            Instr(rorRegCl Reg.RAX)
+        ]
+    | LowIntrinsic(IRotr _), [a; b] ->
+        seqList [
+            loadAtomTo ctx b Reg.RCX
+            loadAtomTo ctx a Reg.RAX
+            Instr(rorRegCl Reg.RAX)
+        ]
+    | LowIntrinsic(IClz _), [a] ->
+        // Fallback for other widths
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            LabelBlock [
+                ("clz_chk", seqList [Instr(X64.testRegReg Reg.RAX Reg.RAX); Br(Cond.CZero(Reg.RAX), "clz_zero", "clz_nz")])
+                ("clz_zero", seqList [Instr(X64.movImm64 Reg.RAX 64UL); Goto("clz_done")])
+                ("clz_nz", seqList [Instr(bsrRegReg Reg.RAX Reg.RAX); Instr(X64.movImm64 Reg.RCX 63UL); Instr(subRegReg Reg.RCX Reg.RAX); Instr(X64.movRegReg Reg.RAX Reg.RCX); Goto("clz_done")])
+                ("clz_done", Nil)
+            ]
+        ]
+    | LowIntrinsic(ICtz _), [a] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            LabelBlock [
+                ("ctz_chk", seqList [Instr(X64.testRegReg Reg.RAX Reg.RAX); Br(Cond.CZero(Reg.RAX), "ctz_zero", "ctz_nz")])
+                ("ctz_zero", seqList [Instr(X64.movImm64 Reg.RAX 64UL); Goto("ctz_done")])
+                ("ctz_nz", seqList [Instr(bsfRegReg Reg.RAX Reg.RAX); Goto("ctz_done")])
+                ("ctz_done", Nil)
+            ]
+        ]
+
+    // Unsigned division/remainder
+    | LowOp(IDivU _), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            LabelBlock [
+                ("udivc", Br(Cond.CZero(Reg.RCX), "udivz", "udivo"))
+                ("udivz", seqList [Instr(X64.xorRegReg Reg.RAX Reg.RAX); Goto("udivd")])
+                ("udivo", seqList [Instr(X64.xorRegReg Reg.RDX Reg.RDX); Instr(divReg Reg.RCX)])
+                ("udivd", Nil)
+            ]
+        ]
+    | LowOp(IRemU _), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            LabelBlock [
+                ("uremc", Br(Cond.CZero(Reg.RCX), "uremz", "uremo"))
+                ("uremz", seqList [Instr(X64.xorRegReg Reg.RAX Reg.RAX); Goto("uremd")])
+                ("uremo", seqList [Instr(X64.xorRegReg Reg.RDX Reg.RDX); Instr(divReg Reg.RCX); Instr(X64.movRegReg Reg.RAX Reg.RDX)])
+                ("uremd", Nil)
+            ]
+        ]
+
     // Builtins (runtime calls)
     | LowBuiltin("NewRecord"), fields ->
         let size = (List.length fields) * 8
@@ -3175,14 +3461,31 @@ let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) : S =
     let lastSlot = ctx.StackOffset + 8
     if lastSlot >= firstSlot then Nil
     else
-        seqList [
-            Instr(X64.xorRegReg Reg.RAX Reg.RAX)
-            yield! [firstSlot .. -8 .. lastSlot] |> List.map (fun off ->
-                if off >= -128 && off <= 127 then
-                    Instr(movMemDisp8Reg Reg.RBP (int8 off) Reg.RAX)
-                else
-                    Instr(movMemDisp32Reg Reg.RBP off Reg.RAX))
-        ]
+        let slotCount = (firstSlot - lastSlot) / 8 + 1
+        if slotCount > 128 then
+            // Use rep stosq for large frames: zero RCX qwords starting at RDI
+            seqList [
+                Instr(X64.xorRegReg Reg.RAX Reg.RAX)         // rax = 0 (value to store)
+                // lea rdi, [rbp + lastSlot]
+                Instr([| 0x48uy; 0x8Duy; 0xBDuy;
+                         byte (lastSlot &&& 0xFF); byte ((lastSlot >>> 8) &&& 0xFF);
+                         byte ((lastSlot >>> 16) &&& 0xFF); byte ((lastSlot >>> 24) &&& 0xFF) |])
+                // mov ecx, slotCount
+                Instr([| 0xB9uy;
+                         byte (slotCount &&& 0xFF); byte ((slotCount >>> 8) &&& 0xFF);
+                         byte ((slotCount >>> 16) &&& 0xFF); byte ((slotCount >>> 24) &&& 0xFF) |])
+                // rep stosq
+                Instr([| 0xF3uy; 0x48uy; 0xABuy |])
+            ]
+        else
+            seqList [
+                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                yield! [firstSlot .. -8 .. lastSlot] |> List.map (fun off ->
+                    if off >= -128 && off <= 127 then
+                        Instr(movMemDisp8Reg Reg.RBP (int8 off) Reg.RAX)
+                    else
+                        Instr(movMemDisp32Reg Reg.RBP off Reg.RAX))
+            ]
 
 /// Compile to executable bytes
 /// Generated function signature: nativeint (contextPtr) -> int64

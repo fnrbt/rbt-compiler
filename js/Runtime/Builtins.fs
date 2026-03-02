@@ -965,10 +965,12 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     // Each entry: [NameHash:i64][ChildShapeTableIdx:i64]
     let transitionAreaOffsetL = int64 (ShapeDescriptorSize - 512)
     let maxTransitionsL = 31L
+    // Max propCount before property descriptors overlap the transition cache area
+    // (transitionAreaOffset - headerSize) / propDescSize = (3584 - 16) / 16 = 223
+    let maxPropsForTransCacheL = int64 ((ShapeDescriptorSize - 512 - Marshal.SizeOf<ShapeHeader>()) / Marshal.SizeOf<PropDescriptor>())
 
     let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
-    eprintfn "[obj_set_prop] propDescSize=%d descNameHashOffset=%d descSlotIndexOffset=%d descNameStrOffset=%d shapeHeaderSize=%d shapeDescSize=%d" propDescSize descNameHashOffset descSlotIndexOffset descNameStrOffset shapeHeaderSize shapeDescSize
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
@@ -1126,13 +1128,16 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let transAreaBase3 = compDescAddr + transitionAreaOffsetL
                         let transCount3 = int64 (load32i transAreaBase3)
-                        let rec findTransCompA (ti3: int64) : int64 =
-                            if ti3 < transCount3 && ti3 < maxTransitionsL then
-                                if load64i(transAreaBase3 + 8L + ti3 * 16L) = hash2 then
-                                    load64i(transAreaBase3 + 8L + ti3 * 16L + 8L)
-                                else findTransCompA (ti3 + 1L)
-                            else -1L
-                        let cachedCompIdx = findTransCompA 0L
+                        let cachedCompIdx =
+                            if compPropCount > maxPropsForTransCacheL then -1L
+                            else
+                            let rec findTransCompA (ti3: int64) : int64 =
+                                if ti3 < transCount3 && ti3 < maxTransitionsL then
+                                    if load64i(transAreaBase3 + 8L + ti3 * 16L) = hash2 then
+                                        load64i(transAreaBase3 + 8L + ti3 * 16L + 8L)
+                                    else findTransCompA (ti3 + 1L)
+                                else -1L
+                            findTransCompA 0L
                         if cachedCompIdx >= 0L then
                             let childShapeId3 = (cachedCompIdx <<< 8) ||| heapTagObject
                             store32i(compAbs + 4L) (int32 childShapeId3) |> ignore
@@ -1198,7 +1203,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             store32i(newPropDesc2 + descNameStrOffset) (int32 nameStr) |> ignore
                             store32i(compAbs + 4L) (int32 newShapeId2) |> ignore
                             store32i(compAbs + 8L + newSlotIdx2 * 4L) (int32 value) |> ignore
-                            if transCount3 < maxTransitionsL then
+                            if transCount3 < maxTransitionsL && compPropCount <= maxPropsForTransCacheL then
                                 store64i(transAreaBase3 + 8L + transCount3 * 16L) hash2 |> ignore
                                 store64i(transAreaBase3 + 8L + transCount3 * 16L + 8L) newShapeCounter2 |> ignore
                                 store32i transAreaBase3 (int32 (transCount3 + 1L)) |> ignore
@@ -1296,13 +1301,16 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     // Check transition cache on companion's parent shape
                     let transAreaBase3 = compDescAddr + transitionAreaOffsetL
                     let transCount3 = int64 (load32i transAreaBase3)
-                    let rec findTransComp (ti3: int64) : int64 =
-                        if ti3 < transCount3 && ti3 < maxTransitionsL then
-                            if load64i(transAreaBase3 + 8L + ti3 * 16L) = hash2 then
-                                load64i(transAreaBase3 + 8L + ti3 * 16L + 8L)
-                            else findTransComp (ti3 + 1L)
-                        else -1L
-                    let cachedCompIdx = findTransComp 0L
+                    let cachedCompIdx =
+                        if compPropCount > maxPropsForTransCacheL then -1L
+                        else
+                        let rec findTransComp (ti3: int64) : int64 =
+                            if ti3 < transCount3 && ti3 < maxTransitionsL then
+                                if load64i(transAreaBase3 + 8L + ti3 * 16L) = hash2 then
+                                    load64i(transAreaBase3 + 8L + ti3 * 16L + 8L)
+                                else findTransComp (ti3 + 1L)
+                            else -1L
+                        findTransComp 0L
                     if cachedCompIdx >= 0L then
                         // Transition cache hit on companion
                         let childShapeId3 = (cachedCompIdx <<< 8) ||| heapTagObject
@@ -1375,7 +1383,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     // Write value to new slot on companion
                     store32i(compAbs + 8L + newSlotIdx2 * 4L) (int32 value) |> ignore
                     // Store transition in companion parent's cache
-                    if transCount3 < maxTransitionsL then
+                    if transCount3 < maxTransitionsL && compPropCount <= maxPropsForTransCacheL then
                         store64i(transAreaBase3 + 8L + transCount3 * 16L) hash2 |> ignore
                         store64i(transAreaBase3 + 8L + transCount3 * 16L + 8L) newShapeCounter2 |> ignore
                         store32i transAreaBase3 (int32 (transCount3 + 1L)) |> ignore
@@ -1553,15 +1561,19 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 if setterFound <> 0L then setterFound
                 else
                 // 4. Check shape transition cache on parent shape
+                // Skip if propCount > maxPropsForTransCacheL (descriptors overlap transition area)
                 let transAreaBase = curDescAddr + transitionAreaOffsetL
                 let transCount = int64 (load32i transAreaBase)
-                let rec findTransition (ti: int64) : int64 =
-                    if ti < transCount && ti < maxTransitionsL then
-                        if load64i(transAreaBase + 8L + ti * 16L) = hash then
-                            load64i(transAreaBase + 8L + ti * 16L + 8L)
-                        else findTransition (ti + 1L)
-                    else -1L
-                let cachedChildIdx = findTransition 0L
+                let cachedChildIdx =
+                    if curPropCount > maxPropsForTransCacheL then -1L
+                    else
+                    let rec findTransition (ti: int64) : int64 =
+                        if ti < transCount && ti < maxTransitionsL then
+                            if load64i(transAreaBase + 8L + ti * 16L) = hash then
+                                load64i(transAreaBase + 8L + ti * 16L + 8L)
+                            else findTransition (ti + 1L)
+                        else -1L
+                    findTransition 0L
                 if cachedChildIdx >= 0L then
                     // Transition cache hit: reuse existing child shape
                     let childShapeId = (cachedChildIdx <<< 8) ||| heapTagObject
@@ -1695,8 +1707,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 let slotAddr = absPtr + 8L + newSlotIdx * 4L
                 store32i slotAddr (int32 value) |> ignore
 
-                // Store transition in parent's cache
-                if transCount < maxTransitionsL then
+                // Store transition in parent's cache (skip if descriptors overlap transition area)
+                if transCount < maxTransitionsL && curPropCount <= maxPropsForTransCacheL then
                     store64i(transAreaBase + 8L + transCount * 16L) hash |> ignore
                     store64i(transAreaBase + 8L + transCount * 16L + 8L) newShapeCounter |> ignore
                     store32i transAreaBase (int32 (transCount + 1L)) |> ignore

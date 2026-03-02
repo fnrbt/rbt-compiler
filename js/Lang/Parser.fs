@@ -57,6 +57,13 @@ let private tryConsumeIdent state =
     | TStatic -> advance state |> ignore; Some "static"
     // undefined/NaN/Infinity are not reserved words in JS, allow as identifiers
     | TUndefined -> advance state |> ignore; Some "undefined"
+    // Contextual keywords usable as identifiers
+    | TAsync -> advance state |> ignore; Some "async"
+    | TAwait -> advance state |> ignore; Some "await"
+    | TGet -> advance state |> ignore; Some "get"
+    | TSet -> advance state |> ignore; Some "set"
+    | TLet -> advance state |> ignore; Some "let"
+    | TYield -> advance state |> ignore; Some "yield"
     | _ -> None
 
 // ============================================================================
@@ -251,11 +258,39 @@ and private parseObjectLiteral state =
                     match peek state with
                     | TIdent n | TString n -> advance state |> ignore; n
                     | TNumber n -> advance state |> ignore; string n
+                    // ES5+: reserved words are valid property names
                     | TFrom -> advance state |> ignore; "from"
                     | TAs -> advance state |> ignore; "as"
                     | TImport -> advance state |> ignore; "import"
                     | TExport -> advance state |> ignore; "export"
                     | TOf -> advance state |> ignore; "of"
+                    | TCatch -> advance state |> ignore; "catch"
+                    | TDelete -> advance state |> ignore; "delete"
+                    | TNew -> advance state |> ignore; "new"
+                    | TReturn -> advance state |> ignore; "return"
+                    | TThrow -> advance state |> ignore; "throw"
+                    | TBreak -> advance state |> ignore; "break"
+                    | TContinue -> advance state |> ignore; "continue"
+                    | TClass -> advance state |> ignore; "class"
+                    | TIf -> advance state |> ignore; "if"
+                    | TElse -> advance state |> ignore; "else"
+                    | TFor -> advance state |> ignore; "for"
+                    | TWhile -> advance state |> ignore; "while"
+                    | TDo -> advance state |> ignore; "do"
+                    | TSwitch -> advance state |> ignore; "switch"
+                    | TCase -> advance state |> ignore; "case"
+                    | TDefault -> advance state |> ignore; "default"
+                    | TTry -> advance state |> ignore; "try"
+                    | TFinally -> advance state |> ignore; "finally"
+                    | TTypeOf -> advance state |> ignore; "typeof"
+                    | TInstanceOf -> advance state |> ignore; "instanceof"
+                    | TVoid -> advance state |> ignore; "void"
+                    | TIn -> advance state |> ignore; "in"
+                    | TVar -> advance state |> ignore; "var"
+                    | TConst -> advance state |> ignore; "const"
+                    | TLet -> advance state |> ignore; "let"
+                    | TFunction -> advance state |> ignore; "function"
+                    | TThis -> advance state |> ignore; "this"
                     | _ -> failwith "Expected property name"
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
                 if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
@@ -401,6 +436,15 @@ and private parseNewExpr state =
             let propName =
                 match advance state with
                 | TIdent p -> p
+                | TFrom -> "from" | TAs -> "as" | TImport -> "import" | TExport -> "export"
+                | TOf -> "of" | TCatch -> "catch" | TDelete -> "delete" | TNew -> "new"
+                | TReturn -> "return" | TThrow -> "throw" | TClass -> "class"
+                | TIf -> "if" | TElse -> "else" | TFor -> "for" | TWhile -> "while"
+                | TDo -> "do" | TSwitch -> "switch" | TCase -> "case" | TDefault -> "default"
+                | TTry -> "try" | TFinally -> "finally" | TTypeOf -> "typeof"
+                | TInstanceOf -> "instanceof" | TVoid -> "void" | TIn -> "in"
+                | TVar -> "var" | TConst -> "const" | TLet -> "let" | TFunction -> "function"
+                | TThis -> "this"
                 | tok -> failwithf "Expected property name after '.', got %A" tok
             ctor <- EProperty(ctor, propName)
         | TLBracket ->

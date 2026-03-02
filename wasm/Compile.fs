@@ -22,13 +22,10 @@ module LowerToLowIR = Js.IR.LowerToLowIR
 // Compiled Function Types
 // ============================================================================
 
-/// Compiled WASM function: memBase -> result
+/// Compiled WASM function: contextPtr -> result
+/// Uses the same calling convention as JS: takes RuntimeContext pointer in RDI
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type CompiledFunc = delegate of nativeint -> int64
-
-/// Simple compiled function (no args)
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type SimpleFunc = delegate of unit -> int64
 
 // ============================================================================
 // WASM Runtime State
@@ -63,22 +60,6 @@ let freeRuntime (rt: WasmRuntime) =
 // Compilation Pipeline
 // ============================================================================
 
-/// Compile HighLang Expr through full pipeline to machine code
-let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
-    // Wrap in module
-    let hlModule: HL.Module = { Main = ir }
-
-    // HighLang -> CPS -> Linearity -> LowIR
-    let cpsModule = Pipeline.compile hlModule
-    let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false false
-
-    // LowIR -> machine code bytes
-    let code = LowCodeGen.compileToBytes backend BuiltinRegistry.empty lowModule.Main
-
-    // Write to executable memory
-    jit.WriteCode(code)
-
 /// Compile HighLang Module to machine code
 let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     // HighLang -> CPS -> Linearity -> LowIR
@@ -92,53 +73,76 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     // Write to executable memory
     jit.WriteCode(code)
 
-/// Compile WASM bytes with test arguments
-let compileWasmWithArgs (jit: JitCompiler) (wasmBytes: byte[]) (testArgs: int64 list) : CompiledFunc =
+/// Compile WASM bytes with test arguments, using a specific memory pointer baked into the IR
+let compileWasmWithArgs (jit: JitCompiler) (wasmBytes: byte[]) (testArgs: int64 list) (memPtr: int64) : CompiledFunc =
     let backend = X64Backend() :> IBackend
 
     // Parse WASM binary
     let wasmModule = parse wasmBytes
 
-    // Translate to IR with test args
-    let irProgram = translateModuleWithArgs wasmModule testArgs
+    // Translate to IR with test args and baked-in memory pointer
+    let irProgram = translateModuleWithArgs wasmModule testArgs memPtr
 
     // Compile through pipeline
     let addr = compileProgramToMachineCode backend jit irProgram
 
-    // Create callable delegate
+    // Create callable delegate (takes contextPtr, same as JS compiled functions)
     Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
 
 /// Compile WASM bytes to executable function (no test args)
-let compileWasm (jit: JitCompiler) (wasmBytes: byte[]) : CompiledFunc =
-    compileWasmWithArgs jit wasmBytes []
+let compileWasm (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) : CompiledFunc =
+    compileWasmWithArgs jit wasmBytes [] memPtr
+
+/// Compile WASM bytes for callable exports.
+/// Arguments are read from a pinned int64[] buffer at argsPtr:
+///   slot 0 = function index to call, slots 1..N = arguments
+let compileWasmCallable (jit: JitCompiler) (wasmBytes: byte[]) (memPtr: int64) (argsPtr: int64) : CompiledFunc =
+    let backend = X64Backend() :> IBackend
+    let wasmModule = parse wasmBytes
+    let irProgram = translateModuleCallable wasmModule memPtr argsPtr
+    let addr = compileProgramToMachineCode backend jit irProgram
+    Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
+
+/// Get exported function names and indices from parsed WASM bytes
+let getExports (wasmBytes: byte[]) : (string * int) list =
+    let wasmModule = parse wasmBytes
+    wasmModule.Exports
+    |> List.choose (fun e ->
+        match e.Desc with
+        | Wasm.ExportFunc i -> Some (e.Name, i)
+        | _ -> None)
+
+/// Get function type info: maps funcIdx → FuncType for all defined functions
+let getFuncTypes (wasmBytes: byte[]) : Map<int, Wasm.FuncType> =
+    let wasmModule = parse wasmBytes
+    let numImported = wasmModule.Imports |> List.filter (fun i -> match i.Desc with | Wasm.ImportFunc _ -> true | _ -> false) |> List.length
+    wasmModule.Functions
+    |> List.mapi (fun i typeIdx ->
+        let funcIdx = numImported + i
+        let funcType = wasmModule.Types.[typeIdx]
+        (funcIdx, funcType))
+    |> Map.ofList
+
+/// Get memory requirements from parsed WASM bytes (initial pages)
+let getMemoryPages (wasmBytes: byte[]) : int =
+    let wasmModule = parse wasmBytes
+    match wasmModule.Memories with
+    | [] -> 0
+    | mem :: _ -> mem.Min
 
 /// Compile WASM file to executable function
-let compileWasmFile (jit: JitCompiler) (path: string) : CompiledFunc =
+let compileWasmFile (jit: JitCompiler) (path: string) (memPtr: int64) : CompiledFunc =
     let bytes = System.IO.File.ReadAllBytes(path)
-    compileWasm jit bytes
+    compileWasm jit bytes memPtr
 
 // ============================================================================
 // Execution
 // ============================================================================
 
-/// Run a compiled WASM function with runtime
-let run (func: CompiledFunc) (rt: WasmRuntime) : int64 =
-    func.Invoke(rt.MemoryPtr)
-
-/// Compile and run WASM bytes
-let compileAndRun (wasmBytes: byte[]) : int64 =
-    use jit = new JitCompiler(1024 * 1024)  // 1MB code buffer
-    let func = compileWasm jit wasmBytes
-    let rt = createRuntime 1  // 1 page = 64KB
-    try
-        run func rt
-    finally
-        freeRuntime rt
-
-/// Compile and run WASM file
-let compileAndRunFile (path: string) : int64 =
-    let bytes = System.IO.File.ReadAllBytes(path)
-    compileAndRun bytes
+/// Run a compiled WASM function with the given context pointer
+/// The caller must provide the JS RuntimeContext pointer (e.g. from Js.Runtime.Context.contextPtr)
+let run (func: CompiledFunc) (contextPtr: nativeint) : int64 =
+    func.Invoke(contextPtr)
 
 // ============================================================================
 // Debugging Utilities

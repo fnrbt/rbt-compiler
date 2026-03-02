@@ -81,6 +81,13 @@ let peek (ctx: Context) =
 // Instruction Translation
 // ============================================================================
 
+/// Compute effective memory address: memBase + addr + offset
+let private memAddr (ctx: Context) (memArg: Wasm.MemArg) (addr: HL.Expr) =
+    if memArg.Offset = 0 then
+        HL.PtrAdd(ctx.MemBase, addr)
+    else
+        HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
+
 /// Translate a single instruction
 /// Returns: continuation function that wraps the rest of the code
 /// The continuation pattern handles local.set which needs to wrap subsequent code
@@ -333,74 +340,103 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
     // ========== Memory Operations ==========
     | Wasm.I32Load memArg ->
         let addr, ctx1 = pop ctx
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        id, push ctx1 (HL.Load(W32, effectiveAddr))
+        let ea = memAddr ctx memArg addr
+        id, push ctx1 (HL.Load(W32, ea))
 
     | Wasm.I64Load memArg ->
         let addr, ctx1 = pop ctx
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        id, push ctx1 (HL.Load(W64, effectiveAddr))
+        id, push ctx1 (HL.Load(W64, memAddr ctx memArg addr))
+
+    | Wasm.F32Load memArg ->
+        let addr, ctx1 = pop ctx
+        id, push ctx1 (HL.Load(W32, memAddr ctx memArg addr))
+
+    | Wasm.F64Load memArg ->
+        let addr, ctx1 = pop ctx
+        id, push ctx1 (HL.Load(W64, memAddr ctx memArg addr))
 
     | Wasm.I32Load8S memArg | Wasm.I32Load8U memArg ->
         let addr, ctx1 = pop ctx
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        id, push ctx1 (HL.Load(W8, effectiveAddr))
+        id, push ctx1 (HL.Load(W8, memAddr ctx memArg addr))
 
     | Wasm.I32Load16S memArg | Wasm.I32Load16U memArg ->
         let addr, ctx1 = pop ctx
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        // Load 16 bits (as 32-bit load for now - TODO: proper 16-bit)
-        id, push ctx1 (HL.Load(W32, effectiveAddr))
+        id, push ctx1 (HL.Load(W16, memAddr ctx memArg addr))
+
+    | Wasm.I64Load8S memArg | Wasm.I64Load8U memArg ->
+        let addr, ctx1 = pop ctx
+        id, push ctx1 (HL.Load(W8, memAddr ctx memArg addr))
+
+    | Wasm.I64Load16S memArg | Wasm.I64Load16U memArg ->
+        let addr, ctx1 = pop ctx
+        id, push ctx1 (HL.Load(W16, memAddr ctx memArg addr))
+
+    | Wasm.I64Load32S memArg | Wasm.I64Load32U memArg ->
+        let addr, ctx1 = pop ctx
+        id, push ctx1 (HL.Load(W32, memAddr ctx memArg addr))
 
     | Wasm.I32Store memArg ->
         let value, ctx1 = pop ctx
         let addr, ctx2 = pop ctx1
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        // Store is effectful - need to sequence it
-        let wrap body = HL.Seq(HL.Store(W32, effectiveAddr, value), body)
+        let wrap body = HL.Seq(HL.Store(W32, memAddr ctx memArg addr, value), body)
         wrap, ctx2
 
     | Wasm.I64Store memArg ->
         let value, ctx1 = pop ctx
         let addr, ctx2 = pop ctx1
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        let wrap body = HL.Seq(HL.Store(W64, effectiveAddr, value), body)
+        let wrap body = HL.Seq(HL.Store(W64, memAddr ctx memArg addr, value), body)
+        wrap, ctx2
+
+    | Wasm.F32Store memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        let wrap body = HL.Seq(HL.Store(W32, memAddr ctx memArg addr, value), body)
+        wrap, ctx2
+
+    | Wasm.F64Store memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        let wrap body = HL.Seq(HL.Store(W64, memAddr ctx memArg addr, value), body)
         wrap, ctx2
 
     | Wasm.I32Store8 memArg ->
         let value, ctx1 = pop ctx
         let addr, ctx2 = pop ctx1
-        let effectiveAddr =
-            if memArg.Offset = 0 then
-                HL.PtrAdd(ctx.MemBase, addr)
-            else
-                HL.PtrAdd(ctx.MemBase, HL.Op(IAdd W64, [addr; HL.Const (int64 memArg.Offset)]))
-        let wrap body = HL.Seq(HL.Store(W8, effectiveAddr, value), body)
+        let wrap body = HL.Seq(HL.Store(W8, memAddr ctx memArg addr, value), body)
         wrap, ctx2
+
+    | Wasm.I32Store16 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        let wrap body = HL.Seq(HL.Store(W16, memAddr ctx memArg addr, value), body)
+        wrap, ctx2
+
+    | Wasm.I64Store8 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        let wrap body = HL.Seq(HL.Store(W8, memAddr ctx memArg addr, value), body)
+        wrap, ctx2
+
+    | Wasm.I64Store16 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        let wrap body = HL.Seq(HL.Store(W16, memAddr ctx memArg addr, value), body)
+        wrap, ctx2
+
+    | Wasm.I64Store32 memArg ->
+        let value, ctx1 = pop ctx
+        let addr, ctx2 = pop ctx1
+        let wrap body = HL.Seq(HL.Store(W32, memAddr ctx memArg addr, value), body)
+        wrap, ctx2
+
+    | Wasm.MemorySize ->
+        // Return current memory size in pages (baked in at compile time)
+        id, push ctx (HL.Const 1L)  // Default 1 page
+
+    | Wasm.MemoryGrow ->
+        // Cannot grow at runtime — return -1 (failure)
+        let _, ctx1 = pop ctx
+        id, push ctx1 (HL.Const -1L)
 
     // ========== Parametric ==========
     | Wasm.Drop ->
@@ -571,25 +607,351 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let wrap rest = HL.Seq(callExpr, rest)
             wrap, ctx2
 
+    // ========== i32 Bit Operations ==========
+    | Wasm.I32Clz ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(IClz W32, [a]))
+
+    | Wasm.I32Ctz ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(ICtz W32, [a]))
+
+    | Wasm.I32Popcnt ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(IPopcnt W32, [a]))
+
+    | Wasm.I32Rotl ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(IRotl W32, [a; b]))
+
+    | Wasm.I32Rotr ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(IRotr W32, [a; b]))
+
+    // ========== i64 Bit Operations ==========
+    | Wasm.I64Clz ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(IClz W64, [a]))
+
+    | Wasm.I64Ctz ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(ICtz W64, [a]))
+
+    | Wasm.I64Popcnt ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(IPopcnt W64, [a]))
+
+    | Wasm.I64Rotl ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(IRotl W64, [a; b]))
+
+    | Wasm.I64Rotr ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(IRotr W64, [a; b]))
+
+    // ========== f32 Arithmetic ==========
+    | Wasm.F32Add ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(Float32Add, [a; b]))
+
+    | Wasm.F32Sub ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(Float32Sub, [a; b]))
+
+    | Wasm.F32Mul ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(Float32Mul, [a; b]))
+
+    | Wasm.F32Div ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(Float32Div, [a; b]))
+
+    | Wasm.F32Sqrt ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32Sqrt, [a]))
+
+    | Wasm.F32Min ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(Float32Min, [a; b]))
+
+    | Wasm.F32Max ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(Float32Max, [a; b]))
+
+    | Wasm.F32Abs ->
+        let a, ctx1 = pop ctx
+        // Clear sign bit: AND with 0x7FFFFFFF
+        id, push ctx1 (HL.Op(IAnd W64, [a; HL.Const 0x7FFFFFFFL]))
+
+    | Wasm.F32Neg ->
+        let a, ctx1 = pop ctx
+        // Flip sign bit: XOR with 0x80000000
+        id, push ctx1 (HL.Op(IXor W64, [a; HL.Const 0x80000000L]))
+
+    | Wasm.F32Ceil ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32Ceil, [a]))
+
+    | Wasm.F32Floor ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32Floor, [a]))
+
+    | Wasm.F32Trunc ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32Trunc, [a]))
+
+    | Wasm.F32Nearest ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32Nearest, [a]))
+
+    | Wasm.F32Copysign ->
+        let a, b, ctx1 = pop2 ctx
+        // (a AND 0x7FFFFFFF) OR (b AND 0x80000000)
+        let mag = HL.Op(IAnd W64, [a; HL.Const 0x7FFFFFFFL])
+        let sign = HL.Op(IAnd W64, [b; HL.Const 0x80000000L])
+        id, push ctx1 (HL.Op(IOr W64, [mag; sign]))
+
+    // ========== f64 Arithmetic ==========
+    | Wasm.F64Add ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(FloatAdd, [a; b]))
+
+    | Wasm.F64Sub ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(FloatSub, [a; b]))
+
+    | Wasm.F64Mul ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(FloatMul, [a; b]))
+
+    | Wasm.F64Div ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(FloatDiv, [a; b]))
+
+    | Wasm.F64Sqrt ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatSqrt, [a]))
+
+    | Wasm.F64Min ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(FloatMin, [a; b]))
+
+    | Wasm.F64Max ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Intrinsic(FloatMax, [a; b]))
+
+    | Wasm.F64Abs ->
+        let a, ctx1 = pop ctx
+        // Clear sign bit: AND with 0x7FFFFFFFFFFFFFFF
+        id, push ctx1 (HL.Op(IAnd W64, [a; HL.Const 0x7FFFFFFFFFFFFFFFL]))
+
+    | Wasm.F64Neg ->
+        let a, ctx1 = pop ctx
+        // Flip sign bit: XOR with 0x8000000000000000
+        id, push ctx1 (HL.Op(IXor W64, [a; HL.Const System.Int64.MinValue]))
+
+    | Wasm.F64Ceil ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatCeil, [a]))
+
+    | Wasm.F64Floor ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatFloor, [a]))
+
+    | Wasm.F64Trunc ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatTrunc, [a]))
+
+    | Wasm.F64Nearest ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatNearest, [a]))
+
+    | Wasm.F64Copysign ->
+        let a, b, ctx1 = pop2 ctx
+        // (a AND 0x7FFFFFFFFFFFFFFF) OR (b AND 0x8000000000000000)
+        let mag = HL.Op(IAnd W64, [a; HL.Const 0x7FFFFFFFFFFFFFFFL])
+        let sign = HL.Op(IAnd W64, [b; HL.Const System.Int64.MinValue])
+        id, push ctx1 (HL.Op(IOr W64, [mag; sign]))
+
+    // ========== f32 Comparison ==========
+    | Wasm.F32Eq ->
+        let a, b, ctx1 = pop2 ctx
+        // cmp returns -1/0/1; eq = (cmp == 0)
+        id, push ctx1 (HL.Op(ICmp(W64, Eq), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F32Ne ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Ne), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F32Lt ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Lt), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F32Gt ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Gt), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F32Le ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Le), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F32Ge ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Ge), [HL.Intrinsic(Float32Cmp, [a; b]); HL.Const 0L]))
+
+    // ========== f64 Comparison ==========
+    | Wasm.F64Eq ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Eq), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F64Ne ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Ne), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F64Lt ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Lt), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F64Gt ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Gt), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F64Le ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Le), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+
+    | Wasm.F64Ge ->
+        let a, b, ctx1 = pop2 ctx
+        id, push ctx1 (HL.Op(ICmp(W64, Ge), [HL.Intrinsic(FloatCmp, [a; b]); HL.Const 0L]))
+
     // ========== Conversions ==========
     | Wasm.I32WrapI64 ->
         let a, ctx1 = pop ctx
-        // Truncate to 32 bits
         id, push ctx1 (HL.Op(IAnd W64, [a; HL.Const 0xFFFFFFFFL]))
 
     | Wasm.I64ExtendI32S ->
         let a, ctx1 = pop ctx
-        // Sign-extend 32 to 64 - for now just pass through
-        id, push ctx1 a
+        // Sign-extend 32→64: shift left 32, then arithmetic shift right 32
+        let shifted = HL.Op(IShl W64, [a; HL.Const 32L])
+        id, push ctx1 (HL.Op(IShr W64, [shifted; HL.Const 32L]))
 
     | Wasm.I64ExtendI32U ->
         let a, ctx1 = pop ctx
-        // Zero-extend
         id, push ctx1 (HL.Op(IAnd W64, [a; HL.Const 0xFFFFFFFFL]))
 
-    // ========== Fallback ==========
-    | instr ->
-        failwithf "TODO: Unimplemented instruction: %A" instr
+    // i32 truncate from float
+    | Wasm.I32TruncF32S | Wasm.I32TruncF32U ->
+        let a, ctx1 = pop ctx
+        // f32 bits → int (truncate)
+        let asInt = HL.Intrinsic(Float32ToInt, [a])
+        id, push ctx1 (HL.Op(IAnd W64, [asInt; HL.Const 0xFFFFFFFFL]))
+
+    | Wasm.I32TruncF64S | Wasm.I32TruncF64U ->
+        let a, ctx1 = pop ctx
+        let asInt = HL.Intrinsic(FloatToInt, [a])
+        id, push ctx1 (HL.Op(IAnd W64, [asInt; HL.Const 0xFFFFFFFFL]))
+
+    // i64 truncate from float
+    | Wasm.I64TruncF32S | Wasm.I64TruncF32U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32ToInt, [a]))
+
+    | Wasm.I64TruncF64S | Wasm.I64TruncF64U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatToInt, [a]))
+
+    // f32 convert from int
+    | Wasm.F32ConvertI32S | Wasm.F32ConvertI32U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32FromInt, [a]))
+
+    | Wasm.F32ConvertI64S | Wasm.F32ConvertI64U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32FromInt, [a]))
+
+    // f64 convert from int
+    | Wasm.F64ConvertI32S | Wasm.F64ConvertI32U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatFromInt, [a]))
+
+    | Wasm.F64ConvertI64S | Wasm.F64ConvertI64U ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(FloatFromInt, [a]))
+
+    // Promote/demote
+    | Wasm.F64PromoteF32 ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float32ToFloat64, [a]))
+
+    | Wasm.F32DemoteF64 ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Intrinsic(Float64ToFloat32, [a]))
+
+    // Reinterpretations — bit patterns are already the right representation
+    | Wasm.I32ReinterpretF32 ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 a  // f32 bits are already i32
+
+    | Wasm.I64ReinterpretF64 ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 a  // f64 bits are already i64
+
+    | Wasm.F32ReinterpretI32 ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 a  // i32 bits are already f32 bits
+
+    | Wasm.F64ReinterpretI64 ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 a  // i64 bits are already f64 bits
+
+    // ========== Sign Extension ==========
+    | Wasm.I32Extend8S ->
+        let a, ctx1 = pop ctx
+        // Sign-extend 8→32: shift left 56, arithmetic shift right 56, mask to 32
+        let ext = HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 56L]); HL.Const 56L])
+        id, push ctx1 (HL.Op(IAnd W64, [ext; HL.Const 0xFFFFFFFFL]))
+
+    | Wasm.I32Extend16S ->
+        let a, ctx1 = pop ctx
+        let ext = HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 48L]); HL.Const 48L])
+        id, push ctx1 (HL.Op(IAnd W64, [ext; HL.Const 0xFFFFFFFFL]))
+
+    | Wasm.I64Extend8S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 56L]); HL.Const 56L]))
+
+    | Wasm.I64Extend16S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 48L]); HL.Const 48L]))
+
+    | Wasm.I64Extend32S ->
+        let a, ctx1 = pop ctx
+        id, push ctx1 (HL.Op(IShr W64, [HL.Op(IShl W64, [a; HL.Const 32L]); HL.Const 32L]))
+
+    // ========== br_table ==========
+    | Wasm.BrTable(labels, defaultLabel) ->
+        let idx, ctx1 = pop ctx
+        // Build chain of if-else from right to left
+        let defaultTarget =
+            let targetKind = ctx1.Blocks.[defaultLabel]
+            match targetKind with
+            | BlockLoop -> HL.Continue defaultLabel
+            | BlockBlock | BlockIf ->
+                let value = match ctx1.Stack with v :: _ -> v | [] -> HL.Const 0L
+                HL.Break(defaultLabel, [value])
+        let indexed = labels |> List.mapi (fun i label -> (i, label))
+        let chain =
+            List.foldBack (fun (i, label) (elseExpr: HL.Expr) ->
+                let targetKind = ctx1.Blocks.[label]
+                let branchExpr =
+                    match targetKind with
+                    | BlockLoop -> HL.Continue label
+                    | BlockBlock | BlockIf ->
+                        let value = match ctx1.Stack with v :: _ -> v | [] -> HL.Const 0L
+                        HL.Break(label, [value])
+                HL.If(HL.Op(ICmp(W64, Eq), [idx; HL.Const (int64 i)]), branchExpr, elseExpr)
+            ) indexed defaultTarget
+        id, { ctx1 with Stack = [chain] }
 
 /// Translate a sequence of instructions to a single expression
 and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
@@ -707,7 +1069,7 @@ let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * Js.IR.Ident.Iden
         | _ -> None)
 
 /// Translate with test arguments for the main function
-let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module =
+let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int64) : HL.Module =
     // Generate stubs for imports
     let importStubs = generateImportStubs m
 
@@ -719,12 +1081,14 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
         m.Imports |> List.filter (fun imp ->
             match imp.Desc with Wasm.ImportFunc _ -> true | _ -> false) |> List.length
 
+    // Memory base pointer baked into the IR as a constant
+    let memBase = HL.Const memPtr
+
     // Find start function or use first export
     let mainBody =
         match m.Start with
         | Some startIdx ->
-            let funcType = m.Types.[m.Functions.[startIdx]]
-            let args = HL.Const 0L :: (testArgs |> List.map HL.Const)
+            let args = memBase :: (testArgs |> List.map HL.Const)
             HL.Return [HL.Call(HL.Var(Ident.gen (sprintf "__wasm_func_%d" startIdx)), args)]
         | None ->
             // Find first exported function
@@ -739,7 +1103,7 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
                     else
                         Ident.gen (sprintf "__wasm_func_%d" actualIdx)
                 // mem_base + test arguments
-                let args = HL.Const 0L :: (testArgs |> List.map HL.Const)
+                let args = memBase :: (testArgs |> List.map HL.Const)
                 HL.Return [HL.Call(HL.Var funcName, args)]
             | None -> HL.Return [HL.Const 0L]
 
@@ -749,6 +1113,55 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) : HL.Module 
     else
         { Main = HL.LetRec(allFuncs, mainBody) }
 
-/// Translate entire WASM module to HighLang module (no test args)
+/// Translate entire WASM module to HighLang module (no test args, memPtr = 0)
 let translateModule (m: Wasm.Module) : HL.Module =
-    translateModuleWithArgs m []
+    translateModuleWithArgs m [] 0L
+
+/// Translate module for callable exports.
+/// Arguments are read from a pinned buffer at argsPtr:
+///   slot 0 = function index, slots 1..N = arguments
+let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
+    let importStubs = generateImportStubs m
+    let funcs = m.Code |> List.mapi (translateFunc m)
+
+    let numImportedFuncs =
+        m.Imports |> List.filter (fun imp ->
+            match imp.Desc with Wasm.ImportFunc _ -> true | _ -> false) |> List.length
+
+    let memBase = HL.Const memPtr
+    let funcIdxExpr = HL.Load(W64, HL.Const argsPtr)
+
+    // Build dispatch chain: check funcIdx against each exported function
+    let dispatch =
+        m.Exports
+        |> List.choose (fun e ->
+            match e.Desc with Wasm.ExportFunc i -> Some (e.Name, i) | _ -> None)
+        |> List.fold (fun elseExpr (_name, exportedIdx) ->
+            let actualIdx = exportedIdx - numImportedFuncs
+            let funcName =
+                if exportedIdx < numImportedFuncs then
+                    Ident.gen (sprintf "__wasm_import_%d" exportedIdx)
+                else
+                    Ident.gen (sprintf "__wasm_func_%d" actualIdx)
+            let typeIdx =
+                if exportedIdx < numImportedFuncs then
+                    let importFuncTypes =
+                        m.Imports |> List.choose (fun imp ->
+                            match imp.Desc with Wasm.ImportFunc ti -> Some ti | _ -> None)
+                    importFuncTypes.[exportedIdx]
+                else
+                    m.Functions.[actualIdx]
+            let funcType = m.Types.[typeIdx]
+            // Load args from buffer: slot i+1 for param i
+            let paramArgs =
+                [for i in 0..funcType.Params.Length-1 ->
+                     HL.Load(W64, HL.Const(argsPtr + int64((i+1)*8)))]
+            let args = memBase :: paramArgs
+            let call = HL.Return [HL.Call(HL.Var funcName, args)]
+            HL.If(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
+                  call, elseExpr)
+        ) (HL.Return [HL.Const 0L])
+
+    let allFuncs = importStubs @ funcs
+    if List.isEmpty allFuncs then { Main = dispatch }
+    else { Main = HL.LetRec(allFuncs, dispatch) }

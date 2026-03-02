@@ -56,6 +56,9 @@
     <!-- <Compile Include="Dom\DomIntrinsics.fs" /> -->
     <!-- <Compile Include="Dom\DomBuiltins.fs" /> -->
 
+    <!-- Per-tab JS context -->
+    <Compile Include="JsTabContext.fs" />
+
     <!-- Main -->
     <Compile Include="Program.fs" />
   </ItemGroup>

@@ -152,6 +152,12 @@ let getGlobalProperty (name: string) : int64 =
 /// Maps global name -> 64-bit tagged value
 let mutable private globalStore : Map<string, int64> = Map.empty
 
+/// Get the entire global store (for per-tab save)
+let getGlobalStore () = globalStore
+
+/// Set the entire global store (for per-tab restore)
+let setGlobalStore (store: Map<string, int64>) = globalStore <- store
+
 /// Store a global value (called during prelude loading)
 let setGlobal (name: string) (value: int64) : unit =
     globalStore <- Map.add name value globalStore

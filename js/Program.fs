@@ -130,13 +130,13 @@ let runBridgePrelude (code: string) : JsValue =
         | None ->
             let sw = System.Diagnostics.Stopwatch.StartNew()
             let compiled = compileWithBuiltinAccess jit code
-            eprintfn "[bridge-prelude] compiled in %dms" sw.ElapsedMilliseconds
             cachedBridgePrelude <- Some compiled
             compiled
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = runWithHeap func
+    let postShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     JsValue.FromBits(int32 result)
 
 let private safeTopLevelDisplay (v: JsValue) : string option =

@@ -30,6 +30,7 @@ type Op =
 /// Note: Load/Store are first-class IR nodes, not intrinsics
 type Intrinsic =
     | MemBarrier         // Memory fence (mfence) - for lock-free data structures
+    // f64 arithmetic
     | FloatSqrt          // sqrt(bits) → bits
     | FloatSin | FloatCos | FloatTan
     | FloatLog | FloatLog2 | FloatLog10 | FloatExp
@@ -38,6 +39,27 @@ type Intrinsic =
     | FloatAdd | FloatSub | FloatMul | FloatDiv  // binary float arithmetic
     | FloatToInt         // truncate double to int64
     | FloatCmp           // compare: -1, 0, 1
+    // f64 rounding/min/max
+    | FloatCeil | FloatFloor | FloatTrunc | FloatNearest
+    | FloatMin | FloatMax
+    // f32 arithmetic (single-precision)
+    | Float32Add | Float32Sub | Float32Mul | Float32Div
+    | Float32Sqrt
+    | Float32FromInt     // int → f32 bits (in low 32 bits of int64)
+    | Float32ToInt       // truncate f32 to int64
+    | Float32Cmp         // compare f32: -1, 0, 1
+    // f32 rounding/min/max
+    | Float32Ceil | Float32Floor | Float32Trunc | Float32Nearest
+    | Float32Min | Float32Max
+    // Float conversions
+    | Float32ToFloat64   // promote f32 bits → f64 bits
+    | Float64ToFloat32   // demote f64 bits → f32 bits
+    // Integer bit operations
+    | IClz of Width      // count leading zeros
+    | ICtz of Width      // count trailing zeros
+    | IPopcnt of Width   // population count
+    | IRotl of Width     // rotate left
+    | IRotr of Width     // rotate right
 
 /// JS semantics operations (call runtime, may specialize later)
 /// This is a closed set - uniform "op + args" pattern

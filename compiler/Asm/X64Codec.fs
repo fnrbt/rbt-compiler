@@ -370,3 +370,141 @@ let divsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
 /// MOVSD xmm1, xmm0 — Move between XMM regs (F2 0F 10 C8 = movsd xmm1, xmm0)
 let movsdXmm1Xmm0 () : byte[] =
     [| 0xF2uy; 0x0Fuy; 0x10uy; 0xC8uy |]
+
+// ============================================================================
+// SSE single-precision (f32) instructions
+// ============================================================================
+
+/// MOVD xmm, r32 — Move 32-bit GP to XMM (66 0F 6E /r, NO REX.W)
+let movdXmmReg32 (xmm: Xmm) (src: Reg) : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x6Euy; modrm 0b11 (int xmm &&& 7) (lo src) |]
+
+/// MOVD r32, xmm — Move XMM low 32 bits to GP (66 0F 7E /r, NO REX.W)
+let movdReg32Xmm (dst: Reg) (xmm: Xmm) : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x7Euy; modrm 0b11 (int xmm &&& 7) (lo dst) |]
+
+/// ADDSS xmm, xmm — Add scalar single (F3 0F 58 /r)
+let addssXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x58uy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// SUBSS xmm, xmm — Subtract scalar single (F3 0F 5C /r)
+let subssXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x5Cuy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// MULSS xmm, xmm — Multiply scalar single (F3 0F 59 /r)
+let mulssXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x59uy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// DIVSS xmm, xmm — Divide scalar single (F3 0F 5E /r)
+let divssXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x5Euy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// SQRTSS xmm, xmm — Square root scalar single (F3 0F 51 /r)
+let sqrtssXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x51uy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// UCOMISS xmm, xmm — Unordered compare scalar single (0F 2E /r)
+let ucomiss (xmm1: Xmm) (xmm2: Xmm) : byte[] =
+    [| 0x0Fuy; 0x2Euy; modrm 0b11 (int xmm1 &&& 7) (int xmm2 &&& 7) |]
+
+/// CVTSI2SS xmm, r64 — Convert int64 to float32 (F3 REX.W 0F 2A /r)
+let cvtsi2ssXmmReg (xmm: Xmm) (src: Reg) : byte[] =
+    [| 0xF3uy; rex 1 (int xmm >>> 3) 0 (hi src); 0x0Fuy; 0x2Auy;
+       modrm 0b11 (int xmm &&& 7) (lo src) |]
+
+/// CVTTSS2SI r64, xmm — Truncate float32 to int64 (F3 REX.W 0F 2C /r)
+let cvttss2siRegXmm (dst: Reg) (src: Xmm) : byte[] =
+    [| 0xF3uy; rex 1 (hi dst) 0 (int src >>> 3); 0x0Fuy; 0x2Cuy;
+       modrm 0b11 (lo dst) (int src &&& 7) |]
+
+/// CVTSS2SD xmm, xmm — Promote float32 to float64 (F3 0F 5A /r)
+let cvtss2sdXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x5Auy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// CVTSD2SS xmm, xmm — Demote float64 to float32 (F2 0F 5A /r)
+let cvtsd2ssXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Auy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// MINSS xmm, xmm — Minimum scalar single (F3 0F 5D /r)
+let minssXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x5Duy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// MAXSS xmm, xmm — Maximum scalar single (F3 0F 5F /r)
+let maxssXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF3uy; 0x0Fuy; 0x5Fuy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+// ============================================================================
+// SSE additional f64 instructions
+// ============================================================================
+
+/// MINSD xmm, xmm — Minimum scalar double (F2 0F 5D /r)
+let minsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Duy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+/// MAXSD xmm, xmm — Maximum scalar double (F2 0F 5F /r)
+let maxsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
+    [| 0xF2uy; 0x0Fuy; 0x5Fuy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
+
+// ============================================================================
+// SSE4.1 rounding instructions
+// ============================================================================
+
+/// ROUNDSD xmm, xmm, imm8 — Round scalar double (66 0F 3A 0B /r imm8)
+/// mode: 0x08=nearest, 0x09=floor, 0x0A=ceil, 0x0B=truncate (bit 3 suppresses exceptions)
+let roundsdXmm (dst: Xmm) (src: Xmm) (mode: byte) : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x3Auy; 0x0Buy; modrm 0b11 (int dst &&& 7) (int src &&& 7); mode |]
+
+/// ROUNDSS xmm, xmm, imm8 — Round scalar single (66 0F 3A 0A /r imm8)
+let roundssXmm (dst: Xmm) (src: Xmm) (mode: byte) : byte[] =
+    [| 0x66uy; 0x0Fuy; 0x3Auy; 0x0Auy; modrm 0b11 (int dst &&& 7) (int src &&& 7); mode |]
+
+// ============================================================================
+// Integer bit manipulation instructions
+// ============================================================================
+
+/// BSF r64, r64 — Bit scan forward (REX.W 0F BC /r)
+let bsfRegReg (dst: Reg) (src: Reg) = rr2Op 0xBCuy dst src
+
+/// BSR r64, r64 — Bit scan reverse (REX.W 0F BD /r)
+let bsrRegReg (dst: Reg) (src: Reg) = rr2Op 0xBDuy dst src
+
+/// BSF r32, r32 — Bit scan forward 32-bit (0F BC /r)
+let bsfRegReg32 (dst: Reg) (src: Reg) = rr2Op32 0xBCuy dst src
+
+/// BSR r32, r32 — Bit scan reverse 32-bit (0F BD /r)
+let bsrRegReg32 (dst: Reg) (src: Reg) = rr2Op32 0xBDuy dst src
+
+/// POPCNT r64, r64 — Population count (F3 REX.W 0F B8 /r)
+let popcntRegReg (dst: Reg) (src: Reg) : byte[] =
+    [| 0xF3uy; rex 1 (hi dst) 0 (hi src); 0x0Fuy; 0xB8uy;
+       modrm 0b11 (lo dst) (lo src) |]
+
+/// POPCNT r32, r32 — Population count 32-bit (F3 0F B8 /r)
+let popcntRegReg32 (dst: Reg) (src: Reg) : byte[] =
+    let r = optRex dst (enum 0) src
+    if r <> 0uy then [| 0xF3uy; r; 0x0Fuy; 0xB8uy; modrm 0b11 (lo dst) (lo src) |]
+    else [| 0xF3uy; 0x0Fuy; 0xB8uy; modrm 0b11 (lo dst) (lo src) |]
+
+/// ROL r64, CL — Rotate left 64-bit (REX.W D3 /0)
+let rolRegCl (dst: Reg) = extOp 0xD3uy 0 dst
+
+/// ROR r64, CL — Rotate right 64-bit (REX.W D3 /1)
+let rorRegCl (dst: Reg) = extOp 0xD3uy 1 dst
+
+/// ROL r32, CL — Rotate left 32-bit (D3 /0)
+let rolRegCl32 (dst: Reg) = extOp32 0xD3uy 0 dst
+
+/// ROR r32, CL — Rotate right 32-bit (D3 /1)
+let rorRegCl32 (dst: Reg) = extOp32 0xD3uy 1 dst
+
+/// DIV r64 — Unsigned divide RDX:RAX by r64 (REX.W F7 /6)
+let divReg (divisor: Reg) = extOp 0xF7uy 6 divisor
+
+/// DIV r32 — Unsigned divide EDX:EAX by r32 (F7 /6)
+let divReg32 (divisor: Reg) = extOp32 0xF7uy 6 divisor
+
+/// IDIV r32 — Signed divide EDX:EAX by r32 (F7 /7, 32-bit)
+let idivReg32 (divisor: Reg) = extOp32 0xF7uy 7 divisor
+
+/// CDQ — Sign-extend EAX to EDX:EAX (99h, 32-bit)
+let cdq () = [| 0x99uy |]

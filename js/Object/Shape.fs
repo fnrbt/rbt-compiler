@@ -207,8 +207,8 @@ type ShapeRegistry() =
     member _.AllShapes() : Shape list =
         shapes.Values |> Seq.toList
 
-/// Global shape registry
-let registry = ShapeRegistry()
+/// Global shape registry (mutable for per-tab swapping)
+let mutable registry = ShapeRegistry()
 
 /// Get the empty shape
 let empty() = registry.EmptyShape

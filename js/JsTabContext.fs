@@ -1,0 +1,105 @@
+/// Per-tab JavaScript context — bundles all mutable state that differs between tabs.
+/// JIT compiled code is stateless and shared; each tab gets its own Heap, shapes, globals.
+module Js.JsTabContext
+
+open System
+open System.Collections.Generic
+open System.Runtime.InteropServices
+
+/// Per-tab JS context. Owns a Heap and all associated runtime state.
+/// Call Activate() before running JS in this tab, Deactivate() when switching away.
+type JsTabContext(heapSize: int) =
+    let heap = new Js.Runtime.Heap.Heap(heapSize)
+    let mutable shapeRegistry = Js.Object.Shape.ShapeRegistry()
+    let mutable shapeTableBase =
+        let cap = 2048
+        let size = cap * Js.Runtime.Context.ShapeDescriptorSize
+        let p = Marshal.AllocHGlobal(size)
+        for i in 0..size-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+        int64 p
+    let mutable shapeCapacity = 2048
+    let propNameStringCache = Dictionary<string, int32>()
+    let mutable validityCellCapacity = 16384
+    let mutable validityCellSize = validityCellCapacity * 4
+    let mutable validityCellPtr =
+        let p = Marshal.AllocHGlobal(validityCellSize)
+        for i in 0..validityCellSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+        p
+    let mutable globalStore : Map<string, int64> = Map.empty
+    let mutable cardTableBase = 0n
+    let mutable cardTableSize = 0
+    let mutable gcGeneration = 0
+
+    // Checkpoint (saved after prelude init, restored on navigation)
+    let mutable checkpointAllocPtr : nativeint = 0n
+    let mutable checkpointShapeCount : int64 = 0L
+    let mutable checkpointValidityCell : int64 = 0L
+    let mutable checkpointSaved = false
+    let mutable initialized = false
+
+    member _.Heap = heap
+    member _.IsInitialized = initialized
+    member _.CheckpointSaved = checkpointSaved
+
+    /// Set all per-tab globals from this context's saved state.
+    /// Call before running any JS in this tab.
+    member _.Activate() =
+        Js.Runtime.Heap.globalHeap <- Some heap
+        Js.Runtime.Context.contextPtr <- heap.ContextBase
+        Js.Value.Tagged.initHeapBase(heap.FromSpaceBase())
+        Js.Object.Shape.registry <- shapeRegistry
+        Js.Compile.Compile.setShapeTable shapeTableBase shapeCapacity
+        Js.Compile.Compile.setPropNameStringCache propNameStringCache
+        Js.Runtime.Context.setValidityCellState validityCellPtr validityCellCapacity validityCellSize
+        Js.Runtime.NetRuntime.setGlobalStore globalStore
+        Js.Runtime.Gc.cardTableBase <- cardTableBase
+        Js.Runtime.Gc.cardTableSize <- cardTableSize
+        Js.Runtime.Gc.gcGeneration <- gcGeneration
+        Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
+
+    /// Save all per-tab globals back into this context.
+    /// Call when switching away from this tab.
+    member _.Deactivate() =
+        shapeRegistry <- Js.Object.Shape.registry
+        shapeTableBase <- Js.Compile.Compile.getShapeTableBase()
+        shapeCapacity <- Js.Compile.Compile.getShapeCapacity()
+        // propNameStringCache is a mutable dictionary, reference is stable
+        validityCellPtr <- Js.Runtime.Context.validityCellPtr
+        validityCellCapacity <- Js.Runtime.Context.getValidityCellCapacity()
+        validityCellSize <- Js.Runtime.Context.getValidityCellSize()
+        globalStore <- Js.Runtime.NetRuntime.getGlobalStore()
+        cardTableBase <- Js.Runtime.Gc.cardTableBase
+        cardTableSize <- Js.Runtime.Gc.cardTableSize
+        gcGeneration <- Js.Runtime.Gc.gcGeneration
+
+    /// Initialize this context: set up heap, run prelude + register GC roots.
+    /// The JIT compiler and builtins must already be initialized.
+    member this.Initialize(jit: Js.Asm.Jit.JitCompiler) =
+        this.Activate()
+        Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
+        Js.Runtime.Gc.initGcFields (heap.FromSpaceBase()) heap.SpaceSize
+        Js.Runtime.Context.initConsoleOutput()
+        // Run prelude (already compiled, just execute on this heap)
+        Js.Runtime.NetRuntime.initGlobalThis() |> ignore
+        Js.Runtime.Prelude.load jit
+        Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
+        // Save checkpoint
+        let heapObj = Js.Runtime.Heap.get()
+        heapObj.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
+        checkpointAllocPtr <- Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
+        checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
+        checkpointSaved <- true
+        initialized <- true
+        this.Deactivate()
+
+    /// Reset to post-prelude state (for navigation within tab).
+    /// Must call Activate() before this.
+    member _.ResetForNavigation() =
+        if not checkpointSaved then ()
+        else
+            Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) checkpointAllocPtr
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
+            let heapObj = Js.Runtime.Heap.get()
+            heapObj.SyncWithJitAllocPtr(checkpointAllocPtr)

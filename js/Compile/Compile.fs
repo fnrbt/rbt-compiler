@@ -62,16 +62,32 @@ let mutable private shapeTableBase =
 /// Ensure shape table has capacity for at least `needed` entries
 let ensureShapeCapacity (needed: int) =
     if needed > shapeCapacity then
+        let oldBase = shapeTableBase
         let oldSize = shapeCapacity * ShapeDescriptorSize
+        let oldCap = shapeCapacity
         while needed > shapeCapacity do
             shapeCapacity <- shapeCapacity * 2
         let newSize = shapeCapacity * ShapeDescriptorSize
         let newBase = Marshal.AllocHGlobal(newSize)
         for i in 0..newSize-1 do Marshal.WriteByte(newBase + nativeint i, 0uy)
         // Copy old data
-        let oldBasePtr = nativeint shapeTableBase
+        let oldBasePtr = nativeint oldBase
         for i in 0..oldSize-1 do
             Marshal.WriteByte(newBase + nativeint i, Marshal.ReadByte(oldBasePtr + nativeint i))
+        // Fix up overflow block pointers (absolute addresses into old table → new table)
+        // Overflow links are at offset (16 + 254*16 = 4080) in each 4096-byte block,
+        // identified by SlotIndex sentinel 0xFFFF at offset 4088.
+        let delta = int64 newBase - oldBase
+        let linkSlotOffset = Marshal.SizeOf<ShapeHeader>() + MaxPropsPerBlock * Marshal.SizeOf<PropDescriptor>()
+        let sentinelOffset = linkSlotOffset + int (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+        for i in 0 .. oldCap - 1 do
+            let entryBase = newBase + nativeint (i * ShapeDescriptorSize)
+            let sentinel = Marshal.ReadInt32(entryBase + nativeint sentinelOffset)
+            if sentinel = 0xFFFF then
+                let linkAddr = entryBase + nativeint linkSlotOffset
+                let oldPtr = Marshal.ReadInt64(linkAddr)
+                if oldPtr >= oldBase && oldPtr < oldBase + int64 oldSize then
+                    Marshal.WriteInt64(linkAddr, oldPtr + delta)
         Marshal.FreeHGlobal(oldBasePtr)
         shapeTableBase <- int64 newBase
         // Update context pointer so JIT code picks up new base
@@ -79,7 +95,17 @@ let ensureShapeCapacity (needed: int) =
 
 /// Cache of property name → heap string tagged value (avoids re-allocating)
 /// These are allocated early on the heap and treated as permanent (never collected).
-let private propNameStringCache = System.Collections.Generic.Dictionary<string, int32>()
+let mutable private propNameStringCache = System.Collections.Generic.Dictionary<string, int32>()
+
+/// Accessors for per-tab state swapping
+let getShapeTableBase () = shapeTableBase
+let getShapeCapacity () = shapeCapacity
+let setShapeTable (baseAddr: int64) (cap: int) =
+    shapeTableBase <- baseAddr
+    shapeCapacity <- cap
+let getPropNameStringCache () = propNameStringCache
+let setPropNameStringCache (cache: System.Collections.Generic.Dictionary<string, int32>) =
+    propNameStringCache <- cache
 
 /// Sync all registered shapes to the shape table
 /// Must be called after compilation (when all shapes are known) and before JIT execution
@@ -3321,6 +3347,27 @@ let initHeapState () =
     // Initialize GC semispace fields
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     // Initialize console output buffer
+    Js.Runtime.Context.initConsoleOutput()
+
+/// Initialize heap state for a specific tab's heap and shape table.
+/// Used by JsTabContext to set up a new tab's context without affecting global state.
+let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
+    // Point context at this heap's context prefix
+    migrateContextToHeap heap.ContextBase
+    Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
+    let allocPtr = heap.FreePtr()
+    let heapBase = heap.FromSpaceBase()
+    writeCtx(int ContextOffsets.AllocPtr) allocPtr
+    writeCtx(int ContextOffsets.AllocEnd) (heap.FromSpaceBase() + nativeint heap.SpaceSize)
+    writeCtx(int ContextOffsets.HeapBase) heapBase
+    writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
+    writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    writeCtx64 (int ContextOffsets.EntryRBP) 0L
+    writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
+    writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
+    writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
+    writeCtx64 (int ContextOffsets.NextValidityCell) 4L
+    Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     Js.Runtime.Context.initConsoleOutput()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
