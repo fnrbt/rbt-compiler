@@ -140,8 +140,19 @@
 - [x] FormData, Blob, File
 - [x] WebAssembly.instantiate, Module, Instance, validate
 
+### Async & Timers
+- [x] Promise: constructor, resolve/reject, all/race/allSettled/any, then/catch/finally
+- [x] Microtask queue with automatic drain
+- [x] async/await (compiler support)
+- [x] setTimeout, setInterval, clearTimeout, clearInterval
+- [x] requestAnimationFrame, cancelAnimationFrame
+
+### Collections (Extended)
+- [x] WeakMap (set, get, has, delete — array-backed, non-weak)
+- [x] WeakSet (add, has, delete — array-backed, non-weak)
+
 ## Future
-- [ ] Promise constructor, Promise.all/race
-- [ ] WeakMap/WeakSet
-- [ ] setTimeout/setInterval
-- [ ] String + number runtime coercion (when both types unknown at compile time)
+- [ ] True weak reference semantics for WeakMap/WeakSet (GC integration)
+- [ ] WeakRef / FinalizationRegistry
+- [ ] SharedArrayBuffer / Atomics
+- [ ] import() dynamic imports
