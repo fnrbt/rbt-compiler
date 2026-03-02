@@ -132,7 +132,7 @@ type ShapeRegistryAdapter() =
 /// Allocates polymorphic IC data slots in a chunked bump arena.
 /// Absolute addresses are baked into compiled code, so old chunks can never move.
 type ICDataAllocator() =
-    let slotSize = 72
+    let slotSize = 80  // 72 bytes IC data + 4 bytes propNameStr + 4 bytes padding
     let mutable chunkSlots = 1024
     let chunks = System.Collections.Generic.List<nativeint>()
     let allocChunk (slots: int) =
@@ -426,6 +426,9 @@ let private emitFollowFwd (ctx: CompileCtx) (obj: HL.Expr) : HL.Expr * HL.Expr l
 let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Expr * HL.Expr list =
     let propHash = Builtins.hashPropertyName prop
     let icAddr = int64 (icDataAllocator.Allocate())
+    // Store property name string at IC data offset 72 (for proxy get trap)
+    let propNameVal = Js.Runtime.Heap.get().AllocPermanentStringValue(prop).Bits
+    System.Runtime.InteropServices.Marshal.WriteInt32(nativeint icAddr + 72n, propNameVal)
     let tmp = fresh ctx "pg"
     let valTmp = fresh ctx "pgv"
     (HL.Var valTmp,
@@ -449,16 +452,24 @@ let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: 
               HL.Const 3L))]
 
 /// Emit key-to-string conversion for dynamic property access.
-/// JS semantics: obj[expr] always stringifies the key.
+/// JS semantics: obj[expr] stringifies the key, except for symbols
+/// which are converted to internal "@@N" or "@@s<ptr>" keys by to_string.
 let private emitKeyToString (ctx: CompileCtx) (key: HL.Expr) : HL.Expr * HL.Expr list =
     let strKey = fresh ctx "skey"
     (HL.Var strKey, [HL.Set(strKey, HL.Builtin("to_string", [key]))])
 
 /// Emit dynamic property GET using obj_get_by_name builtin
+/// Checks for proxy/accessor sentinel (0x7) and dispatches via invoke_accessor_getter
 let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.Expr * HL.Expr list =
     let (strKey, keyPre) = emitKeyToString ctx key
     let tmp = fresh ctx "dgp"
-    (HL.Var tmp, keyPre @ [HL.Set(tmp, HL.Builtin("obj_get_by_name", [obj; strKey]))])
+    let valTmp = fresh ctx "dgpv"
+    (HL.Var valTmp, keyPre @
+     [HL.Set(tmp, HL.Builtin("obj_get_by_name", [obj; strKey]))
+      HL.Set(valTmp,
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
+              HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
+              HL.Var tmp))])
 
 /// Emit dynamic property SET using obj_set_prop builtin
 /// Checks for setter sentinel (0x7) and invokes accessor setter if detected

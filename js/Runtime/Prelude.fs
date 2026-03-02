@@ -193,6 +193,96 @@ __ArrayProto.flatMap = function(fn) {
     }
     return result;
 };
+__ArrayProto.toString = function() { return $this_arg().join(","); };
+__ArrayProto.at = function(index) {
+    var self = $this_arg();
+    if (index < 0) index = self.length + index;
+    if (index < 0 || index >= self.length) return undefined;
+    return self[index];
+};
+__ArrayProto.fill = function(value, start, end) {
+    var self = $this_arg();
+    if (start === undefined) start = 0;
+    if (end === undefined) end = self.length;
+    if (start < 0) start = self.length + start;
+    if (end < 0) end = self.length + end;
+    for (var fi = start; fi < end; fi++) self[fi] = value;
+    return self;
+};
+__ArrayProto.copyWithin = function(target, start, end) {
+    var self = $this_arg();
+    var len = self.length;
+    if (end === undefined) end = len;
+    if (target < 0) target = len + target;
+    if (start < 0) start = len + start;
+    if (end < 0) end = len + end;
+    var count = end - start;
+    if (count > len - target) count = len - target;
+    var temp = [];
+    for (var ci = 0; ci < count; ci++) temp.push(self[start + ci]);
+    for (var cj = 0; cj < count; cj++) self[target + cj] = temp[cj];
+    return self;
+};
+__ArrayProto.findIndex = function(fn) {
+    var self = $this_arg();
+    for (var fi = 0; fi < self.length; fi++) {
+        if (fn(self[fi], fi, self)) return fi;
+    }
+    return -1;
+};
+__ArrayProto.findLast = function(fn) {
+    var self = $this_arg();
+    for (var fi = self.length - 1; fi >= 0; fi--) {
+        if (fn(self[fi], fi, self)) return self[fi];
+    }
+    return undefined;
+};
+__ArrayProto.findLastIndex = function(fn) {
+    var self = $this_arg();
+    for (var fi = self.length - 1; fi >= 0; fi--) {
+        if (fn(self[fi], fi, self)) return fi;
+    }
+    return -1;
+};
+__ArrayProto.reduceRight = function(fn, init) {
+    var self = $this_arg();
+    var i = self.length - 1;
+    var acc;
+    if (init !== undefined) { acc = init; }
+    else { acc = self[i]; i = i - 1; }
+    while (i >= 0) { acc = fn(acc, self[i], i, self); i = i - 1; }
+    return acc;
+};
+__ArrayProto.every = function(fn) {
+    var self = $this_arg();
+    for (var ei = 0; ei < self.length; ei++) {
+        if (!fn(self[ei], ei, self)) return false;
+    }
+    return true;
+};
+__ArrayProto.some = function(fn) {
+    var self = $this_arg();
+    for (var si = 0; si < self.length; si++) {
+        if (fn(self[si], si, self)) return true;
+    }
+    return false;
+};
+__ArrayProto.lastIndexOf = function(val, fromIdx) {
+    var self = $this_arg();
+    var start = fromIdx !== undefined ? fromIdx : self.length - 1;
+    for (var li = start; li >= 0; li--) {
+        if (self[li] === val) return li;
+    }
+    return -1;
+};
+__ArrayProto.keys = function() {
+    var self = $this_arg();
+    var idx = 0;
+    return { next: function() {
+        if (idx < self.length) { var v = idx; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+};
 
 function Array() {
     var n = arguments[0];
@@ -266,7 +356,21 @@ var Math = {
     tan: function(x) { return $math_tan(x); },
     cbrt: function(x) { return $math_cbrt(x); },
     atan2: function(y, x) { return $math_atan2(y, x); },
-    hypot: function(a, b) { return $math_hypot(a, b); }
+    hypot: function(a, b) { return $math_hypot(a, b); },
+    asin: function(x) { return $math_asin(x); },
+    acos: function(x) { return $math_acos(x); },
+    atan: function(x) { return $math_atan(x); },
+    sinh: function(x) { return $math_sinh(x); },
+    cosh: function(x) { return $math_cosh(x); },
+    tanh: function(x) { return $math_tanh(x); },
+    log1p: function(x) { return $math_log1p(x); },
+    expm1: function(x) { return $math_expm1(x); },
+    asinh: function(x) { return $math_asinh(x); },
+    acosh: function(x) { return $math_acosh(x); },
+    atanh: function(x) { return $math_atanh(x); },
+    fround: function(x) { return +x; },
+    clz32: function(x) { return $math_clz32(x); },
+    imul: function(a, b) { return $math_imul(a, b); }
 };
 
 var __NumberProto = {
@@ -291,10 +395,12 @@ Number.parseInt = function(s, radix) { return radix === undefined ? $parseInt(s)
 Number.parseFloat = function(s) { return $to_number(s); };
 Number.MAX_SAFE_INTEGER = 9007199254740991;
 Number.MIN_SAFE_INTEGER = -9007199254740991;
-Number.EPSILON = 0;
-Number.NaN = 0;
-Number.POSITIVE_INFINITY = 0;
-Number.NEGATIVE_INFINITY = 0;
+Number.EPSILON = 2.220446049250313e-16;
+Number.NaN = 0/0;
+Number.POSITIVE_INFINITY = 1/0;
+Number.NEGATIVE_INFINITY = -(1/0);
+Number.MAX_VALUE = 1.7976931348623157e+308;
+Number.MIN_VALUE = 5e-324;
 Number.prototype = __NumberProto;
 
 var Boolean = function(x) { if (x) return true; return false; };
@@ -388,6 +494,69 @@ __StringProto.concat = function() {
 __StringProto.toString = function() { return $this_arg(); };
 __StringProto.valueOf = function() { return $this_arg(); };
 __StringProto.codePointAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
+__StringProto.replaceAll = function(search, replacement) {
+    var self = $this_arg();
+    if (typeof replacement === 'function') {
+        var result = "";
+        var slen = search.length;
+        var pos = 0;
+        var idx = self.indexOf(search, pos);
+        while (idx !== -1) {
+            result = result + self.substring(pos, idx) + replacement(search, idx, self);
+            pos = idx + slen;
+            idx = self.indexOf(search, pos);
+        }
+        return result + self.substring(pos);
+    }
+    var result = "";
+    var slen = search.length;
+    if (slen === 0) {
+        for (var ri = 0; ri < self.length; ri++) {
+            result = result + replacement + self.charAt(ri);
+        }
+        return result + replacement;
+    }
+    var pos = 0;
+    var idx = self.indexOf(search, pos);
+    while (idx !== -1) {
+        result = result + self.substring(pos, idx) + replacement;
+        pos = idx + slen;
+        idx = self.indexOf(search, pos);
+    }
+    return result + self.substring(pos);
+};
+__StringProto.at = function(index) {
+    var self = $this_arg();
+    if (index < 0) index = self.length + index;
+    if (index < 0 || index >= self.length) return undefined;
+    return self.charAt(index);
+};
+__StringProto.padStart = function(targetLength, padString) {
+    var self = $this_arg();
+    if (padString === undefined) padString = " ";
+    while (self.length < targetLength) {
+        self = padString + self;
+    }
+    return self.substring(self.length - targetLength);
+};
+__StringProto.padEnd = function(targetLength, padString) {
+    var self = $this_arg();
+    if (padString === undefined) padString = " ";
+    while (self.length < targetLength) {
+        self = self + padString;
+    }
+    return self.substring(0, targetLength);
+};
+__StringProto.repeat = function(count) {
+    var self = $this_arg();
+    var result = "";
+    for (var ri = 0; ri < count; ri++) result = result + self;
+    return result;
+};
+__StringProto.matchAll = function(regexp) {
+    // Stub: returns empty iterator (full regex global exec not yet implemented)
+    return { next: function() { return {value: undefined, done: true}; }};
+};
 
 var String = function(x) { if (x === undefined) return ""; return $to_string(x); };
 String.fromCharCode = function(code) { return $str_fromCharCode(code); };
@@ -502,6 +671,25 @@ var Object = {
     seal: function(obj) { return obj; },
     isFrozen: function(obj) { return false; },
     isSealed: function(obj) { return false; },
+    fromEntries: function(iterable) {
+        var obj = {};
+        for (var fi = 0; fi < iterable.length; fi++) {
+            obj[iterable[fi][0]] = iterable[fi][1];
+        }
+        return obj;
+    },
+    is: function(a, b) {
+        // Use isNaN because engine has NaN===NaN bug
+        if (typeof a === "number" && typeof b === "number") {
+            if (isNaN(a) && isNaN(b)) return true;
+            if (isNaN(a) || isNaN(b)) return false;
+            if (a === 0 && b === 0) return 1/a === 1/b;
+        }
+        return a === b;
+    },
+    hasOwn: function(obj, key) {
+        return $obj_get_prop_flags(obj, key) !== -1;
+    },
     prototype: __ObjectProto
 };
 
@@ -698,11 +886,30 @@ var Date = {
     now: function() { return $date_now(0); }
 };
 
-var Symbol = {
-    iterator: $symbol_wellknown(1),
-    toPrimitive: $symbol_wellknown(2),
-    toStringTag: $symbol_wellknown(3),
-    hasInstance: $symbol_wellknown(4)
+var __symbolRegistry = {};
+var Symbol = function(description) {
+    var sym = $symbol_alloc(0);
+    if (description !== undefined) sym.description = "" + description;
+    else sym.description = undefined;
+    return sym;
+};
+Symbol.iterator = $symbol_wellknown(1);
+Symbol.toPrimitive = $symbol_wellknown(2);
+Symbol.toStringTag = $symbol_wellknown(3);
+Symbol.hasInstance = $symbol_wellknown(4);
+Symbol.for = function(key) {
+    key = "" + key;
+    if (__symbolRegistry[key] !== undefined) return __symbolRegistry[key];
+    var s = Symbol(key);
+    __symbolRegistry[key] = s;
+    return s;
+};
+Symbol.keyFor = function(sym) {
+    var keys = Object.keys(__symbolRegistry);
+    for (var ski = 0; ski < keys.length; ski++) {
+        if (__symbolRegistry[keys[ski]] === sym) return keys[ski];
+    }
+    return undefined;
 };
 
 var isNaN = function(x) { if (x === undefined) return true; if (typeof x === "number") return $number_isNaN(x); return $number_isNaN($to_number(x)); };
@@ -929,6 +1136,39 @@ Promise.race = function(promises) {
     }
     return child;
 };
+Promise.allSettled = function(promises) {
+    var results = [];
+    var count = promises.length;
+    if (count === 0) return Promise.resolve(results);
+    for (var i = 0; i < count; i++) {
+        var p = promises[i];
+        if (p !== null && p !== undefined && typeof p === 'object' && p.__state !== undefined) {
+            if (p.__state === 0) {
+                results.push({status: "fulfilled", value: p.__value});
+            } else if (p.__state === 2) {
+                results.push({status: "rejected", reason: p.__value});
+            } else {
+                results.push({status: "pending"});
+            }
+        } else {
+            results.push({status: "fulfilled", value: p});
+        }
+    }
+    return Promise.resolve(results);
+};
+Promise.any = function(promises) {
+    var count = promises.length;
+    if (count === 0) return Promise.reject(new TypeError("All promises were rejected"));
+    for (var i = 0; i < count; i++) {
+        var p = promises[i];
+        if (p !== null && p !== undefined && typeof p === 'object' && p.__state !== undefined) {
+            if (p.__state === 0) return Promise.resolve(p.__value);
+        } else {
+            return Promise.resolve(p);
+        }
+    }
+    return Promise.reject(new TypeError("All promises were rejected"));
+};
 Promise.prototype = _PromProto;
 
 var Function = function(a, b, c, d) {
@@ -1021,6 +1261,22 @@ Map.prototype.entries = function() {
     }};
 };
 Map.prototype[Symbol.iterator] = function() { return this.entries(); };
+Map.prototype.keys = function() {
+    var keys = this.__keys;
+    var idx = 0;
+    return { next: function() {
+        if (idx < keys.length) { var v = keys[idx]; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+};
+Map.prototype.values = function() {
+    var vals = this.__vals;
+    var idx = 0;
+    return { next: function() {
+        if (idx < vals.length) { var v = vals[idx]; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+};
 Map.prototype.clear = function() {
     this.__keys = [];
     this.__vals = [];
@@ -1075,6 +1331,24 @@ Set.prototype.forEach = function(fn) {
         i = i + 1;
     }
 };
+Set.prototype.values = function() {
+    var items = this.__items;
+    var idx = 0;
+    return { next: function() {
+        if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+};
+Set.prototype.keys = function() { return this.values(); };
+Set.prototype.entries = function() {
+    var items = this.__items;
+    var idx = 0;
+    return { next: function() {
+        if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: [v, v], done: false}; }
+        return {value: undefined, done: true};
+    }};
+};
+Set.prototype[Symbol.iterator] = function() { return this.values(); };
 Set.prototype.clear = function() {
     this.__items = [];
     this.size = 0;
@@ -1188,6 +1462,59 @@ g.__compiledCount = __compiledCount;
 g._PromProto = _PromProto; g._promRes = _promRes; g._promRej = _promRej;
 g._pendingPromise = _pendingPromise; g._promResolveCb = _promResolveCb;
 g._promRejectCb = _promRejectCb;
+
+// ============================
+// Proxy
+// ============================
+var Proxy = function(target, handler) {
+    if (target === undefined || target === null) throw new TypeError("Cannot create proxy with a non-object as target");
+    if (handler === undefined || handler === null) throw new TypeError("Cannot create proxy with a non-object as handler");
+    var getTrap = typeof handler.get === "function" ? handler.get : function(t, p) { return t[p]; };
+    var setTrap = typeof handler.set === "function" ? handler.set : function(t, p, v) { t[p] = v; return true; };
+    var hasTrap = typeof handler.has === "function" ? handler.has : function(t, p) { return p in t; };
+    return $proxy_create(target, handler, getTrap, setTrap, hasTrap);
+};
+g.Proxy = Proxy;
+
+// ============================
+// Reflect
+// ============================
+var Reflect = {
+    get: function(target, prop, receiver) {
+        if (receiver === undefined) receiver = target;
+        return target[prop];
+    },
+    set: function(target, prop, value, receiver) {
+        target[prop] = value;
+        return true;
+    },
+    has: function(target, prop) {
+        return prop in target;
+    },
+    deleteProperty: function(target, prop) {
+        delete target[prop];
+        return true;
+    },
+    ownKeys: function(target) {
+        return Object.keys(target);
+    },
+    apply: function(target, thisArg, args) {
+        return $fn_apply(target, thisArg, args);
+    },
+    getPrototypeOf: function(target) {
+        return target.__proto__;
+    },
+    defineProperty: function(target, prop, desc) {
+        Object.defineProperty(target, prop, desc);
+        return true;
+    },
+    getOwnPropertyDescriptor: function(target, prop) {
+        return Object.getOwnPropertyDescriptor(target, prop);
+    },
+    isExtensible: function() { return true; },
+    preventExtensions: function() { return false; }
+};
+g.Reflect = Reflect;
 
 // Prototype internals on globalThis (needed by bridge prelude)
 g.__ArrayProto = __ArrayProto; g.__StringProto = __StringProto;

@@ -26,6 +26,28 @@ let pow (bits1: int64) (bits2: int64) : int64 = 0L
 let atan2 (bits1: int64) (bits2: int64) : int64 = 0L
 /// hypot(bits1, bits2) → bits
 let hypot (bits1: int64) (bits2: int64) : int64 = 0L
+/// asin(bits) → bits
+let asin (bits: int64) : int64 = 0L
+/// acos(bits) → bits
+let acos (bits: int64) : int64 = 0L
+/// atan(bits) → bits
+let atan (bits: int64) : int64 = 0L
+/// sinh(bits) → bits
+let sinh (bits: int64) : int64 = 0L
+/// cosh(bits) → bits
+let cosh (bits: int64) : int64 = 0L
+/// tanh(bits) → bits
+let tanh (bits: int64) : int64 = 0L
+/// log1p(bits) → bits
+let log1p (bits: int64) : int64 = 0L
+/// expm1(bits) → bits
+let expm1 (bits: int64) : int64 = 0L
+/// asinh(bits) → bits
+let asinh (bits: int64) : int64 = 0L
+/// acosh(bits) → bits
+let acosh (bits: int64) : int64 = 0L
+/// atanh(bits) → bits
+let atanh (bits: int64) : int64 = 0L
 /// int → double bits
 let fromInt (n: int64) : int64 = 0L
 /// double + double → double (bits)

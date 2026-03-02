@@ -139,7 +139,7 @@ let syncShapeTable () =
                             v
                     (nameHash, kv.Value, nameStr))
                 |> Seq.toList
-            let flags = if shape.HasProto then 1 else 0
+            let flags = (if shape.HasProto then 1 else 0) ||| (if shape.IsProxy then 2 else 0)
             let propCount = List.length propsWithHash
             if propCount <= MaxPropsPerBlock then
                 // Single block: write all descriptors
@@ -3089,6 +3089,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 
 /// Hand-assembled invoke_accessor_setter(dummy) trampoline
 /// Reads setter fn, thisArg, value from RuntimeContext fields and calls setter(value)
+/// Also handles proxy SET: if ProxyTarget != 0, calls setTrap(target, propKey, value, receiver) via fn_apply
 let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     // Context is at [R14 - contextSize]. Read setter fields from context.
@@ -3096,6 +3097,10 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     let setterFnOff = int ContextOffsets.AccessorSetterFn
     let setterThisOff = int ContextOffsets.AccessorSetterThisObj
     let setterValOff = int ContextOffsets.AccessorSetterValue
+    let proxyTargetOff = int ContextOffsets.ProxyTarget
+    let proxyPropKeyOff = int ContextOffsets.ProxyPropKey
+    let proxyReceiverOff = int ContextOffsets.ProxyReceiver
+    let allocPtrOff = int ContextOffsets.AllocPtr
 
     // Prologue
     buf.Emit(X64.push Reg.RBP)
@@ -3106,9 +3111,69 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     // Save RSP for restoration
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
-    // Load setter fn from context: [R14 - ctxSize + setterFnOff]
-    // RAX = R14, sub ctxSize, add setterFnOff → context field address
-    // Use mov rax, [r14 + disp32] where disp32 = -(ctxSize - setterFnOff)
+    // Check ProxyTarget: if non-zero, this is a proxy SET
+    let proxyTargetDisp = proxyTargetOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 proxyTargetDisp)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzNormalSetterPos = buf.Position
+    buf.Emit(X64.jeRel32 0)  // JE .normal_setter (patch later)
+
+    // ---- Proxy SET path ----
+    // Build args array [target, propKey, value, receiver] at AllocPtr
+    let allocPtrDisp = allocPtrOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 allocPtrDisp)  // RBX = AllocPtr (absolute)
+    // Array header: heapTag=4(Array), magic=0x42, length=4
+    let arrHeader = 4L ||| (0x42L <<< 8) ||| (4L <<< 16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 arrHeader))
+    buf.Emit(movMemReg32 Reg.RBX Reg.RAX)  // [RBX+0] = header
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 4y Reg.RAX)  // [RBX+4] = companion=0
+    // target at +8
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 proxyTargetDisp)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 8y Reg.RAX)
+    // propKey at +12
+    let propKeyDisp = proxyPropKeyOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 propKeyDisp)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 12y Reg.RAX)
+    // value at +16
+    let valDisp2 = setterValOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 valDisp2)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 16y Reg.RAX)
+    // receiver at +20
+    let receiverDisp = proxyReceiverOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 receiverDisp)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 20y Reg.RAX)
+    // Convert AllocPtr to heap offset for argsArray
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RBX)
+    buf.Emit(subRegReg Reg.RDX Reg.R14)  // RDX = args heap offset
+    // Bump AllocPtr past array (32 bytes aligned)
+    buf.Emit(X64.addImm32 Reg.RBX 32)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.R12 Reg.RBX)  // R12 = new AllocPtr
+    // Clear ProxyTarget to prevent re-triggering
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
+    // Call fn_apply(setTrap, handler, argsArray)
+    let fnApplyAddress = Js.IR.LowCodeGen.getFnApply()
+    let fnDisp2 = setterFnOff - ctxSize
+    let thisDisp2 = setterThisOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 fnDisp2)   // RAX = setTrap
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp2)  // RCX = handler
+    buf.Emit(X64.push Reg.RDX)   // push argsArray
+    buf.Emit(X64.push Reg.RCX)   // push thisArg (handler)
+    buf.Emit(X64.push Reg.RAX)   // push fn (setTrap)
+    if fnApplyAddress <> 0L then
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddress))
+        buf.Emit(callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    let jmpToReturnPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)  // JMP .setter_return (patch later)
+
+    // ---- Normal setter path ----
+    let normalSetterPos = buf.Position
+    buf.PatchInt32(jzNormalSetterPos + 2, normalSetterPos - (jzNormalSetterPos + 6))
+
+    // Load setter fn from context
     let fnDisp = setterFnOff - ctxSize
     buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)     // RBX = setter fn (closure heap offset)
 
@@ -3166,6 +3231,7 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     let setterReturnPos = buf.Position
     buf.PatchInt32(jnzBadSetterPos + 2, setterReturnPos - (jnzBadSetterPos + 6))
     buf.PatchInt32(jgeBadSetterPos + 2, setterReturnPos - (jgeBadSetterPos + 6))
+    buf.PatchInt32(jmpToReturnPos + 1, setterReturnPos - (jmpToReturnPos + 5))
 
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
@@ -3189,11 +3255,16 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
 
 /// Hand-assembled invoke_accessor_getter(dummy) trampoline
 /// Reads getter fn and thisArg from RuntimeContext fields and calls getter()
+/// Also handles proxy GET: if ProxyTarget != 0, calls getTrap(target, propKey, receiver) via fn_apply
 let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     let ctxSize = ContextSize
     let getterFnOff = int ContextOffsets.AccessorGetterFn
     let getterThisOff = int ContextOffsets.AccessorThisObj
+    let proxyTargetOff = int ContextOffsets.ProxyTarget
+    let proxyPropKeyOff = int ContextOffsets.ProxyPropKey
+    let proxyReceiverOff = int ContextOffsets.ProxyReceiver
+    let allocPtrOff = int ContextOffsets.AllocPtr
 
     // Prologue
     buf.Emit(X64.push Reg.RBP)
@@ -3201,6 +3272,64 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Check ProxyTarget: if non-zero, this is a proxy GET
+    let proxyTargetDisp = proxyTargetOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 proxyTargetDisp)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzNormalGetterPos = buf.Position
+    buf.Emit(X64.jeRel32 0)  // JE .normal_getter (patch later)
+
+    // ---- Proxy GET path ----
+    // Build args array [target, propKey, receiver] at AllocPtr
+    let allocPtrDisp = allocPtrOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 allocPtrDisp)  // RBX = AllocPtr (absolute)
+    // Array header: heapTag=4(Array), magic=0x42, length=3
+    let arrHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 arrHeader))
+    buf.Emit(movMemReg32 Reg.RBX Reg.RAX)  // [RBX+0] = header
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 4y Reg.RAX)  // [RBX+4] = companion=0
+    // target at +8
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 proxyTargetDisp)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 8y Reg.RAX)
+    // propKey at +12
+    let propKeyDisp = proxyPropKeyOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 propKeyDisp)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 12y Reg.RAX)
+    // receiver at +16
+    let receiverDisp = proxyReceiverOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 receiverDisp)
+    buf.Emit(movMemDisp8Reg32 Reg.RBX 16y Reg.RAX)
+    // Convert AllocPtr to heap offset for argsArray
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RBX)
+    buf.Emit(subRegReg Reg.RDX Reg.R14)  // RDX = args heap offset
+    // Bump AllocPtr past array (24 bytes aligned)
+    buf.Emit(X64.addImm32 Reg.RBX 24)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.R12 Reg.RBX)  // R12 = new AllocPtr
+    // Clear ProxyTarget to prevent re-triggering
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
+    // Call fn_apply(getTrap, handler, argsArray)
+    let fnApplyAddress = Js.IR.LowCodeGen.getFnApply()
+    let fnDisp2 = getterFnOff - ctxSize
+    let thisDisp2 = getterThisOff - ctxSize
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 fnDisp2)   // RAX = getTrap
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp2)  // RCX = handler
+    buf.Emit(X64.push Reg.RDX)   // push argsArray
+    buf.Emit(X64.push Reg.RCX)   // push thisArg (handler)
+    buf.Emit(X64.push Reg.RAX)   // push fn (getTrap)
+    if fnApplyAddress <> 0L then
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddress))
+        buf.Emit(callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    let jmpToReturnPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)  // JMP .getter_return (patch later)
+
+    // ---- Normal getter path ----
+    let normalGetterPos = buf.Position
+    buf.PatchInt32(jzNormalGetterPos + 2, normalGetterPos - (jzNormalGetterPos + 6))
 
     // Load getter fn and thisArg from context
     let fnDisp = getterFnOff - ctxSize
@@ -3250,6 +3379,7 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     let getterReturnPos = buf.Position
     buf.PatchInt32(jnzBadGetterPos + 2, getterReturnPos - (jnzBadGetterPos + 6))
     buf.PatchInt32(jgeBadGetterPos + 2, getterReturnPos - (jgeBadGetterPos + 6))
+    buf.PatchInt32(jmpToReturnPos + 1, getterReturnPos - (jmpToReturnPos + 5))
 
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
@@ -3343,7 +3473,7 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
 
     // Save updated R12 (AllocPtr) back to context[0]
-    // contextPtr = R14 - ctxSize + 0 = R14 - 304. AllocPtr at offset 0.
+    // contextPtr = R14 - ctxSize + 0. AllocPtr at offset 0.
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
     buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
 

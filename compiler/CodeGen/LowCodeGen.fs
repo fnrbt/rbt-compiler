@@ -40,6 +40,17 @@ let private libmCbrt  = lazy (getLibmAddr "cbrt")
 let private libmPow   = lazy (getLibmAddr "pow")
 let private libmAtan2 = lazy (getLibmAddr "atan2")
 let private libmHypot = lazy (getLibmAddr "hypot")
+let private libmAsin  = lazy (getLibmAddr "asin")
+let private libmAcos  = lazy (getLibmAddr "acos")
+let private libmAtan  = lazy (getLibmAddr "atan")
+let private libmSinh  = lazy (getLibmAddr "sinh")
+let private libmCosh  = lazy (getLibmAddr "cosh")
+let private libmTanh  = lazy (getLibmAddr "tanh")
+let private libmLog1p = lazy (getLibmAddr "log1p")
+let private libmExpm1 = lazy (getLibmAddr "expm1")
+let private libmAsinh = lazy (getLibmAddr "asinh")
+let private libmAcosh = lazy (getLibmAddr "acosh")
+let private libmAtanh = lazy (getLibmAddr "atanh")
 
 /// Register allocation: VReg -> physical location
 type Location =
@@ -92,7 +103,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 304
+let contextSize = 328
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -1159,13 +1170,23 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         when (match intr with
               | FloatSin | FloatCos | FloatTan
               | FloatLog | FloatLog2 | FloatLog10
-              | FloatExp | FloatCbrt -> true | _ -> false) ->
+              | FloatExp | FloatCbrt
+              | FloatAsin | FloatAcos | FloatAtan
+              | FloatSinh | FloatCosh | FloatTanh
+              | FloatLog1p | FloatExpm1
+              | FloatAsinh | FloatAcosh | FloatAtanh -> true | _ -> false) ->
         let funcAddr =
             match intr with
             | FloatSin -> libmSin.Value | FloatCos -> libmCos.Value
             | FloatTan -> libmTan.Value | FloatLog -> libmLog.Value
             | FloatLog2 -> libmLog2.Value | FloatLog10 -> libmLog10.Value
             | FloatExp -> libmExp.Value | FloatCbrt -> libmCbrt.Value
+            | FloatAsin -> libmAsin.Value | FloatAcos -> libmAcos.Value
+            | FloatAtan -> libmAtan.Value | FloatSinh -> libmSinh.Value
+            | FloatCosh -> libmCosh.Value | FloatTanh -> libmTanh.Value
+            | FloatLog1p -> libmLog1p.Value | FloatExpm1 -> libmExpm1.Value
+            | FloatAsinh -> libmAsinh.Value | FloatAcosh -> libmAcosh.Value
+            | FloatAtanh -> libmAtanh.Value
             | _ -> 0L
         let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
         let extraStack = if callerSaved.Length % 2 = 1 then 8 else 0
@@ -3228,10 +3249,59 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Instr(X64.subImm32 Reg.RDX 7)
                         ])
                     ("ic_sentinel_chk", Br(Cond.CZero Reg.RDX, "ic_accessor", "ic_miss_normal"))
-                    ("ic_accessor", seqList (
+                    ("ic_accessor", seqList [
+                            // Check ProxyTarget — if non-zero, this is a proxy get dispatch
+                            loadContextField Reg.RDX 304   // ProxyTarget offset
+                            Instr(X64.testRegReg Reg.RDX Reg.RDX)
+                        ])
+                    ("ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), "ic_proxy_get", "ic_accessor_normal"))
+                    ("ic_proxy_get", seqList (
                         [
-                            // Accessor property: call the getter function
-                            // Read getter fn + this from context
+                            // Proxy get: call getTrap(target, propKey, receiver) via fn_apply
+                            // Build args array: [target, propKey, receiver] at heap alloc ptr
+                            loadContextField Reg.RAX 0   // AllocPtr
+                            // Array header: heapTag=4(Array), magic=0x42, length=3
+                            Instr(X64.movImm64 Reg.RCX (uint64 (4L ||| (0x42L <<< 8) ||| (3L <<< 16))))
+                            Instr(movMemReg32 Reg.RAX Reg.RCX)              // store header at [RAX]
+                            Instr(X64.movImm64 Reg.RCX 0UL)
+                            Instr(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)      // companion = null(0) at [RAX+4]
+                            // Elements: target at +8, propKey at +12, receiver at +16
+                            loadContextField Reg.RCX 304  // ProxyTarget
+                            Instr(movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
+                            loadContextField Reg.RCX 312  // ProxyPropKey
+                            Instr(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+                            loadContextField Reg.RCX 320  // ProxyReceiver
+                            Instr(movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
+                            // Convert allocPtr to heap offset for args array value
+                            Instr(subRegReg Reg.RAX Reg.R14)
+                            Instr(X64.movRegReg Reg.RDX Reg.RAX)  // RDX = argsArray (heap offset)
+                            // Bump AllocPtr past the array (24 bytes)
+                            loadContextField Reg.RAX 0
+                            Instr(X64.addImm32 Reg.RAX 24)
+                            storeContextField 0 Reg.RAX
+                            Instr(X64.movRegReg allocPtrReg Reg.RAX)
+                            // Clear ProxyTarget to prevent re-triggering
+                            Instr(X64.movImm64 Reg.RCX 0UL)
+                            storeContextField 304 Reg.RCX
+                            // Call fn_apply(fn=getTrap, thisArg=handler, argsArray)
+                            loadContextField Reg.RAX 256   // AccessorGetterFn (getTrap fn)
+                            loadContextField Reg.RCX 264   // AccessorThisObj (handler)
+                            Instr(X64.push Reg.RDX)        // push argsArray
+                            Instr(X64.push Reg.RCX)        // push thisArg (handler)
+                            Instr(X64.push Reg.RAX)        // push fn (getTrap)
+                            if fnApplyAddr <> 0L then CallAddr fnApplyAddr
+                            else Instr(X64.movImm64 Reg.RAX 3UL)
+                            Instr(X64.addImm32 Reg.RSP 24)
+                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        ] @ restoreInstrs @ [
+                            loadContextField allocPtrReg 0
+                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                            storeTo ctx loc
+                            Goto "ic_done"
+                        ]))
+                    ("ic_accessor_normal", seqList (
+                        [
+                            // Normal accessor: call the getter function
                             loadContextField Reg.RAX 256   // AccessorGetterFn offset
                             loadContextField Reg.RCX 264   // AccessorThisObj offset
                             Instr(X64.movImm64 Reg.RDX 3UL)  // undefined (no args array)

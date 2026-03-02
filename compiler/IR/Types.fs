@@ -35,6 +35,10 @@ type Intrinsic =
     | FloatSin | FloatCos | FloatTan
     | FloatLog | FloatLog2 | FloatLog10 | FloatExp
     | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot
+    | FloatAsin | FloatAcos | FloatAtan
+    | FloatSinh | FloatCosh | FloatTanh
+    | FloatLog1p | FloatExpm1
+    | FloatAsinh | FloatAcosh | FloatAtanh
     | FloatFromInt       // int → double bits
     | FloatAdd | FloatSub | FloatMul | FloatDiv  // binary float arithmetic
     | FloatToInt         // truncate double to int64

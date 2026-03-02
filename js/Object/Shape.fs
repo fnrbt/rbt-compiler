@@ -31,6 +31,8 @@ type Shape = {
     SlotCount: int
     /// True if slot 0 is reserved for [[Prototype]] (not in PropertyMap)
     HasProto: bool
+    /// True if this is a proxy shape (PROXY flag, bit 1 in descriptor flags)
+    IsProxy: bool
 }
 
 /// Shape registry manages shape allocation and transitions
@@ -56,6 +58,7 @@ type ShapeRegistry() =
             PropertyMap = Dictionary()
             SlotCount = 0
             HasProto = false
+            IsProxy = false
         }
         shapes.[shapeId] <- shape
         shape
@@ -74,6 +77,7 @@ type ShapeRegistry() =
             PropertyMap = Dictionary()
             SlotCount = 1  // slot 0 reserved for proto
             HasProto = true
+            IsProxy = false
         }
         shapes.[shapeId] <- shape
         shape
@@ -94,6 +98,26 @@ type ShapeRegistry() =
             PropertyMap = propertyMap
             SlotCount = 1
             HasProto = false
+            IsProxy = false
+        }
+        shapes.[shapeId] <- shape
+        shape
+
+    /// Proxy shape: PROXY flag set (bit 1), 6 slots for internal proxy state
+    /// Slot layout: [0]=__proto__(null), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap
+    let proxyShape =
+        let shapeId = (nextCounter <<< 8) ||| heapTagObject
+        nextCounter <- nextCounter + 1L
+        let shape = {
+            Id = shapeId
+            Parent = None
+            PropertyName = None
+            PropertyIndex = -1
+            Transitions = Dictionary()
+            PropertyMap = Dictionary()
+            SlotCount = 6
+            HasProto = false
+            IsProxy = true
         }
         shapes.[shapeId] <- shape
         shape
@@ -101,6 +125,7 @@ type ShapeRegistry() =
     member _.EmptyShape = emptyShape
     member _.ProtoBaseShape = protoBaseShape
     member _.FuncProtoCompanionShape = funcProtoCompanionShape
+    member _.ProxyShape = proxyShape
 
     /// Sync the managed counter with JIT runtime's ShapeCount to avoid ID collisions.
     /// JIT builtins (e.g., obj_set_prop) allocate shapes at runtime using ShapeCount,
@@ -171,6 +196,7 @@ type ShapeRegistry() =
                     PropertyMap = newPropertyMap
                     SlotCount = fromShape.SlotCount + 1
                     HasProto = fromShape.HasProto
+                    IsProxy = false
                 }
 
                 shapes.[newShape.Id] <- newShape

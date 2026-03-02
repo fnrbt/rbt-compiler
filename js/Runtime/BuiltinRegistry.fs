@@ -294,7 +294,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Context field setter ($context_set resolves slot name at compile time)
         // =========================================================================
         define "context_set" <@ fun (offset: Val) (value: Val) ->
-            store64i (contextBase() + int64 offset) (int64 value) |> ignore
+            store64i (contextBase() + int64 (decodeSmi offset)) (int64 value) |> ignore
             3  // undefined
         @>
 
@@ -2188,7 +2188,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 1L then
                     // Heap string pass-through
                     value
-                elif heapTag = 4L || heapTag = 5L then
+                elif heapTag = 5L then
+                    // Heap-allocated symbol: generate internal key "@@s<ptr>"
+                    let mutable n = int64 value
+                    if n < 0L then n <- -n
+                    let mutable digitCount = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then digitCount <- 1L
+                    else
+                        while tmp > 0L do
+                            digitCount <- digitCount + 1L
+                            tmp <- tmp / 10L
+                    let newStr = Str.create (3L + digitCount)
+                    Str.set newStr 0L 64L  // '@'
+                    Str.set newStr 1L 64L  // '@'
+                    Str.set newStr 2L 115L // 's'
+                    let mutable pos = 3L + digitCount - 1L
+                    if n = 0L then
+                        Str.set newStr 3L 48L  // '0'
+                    else
+                        while n > 0L do
+                            Str.set newStr pos (n % 10L + 48L)
+                            n <- n / 10L
+                            pos <- pos - 1L
+                    Str.finish newStr
+                elif heapTag = 4L then
                     // Array default stringification follows Array#join(",")
                     let a = Arr.open_ value
                     let len = Arr.length a
@@ -5349,6 +5373,205 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Num.create (FloatI.hypot aBits bBits)
         @>
 
+        // Math.asin (unary)
+        define "math_asin" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.asin (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.asin (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.acos (unary)
+        define "math_acos" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.acos (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.acos (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.atan (unary)
+        define "math_atan" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.atan (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.atan (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.sinh (unary)
+        define "math_sinh" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.sinh (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.sinh (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.cosh (unary)
+        define "math_cosh" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.cosh (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.cosh (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.tanh (unary)
+        define "math_tanh" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.tanh (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.tanh (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.log1p (unary)
+        define "math_log1p" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.log1p (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.log1p (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.expm1 (unary)
+        define "math_expm1" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.expm1 (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.expm1 (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.asinh (unary)
+        define "math_asinh" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.asinh (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.asinh (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.acosh (unary)
+        define "math_acosh" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.acosh (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.acosh (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.atanh (unary)
+        define "math_atanh" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                let n = decodeSmi x
+                Num.create (FloatI.atanh (FloatI.fromInt n))
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                if load8i absX = 0L then
+                    Num.create (FloatI.atanh (Num.bits absX))
+                else x
+            else x
+        @>
+
+        // Math.clz32 — count leading zeros of 32-bit integer
+        define "math_clz32" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            let n =
+                if tag = 1 then decodeSmi x
+                elif tag = 0 && x <> 0 then
+                    let absX = toAbsolute x
+                    if load8i absX = 0L then int32 (FloatI.toInt (Num.bits absX)) else 0
+                else 0
+            // Count leading zeros of lower 32 bits
+            if n = 0 then mkSmi 32
+            else
+                let mutable count = 0
+                let mutable v = n
+                if v &&& 0x7FFF0000 = 0 && v >= 0 then count <- count + 16; v <- v <<< 16
+                elif v < 0 then count <- 0  // bit 31 is set
+                else
+                    if v &&& 0x7F000000 = 0 && v >= 0 then count <- count + 8; v <- v <<< 8
+                    if v &&& 0x70000000 = 0 && v >= 0 then count <- count + 4; v <- v <<< 4
+                    if v &&& 0x40000000 = 0 && v >= 0 then count <- count + 2; v <- v <<< 2
+                    if v &&& 0x40000000 = 0 && v >= 0 then count <- count + 1
+                mkSmi count
+        @>
+
+        // Math.imul — 32-bit integer multiply
+        define "math_imul" <@ fun (a: Val) (b: Val) ->
+            let aTag = a &&& 7
+            let bTag = b &&& 7
+            let aVal =
+                if aTag = 1 then decodeSmi a
+                elif aTag = 0 && a <> 0 then
+                    let absA = toAbsolute a
+                    if load8i absA = 0L then int32 (FloatI.toInt (Num.bits absA)) else 0
+                else 0
+            let bVal =
+                if bTag = 1 then decodeSmi b
+                elif bTag = 0 && b <> 0 then
+                    let absB = toAbsolute b
+                    if load8i absB = 0L then int32 (FloatI.toInt (Num.bits absB)) else 0
+                else 0
+            // 32-bit multiply (overflow wraps naturally in int32)
+            let result = aVal * bVal
+            mkSmi result
+        @>
+
         // =========================================================================
         // Object method builtins
         // =========================================================================
@@ -5381,9 +5604,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif id = 3 then Str.literal "@@3"
                 elif id = 4 then Str.literal "@@4"
                 else Str.literal "@@0"
+            elif tag = 0 && sym <> 0 then
+                // Heap-allocated symbol: generate "@@s<ptr>" key using pointer as unique ID
+                // Prefix "@@s" (3 chars) + decimal digits of pointer value
+                let mutable n = int64 sym
+                if n < 0L then n <- -n
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                let newStr = Str.create (3L + digitCount)
+                Str.set newStr 0L 64L  // '@'
+                Str.set newStr 1L 64L  // '@'
+                Str.set newStr 2L 115L // 's'
+                let mutable pos = 3L + digitCount - 1L
+                if n = 0L then
+                    Str.set newStr 3L 48L  // '0'
+                else
+                    while n > 0L do
+                        Str.set newStr pos (n % 10L + 48L)
+                        n <- n / 10L
+                        pos <- pos - 1L
+                Str.finish newStr
             else
                 Str.literal "@@0"
         @>
+
 
         // __ptr_to_string: convert any tagged value to a unique string key
         // Used for WeakMap/WeakSet where object identity is the key
@@ -5664,6 +5913,47 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             toOffset objAddr
         @>
 
+        // symbol_alloc: allocate a Symbol object (heapTag=5, same shape system as objects)
+        define "symbol_alloc" <@ fun (dummy: Val) ->
+            let objAddr = allocPtr()
+            // Header: heapTag=5 (Symbol), magic=0x42, slotCount=126 (512-byte alloc)
+            store32i objAddr (int32 (5L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+            store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape
+            // Zero-initialize all slots
+            let mutable zi = 8L
+            while zi < 512L do
+                store64i (objAddr + zi) 0L |> ignore
+                zi <- zi + 8L
+            // Slot 0 = null (no prototype for symbols)
+            store32i (objAddr + 8L) 2 |> ignore  // null
+            allocPtrSet (objAddr + 512L) |> ignore
+            toOffset objAddr
+        @>
+
+        // proxy_create: allocate a Proxy object with PROXY shape
+        // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap
+        let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
+        define "proxy_create" <@ fun (target: Val) (handler: Val) (getTrap: Val) (setTrap: Val) (hasTrap: Val) ->
+            let objAddr = allocPtr()
+            // Header: heapTag=2 (Object), magic=0x42, slotCount=126 (512-byte alloc)
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+            store32i (objAddr + 4L) proxyShapeId |> ignore  // proxy shape (PROXY flag)
+            // Zero-initialize all slots
+            let mutable zi = 8L
+            while zi < 512L do
+                store64i (objAddr + zi) 0L |> ignore
+                zi <- zi + 8L
+            // Fill proxy slots
+            store32i (objAddr + 8L) 2 |> ignore     // slot 0: __proto__ = null
+            store32i (objAddr + 12L) target |> ignore // slot 1: target
+            store32i (objAddr + 16L) handler |> ignore // slot 2: handler
+            store32i (objAddr + 20L) getTrap |> ignore // slot 3: handler.get trap
+            store32i (objAddr + 24L) setTrap |> ignore // slot 4: handler.set trap
+            store32i (objAddr + 28L) hasTrap |> ignore // slot 5: handler.has trap
+            allocPtrSet (objAddr + 512L) |> ignore
+            toOffset objAddr
+        @>
+
         // obj_get_prototype: read __proto__ from slot 0
         // For objects created with Object.create(proto), slot 0 holds the prototype
         define "obj_get_prototype" <@ fun (obj: Val) ->
@@ -5671,7 +5961,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if tag = 0 && obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
-                if heapTag = 2L || heapTag = 3L || heapTag = 4L then
+                if heapTag = 2L || heapTag = 3L || heapTag = 4L || heapTag = 5L then
                     // Read slotCount from uniform header (byte 2-3, little-endian)
                     let slotCountLow = load8i (absObj + 2L)
                     if slotCountLow > 0L then

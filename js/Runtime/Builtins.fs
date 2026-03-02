@@ -178,6 +178,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
+    let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))
+    let proxyPropKeyOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyPropKey"))
+    let proxyReceiverOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyReceiver"))
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -211,7 +214,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     ptr <- fwd + QMarkers.heapBase()
                     headerWord <- int64 (load32i ptr)
                     tag <- headerWord &&& 0xFFL
-                if tag = 4L || tag = 5L then
+                if tag = 4L then
                     // Array: check for .length intrinsic, then Array.prototype
                     if propHash = lengthHash then
                         // Array header is packed: [tag:16|length:16] at offset 0.
@@ -383,6 +386,25 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     store32i(icDataAddr + icByteOffsetOffset) 8 |> ignore
                     store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
                 protoVal
+            elif (shapeFlags &&& 2L) <> 0L then
+                // PROXY object: dispatch to handler.get trap
+                // Proxy slots: [0]=proto, [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap
+                let getTrap = int64 (load32i(ptr + 20L))  // slot 3
+                if getTrap <> 3L && getTrap &&& 7L = 0L && getTrap <> 0L then
+                    // getTrap is a function: store in context for trampoline
+                    let target = int64 (load32i(ptr + 12L))  // slot 1
+                    let handler = int64 (load32i(ptr + 16L))  // slot 2
+                    // Read property name string from IC data at offset 72
+                    let propNameStr = int64 (load32i(icDataAddr + 72L))
+                    store64i(ctxAddr + accessorGetterFnOffset) getTrap |> ignore
+                    store64i(ctxAddr + accessorThisObjOffset) handler |> ignore
+                    store64i(ctxAddr + proxyTargetOffset) target |> ignore
+                    store64i(ctxAddr + proxyPropKeyOffset) propNameStr |> ignore
+                    store64i(ctxAddr + proxyReceiverOffset) obj |> ignore
+                    0x7L  // accessor sentinel → triggers getter trampoline
+                else
+                    // No get trap: access property on target directly
+                    3L  // undefined (simplified — full Reflect.get not implemented)
             else
 
             // Scan own property descriptors (iterative)
@@ -960,6 +982,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
     let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
     let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
+    let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))
+    let proxyPropKeyOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyPropKey"))
+    let proxyReceiverOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyReceiver"))
     // Shape transition cache: stored in tail of each 32KB shape descriptor
     // Layout at offset 32256: [TransitionCount:i32][pad:i32][Entry0:16B][Entry1:16B]...
     // Each entry: [NameHash:i64][ChildShapeTableIdx:i64]
@@ -1424,6 +1449,26 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             if protoWritten = 1L then value
             else
 
+            // Check PROXY flag (bit 1 in shape flags)
+            let curFlags2 = int64 (load32i(curDescAddr + flagsFieldOffset))
+            if (curFlags2 &&& 2L) <> 0L then
+                // PROXY SET: dispatch to handler.set trap
+                // Proxy slots: [0]=proto, [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap
+                let setTrap = int64 (load32i(absPtr + 24L))  // slot 4
+                if setTrap <> 3L && setTrap &&& 7L = 0L && setTrap <> 0L then
+                    let target = int64 (load32i(absPtr + 12L))  // slot 1
+                    let handler = int64 (load32i(absPtr + 16L))  // slot 2
+                    store64i(ctxAddr + accessorSetterFnOffset) setTrap |> ignore
+                    store64i(ctxAddr + accessorSetterThisObjOffset) handler |> ignore
+                    store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                    store64i(ctxAddr + proxyTargetOffset) target |> ignore
+                    store64i(ctxAddr + proxyPropKeyOffset) nameStr |> ignore
+                    store64i(ctxAddr + proxyReceiverOffset) obj |> ignore
+                    0x7L  // accessor sentinel → triggers setter trampoline
+                else
+                    3L  // no set trap: undefined
+            else
+
             // Compute hash of "__set_" + property name for setter lookup
             let setterPrefixHash =
                 let hc0 = (~~~0x340d631b7bdddcdaL ^^^ 95L) * 0x100000001b3L  // '_'
@@ -1739,6 +1784,11 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let companionSlots3 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize3 = (8L + companionSlots3 * 4L + 7L) &&& ~~~7L
     let maxPB = int64 MaxPropsPerBlock
+    let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
+    let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
+    let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))
+    let proxyPropKeyOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyPropKey"))
+    let proxyReceiverOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyReceiver"))
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -1882,6 +1932,24 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                         let tableIndex = shapeId >>> 8
                         let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                         let descAddr = shapeTableBase + tableIndex * shapeDescSize
+
+                        // Check PROXY flag (bit 1 in shape flags)
+                        let shapeFlags3 = int64 (load32i(descAddr + flagsFieldOffset))
+                        if (shapeFlags3 &&& 2L) <> 0L then
+                            // Proxy object — dispatch to get trap via sentinel
+                            let getTrap = int64 (load32i(absPtr + 20L))
+                            if getTrap <> 3L && (getTrap &&& 7L) = 0L && getTrap <> 0L then
+                                let proxyTarget = int64 (load32i(absPtr + 12L))
+                                let handler = int64 (load32i(absPtr + 16L))
+                                store64i(ctxAddr + accessorGetterFnOffset) getTrap |> ignore
+                                store64i(ctxAddr + accessorThisObjOffset) handler |> ignore
+                                store64i(ctxAddr + proxyTargetOffset) proxyTarget |> ignore
+                                store64i(ctxAddr + proxyPropKeyOffset) nameStr |> ignore
+                                store64i(ctxAddr + proxyReceiverOffset) obj |> ignore
+                                0x7L
+                            else 3L
+                        else
+
                         let propCount = int64 (load32i(descAddr + propCountFieldOffset))
 
                         // Iterative own-property search
@@ -2620,7 +2688,7 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     let fwd = int64 (load32i(absPtr + 4L))
                     absPtr <- fwd + QMarkers.heapBase()
                     heapTag <- load8i absPtr
-                if heapTag = 4L || heapTag = 5L then
+                if heapTag = 4L then
                     // Array: return string keys "0", "1", ..., "n-1"
                     let arrLen = (int64 (load32i absPtr)) >>> 16
                     let arr = Arr.create arrLen

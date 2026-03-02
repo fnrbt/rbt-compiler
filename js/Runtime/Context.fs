@@ -123,6 +123,10 @@ type RuntimeContext =
     val mutable AccessorSetterFn: int64        // [280:8] Setter function (heap offset) for accessor sentinel
     val mutable AccessorSetterThisObj: int64   // [288:8] This object (heap offset) for setter accessor
     val mutable AccessorSetterValue: int64     // [296:8] Value to pass to setter function
+    // Proxy dispatch fields
+    val mutable ProxyTarget: int64             // [304:8] Proxy target object (0 = not in proxy dispatch)
+    val mutable ProxyPropKey: int64            // [312:8] Property name string for proxy trap call
+    val mutable ProxyReceiver: int64           // [320:8] Proxy receiver (the proxy itself)
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -174,6 +178,10 @@ module ContextOffsets =
     let AccessorSetterFn = 280L
     let AccessorSetterThisObj = 288L
     let AccessorSetterValue = 296L
+    // Proxy dispatch
+    let ProxyTarget = 304L
+    let ProxyPropKey = 312L
+    let ProxyReceiver = 320L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -190,7 +198,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 304
+let ContextSize = 328
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

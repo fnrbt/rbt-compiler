@@ -1516,6 +1516,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                    | "sqrt" -> FloatSqrt | "sin" -> FloatSin | "cos" -> FloatCos
                    | "tan" -> FloatTan | "log" -> FloatLog | "log2" -> FloatLog2
                    | "log10" -> FloatLog10 | "exp" -> FloatExp | "cbrt" -> FloatCbrt
+                   | "asin" -> FloatAsin | "acos" -> FloatAcos | "atan" -> FloatAtan
+                   | "sinh" -> FloatSinh | "cosh" -> FloatCosh | "tanh" -> FloatTanh
+                   | "log1p" -> FloatLog1p | "expm1" -> FloatExpm1
+                   | "asinh" -> FloatAsinh | "acosh" -> FloatAcosh | "atanh" -> FloatAtanh
                    | "fromInt" -> FloatFromInt | "toInt" -> FloatToInt
                    | _ -> failwithf "Unknown Float method: %s" mi.Name
         (HL.Intrinsic(intr, [argImp]), TInt64, env')

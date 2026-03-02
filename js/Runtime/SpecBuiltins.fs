@@ -71,6 +71,7 @@ module TypeofStrings =
     let mutable undefinedPtr: Val = 0
     let mutable objectPtr: Val = 0
     let mutable functionPtr: Val = 0
+    let mutable symbolPtr: Val = 0
 
 // ============================================================================
 // Heap tag constants (as int64 for QuoteLang)
@@ -82,6 +83,7 @@ module HeapTagI64 =
     let Object = 2L
     let Function = 3L
     let Array = 4L
+    let Symbol = 5L
 
 // ============================================================================
 // IEEE 754 Float64 Bit Manipulation
@@ -280,6 +282,8 @@ let register () =
                     TypeofStrings.stringPtr
                 elif objTag = HeapTagI64.Function then
                     TypeofStrings.functionPtr
+                elif objTag = HeapTagI64.Symbol then
+                    TypeofStrings.symbolPtr
                 else
                     // Object or Array
                     TypeofStrings.objectPtr
@@ -488,3 +492,4 @@ let initTypeofStrings (heap: Js.Runtime.Heap.Heap) =
     TypeofStrings.undefinedPtr <- int32 (heap.AllocPermanentString("undefined"))
     TypeofStrings.objectPtr <- int32 (heap.AllocPermanentString("object"))
     TypeofStrings.functionPtr <- int32 (heap.AllocPermanentString("function"))
+    TypeofStrings.symbolPtr <- int32 (heap.AllocPermanentString("symbol"))
