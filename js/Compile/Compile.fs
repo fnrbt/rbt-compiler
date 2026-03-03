@@ -1321,6 +1321,8 @@ let mutable private domSetInnerHtmlHandler: (int -> string -> bool) option = Non
 let mutable private domQuerySelectorHandler: (string -> int) option = None
 let mutable private domMatchesHandler: (int -> string -> bool) option = None
 let mutable private domQuerySelectorAllNthHandler: (int -> string -> int -> int) option = None
+let mutable private domInsertAdjacentHtmlHandler: (int -> string -> string -> bool) option = None
+let mutable private domGetAttributeNamesHandler: (int -> string) option = None
 
 /// Host hooks used by DOM bridge builtins.
 let setDomSetAttrByIdHandler (handler: (string -> string -> string -> bool) option) =
@@ -1397,6 +1399,10 @@ let setDomMatchesHandler (handler: (int -> string -> bool) option) =
     domMatchesHandler <- handler
 let setDomQuerySelectorAllNthHandler (handler: (int -> string -> int -> int) option) =
     domQuerySelectorAllNthHandler <- handler
+let setDomInsertAdjacentHtmlHandler (handler: (int -> string -> string -> bool) option) =
+    domInsertAdjacentHtmlHandler <- handler
+let setDomGetAttributeNamesHandler (handler: (int -> string) option) =
+    domGetAttributeNamesHandler <- handler
 
 let domValueToString (raw: int64) =
     Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 raw))
@@ -1940,6 +1946,34 @@ let private domQuerySelectorAllNthCallback (rootHandleVal: int64) (selectorVal: 
     with _ ->
         domFailInt()
 
+let private domInsertAdjacentHtmlCallback (handleVal: int64) (positionVal: int64) (htmlVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let position = domValueToString positionVal
+            let html = domValueToString htmlVal
+            let ok =
+                match domInsertAdjacentHtmlHandler with
+                | Some handler -> handler handle position html
+                | None -> false
+            domBool ok
+        | None -> domFailBool()
+    with _ ->
+        domFailBool()
+
+let private domGetAttributeNamesCallback (handleVal: int64) : int64 =
+    try
+        match domValueToInt32 handleVal with
+        | Some handle ->
+            let names =
+                match domGetAttributeNamesHandler with
+                | Some handler -> handler handle
+                | None -> ""
+            domString names
+        | None -> domString ""
+    with _ ->
+        domString ""
+
 let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
@@ -2081,6 +2115,8 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin1 jit "bridge_querySelector" (DomUnaryDelegate(domQuerySelectorCallback))
         registerDomBuiltin2 jit "bridge_matches" (DomBinaryDelegate(domMatchesCallback))
         registerDomBuiltin3 jit "bridge_querySelectorAllNth" (DomTernaryDelegate(domQuerySelectorAllNthCallback))
+        registerDomBuiltin3 jit "bridge_insertAdjacentHTML" (DomTernaryDelegate(domInsertAdjacentHtmlCallback))
+        registerDomBuiltin1 jit "bridge_getAttributeNames" (DomUnaryDelegate(domGetAttributeNamesCallback))
 
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
