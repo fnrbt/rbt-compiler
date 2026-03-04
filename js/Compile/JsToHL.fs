@@ -2081,9 +2081,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let one = HL.Const((1L <<< 3) ||| 1L)
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var iterTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var iterTmp) (HL.Var idxTmp)
-        // For ForExisting, write through globalThis if variable is not locally declared
+        // Write the iteration variable. For ForExisting or ForVar that lives on
+        // globalThis, write through globalThis so the body (which reads from
+        // globalThis) sees the value. ForLet/ForConst are block-scoped and
+        // always use the renamed local variable directly.
         let assignCode =
-            if isExisting then
+            if isLetConst then
+                // let/const: always write to the block-scoped renamed variable
+                [HL.Set(hlVarName, valExpr)]
+            elif isExisting then
                 match Map.tryFind varName ctx.Renames with
                 | Some freshName ->
                     [HL.Set(freshName, valExpr)]
@@ -2094,6 +2100,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     // Global or undeclared: write through globalThis
                     let valTmp = fresh ctx "fival"
                     [HL.Set(valTmp, valExpr)] @ emitGlobalVarWrite ctx varName (HL.Var valTmp)
+            else if Set.contains varName ctx.GlobalVarNames then
+                // ForVar at top-level: var is on globalThis, must write through globalThis
+                let valTmp = fresh ctx "fival"
+                [HL.Set(valTmp, valExpr)] @ emitGlobalVarWrite ctx varName (HL.Var valTmp)
             else
                 [HL.Set(hlVarName, valExpr)]
         let result = HL.seqList (opre @ [
@@ -2135,6 +2145,24 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var arrTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
         // For..of iterates array-like — just index from 0 to length
+        let isExisting = match varDecl with ForExisting _ -> true | _ -> false
+        let ofAssignCode =
+            if isLetConst then
+                [HL.Set(hlVarName, valExpr)]
+            elif isExisting then
+                match Map.tryFind varName ctx.Renames with
+                | Some freshName -> [HL.Set(freshName, valExpr)]
+                | None ->
+                if Set.contains varName ctx.DeclaredVars && not (Set.contains varName ctx.GlobalVarNames) then
+                    [HL.Set(Id.src varName, valExpr)]
+                else
+                    let valTmp = fresh ctx "foval"
+                    [HL.Set(valTmp, valExpr)] @ emitGlobalVarWrite ctx varName (HL.Var valTmp)
+            else if Set.contains varName ctx.GlobalVarNames then
+                let valTmp = fresh ctx "foval"
+                [HL.Set(valTmp, valExpr)] @ emitGlobalVarWrite ctx varName (HL.Var valTmp)
+            else
+                [HL.Set(hlVarName, valExpr)]
         let result = HL.seqList (ipre @ [
             HL.Set(arrTmp, iter)
         ] @ lenPre @ [
@@ -2142,8 +2170,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
             HL.Loop(HL.seqList [
                 HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
-                    HL.seqList (valPre @ [
-                        HL.Set(hlVarName, valExpr)
+                    HL.seqList (valPre @ ofAssignCode @ [
                         bodyCode
                         HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
                         HL.Continue 0
