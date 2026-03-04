@@ -28,6 +28,13 @@ open Js.IR.Ident
 module Id = Js.IR.Ident
 
 // ============================================================================
+// Baseline JIT Mode Flag
+// ============================================================================
+
+/// When true, use baseline JIT for initial compilation (fast compile, slower code)
+let mutable useBaselineJIT = false
+
+// ============================================================================
 // Builtin Registry Bridge
 // ============================================================================
 
@@ -337,6 +344,9 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        let gc0b = System.GC.CollectionCount(0)
+        let gc1b = System.GC.CollectionCount(1)
+        let gc2b = System.GC.CollectionCount(2)
         let sw = System.Diagnostics.Stopwatch.StartNew()
         eprintfn "[compile-main] stage=cps"
         let cpsProg = compileModuleToCps prog
@@ -357,6 +367,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         eprintfn "[code-hash] bytes=%d labels=%d hash=%s" code.Length labelOffsets.Count codeHash
         // Check for label offsets of 0 (potential null function pointers)
         let t4 = sw.ElapsedMilliseconds
+        let gc0 = System.GC.CollectionCount(0) - gc0b
+        let gc1 = System.GC.CollectionCount(1) - gc1b
+        let gc2 = System.GC.CollectionCount(2) - gc2b
+        eprintfn "[compile-main] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms gc0=%d gc1=%d gc2=%d" t1 (t2-t1) (t3-t2) (t4-t3) t4 gc0 gc1 gc2
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
@@ -383,6 +397,77 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
         codeBase
     )
+
+// ============================================================================
+// Baseline JIT Compilation
+// ============================================================================
+
+/// Tier-up delegate type (same signature as lazy compile callback)
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type TierUpDelegate = delegate of int32 -> unit
+
+/// Prevent GC from collecting the tier-up delegate
+let mutable private tierUpCallbackDelegate: TierUpDelegate = null
+
+/// JIT reference for tier-up
+let mutable private tierUpJit: JitCompiler option = None
+
+/// Mutable reference to compileMiniModule (set later to break forward dependency)
+let mutable private tierUpCompileMiniModule: (JitCompiler -> HL.Module -> nativeint * Map<string, int> * int) option = None
+
+/// Tier-up callback: recompile a baseline function through the optimizing pipeline
+let private tierUpFunction (ftIdx: int32) =
+    let idx = int ftIdx
+    if Js.Compile.BaselineJIT.isAlreadyTieredUp idx then () // already compiled
+    else
+    match Js.Compile.BaselineJIT.getBodyForTierUp idx with
+    | None ->
+        eprintfn "[tier-up] WARNING: no HL body for ftIdx=%d" idx
+    | Some (name, parms, rest, body, _captures) ->
+        Js.Compile.BaselineJIT.markTieredUp idx
+        match tierUpJit, tierUpCompileMiniModule with
+        | Some jit, Some compile ->
+            try
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                // Build a mini HL.Module with just this function as a LetRec binding
+                let binding = (Js.IR.Ident.gen name, parms, rest, body)
+                let miniProg : HL.Module = { Main = HL.LetRec([binding], HL.Lit(HL.LUndefined)) }
+                let (_codeBase, _labelOffsets, codeSize) = compile jit miniProg
+                let t = sw.ElapsedMilliseconds
+                eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes" name idx t codeSize
+            with ex ->
+                eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" name idx ex.Message
+        | _ ->
+            eprintfn "[tier-up] WARNING: tier-up not fully initialized for ftIdx=%d" idx
+
+/// Initialize tier-up: set up callback and wire address into BaselineJIT
+let private initTierUp (jit: JitCompiler) =
+    tierUpJit <- Some jit
+    tierUpCallbackDelegate <- TierUpDelegate(tierUpFunction)
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(tierUpCallbackDelegate)
+    Js.Compile.BaselineJIT.tierUpCallbackAddr <- callbackPtr
+
+/// Compile using baseline JIT (single-pass, no optimization)
+let compileBaselineToMachineCode (jit: JitCompiler) (prog: HL.Module) : nativeint =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    // Initialize tier-up before baseline compilation so counter prologues are emitted
+    initTierUp jit
+    let builtins = getBuiltinRegistry()
+    let (code, labelOffsets) = Js.Compile.BaselineJIT.compileProgram builtins prog
+    let codeBase = jit.WriteCode(code)
+    // Patch FuncTable entries
+    Js.Compile.BaselineJIT.patchFuncTable (int64 codeBase) labelOffsets
+    // Also patch JsToHL funcTable entries
+    let funcTableIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
+    for KeyValue(funcName, ftIdx) in funcTableIndices do
+        match Map.tryFind funcName labelOffsets with
+        | Some byteOffset ->
+            Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+        | None -> ()
+    let t = sw.ElapsedMilliseconds
+    let (totalFuncs, tieredUp) = Js.Compile.BaselineJIT.getTierUpStats()
+    eprintfn "[compile-baseline] total=%dms code=%d bytes (tier-up: %d/%d functions)" t code.Length tieredUp totalFuncs
+    codeBase
 
 // ============================================================================
 // Separate Compilation for Escaping Functions
@@ -897,6 +982,9 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
             tCps tLin tLow tCode tWrite lowProg.Functions.Length
         (codeBase, labelOffsets, code.Length)
     )
+
+// Wire up tier-up to use compileMiniModule (breaks forward reference)
+do tierUpCompileMiniModule <- Some compileMiniModule
 
 let private tryParseMissingLabel (msg: string) : string option =
     let key = "Undefined label '"
@@ -2340,6 +2428,14 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count hlMainReachable.Count initReachable.Count strictInitReachable ftIndices.Count
 
     if deferrableCount < lazyThreshold then
+        if useBaselineJIT then
+            // Baseline JIT: single-pass compilation
+            let addr = compileBaselineToMachineCode jit prog
+            lazyEagerBytes <- 0
+            lazyDeferredBytes <- 0
+            lazyDeferredModules <- 0
+            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+        else
         // Small program: compile everything eagerly (no trampoline overhead)
         LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
         let addr = compileProgramToMachineCode backend jit prog
@@ -2710,12 +2806,20 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
     // registry must start beyond those to avoid overwriting JIT-created shapes.
     let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
     Js.Object.Shape.registry.SyncCounter(jitShapeCount)
-    let backend = X64Backend() :> IBackend
+    let sw0 = System.Diagnostics.Stopwatch.StartNew()
     let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
+    let tParse = sw0.ElapsedMilliseconds
     let prog = compileProgramToIR ast
-    syncShapeTable()
-    let addr = compileProgramToMachineCode backend jit prog
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    let tIR = sw0.ElapsedMilliseconds
+    eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
+    if useBaselineJIT then
+        let addr = compileBaselineToMachineCode jit prog
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    else
+        let backend = X64Backend() :> IBackend
+        syncShapeTable()
+        let addr = compileProgramToMachineCode backend jit prog
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =

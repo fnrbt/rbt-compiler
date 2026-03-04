@@ -85,6 +85,8 @@ type LowerCtx = {
     /// Loop continuations (use Label/Goto instead of inlining)
     /// Maps cont name -> (label name, param vregs)
     LoopConts: System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>
+    /// Reverse lookup: Ident.toLabel string -> (label name, param vregs) for push_catch
+    LoopContsByLabel: System.Collections.Generic.Dictionary<string, string * Low.VReg list>
     /// Lifted continuations (AwaitResume/Escaping) that become functions
     /// These will be added to the program's function list
     LiftedConts: ResizeArray<Low.FunDef>
@@ -207,13 +209,14 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         match e with
         | LLetCont(name, pars, _, contBody, body) ->
             if ctx.CatchHandlerConts.Contains(Ident.toLabel name) && not (ctx.LoopConts.ContainsKey(name)) then
-                let labelName = sprintf "join_%s" (Ident.toLabel name)
+                let labelName = (+) "join_" (Ident.toLabel name)
                 let paramVregs = pars |> List.map (fun p ->
                     let v = ctx.NextVReg
                     ctx.NextVReg <- ctx.NextVReg + 1
                     ctx.Vars.[p] <- v
                     v)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
+                ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, paramVregs)
             scan contBody
             scan body
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
@@ -325,14 +328,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
             let contLabel = name.Substring(11) // e.g. "K_B3$1" (Ident.toLabel of handler cont)
             let _ = bindVar ctx var
-            // Find LoopConts entry whose Ident.toLabel matches the push_catch string
-            let mutable found = false
-            for kv in ctx.LoopConts do
-                if not found && Ident.toLabel kv.Key = contLabel then
-                    let (handlerLabel, _) = kv.Value
-                    frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
-                    found <- true
-            if not found then
+            // Look up handler label via reverse lookup dictionary
+            match ctx.LoopContsByLabel.TryGetValue(contLabel) with
+            | true, (handlerLabel, _) ->
+                frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
+            | false, _ ->
                 failwithf "push_catch references unknown handler continuation: %s" contLabel
             cur <- body
 
@@ -564,18 +564,19 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 let labelName =
                     match ctx.LoopConts.TryGetValue(name) with
                     | true, (existingLabel, _) -> existingLabel
-                    | _ -> sprintf "join_%s" nameLabel
+                    | _ -> (+) "join_" nameLabel
                 let paramVregs =
                     match ctx.LoopConts.TryGetValue(name) with
                     | true, (_, regs) -> regs
                     | _ ->
                         let regs = pars |> List.map (bindVar ctx)
                         ctx.LoopConts.[name] <- (labelName, regs)
+                        ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, regs)
                         regs
                 let lowContBody = lower ctx contBody
                 let lowBody = lower ctx body
                 Low.MultiLabel([
-                    (sprintf "__body_%s" nameLabel, [], lowBody)
+                    ("__body_" + nameLabel, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
             else
@@ -584,26 +585,28 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 // LoopConts entry was pre-registered by preRegisterHandlerConts.
                 // If not (shouldn't happen), register now.
                 if not (ctx.LoopConts.ContainsKey(name)) then
-                    let labelName = sprintf "join_%s" nameLabel
+                    let labelName = (+) "join_" nameLabel
                     let paramVregs = pars |> List.map (bindVar ctx)
                     ctx.LoopConts.[name] <- (labelName, paramVregs)
+                    ctx.LoopContsByLabel.[nameLabel] <- (labelName, paramVregs)
                 let (labelName, paramVregs) = ctx.LoopConts.[name]
                 let lowContBody = lower ctx contBody
                 let lowBody = lower ctx body
                 Low.MultiLabel([
-                    (sprintf "__body_%s" nameLabel, [], lowBody)
+                    ("__body_" + nameLabel, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
             // OneShot (administrative): represent as explicit join labels.
             // This avoids repeated full-tree continuation-use scans on large functions.
             else
-                let labelName = sprintf "join_%s" nameLabel
+                let labelName = (+) "join_" nameLabel
                 let paramVregs = pars |> List.map (bindVar ctx)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
+                ctx.LoopContsByLabel.[nameLabel] <- (labelName, paramVregs)
                 let lowContBody = lower ctx contBody
                 let lowBody = lower ctx body
                 Low.MultiLabel([
-                    (sprintf "__body_%s" nameLabel, [], lowBody)
+                    ("__body_" + nameLabel, [], lowBody)
                     (labelName, paramVregs, lowContBody)
                 ])
 
@@ -619,6 +622,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 NextVReg = 0
                 PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
                 LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
+                LoopContsByLabel = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
                 LiftedConts = ctx.LiftedConts  // Share lifted conts collection
                 ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()  // Fresh for nested
                 JsCallConvention = ctx.JsCallConvention
@@ -715,7 +719,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
     | LTry(body, catches, catchAll) ->
         // Lower to PushCatchFrame for real exception handling
-        let handlerLabel = sprintf "catch_%d" (fresh ctx)
+        let handlerLabel = "catch_" + string (fresh ctx)
 
         // Build handler body (catch handler code)
         let handlerBody =
@@ -784,6 +788,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             NextVReg = 0
             PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
             LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
+            LoopContsByLabel = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
             LiftedConts = liftedConts
             ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
             JsCallConvention = jsCallConvention
@@ -819,6 +824,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         NextVReg = 0
         PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
         LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
+        LoopContsByLabel = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
         LiftedConts = liftedConts
         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
         JsCallConvention = jsCallConvention
@@ -837,10 +843,40 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         |> List.mapi (fun i f ->
             if totalFuncs > 200 && i > 0 && i % 100 = 0 then
                 eprintfn "[lower] funcs %d/%d (%dms)" i totalFuncs sw.ElapsedMilliseconds
-            lowerFun f)
+            let sfn = System.Diagnostics.Stopwatch.StartNew()
+            let result = lowerFun f
+            let tfn = sfn.ElapsedMilliseconds
+            if tfn > 200L then
+                eprintfn "[lower-func] '%s' lowered in %dms" (Ident.toLabel f.Name) tfn
+            result)
     preRegisterHandlerConts mainCtx prog.Main
     if prog.Functions.Length > 200 then
-        eprintfn "[lower] lowering main..."
+        // Count main expression size
+        let mutable mainSize = 0
+        let countStack = System.Collections.Generic.Stack<Linearity.LExpr>()
+        countStack.Push(prog.Main)
+        while countStack.Count > 0 do
+            mainSize <- mainSize + 1
+            match countStack.Pop() with
+            | Linearity.LLetVal(_, _, body) | Linearity.LLetPrim(_, _, _, body) | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body) | Linearity.LLetLoad(_, _, _, body) | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body) | Linearity.LLetLoadBox(_, _, body) | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body) | Linearity.LLetEnvGet(_, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body) | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body) | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body) | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body) | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body) | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body) | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> countStack.Push(body)
+            | Linearity.LLetCont(_, _, _, contBody, body) -> countStack.Push(body); countStack.Push(contBody)
+            | Linearity.LIf(_, thn, els) -> countStack.Push(thn); countStack.Push(els)
+            | Linearity.LTry(body, catches, catchAll) ->
+                countStack.Push(body)
+                for (_, _, h) in catches do countStack.Push(h)
+                match catchAll with Some h -> countStack.Push(h) | None -> ()
+            | _ -> ()
+        eprintfn "[lower] lowering main (%d nodes, %d lifted conts so far)..." mainSize liftedConts.Count
     let loweredMain = lower mainCtx prog.Main |> prependUninitInits mainCtx
 
     // Combine original functions with lifted continuations

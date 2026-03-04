@@ -67,21 +67,26 @@ let domTreePreorder (root: BlockId) (children: Map<BlockId, BlockId list>) : Blo
 let computeDominators (cfg: FunCFG) : DomInfo =
     // Number blocks in reverse postorder
     let rpo = reversePostorder cfg
-    let rpoIndex =
-        rpo |> List.mapi (fun i bid -> (bid, i)) |> Map.ofList
+    // Find max block id for array sizing
+    let maxId = cfg.Blocks |> Seq.fold (fun mx kv -> max mx kv.Key) 0
+    let n = maxId + 1
 
-    // Initialize: entry dominates itself, others undefined
-    let mutable idom: Map<BlockId, BlockId> = Map.empty
-    idom <- Map.add cfg.Entry cfg.Entry idom
+    // Array-based rpoIndex and idom for O(1) access (BlockId = int)
+    let rpoIdx = Array.create n -1
+    for i = 0 to rpo.Length - 1 do
+        rpoIdx.[rpo.[i]] <- i
 
-    let intersect (b1: BlockId) (b2: BlockId) : BlockId =
+    let idomArr = Array.create n -1  // -1 = undefined
+    idomArr.[cfg.Entry] <- cfg.Entry
+
+    let inline intersect (b1: BlockId) (b2: BlockId) : BlockId =
         let mutable finger1 = b1
         let mutable finger2 = b2
         while finger1 <> finger2 do
-            while Map.find finger1 rpoIndex > Map.find finger2 rpoIndex do
-                finger1 <- Map.find finger1 idom
-            while Map.find finger2 rpoIndex > Map.find finger1 rpoIndex do
-                finger2 <- Map.find finger2 idom
+            while rpoIdx.[finger1] > rpoIdx.[finger2] do
+                finger1 <- idomArr.[finger1]
+            while rpoIdx.[finger2] > rpoIdx.[finger1] do
+                finger2 <- idomArr.[finger2]
         finger1
 
     // Iterate until fixed point
@@ -93,31 +98,36 @@ let computeDominators (cfg: FunCFG) : DomInfo =
                 let block = Map.find bid cfg.Blocks
                 let preds = block.Preds
                 // Find first processed predecessor
-                let processed = preds |> List.tryFind (fun p -> Map.containsKey p idom)
-                match processed with
-                | None -> ()
-                | Some firstPred ->
+                let mutable firstPred = -1
+                for p in preds do
+                    if firstPred = -1 && idomArr.[p] >= 0 then
+                        firstPred <- p
+                if firstPred >= 0 then
                     let mutable newIdom = firstPred
                     for p in preds do
-                        if p <> firstPred && Map.containsKey p idom then
+                        if p <> firstPred && idomArr.[p] >= 0 then
                             newIdom <- intersect p newIdom
-                    match Map.tryFind bid idom with
-                    | Some old when old = newIdom -> ()
-                    | _ ->
-                        idom <- Map.add bid newIdom idom
+                    if idomArr.[bid] <> newIdom then
+                        idomArr.[bid] <- newIdom
                         changed <- true
 
-    // Remove self-loop for entry
-    let idomClean = Map.remove cfg.Entry idom
+    // Build idom Map (excluding entry self-loop)
+    let mutable idomClean: Map<BlockId, BlockId> = Map.empty
+    for i = 0 to n - 1 do
+        if i <> cfg.Entry && idomArr.[i] >= 0 then
+            idomClean <- Map.add i idomArr.[i] idomClean
 
     // Build dominator tree children
+    let childDict = System.Collections.Generic.Dictionary<BlockId, ResizeArray<BlockId>>()
+    for KeyValue(child, parent) in idomClean do
+        match childDict.TryGetValue(parent) with
+        | true, kids -> kids.Add(child)
+        | false, _ ->
+            let kids = ResizeArray<BlockId>(4)
+            kids.Add(child)
+            childDict.[parent] <- kids
     let domChildren =
-        idomClean
-        |> Map.toList
-        |> List.map (fun (child, parent) -> (parent, child))
-        |> List.groupBy fst
-        |> List.map (fun (parent, pairs) -> (parent, pairs |> List.map snd))
-        |> Map.ofList
+        childDict |> Seq.fold (fun acc kv -> Map.add kv.Key (Seq.toList kv.Value) acc) Map.empty
 
     // Dom tree preorder
     let preorder = domTreePreorder cfg.Entry domChildren
@@ -151,23 +161,36 @@ let computeDominators (cfg: FunCFG) : DomInfo =
 /// For each join point (block with >= 2 predecessors), walk up the
 /// dominator tree from each predecessor, adding the join to frontiers.
 let computeDomFrontiers (cfg: FunCFG) (dom: DomInfo) : DomInfo =
-    let mutable df: Map<BlockId, Set<BlockId>> = Map.empty
+    // Use Dictionary<int, HashSet> for O(1) lookups during the walk
+    let dfDict = System.Collections.Generic.Dictionary<BlockId, System.Collections.Generic.HashSet<BlockId>>()
     for KeyValue(id, _) in cfg.Blocks do
-        df <- Map.add id Set.empty df
+        dfDict.[id] <- System.Collections.Generic.HashSet<BlockId>()
+
+    // Pre-compute idom as array for fast lookup
+    let maxId = cfg.Blocks |> Seq.fold (fun mx kv -> max mx kv.Key) 0
+    let idomArr = Array.create (maxId + 1) -1
+    for KeyValue(bid, parent) in dom.IDom do
+        idomArr.[bid] <- parent
 
     for KeyValue(bid, block) in cfg.Blocks do
         let preds = block.Preds
         if preds.Length >= 2 then
+            let bidIdom = if bid < idomArr.Length && idomArr.[bid] >= 0 then idomArr.[bid] else -1
             for p in preds do
                 let mutable runner = p
-                // Walk up the dom tree until we reach bid's immediate dominator
-                let bidIdom = Map.tryFind bid dom.IDom
-                while Some runner <> bidIdom && runner <> cfg.Entry do
-                    let current = Map.tryFind runner df |> Option.defaultValue Set.empty
-                    df <- Map.add runner (Set.add bid current) df
-                    match Map.tryFind runner dom.IDom with
-                    | Some parent -> runner <- parent
-                    | None -> runner <- cfg.Entry  // stop at entry
+                while runner <> bidIdom && runner <> cfg.Entry do
+                    let hs = dfDict.[runner]
+                    if not (hs.Add(bid)) then
+                        () // already in set, but still need to walk up
+                    if runner < idomArr.Length && idomArr.[runner] >= 0 then
+                        runner <- idomArr.[runner]
+                    else
+                        runner <- cfg.Entry  // stop at entry
+
+    // Convert to Map<BlockId, Set<BlockId>>
+    let mutable df = Map.empty
+    for KeyValue(bid, hs) in dfDict do
+        df <- Map.add bid (hs |> Set.ofSeq) df
 
     { dom with DomFrontier = df }
 

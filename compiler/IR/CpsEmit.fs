@@ -18,7 +18,7 @@ type private CpsGen() =
     let mutable counter = 0
     member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
-        Ident.gen (sprintf "%s_%d" prefix counter)
+        Ident.gen (prefix + "_" + string counter)
 
 // ============================================================================
 // Atom → CpsValue conversion
@@ -42,7 +42,7 @@ let private atomsToValues (atoms: Atom list) : CpsValue list =
 // ============================================================================
 
 let private contName (bid: BlockId) : Ident =
-    Ident.gen (sprintf "K_B%d" bid)
+    Ident.gen ("K_B" + string bid)
 
 // ============================================================================
 // Detect loop headers (blocks with back-edge predecessors)
@@ -173,7 +173,7 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
                 CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_pc", CpsBuiltin (sprintf "push_catch:%s" (Ident.toLabel (contName handlerBlock))), [], CpsAppCont(k, [])))
+        CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_pc", CpsBuiltin ("push_catch:" + Ident.toLabel (contName handlerBlock)), [], CpsAppCont(k, [])))
     | SPopCatch ->
         let k = callGen.Fresh("K_stmt")
         CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_popc", CpsBuiltin "pop_catch", [], CpsAppCont(k, [])))
@@ -384,7 +384,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
     let mutable result =
         match cur with
         | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
-            let retVar = Ident.gen (sprintf "_esc_%s" (Ident.toLabel cont))
+            let retVar = Ident.gen ("_esc_" + Ident.toLabel cont)
             let k = callGen.Fresh("K_app")
             // Prepend undefined thisArg: LClosureCall consumes the first arg as thisArg,
             // but continuation args don't include one (unlike regular JS closure calls).
@@ -421,40 +421,64 @@ let private fixupEscaping (e: CpsExpr) : CpsExpr =
 let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (children: BlockId list) : BlockId list =
     if children.Length <= 1 then children
     else
-        let childSet = Set.ofList children
+        let childSet = System.Collections.Generic.HashSet<BlockId>(children)
         // Collect all CFG successors from bid's dom subtree that are siblings
-        let rec subtreeTargets bid =
-            let succs = (Map.find bid ssa.Blocks).Succs
-            let direct = succs |> List.filter (fun s -> Set.contains s childSet)
-            let sub = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
-            List.fold (fun acc c -> acc @ subtreeTargets c) direct sub
+        // Uses iterative DFS with ResizeArray accumulator instead of list append
+        let subtreeTargets (root: BlockId) : BlockId list =
+            let result = System.Collections.Generic.HashSet<BlockId>()
+            let stack = System.Collections.Generic.Stack<BlockId>()
+            stack.Push(root)
+            while stack.Count > 0 do
+                let bid = stack.Pop()
+                let succs = (Map.find bid ssa.Blocks).Succs
+                for s in succs do
+                    if childSet.Contains(s) then
+                        result.Add(s) |> ignore
+                let sub = Map.tryFind bid dom.DomChildren |> Option.defaultValue []
+                for c in sub do stack.Push(c)
+            result |> Seq.toList
         // Build edges: if A's subtree targets B (A≠B), B must come before A
-        let edges =
-            children |> List.collect (fun c ->
-                subtreeTargets c |> List.distinct
-                |> List.filter (fun t -> t <> c)
-                |> List.map (fun t -> (t, c)))
-        let fwd = edges |> List.fold (fun m (src, dst) ->
-            Map.add src (dst :: (Map.tryFind src m |> Option.defaultValue [])) m) Map.empty
-        let inDeg = edges |> List.fold (fun m (_, dst) ->
-            Map.add dst ((Map.tryFind dst m |> Option.defaultValue 0) + 1) m) Map.empty
-        // Kahn's algorithm (functional)
-        let ready = children |> List.filter (fun c ->
-            Map.tryFind c inDeg |> Option.defaultValue 0 = 0)
-        let rec kahn queue inDeg acc =
-            match queue with
-            | [] -> List.rev acc
-            | n :: rest ->
-                let neighbors = Map.tryFind n fwd |> Option.defaultValue []
-                let inDeg', newReady =
-                    neighbors |> List.fold (fun (deg, rdy) m ->
-                        let d = (Map.tryFind m deg |> Option.defaultValue 0) - 1
-                        (Map.add m d deg, if d = 0 then m :: rdy else rdy)) (inDeg, [])
-                kahn (rest @ newReady) inDeg' (n :: acc)
-        let sorted = kahn ready inDeg []
+        let fwd = System.Collections.Generic.Dictionary<BlockId, ResizeArray<BlockId>>()
+        let inDeg = System.Collections.Generic.Dictionary<BlockId, int>()
+        for c in children do
+            let targets = subtreeTargets c
+            for t in targets do
+                if t <> c then
+                    match fwd.TryGetValue(t) with
+                    | true, lst -> lst.Add(c)
+                    | false, _ ->
+                        let lst = ResizeArray()
+                        lst.Add(c)
+                        fwd.[t] <- lst
+                    match inDeg.TryGetValue(c) with
+                    | true, d -> inDeg.[c] <- d + 1
+                    | false, _ -> inDeg.[c] <- 1
+        // Kahn's algorithm with Queue instead of list append
+        let queue = System.Collections.Generic.Queue<BlockId>()
+        for c in children do
+            match inDeg.TryGetValue(c) with
+            | true, d when d > 0 -> ()
+            | _ -> queue.Enqueue(c)
+        let sorted = ResizeArray<BlockId>(children.Length)
+        while queue.Count > 0 do
+            let n = queue.Dequeue()
+            sorted.Add(n)
+            match fwd.TryGetValue(n) with
+            | true, neighbors ->
+                for m in neighbors do
+                    match inDeg.TryGetValue(m) with
+                    | true, d ->
+                        let d' = d - 1
+                        inDeg.[m] <- d'
+                        if d' = 0 then queue.Enqueue(m)
+                    | false, _ -> ()
+            | false, _ -> ()
         // Append any cycle members in original order (shouldn't happen with valid CFGs)
-        let sortedSet = Set.ofList sorted
-        sorted @ (children |> List.filter (fun c -> not (Set.contains c sortedSet)))
+        if sorted.Count < children.Length then
+            let sortedSet = System.Collections.Generic.HashSet<BlockId>(sorted)
+            for c in children do
+                if not (sortedSet.Contains(c)) then sorted.Add(c)
+        Seq.toList sorted
 
 // ============================================================================
 // Main readoff: walk dominator tree, emit CpsExpr

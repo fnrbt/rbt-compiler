@@ -23,7 +23,7 @@ type FreshGen() =
     let scopeStack = System.Collections.Generic.Stack<Set<Ident> * Set<Ident>>()
     member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
-        Ident.gen (sprintf "%s_%d" prefix counter)
+        Ident.gen (prefix + "_" + string counter)
     member _.KnownFunctions = knownFunctions
     member _.AddKnownFunction(name: Ident) =
         knownFunctions <- Set.add name knownFunctions

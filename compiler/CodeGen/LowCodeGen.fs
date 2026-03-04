@@ -111,6 +111,15 @@ let mutable private indirectCallGuardStart = 0L
 let mutable private indirectCallGuardEnd = 0L
 let mutable private indirectCallValidatorAddr = 0L
 let mutable private guardLabelCounter = 0
+let mutable private icGetCounter = 0
+let mutable private diagLetHeapLoad = 0
+let mutable private diagHeapStore = 0
+let mutable private diagLetAllocPtr = 0
+let mutable private diagCallIndirect = 0
+let mutable private diagJsCallIndirect = 0
+let mutable private diagFlattenSFallback = 0
+let mutable private diagFlattenSCalls = 0
+let mutable private diagBlocksBefore = 0
 let private heapOffsetGuardMax = 0x20000000L
 
 let configureIndirectCallGuard (startAddr: int64) (endAddr: int64) =
@@ -3988,125 +3997,1168 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let result = Js.Asm.StructuredAsm.compile backend "main" full
     result
 
-/// Compile a program to machine code bytes, also returning label→byte-offset map
-let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Map<string, int> =
-    let collectReferencedFuncLabels (e: Expr) : Set<string> =
-        let refs = System.Collections.Generic.HashSet<string>()
-        let work = System.Collections.Generic.Stack<Expr>()
-        work.Push(e)
-        while work.Count > 0 do
-            let mutable cur = work.Pop()
-            let mutable linear = true
-            while linear do
-                match cur with
-                | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-                | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-                | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-                | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-                | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-                | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
-                | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
-                | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
-                | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
-                | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
-                | PushCatch(_, b) | PopCatch(b) ->
-                    cur <- b
-                | LetFuncAddr(_, fn, b) ->
-                    refs.Add(fn) |> ignore
-                    cur <- b
-                | Call(_, fn, _, b) | JsCall(_, fn, _, _, b) ->
-                    refs.Add(fn) |> ignore
-                    cur <- b
-                | Label(_, b) ->
-                    cur <- b
-                | Case(_, thn, els) ->
-                    work.Push(els)
-                    cur <- thn
-                | MultiLabel blocks ->
-                    for (_, _, b) in blocks do work.Push(b)
-                    linear <- false
-                | Loop(_, _, _, body, after) ->
-                    work.Push(after)
-                    cur <- body
-                | PushCatchFrame(_, _, body, afterBody) ->
-                    work.Push(afterBody)
-                    cur <- body
-                | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
-                    linear <- false
-        refs |> Seq.toList |> Set.ofList
+// ============================================================================
+// JIT Direct CFG Emission — bypasses S tree construction and lowerToCfg
+// For compileProgramToBytesWithLabels only; builtins still use S→lowerToCfg→emit
+// ============================================================================
 
-    let funcBlocks =
-        prog.Functions |> List.map (fun func ->
-            let initialStackOffset = -8
-            let exnChainSlot = initialStackOffset
-            let ctx = {
-                FreeRegs = allocatableRegs
-                VRegLoc = System.Collections.Generic.Dictionary()
-                StackOffset = initialStackOffset - 8
-                ExnChainSlot = Some exnChainSlot
-                IsMainEntry = false
-                AllocatedCallerSaved = System.Collections.Generic.HashSet()
-        
-            }
-            // Load parameters
-            let loadParams =
-                if not jsCallConvention then
-                    // Old Call convention: params at [RBP+16+i*8]
-                    [0 .. func.Params - 1] |> List.map (fun i ->
-                        let offset = 16 + i * 8
-                        let loc = allocate ctx i
-                        match loc with
-                        | InReg reg ->
-                            if offset <= 127 then
-                                Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
-                            else
-                                Instr(movRegMemDisp32 reg Reg.RBP offset)
-                        | Stack stackOffset ->
-                            seqList [
-                                if offset <= 127 then
-                                    Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
-                                else
-                                    Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
-                                storeTo ctx (Stack stackOffset)
-                            ]
-                    ) |> seqList
+type JitCfg = {
+    Blocks: ResizeArray<CBlock>
+    Labels: System.Collections.Generic.Dictionary<string, int>  // name → block index
+}
+
+let private jitNewBlock (cfg: JitCfg) : int =
+    let idx = cfg.Blocks.Count
+    cfg.Blocks.Add({ Insns = ResizeArray(); Term = None })
+    idx
+
+let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
+    cfg.Blocks.[block].Insns.Add(instr)
+
+let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
+    let b = cfg.Blocks.[block]
+    if b.Term.IsNone then b.Term <- Some term
+    // If already terminated, silently skip (dead code after Goto/Ret)
+
+/// Resolve or pre-allocate a named block in the JitCfg
+let private jitLabel (cfg: JitCfg) (name: string) : int =
+    match cfg.Labels.TryGetValue(name) with
+    | true, idx -> idx
+    | false, _ ->
+        let idx = jitNewBlock cfg
+        cfg.Labels.[name] <- idx
+        idx
+
+/// Flatten a linear S tree (Instr/Seq/Nil/CallAddr/CallLabel/LeaLabel) into CInstrs.
+/// Does NOT handle LabelBlock/Br/Goto/Ret — use jitLowerS for those.
+/// Scoped label resolution for jitLowerS — mimics lowerToCfg's LabelScopes.
+/// Local scope is checked first, then global cfg.Labels.
+let private jitResolveLabelScoped (cfg: JitCfg) (scopes: ResizeArray<System.Collections.Generic.Dictionary<string, int>>) (name: string) : int =
+    // Walk scopes from innermost to outermost
+    let mutable result = -1
+    for i = scopes.Count - 1 downto 0 do
+        if result = -1 then
+            match scopes.[i].TryGetValue(name) with
+            | true, idx -> result <- idx
+            | false, _ -> ()
+    if result >= 0 then result
+    else jitLabel cfg name  // fallback to global
+
+let rec private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
+    diagFlattenSCalls <- diagFlattenSCalls + 1
+    match s with
+    | Nil -> block
+    | Instr bytes -> jitEmit cfg block (CRaw bytes); block
+    | CallAddr addr -> jitEmit cfg block (CCallAddr addr); block
+    | CallLabel label -> jitEmit cfg block (CCallLabel (jitLabel cfg label)); block
+    | LeaLabel(reg, label) -> jitEmit cfg block (CLeaLabel(reg, jitLabel cfg label)); block
+    | Seq(a, b) ->
+        let block' = jitFlattenS cfg block a
+        jitFlattenS cfg block' b
+    | other ->
+        diagFlattenSFallback <- diagFlattenSFallback + 1
+        jitLowerS cfg block other
+
+/// Lower any S tree into CBlocks (handles LabelBlock/Br/Goto/Ret).
+/// Returns continuation block index.
+and private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
+    let scopes = ResizeArray<System.Collections.Generic.Dictionary<string, int>>()
+    jitLowerSScoped cfg scopes block s
+
+and private jitLowerSScoped (cfg: JitCfg) (scopes: ResizeArray<System.Collections.Generic.Dictionary<string, int>>) (block: int) (s: S) : int =
+    let mutable cur = block
+    let mutable stmt = s
+    let mutable running = true
+    while running do
+        match stmt with
+        | Nil -> running <- false
+        | Instr bytes -> jitEmit cfg cur (CRaw bytes); running <- false
+        | Seq(a, b) ->
+            cur <- jitLowerSScoped cfg scopes cur a
+            stmt <- b  // tail iterate
+        | CallAddr addr -> jitEmit cfg cur (CCallAddr addr); running <- false
+        | CallLabel label ->
+            let idx = jitResolveLabelScoped cfg scopes label
+            jitEmit cfg cur (CCallLabel idx); running <- false
+        | LeaLabel(reg, label) ->
+            let idx = jitResolveLabelScoped cfg scopes label
+            jitEmit cfg cur (CLeaLabel(reg, idx)); running <- false
+        | Ret ->
+            jitTerm cfg cur CRet
+            cur <- jitNewBlock cfg; running <- false
+        | Goto label ->
+            let tgt = jitResolveLabelScoped cfg scopes label
+            jitTerm cfg cur (CJmp tgt)
+            cur <- jitNewBlock cfg; running <- false
+        | Br(cond, tLabel, fLabel) ->
+            let t = jitResolveLabelScoped cfg scopes tLabel
+            let f = jitResolveLabelScoped cfg scopes fLabel
+            jitTerm cfg cur (CJcc(cond, t, f))
+            cur <- jitNewBlock cfg; running <- false
+        | LabelBlock items ->
+            cur <- jitLowerLabelBlockScoped cfg scopes items cur
+            running <- false
+    cur
+
+and private jitLowerLabelBlockScoped (cfg: JitCfg) (scopes: ResizeArray<System.Collections.Generic.Dictionary<string, int>>) (items: (string * S) list) (cur: int) : int =
+    if items.IsEmpty then cur
+    else
+        // Create scoped labels — each LabelBlock gets its own scope
+        // Also add to global cfg.Labels (like lowerToCfg's TopLevelLabels) for cross-scope access
+        let scope = System.Collections.Generic.Dictionary<string, int>()
+        for (label, _) in items do
+            let blockIdx = jitNewBlock cfg
+            scope.[label] <- blockIdx
+            cfg.Labels.[label] <- blockIdx
+        scopes.Add(scope)
+        // If current block not terminated, jump to first label
+        if cfg.Blocks.[cur].Term.IsNone then
+            let firstBlock = scope.[fst items.[0]]
+            jitTerm cfg cur (CJmp firstBlock)
+        let mutable continuation = jitNewBlock cfg
+        // Lower each label body
+        for i = 0 to items.Length - 1 do
+            let (label, body) = items.[i]
+            let blockIdx = scope.[label]
+            let mutable bodyCur = jitLowerSScoped cfg scopes blockIdx body
+            let isLast = i = items.Length - 1
+            if cfg.Blocks.[bodyCur].Term.IsNone then
+                if not isLast then
+                    let nextLabel = fst items.[i + 1]
+                    jitTerm cfg bodyCur (CJmp scope.[nextLabel])
                 else
-                    // JsCall convention: [RBP+16]=thisArg, [RBP+24]=argCount, [RBP+32+i*8]=args
-                    genJsCallParamLoad ctx func
-            let body =
-                try compile ctx builtins func.Body
-                with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
-            let frameSize = computeFrameSize ctx initialStackOffset
-            let prologue = seqList [
-                Instr(X64.push Reg.RBP)
-                Instr(X64.movRegReg Reg.RBP Reg.RSP)
-                genStackAlloc frameSize
-                genZeroInit ctx initialStackOffset
-                saveEntryExnChain ctx
-            ]
-            (func.Name, seqList [prologue; loadParams; body]))
-    let mainInitialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
+                    continuation <- bodyCur
+            elif isLast then
+                continuation <- jitNewBlock cfg
+        // Pop scope
+        scopes.RemoveAt(scopes.Count - 1)
+        continuation
+
+/// JIT compile linear prefix — mirrors compileLinear but emits directly to JitCfg.
+/// Returns (continuationBlock, terminalExpr).
+let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (startBlock: int) (startExpr: Expr) : int * Expr =
+    let mutable block = startBlock
+    let mutable current = startExpr
+    let mutable running = true
+    while running do
+        match current with
+        | LetAtom(vr, atom, body) ->
+            let loc = allocate ctx vr
+            block <- jitFlattenS cfg block (loadAtom ctx atom)
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetPrim(vr, primop, args, body) ->
+            let loc = allocate ctx vr
+            block <- jitFlattenS cfg block (genPrimop ctx builtins primop args)
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetLoad(vr, width, ptr, body) ->
+            let loc = allocate ctx vr
+            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
+            jitEmit cfg block (CRaw widthInstr)
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | Store(width, ptr, value, body) ->
+            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            block <- jitFlattenS cfg block (loadAtomTo ctx value Reg.RCX)
+            let widthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
+            jitEmit cfg block (CRaw widthInstr)
+            current <- body
+        | LetPtrAdd(vr, ptr, offset, body) ->
+            let loc = allocate ctx vr
+            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            block <- jitFlattenS cfg block (loadAtomTo ctx offset Reg.RCX)
+            jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX Reg.RCX))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetHeapLoad(vr, width, ptr, offset, body) ->
+            diagLetHeapLoad <- diagLetHeapLoad + 1
+            let loc = allocate ctx vr
+            // Inline guard: emit tag check + heap load as single CRaw with forward jumps
+            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            // Build the inline guard bytes:
+            //   mov rdx, rax; and rdx, 7; jnz .bad; <heap load>; jmp .done; .bad: mov rax, 3; .done:
+            let tagCheck = Array.append (X64.movRegReg Reg.RDX Reg.RAX) (andImm32 Reg.RDX 7) // 3+7=10
+            let heapLoad =
+                let lea = leaRegSib Reg.RAX Reg.R14 Reg.RAX 1  // 4 bytes
+                let addOff = if offset <> 0L then X64.addImm32 Reg.RAX (int offset) else [||]
+                let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
+                Array.concat [| lea; addOff; widthInstr |]
+            let badPath = X64.movImm64 Reg.RAX 3UL  // 10 bytes
+            // JNZ offset = heapLoad.Length + 2 (skip heap load + jmp .done)
+            let jnzOffset = heapLoad.Length + 2
+            // JMP offset = badPath.Length (skip bad path)
+            let jmpOffset = badPath.Length
+            let guardBytes = Array.concat [|
+                tagCheck
+                [| 0x75uy; byte jnzOffset |]   // JNZ .bad
+                heapLoad
+                [| 0xEBuy; byte jmpOffset |]   // JMP .done
+                badPath
+            |]
+            jitEmit cfg block (CRaw guardBytes)
+            // RAX now has either heap-loaded value or undefined — storeTo in same block
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | HeapStore(width, ptr, offset, value, body) ->
+            diagHeapStore <- diagHeapStore + 1
+            // Inline guard: if tagged ptr, skip store entirely
+            block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
+            let valueLoadBytes = match loadAtomTo ctx value Reg.RCX with | Nil -> [||] | Instr b -> b | s -> failwithf "unexpected non-linear S from loadAtomTo in HeapStore: %A" s
+            let tagCheck = Array.append (X64.movRegReg Reg.RDX Reg.RAX) (andImm32 Reg.RDX 7)
+            let storeOp =
+                let lea = leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
+                let addOff = if offset <> 0L then X64.addImm32 Reg.RAX (int offset) else [||]
+                let stWidthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
+                Array.concat [| lea; addOff; valueLoadBytes; stWidthInstr |]
+            let jnzOffset = storeOp.Length  // skip store path to done
+            let guardBytes = Array.concat [|
+                tagCheck
+                [| 0x75uy; byte jnzOffset |]   // JNZ .done (skip store if tagged)
+                storeOp
+            |]
+            jitEmit cfg block (CRaw guardBytes)
+            current <- body
+        | LetAllocPtr(vr, body) ->
+            diagLetAllocPtr <- diagLetAllocPtr + 1
+            // GC pre-check — direct block emission
+            if gcTrampolineAddr <> 0L then
+                gcCheckCount <- gcCheckCount + 1
+                block <- jitFlattenS cfg block (loadContextField Reg.RCX 8)  // AllocEnd
+                let trigBlock = jitNewBlock cfg
+                let okBlock = jitNewBlock cfg
+                jitTerm cfg block (CJcc(Cond.CLess(allocPtrReg, Reg.RCX), okBlock, trigBlock))
+                // Trig: save, GC call, restore
+                jitFlattenS cfg trigBlock (storeContextField 0 allocPtrReg) |> ignore
+                jitEmit cfg trigBlock (CRaw (X64.push Reg.RAX))
+                for r in allocatableRegs do jitEmit cfg trigBlock (CRaw (X64.push r))
+                jitFlattenS cfg trigBlock (loadContextField Reg.RDI 168) |> ignore
+                jitEmit cfg trigBlock (CRaw (X64.movRegReg Reg.RSI Reg.RSP))
+                jitEmit cfg trigBlock (CCallAddr gcTrampolineAddr)
+                for r in List.rev allocatableRegs do jitEmit cfg trigBlock (CRaw (X64.pop r))
+                jitEmit cfg trigBlock (CRaw (X64.pop Reg.RAX))
+                jitFlattenS cfg trigBlock (loadContextField allocPtrReg 0) |> ignore
+                jitTerm cfg trigBlock (CJmp okBlock)
+                block <- okBlock
+            ctx.VRegLoc.[vr] <- InReg allocPtrReg
+            current <- body
+        | SetAllocPtr(value, body) ->
+            block <- jitFlattenS cfg block (loadAtomTo ctx value allocPtrReg)
+            current <- body
+        | LetFuncAddr(vr, funcName, body) ->
+            let loc = allocate ctx vr
+            let idx = jitLabel cfg funcName
+            jitEmit cfg block (CLeaLabel(Reg.RAX, idx))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetJsArgCount(vr, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (movRegMemDisp8 Reg.RAX Reg.RBP 24y))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetJsArgsBase(vr, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (X64.movRegReg Reg.RAX Reg.RBP))
+            jitEmit cfg block (CRaw (X64.addImm32 Reg.RAX 32))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetJsPropGet(vr, _, _, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetJsPropGetDyn(vr, _, _, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LowIR.JsPropSet(_, _, _, body) ->
+            current <- body
+        | LowIR.JsPropSetDyn(_, _, _, body) ->
+            current <- body
+        | LetJsArrayGet(vr, _, _, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LowIR.JsArraySet(_, _, _, body) ->
+            current <- body
+        | LetJsNewArray(vr, _, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | LetJsNewObject(vr, _, body) ->
+            let loc = allocate ctx vr
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | Call(vr, funcName, args, body) ->
+            let loc = allocate ctx vr
+            let allocatedCallerSaved = allocatableRegs
+            let totalPushes = allocatedCallerSaved.Length + args.Length
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            for reg in allocatedCallerSaved do jitEmit cfg block (CRaw (X64.push reg))
+            if alignPad > 0 then jitEmit cfg block (CRaw (X64.subImm32 Reg.RSP alignPad))
+            for arg in List.rev args do
+                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RCX)
+                jitEmit cfg block (CRaw (X64.push Reg.RCX))
+            let funcIdx = jitLabel cfg funcName
+            jitEmit cfg block (CCallLabel funcIdx)
+            let cleanup = args.Length * 8 + alignPad
+            if cleanup > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP cleanup))
+            for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | CallIndirect(vr, addr, args, body) ->
+            diagCallIndirect <- diagCallIndirect + 1
+            let loc = allocate ctx vr
+            let allocatedCallerSaved = allocatableRegs
+            let totalPushes = allocatedCallerSaved.Length + args.Length
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            for reg in allocatedCallerSaved do jitEmit cfg block (CRaw (X64.push reg))
+            if alignPad > 0 then jitEmit cfg block (CRaw (X64.subImm32 Reg.RSP alignPad))
+            for arg in List.rev args do
+                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RCX)
+                jitEmit cfg block (CRaw (X64.push Reg.RCX))
+            block <- jitFlattenS cfg block (loadAtomTo ctx addr Reg.RAX)
+            if indirectCallGuardStart < indirectCallGuardEnd then
+                let chkHi = jitNewBlock cfg
+                let okLbl = jitNewBlock cfg
+                let okCallLbl = jitNewBlock cfg
+                let badLbl = jitNewBlock cfg
+                let contLbl = jitNewBlock cfg
+                jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
+                jitTerm cfg block (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), badLbl, chkHi))
+                jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
+                jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitTerm cfg badLbl (CJmp contLbl)
+                if indirectCallValidatorAddr <> 0L then
+                    jitEmit cfg okLbl (CRaw (X64.movRegReg Reg.RDI Reg.RAX))
+                    jitEmit cfg okLbl (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
+                    jitEmit cfg okLbl (CRaw (X64.callReg Reg.RDX))
+                    jitTerm cfg okLbl (CJcc(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl))
+                else
+                    jitTerm cfg okLbl (CJmp okCallLbl)
+                jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
+                jitEmit cfg okCallLbl (CRaw (callReg Reg.RAX))
+                jitTerm cfg okCallLbl (CJmp contLbl)
+                block <- contLbl
+            else
+                let okLbl = jitNewBlock cfg
+                let badLbl = jitNewBlock cfg
+                let contLbl = jitNewBlock cfg
+                if indirectCallValidatorAddr <> 0L then
+                    jitEmit cfg block (CRaw (X64.movRegReg Reg.RDI Reg.RAX))
+                    jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
+                    jitEmit cfg block (CRaw (X64.callReg Reg.RDX))
+                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                else
+                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitTerm cfg badLbl (CJmp contLbl)
+                jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
+                jitEmit cfg okLbl (CRaw (callReg Reg.RAX))
+                jitTerm cfg okLbl (CJmp contLbl)
+                block <- contLbl
+            let cleanup = args.Length * 8 + alignPad
+            if cleanup > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP cleanup))
+            for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | CallDirect(vr, addr, args, body) ->
+            let loc = allocate ctx vr
+            let argRegs = [Reg.RCX; Reg.RDX; Reg.R8; Reg.R9]
+            let stackArgs = if args.Length > 4 then args |> List.skip 4 else []
+            for arg in List.rev stackArgs do
+                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RAX)
+                jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            jitEmit cfg block (CRaw (X64.subImm32 Reg.RSP 32))
+            for i, arg in args |> List.truncate 4 |> List.indexed do
+                block <- jitFlattenS cfg block (loadAtomTo ctx arg argRegs.[i])
+            jitEmit cfg block (CCallAddr addr)
+            jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP 32))
+            if stackArgs.Length > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP (stackArgs.Length * 8)))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | JsCall(vr, funcName, thisArg, args, body) ->
+            let loc = allocate ctx vr
+            let allocatedCallerSaved = allocatableRegs
+            let argCount = List.length args
+            let totalPushes = allocatedCallerSaved.Length + argCount + 2
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            for reg in allocatedCallerSaved do jitEmit cfg block (CRaw (X64.push reg))
+            if alignPad > 0 then jitEmit cfg block (CRaw (X64.subImm32 Reg.RSP alignPad))
+            for arg in List.rev args do
+                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RAX)
+                jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX (uint64 argCount)))
+            jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            block <- jitFlattenS cfg block (loadAtomTo ctx thisArg Reg.RAX)
+            jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            let funcIdx = jitLabel cfg funcName
+            jitEmit cfg block (CCallLabel funcIdx)
+            let stackUsed = (argCount + 2) * 8 + alignPad
+            if stackUsed > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP stackUsed))
+            for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | JsCallIndirect(vr, addr, thisArg, args, body) ->
+            diagJsCallIndirect <- diagJsCallIndirect + 1
+            let loc = allocate ctx vr
+            let allocatedCallerSaved = allocatableRegs
+            let argCount = List.length args
+            let totalPushes = allocatedCallerSaved.Length + argCount + 2
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            for reg in allocatedCallerSaved do jitEmit cfg block (CRaw (X64.push reg))
+            if alignPad > 0 then jitEmit cfg block (CRaw (X64.subImm32 Reg.RSP alignPad))
+            for arg in List.rev args do
+                block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RAX)
+                jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX (uint64 argCount)))
+            jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            block <- jitFlattenS cfg block (loadAtomTo ctx thisArg Reg.RAX)
+            jitEmit cfg block (CRaw (X64.push Reg.RAX))
+            block <- jitFlattenS cfg block (loadAtomTo ctx addr Reg.RCX)
+            if indirectCallGuardStart < indirectCallGuardEnd then
+                let chkHi = jitNewBlock cfg
+                let okLbl = jitNewBlock cfg
+                let okCallLbl = jitNewBlock cfg
+                let badLbl = jitNewBlock cfg
+                let contLbl = jitNewBlock cfg
+                jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
+                jitTerm cfg block (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), badLbl, chkHi))
+                jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
+                jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitTerm cfg badLbl (CJmp contLbl)
+                if indirectCallValidatorAddr <> 0L then
+                    jitEmit cfg okLbl (CRaw (X64.movRegReg Reg.RDI Reg.RCX))
+                    jitEmit cfg okLbl (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
+                    jitEmit cfg okLbl (CRaw (X64.callReg Reg.RDX))
+                    jitTerm cfg okLbl (CJcc(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl))
+                else
+                    jitTerm cfg okLbl (CJmp okCallLbl)
+                jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
+                jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
+                jitTerm cfg okCallLbl (CJmp contLbl)
+                block <- contLbl
+            else
+                let okLbl = jitNewBlock cfg
+                let badLbl = jitNewBlock cfg
+                let contLbl = jitNewBlock cfg
+                if indirectCallValidatorAddr <> 0L then
+                    jitEmit cfg block (CRaw (X64.movRegReg Reg.RDI Reg.RCX))
+                    jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
+                    jitEmit cfg block (CRaw (X64.callReg Reg.RDX))
+                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                else
+                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitTerm cfg badLbl (CJmp contLbl)
+                jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
+                jitEmit cfg okLbl (CRaw (callReg Reg.RCX))
+                jitTerm cfg okLbl (CJmp contLbl)
+                block <- contLbl
+            let stackUsed = (argCount + 2) * 8 + alignPad
+            if stackUsed > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP stackUsed))
+            for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            block <- jitFlattenS cfg block (storeTo ctx loc)
+            current <- body
+        | PopCatch(body) ->
+            let exnChainOffset = 112
+            let savedRegsSize = allocatableRegs.Length * 8
+            block <- jitFlattenS cfg block (Instr(movRegMem Reg.RDX Reg.RSP))
+            block <- jitFlattenS cfg block (storeContextField exnChainOffset Reg.RDX)
+            jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP (24 + savedRegsSize)))
+            current <- body
+        | _ ->
+            running <- false
+    (block, current)
+
+/// JIT compile LetICGet — builds IC S tree and lowers it, returns the done block index.
+and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (curBlock: int) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) : int =
+    if disableICGetForDebug then
+        jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RAX 3UL))
+        jitFlattenS cfg curBlock (storeTo ctx loc) |> ignore
+        curBlock
+    elif not usePolymorphicIC then
+        // Monomorphic IC — build S tree with unique labels, convert via jitLowerS
+        let icId = guardLabelCounter
+        guardLabelCounter <- guardLabelCounter + 1
+        let il name = sprintf "%s_%d" name icId
+        let regsToSave = allocatableRegs
+        let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
+        let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+        let validityCellBaseOff = 144
+        let icS = LabelBlock [
+            (il "ic_start", seqList (
+                saveInstrs @ [
+                loadAtom ctx obj
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImm32 Reg.RDX 7)
+            ]))
+            (il "ic_guard", Br(Cond.CNotZero(Reg.RDX), il "ic_undef", il "ic_range"))
+            (il "ic_range", seqList [
+                Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
+                Br(Cond.CBelow(Reg.RAX, Reg.RCX), il "ic_fast", il "ic_undef")
+            ])
+            (il "ic_undef", seqList [
+                Instr(X64.movRegReg Reg.RCX Reg.RDX)
+                Instr(andImm32 Reg.RCX -2)
+                Instr(X64.subImm32 Reg.RCX 2)
+            ])
+            (il "ic_null_chk", Br(Cond.CZero Reg.RCX, il "ic_throw_te", il "ic_ret_undef"))
+            (il "ic_throw_te", seqList (
+                [Instr(X64.push Reg.RAX)
+                 if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                 else Instr(X64.movImm32 Reg.RAX 3u)
+                 Instr(X64.addImm32 Reg.RSP 8)
+                 Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ restoreInstrs @ [
+                 Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                 storeTo ctx loc
+                 Goto (il "ic_done")
+                ]))
+            (il "ic_ret_undef", seqList [
+                Instr(X64.push Reg.RAX)
+                Goto (il "ic_miss")
+            ])
+            (il "ic_fast", seqList [
+                Instr(X64.push Reg.RAX)
+                Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                Instr(icLoadShapeRax())
+                Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))
+                Instr(icLoadDwordRdx())
+                Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), il "ic_miss", il "ic_hit")
+            ])
+            (il "ic_hit", seqList [
+                    Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))
+                    Instr(icLoadR11FromR8Disp8 4y)
+                    Instr(icLoadDwordR8())
+                    Br(Cond.CNotZero Reg.R11, il "ic_check_cell", il "ic_hit_own")
+                ])
+            (il "ic_hit_own", seqList (
+                [
+                    Instr(X64.pop Reg.RAX)
+                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                    Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ restoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeTo ctx loc
+                    Goto (il "ic_done")
+                ]))
+            (il "ic_check_cell", seqList [
+                    loadContextField Reg.R9 validityCellBaseOff
+                    Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)
+                    Br(Cond.CZero Reg.R9, il "ic_miss", il "ic_hit_cached")
+                ])
+            (il "ic_hit_cached", seqList (
+                [
+                    Instr(X64.pop Reg.RAX)
+                    Instr(X64.movRegReg Reg.RAX Reg.R8)
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ restoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeTo ctx loc
+                    Goto (il "ic_done")
+                ]))
+            (il "ic_miss", seqList [
+                    Instr(X64.pop Reg.RCX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RCX)
+                    if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                    else Instr(X64.movImm64 Reg.RAX 0UL)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 7)
+                ])
+            (il "ic_sentinel_chk", Br(Cond.CZero Reg.RDX, il "ic_accessor", il "ic_miss_normal"))
+            (il "ic_accessor", seqList [
+                    loadContextField Reg.RDX 304
+                    Instr(X64.testRegReg Reg.RDX Reg.RDX)
+                ])
+            (il "ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), il "ic_proxy_get", il "ic_accessor_normal"))
+            (il "ic_proxy_get", seqList (
+                [
+                    loadContextField Reg.RAX 0
+                    Instr(X64.movImm64 Reg.RCX (uint64 (4L ||| (0x42L <<< 8) ||| (3L <<< 16))))
+                    Instr(movMemReg32 Reg.RAX Reg.RCX)
+                    Instr(X64.movImm64 Reg.RCX 0UL)
+                    Instr(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)
+                    loadContextField Reg.RCX 304
+                    Instr(movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
+                    loadContextField Reg.RCX 312
+                    Instr(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+                    loadContextField Reg.RCX 320
+                    Instr(movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
+                    Instr(subRegReg Reg.RAX Reg.R14)
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    loadContextField Reg.RAX 0
+                    Instr(X64.addImm32 Reg.RAX 24)
+                    storeContextField 0 Reg.RAX
+                    Instr(X64.movRegReg allocPtrReg Reg.RAX)
+                    Instr(X64.movImm64 Reg.RCX 0UL)
+                    storeContextField 304 Reg.RCX
+                    loadContextField Reg.RAX 256
+                    loadContextField Reg.RCX 264
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    if fnApplyAddr <> 0L then CallAddr fnApplyAddr
+                    else Instr(X64.movImm64 Reg.RAX 3UL)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ restoreInstrs @ [
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeTo ctx loc
+                    Goto (il "ic_done")
+                ]))
+            (il "ic_accessor_normal", seqList (
+                [
+                    loadContextField Reg.RAX 256
+                    loadContextField Reg.RCX 264
+                    Instr(X64.movImm64 Reg.RDX 3UL)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    if fnApplyAddr <> 0L then CallAddr fnApplyAddr
+                    else Instr(X64.movImm64 Reg.RAX 3UL)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ restoreInstrs @ [
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeTo ctx loc
+                    Goto (il "ic_done")
+                ]))
+            (il "ic_miss_normal", seqList (
+                [
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ restoreInstrs @ [
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeTo ctx loc
+                    Goto (il "ic_done")
+                ]))
+            (il "ic_done", Nil)
+        ]
+        let _ = jitLowerS cfg curBlock icS
+        cfg.Labels.[il "ic_done"]
+    else
+        // Polymorphic IC — build S tree with unique labels, convert via jitLowerS
+        let picId = guardLabelCounter
+        guardLabelCounter <- guardLabelCounter + 1
+        let pl name = sprintf "%s_%d" name picId
+        let picRegsToSave = allocatableRegs
+        let picSaveInstrs = picRegsToSave |> List.map (fun reg -> Instr(X64.push reg))
+        let picRestoreInstrs = picRegsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+        let picValidityCellBaseOff = 144
+        let picS = LabelBlock [
+            (pl "pic_start", seqList (
+                picSaveInstrs @ [
+                loadAtom ctx obj
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImm32 Reg.RDX 7)
+            ]))
+            (pl "pic_guard", Br(Cond.CNotZero(Reg.RDX), pl "pic_undef", pl "pic_range"))
+            (pl "pic_range", seqList [
+                Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
+                Br(Cond.CBelow(Reg.RAX, Reg.RCX), pl "pic_fast", pl "pic_undef")
+            ])
+            (pl "pic_undef", seqList [
+                Instr(X64.movRegReg Reg.RCX Reg.RDX)
+                Instr(andImm32 Reg.RCX -2)
+                Instr(X64.subImm32 Reg.RCX 2)
+            ])
+            (pl "pic_null_chk", Br(Cond.CZero Reg.RCX, pl "pic_throw_te", pl "pic_ret_undef"))
+            (pl "pic_throw_te", seqList (
+                [Instr(X64.push Reg.RAX)
+                 if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                 else Instr(X64.movImm32 Reg.RAX 3u)
+                 Instr(X64.addImm32 Reg.RSP 8)
+                 Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                 Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                 storeTo ctx loc
+                 Goto (pl "pic_done")
+                ]))
+            (pl "pic_ret_undef", seqList [
+                Instr(X64.push Reg.RAX)
+                Goto (pl "pic_miss")
+            ])
+            (pl "pic_fast", seqList [
+                Instr(X64.push Reg.RAX)
+                Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                Instr(icLoadShapeRax())
+                Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
+                Instr(icLoadR9FromR8())
+                Goto (pl "pic_chk0")
+            ])
+            (pl "pic_chk0", seqList [
+                Instr(icLoadEdxFromR8Disp8 8y)
+                Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
+                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit0", pl "pic_chk1")
+            ])
+            (pl "pic_hit0", seqList [
+                    Instr(icLoadR11FromR8Disp8 16y)
+                    Instr(icLoadEdxFromR8Disp8 20y)
+                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own0")
+                ])
+            (pl "pic_own0", seqList (
+                [ Instr(X64.pop Reg.RAX); Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
+                    Goto (pl "pic_done") ]))
+            (pl "pic_chk1", seqList [
+                Instr(X64.movImm64 Reg.RDX 2UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
+                Br(Cond.CLess(Reg.R9, Reg.RDX), pl "pic_miss", pl "pic_chk1l") ])
+            (pl "pic_chk1l", seqList [
+                Instr(icLoadEdxFromR8Disp8 24y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
+                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit1", pl "pic_chk2") ])
+            (pl "pic_hit1", seqList [
+                    Instr(icLoadR11FromR8Disp8 32y); Instr(icLoadEdxFromR8Disp8 36y)
+                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own1") ])
+            (pl "pic_own1", seqList (
+                [ Instr(X64.pop Reg.RAX); Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
+                    Goto (pl "pic_done") ]))
+            (pl "pic_chk2", seqList [
+                Instr(X64.movImm64 Reg.RDX 3UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
+                Br(Cond.CLess(Reg.R9, Reg.RDX), pl "pic_miss", pl "pic_chk2l") ])
+            (pl "pic_chk2l", seqList [
+                Instr(icLoadEdxFromR8Disp8 40y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
+                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit2", pl "pic_chk3") ])
+            (pl "pic_hit2", seqList [
+                    Instr(icLoadR11FromR8Disp8 48y); Instr(icLoadEdxFromR8Disp8 52y)
+                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own2") ])
+            (pl "pic_own2", seqList (
+                [ Instr(X64.pop Reg.RAX); Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
+                    Goto (pl "pic_done") ]))
+            (pl "pic_chk3", seqList [
+                Instr(X64.movImm64 Reg.RDX 4UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
+                Br(Cond.CLess(Reg.R9, Reg.RDX), pl "pic_miss", pl "pic_chk3l") ])
+            (pl "pic_chk3l", seqList [
+                Instr(icLoadEdxFromR8Disp8 56y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
+                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit3", pl "pic_miss") ])
+            (pl "pic_hit3", seqList [
+                    Instr(icLoadR11FromR8Disp8 64y); Instr(icLoadEdxFromR8Disp8 68y)
+                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own3") ])
+            (pl "pic_own3", seqList (
+                [ Instr(X64.pop Reg.RAX); Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
+                    Goto (pl "pic_done") ]))
+            (pl "pic_chkcell", seqList [
+                    loadContextField Reg.R9 picValidityCellBaseOff
+                    Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.RDX)
+                    Br(Cond.CZero Reg.R9, pl "pic_miss", pl "pic_hitcache") ])
+            (pl "pic_hitcache", seqList (
+                [ Instr(X64.pop Reg.RAX); Instr(X64.movRegReg Reg.RAX Reg.R11)
+                  Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
+                    Goto (pl "pic_done") ]))
+            (pl "pic_miss", seqList (
+                [ Instr(X64.pop Reg.RCX)
+                  storeContextField 0 allocPtrReg
+                  Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr)); Instr(X64.push Reg.RAX)
+                  Instr(X64.movImm64 Reg.RAX (uint64 propHash)); Instr(X64.push Reg.RAX)
+                  Instr(X64.push Reg.RCX)
+                  if polyICSlowPathAddr <> 0L then CallAddr polyICSlowPathAddr
+                  elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                  else Instr(X64.movImm64 Reg.RAX 0UL)
+                  Instr(X64.addImm32 Reg.RSP 24)
+                  Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ] @ picRestoreInstrs @ [
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
+                    Goto (pl "pic_done") ]))
+            (pl "pic_done", Nil)
+        ]
+        let _ = jitLowerS cfg curBlock picS
+        cfg.Labels.[pl "pic_done"]
+
+/// JIT compile LowIR to JitCfg blocks — mirrors compile but emits directly.
+/// LetICGet is extracted to jitCompileICGet to reduce stack frame size.
+and private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (block: int) (expr: Expr) : int =
+    let mutable iterBlock = block
+    let mutable iterExpr = expr
+    let mutable iterating = true
+    let mutable result = 0
+    while iterating do
+        let (curBlock, terminal) = jitCompileLinear ctx builtins cfg iterBlock iterExpr
+        match terminal with
+        | Return(atom) ->
+            if ctx.IsMainEntry then
+                jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
+                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RCX Reg.RAX))
+                jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                jitFlattenS cfg curBlock (storeContextField 0 Reg.R12) |> ignore
+                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RAX Reg.RCX))
+                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RBP -32y))
+                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RBP -24y))
+                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RBP -16y))
+                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RBP -8y))
+                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
+                jitEmit cfg curBlock (CRaw (X64.pop Reg.RBP))
+                jitTerm cfg curBlock CRet
+            else
+                jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
+                jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
+                jitEmit cfg curBlock (CRaw (X64.pop Reg.RBP))
+                jitTerm cfg curBlock CRet
+            result <- jitNewBlock cfg  // dead continuation
+            iterating <- false
+
+        | Throw(contLabel, value) ->
+            jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
+            let tgt = jitLabel cfg contLabel
+            jitTerm cfg curBlock (CJmp tgt)
+            result <- jitNewBlock cfg  // dead continuation
+            iterating <- false
+
+        | LowIR.Goto(name) ->
+            let tgt = jitLabel cfg name
+            jitTerm cfg curBlock (CJmp tgt)
+            result <- jitNewBlock cfg  // dead continuation
+            iterating <- false
+
+        | Label(name, body) ->
+            let labelBlock = jitLabel cfg name
+            if cfg.Blocks.[curBlock].Term.IsNone then
+                jitTerm cfg curBlock (CJmp labelBlock)
+            // Iterate instead of recurse (tail call optimization)
+            iterBlock <- labelBlock
+            iterExpr <- body
+
+        | MultiLabel(blocks) ->
+            for (_, paramVregs, _) in blocks do
+                for vr in paramVregs do
+                    allocate ctx vr |> ignore
+            let labelBlocks = blocks |> List.map (fun (name, _, _) -> jitLabel cfg name)
+            if cfg.Blocks.[curBlock].Term.IsNone then
+                jitTerm cfg curBlock (CJmp labelBlocks.[0])
+            let mutable continuation = jitNewBlock cfg
+            for i = 0 to blocks.Length - 1 do
+                let (_, _, body) = blocks.[i]
+                let blockIdx = labelBlocks.[i]
+                let bodyCont = jitCompile ctx builtins cfg blockIdx body
+                let isLast = i = blocks.Length - 1
+                if cfg.Blocks.[bodyCont].Term.IsNone then
+                    if not isLast then
+                        jitTerm cfg bodyCont (CJmp labelBlocks.[i + 1])
+                    else
+                        continuation <- bodyCont
+                elif isLast then
+                    continuation <- jitNewBlock cfg
+            result <- continuation
+            iterating <- false
+
+        | Case(cond, thenBranch, elseBranch) ->
+            // Flatten chained Case
+            let cases = ResizeArray<_>()
+            let mutable idx = 0
+            let mutable cur_cond = cond
+            let mutable cur_then = thenBranch
+            let mutable cur_else = elseBranch
+            let mutable flattening = true
+            while flattening do
+                cases.Add((idx, cur_cond, cur_then))
+                idx <- idx + 1
+                match cur_else with
+                | Case(c, t, e) ->
+                    cur_cond <- c
+                    cur_then <- t
+                    cur_else <- e
+                | _ -> flattening <- false
+            // Create blocks
+            let checkBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
+            let thenBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
+            let elseBlock = jitNewBlock cfg
+            let doneBlock = jitNewBlock cfg
+            // Jump to first check
+            if cfg.Blocks.[curBlock].Term.IsNone then
+                jitTerm cfg curBlock (CJmp checkBlocks.[0])
+            // Emit checks
+            for i = 0 to cases.Count - 1 do
+                let (_, c, _) = cases.[i]
+                let nextCheck = if i < cases.Count - 1 then checkBlocks.[i + 1] else elseBlock
+                jitFlattenS cfg checkBlocks.[i] (loadAtom ctx c) |> ignore
+                jitEmit cfg checkBlocks.[i] (CRaw (X64.orImm32 Reg.RAX 4))
+                jitEmit cfg checkBlocks.[i] (CRaw (X64.movImm64 Reg.RCX 4UL))
+                jitTerm cfg checkBlocks.[i] (CJcc(Cond.CEqual(Reg.RAX, Reg.RCX), nextCheck, thenBlocks.[i]))
+            // Compile then branches
+            for i = 0 to cases.Count - 1 do
+                let (_, _, t) = cases.[i]
+                let cont = jitCompile ctx builtins cfg thenBlocks.[i] t
+                if cfg.Blocks.[cont].Term.IsNone then
+                    jitTerm cfg cont (CJmp doneBlock)
+            // Compile else
+            let elseCont = jitCompile ctx builtins cfg elseBlock cur_else
+            if cfg.Blocks.[elseCont].Term.IsNone then
+                jitTerm cfg elseCont (CJmp doneBlock)
+            result <- doneBlock
+            iterating <- false
+
+        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
+            let exnChainOffset = 112
+            let savedRegsSize = allocatableRegs.Length * 8
+            let bodyLocalLabels = collectLabelsInExpr body
+            let bodyWithPop = ensurePopCatchOnNormalExit bodyLocalLabels body
+            let bodyBlock = jitNewBlock cfg
+            let popBlock = jitNewBlock cfg
+            let handlerBlock = jitLabel cfg handlerLabel
+            let afterBlock = jitNewBlock cfg
+            // Push: save regs, setup catch frame
+            for reg in allocatableRegs do jitEmit cfg curBlock (CRaw (X64.push reg))
+            jitEmit cfg curBlock (CRaw (X64.subImm32 Reg.RSP 24))
+            jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+            jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
+            jitEmit cfg curBlock (CLeaLabel(Reg.RCX, handlerBlock))
+            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RCX))
+            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 16y Reg.RBP))
+            jitFlattenS cfg curBlock (storeContextField exnChainOffset Reg.RSP) |> ignore
+            jitTerm cfg curBlock (CJmp bodyBlock)
+            // Body
+            let bodyCont = jitCompile ctx builtins cfg bodyBlock bodyWithPop
+            if cfg.Blocks.[bodyCont].Term.IsNone then
+                jitTerm cfg bodyCont (CJmp popBlock)
+            // Pop: unlink frame, jump to after
+            jitEmit cfg popBlock (CRaw (movRegMem Reg.RDX Reg.RSP))
+            jitFlattenS cfg popBlock (storeContextField exnChainOffset Reg.RDX) |> ignore
+            jitEmit cfg popBlock (CRaw (X64.addImm32 Reg.RSP (24 + savedRegsSize)))
+            jitTerm cfg popBlock (CJmp afterBlock)
+            // Handler: unlink, restore regs, compile afterBody
+            jitEmit cfg handlerBlock (CRaw (movRegMem Reg.RDX Reg.RSP))
+            jitFlattenS cfg handlerBlock (storeContextField exnChainOffset Reg.RDX) |> ignore
+            jitEmit cfg handlerBlock (CRaw (X64.addImm32 Reg.RSP 24))
+            for reg in List.rev allocatableRegs do jitEmit cfg handlerBlock (CRaw (X64.pop reg))
+            let handlerCont = jitCompile ctx builtins cfg handlerBlock afterBody
+            if cfg.Blocks.[handlerCont].Term.IsNone then
+                jitTerm cfg handlerCont (CJmp afterBlock)
+            result <- afterBlock
+            iterating <- false
+
+        | PushCatch(handlerLabel, body) ->
+            let exnChainOffset = 112
+            let bodyBlock = jitNewBlock cfg
+            let stubBlock = jitNewBlock cfg
+            // Push: save regs, setup frame
+            for reg in allocatableRegs do jitEmit cfg curBlock (CRaw (X64.push reg))
+            jitEmit cfg curBlock (CRaw (X64.subImm32 Reg.RSP 24))
+            jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+            jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
+            jitEmit cfg curBlock (CLeaLabel(Reg.RCX, stubBlock))
+            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RCX))
+            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 16y Reg.RBP))
+            jitFlattenS cfg curBlock (storeContextField exnChainOffset Reg.RSP) |> ignore
+            jitTerm cfg curBlock (CJmp bodyBlock)
+            // Body
+            let bodyCont = jitCompile ctx builtins cfg bodyBlock body
+            // Stub: pop frame, restore regs, jump to handler
+            jitEmit cfg stubBlock (CRaw (X64.addImm32 Reg.RSP 24))
+            for reg in List.rev allocatableRegs do jitEmit cfg stubBlock (CRaw (X64.pop reg))
+            let handlerBlockIdx = jitLabel cfg handlerLabel
+            jitTerm cfg stubBlock (CJmp handlerBlockIdx)
+            result <- bodyCont
+            iterating <- false
+
+        | ThrowWithUnwind(ctxAddr, value) ->
+            let exnChainOffset = 112
+            jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
+            jitEmit cfg curBlock (CRaw (X64.push Reg.RAX))
+            jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+            jitEmit cfg curBlock (CRaw (testRegReg Reg.RDX Reg.RDX))
+            let abortBlock = jitNewBlock cfg
+            let unwindBlock = jitNewBlock cfg
+            jitTerm cfg curBlock (CJcc(Cond.CZero Reg.RDX, abortBlock, unwindBlock))
+            // Unwind
+            jitEmit cfg unwindBlock (CRaw (movRegMemDisp8 Reg.R8 Reg.RDX 8y))
+            jitEmit cfg unwindBlock (CRaw (movRegMemDisp8 Reg.RBP Reg.RDX 16y))
+            jitEmit cfg unwindBlock (CRaw (movRegMem Reg.R9 Reg.RDX))
+            jitFlattenS cfg unwindBlock (storeContextField exnChainOffset Reg.R9) |> ignore
+            jitEmit cfg unwindBlock (CRaw (X64.pop Reg.RAX))
+            jitFlattenS cfg unwindBlock (storeContextField 192 Reg.RAX) |> ignore
+            jitEmit cfg unwindBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDX))
+            jitEmit cfg unwindBlock (CRaw (jmpReg Reg.R8))
+            jitTerm cfg unwindBlock CRet  // dead (jmpReg already transferred)
+            // Abort
+            jitEmit cfg abortBlock (CRaw (X64.pop Reg.RAX))
+            jitFlattenS cfg abortBlock (storeContextField 192 Reg.RAX) |> ignore
+            jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
+            jitFlattenS cfg abortBlock (loadContextField Reg.RDI 168) |> ignore
+            jitFlattenS cfg abortBlock (storeContextField 0 Reg.R12) |> ignore
+            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RDI -32y))
+            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RDI -24y))
+            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RDI -16y))
+            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RDI -8y))
+            jitEmit cfg abortBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDI))
+            jitEmit cfg abortBlock (CRaw (X64.pop Reg.RBP))
+            jitTerm cfg abortBlock CRet
+            result <- jitNewBlock cfg  // dead continuation
+            iterating <- false
+
+        | LetICGet(vr, obj, propHash, icDataAddr, body) ->
+            icGetCounter <- icGetCounter + 1
+            let loc = allocate ctx vr
+            let icDoneBlock = jitCompileICGet ctx builtins cfg curBlock loc obj propHash icDataAddr
+            // Iterate instead of recurse (tail call optimization)
+            iterBlock <- icDoneBlock
+            iterExpr <- body
+
+        | Loop(_, _, _, _, _) ->
+            failwith "Loop construct not yet implemented"
+
+        | other ->
+            failwithf "jitCompile: unexpected terminal node: %A" other
+    result
+
+
+let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Map<string, int> =
+    let swTotal = System.Diagnostics.Stopwatch.StartNew()
+    let cfg = { Blocks = ResizeArray<CBlock>(); Labels = System.Collections.Generic.Dictionary<string, int>() }
+
+    // Pre-allocate entry blocks for main + all functions
+    let _ = jitLabel cfg "main"
+
+    // Deduplicate functions (keep last definition)
+    let dedupedFuncs =
+        let seen = System.Collections.Generic.Dictionary<string, int>()
+        let funcs = prog.Functions |> List.toArray
+        for i = 0 to funcs.Length - 1 do
+            seen.[funcs.[i].Name] <- i
+        let uniqueIndices = seen.Values |> Seq.toArray |> Array.sort
+        uniqueIndices |> Array.map (fun i -> funcs.[i]) |> Array.toList
+
+    for func in dedupedFuncs do
+        jitLabel cfg func.Name |> ignore
+
+    // Compile each function
+    let swFuncs = System.Diagnostics.Stopwatch.StartNew()
+    let totalFuncs = dedupedFuncs.Length
+    for fi = 0 to totalFuncs - 1 do
+        if fi > 0 && fi % 100 = 0 then
+            eprintfn "[jit-codegen-funcs] %d/%d (%dms)" fi totalFuncs swFuncs.ElapsedMilliseconds
+        let func = dedupedFuncs.[fi]
+        let initialStackOffset = -8
+        let exnChainSlot = initialStackOffset
+        let ctx = {
+            FreeRegs = allocatableRegs
+            VRegLoc = System.Collections.Generic.Dictionary()
+            StackOffset = initialStackOffset - 8
+            ExnChainSlot = Some exnChainSlot
+            IsMainEntry = false
+            AllocatedCallerSaved = System.Collections.Generic.HashSet()
+        }
+        // Step 1: allocate params and build loadParams S tree
+        let loadParams =
+            if not jsCallConvention then
+                [0 .. func.Params - 1] |> List.map (fun i ->
+                    let offset = 16 + i * 8
+                    let loc = allocate ctx i
+                    match loc with
+                    | InReg reg ->
+                        if offset <= 127 then
+                            Instr(movRegMemDisp8 reg Reg.RBP (int8 offset))
+                        else
+                            Instr(movRegMemDisp32 reg Reg.RBP offset)
+                    | Stack stackOffset ->
+                        seqList [
+                            if offset <= 127 then
+                                Instr(movRegMemDisp8 Reg.RAX Reg.RBP (int8 offset))
+                            else
+                                Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
+                            storeTo ctx (Stack stackOffset)
+                        ]
+                ) |> seqList
+            else
+                genJsCallParamLoad ctx func
+        // Step 2: compile body to a temporary block
+        let bodyStartBlock = jitNewBlock cfg
+        let swFunc = System.Diagnostics.Stopwatch.StartNew()
+        let icBefore = icGetCounter
+        let blocksBefore = cfg.Blocks.Count
+        let flatBefore = diagFlattenSCalls
+        let flatFallBefore = diagFlattenSFallback
+        let hlBefore = diagLetHeapLoad
+        let hsBefore = diagHeapStore
+        let apBefore = diagLetAllocPtr
+        let ciBefore = diagCallIndirect
+        let jcBefore = diagJsCallIndirect
+        try jitCompile ctx builtins cfg bodyStartBlock func.Body |> ignore
+        with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
+        let tFunc = swFunc.ElapsedMilliseconds
+        let icCount = icGetCounter - icBefore
+        let blocksCreated = cfg.Blocks.Count - blocksBefore
+        if tFunc > 500L then
+            eprintfn "[jit-codegen-func] '%s' compiled in %dms (frame=%d blocks=%d)" func.Name tFunc (computeFrameSize ctx initialStackOffset) blocksCreated
+            eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (diagLetHeapLoad-hlBefore) (diagHeapStore-hsBefore) (diagLetAllocPtr-apBefore) (diagCallIndirect-ciBefore) (diagJsCallIndirect-jcBefore)
+            eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
+        // Step 3: compute frame size
+        let frameSize = computeFrameSize ctx initialStackOffset
+        // Step 4: build prologue S tree
+        let prologue = seqList [
+            Instr(X64.push Reg.RBP)
+            Instr(X64.movRegReg Reg.RBP Reg.RSP)
+            genStackAlloc frameSize
+            genZeroInit ctx initialStackOffset
+            saveEntryExnChain ctx
+        ]
+        // Step 5: emit prologue + loadParams to entry block, connect to body
+        let funcEntryBlock = cfg.Labels.[func.Name]
+        let afterPrologue = jitFlattenS cfg funcEntryBlock prologue
+        let afterParams = jitLowerS cfg afterPrologue loadParams
+        if cfg.Blocks.[afterParams].Term.IsNone then
+            jitTerm cfg afterParams (CJmp bodyStartBlock)
+
+    let tFuncs = swFuncs.ElapsedMilliseconds
+    if tFuncs > 100L then
+        eprintfn "[jit-codegen] %d functions compiled in %dms" totalFuncs tFuncs
+
+    // Compile main
+    let mainInitialStackOffset = -40
     let mainExnChainSlot = mainInitialStackOffset
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
-        StackOffset = mainInitialStackOffset - 8  // Skip saved callee-saved regs + exn-chain slot
+        StackOffset = mainInitialStackOffset - 8
         ExnChainSlot = Some mainExnChainSlot
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
-
     }
     let argReg = entryContextReg
-    let mainBody = compile mainCtx builtins prog.Main
+    let mainBodyStartBlock = jitNewBlock cfg
+    let swMain = System.Diagnostics.Stopwatch.StartNew()
+    jitCompile mainCtx builtins cfg mainBodyStartBlock prog.Main |> ignore
+    let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
-    eprintfn "[codegen-main] frameSize=%d stackOffset=%d initialStackOffset=%d" mainFrameSize mainCtx.StackOffset mainInitialStackOffset
+    if tMainCompile > 100L then
+        eprintfn "[jit-codegen] main body compiled in %dms" tMainCompile
     let mainPrologue = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
         Instr(X64.push Reg.R12)
-        Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
+        Instr(X64.push Reg.R13)
         Instr(X64.push Reg.R14)
-        Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
+        Instr(X64.push Reg.R15)
         genStackAlloc mainFrameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
@@ -4114,77 +5166,17 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         genZeroInit mainCtx mainInitialStackOffset
         saveEntryExnChain mainCtx
     ]
-    // Deduplicate function blocks (keep last definition)
-    let deduped =
-        let seen = System.Collections.Generic.Dictionary<string, int>()
-        let blocks = funcBlocks |> List.toArray
-        for i = 0 to blocks.Length - 1 do
-            let (name, _) = blocks.[i]
-            seen.[name] <- i
-        let uniqueIndices = seen.Values |> Seq.toArray |> Array.sort
-        uniqueIndices |> Array.map (fun i -> blocks.[i]) |> Array.toList
-    let definedFuncNames = deduped |> List.map fst |> Set.ofList
+    let mainEntryBlock = cfg.Labels.["main"]
+    let afterMainPrologue = jitFlattenS cfg mainEntryBlock mainPrologue
+    if cfg.Blocks.[afterMainPrologue].Term.IsNone then
+        jitTerm cfg afterMainPrologue (CJmp mainBodyStartBlock)
 
-    let referencedFuncNames =
-        let mainRefs = collectReferencedFuncLabels prog.Main
-        let funRefs = prog.Functions |> List.fold (fun acc f -> Set.union acc (collectReferencedFuncLabels f.Body)) Set.empty
-        Set.union mainRefs funRefs
-    let missingSynthRefs =
-        referencedFuncNames
-        |> Set.filter (fun n -> n.StartsWith("S_fn") && not (Set.contains n definedFuncNames))
-        |> Set.toList
-    if not missingSynthRefs.IsEmpty then
-        let findRefSources (target: string) =
-            let sources = ResizeArray<string>()
-            let scan (owner: string) (e: Expr) =
-                let work = System.Collections.Generic.Stack<Expr>()
-                work.Push(e)
-                while work.Count > 0 do
-                    match work.Pop() with
-                    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-                    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-                    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-                    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-                    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-                    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
-                    | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
-                    | LetJsNewArray(_, _, b) | LetJsNewObject(_, _, b)
-                    | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
-                    | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
-                    | PushCatch(_, b) | PopCatch(b) | Label(_, b) ->
-                        work.Push(b)
-                    | LetFuncAddr(_, fn, b) ->
-                        if fn = target then sources.Add(sprintf "%s:LetFuncAddr" owner)
-                        work.Push(b)
-                    | Call(_, fn, _, b) ->
-                        if fn = target then sources.Add(sprintf "%s:Call" owner)
-                        work.Push(b)
-                    | JsCall(_, fn, _, _, b) ->
-                        if fn = target then sources.Add(sprintf "%s:JsCall" owner)
-                        work.Push(b)
-                    | Case(_, thn, els) ->
-                        work.Push(thn); work.Push(els)
-                    | MultiLabel blocks ->
-                        for (_, _, b) in blocks do work.Push(b)
-                    | Loop(_, _, _, body, after) ->
-                        work.Push(body); work.Push(after)
-                    | PushCatchFrame(_, _, body, afterBody) ->
-                        work.Push(body); work.Push(afterBody)
-                    | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
-            scan "<main>" prog.Main
-            for f in prog.Functions do scan f.Name f.Body
-            sources |> Seq.distinct |> Seq.truncate 10 |> Seq.toList
-
-        let details =
-            missingSynthRefs
-            |> List.truncate 5
-            |> List.map (fun n -> sprintf "%s <= %A" n (findRefSources n))
-        let knownSFn = prog.Functions |> List.map (fun f -> f.Name) |> List.filter (fun n -> n.StartsWith("S_fn")) |> List.truncate 20
-        eprintfn "WARNING: missing synthesized function labels (compileProgramToBytesWithLabels): %A; defs=%A" details knownSFn
-    let full = LabelBlock (
-        ("main", seqList [mainPrologue; mainBody]) :: deduped
-    )
-    let cfg = Js.Asm.StructuredAsm.lowerToCfg "main" Map.empty full
-    let (code, _, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfg
-    eprintfn "[codegen] total code size: %d bytes" code.Length
+    // Build CFunc and emit
+    let labelMap = cfg.Labels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    let cfunc = { Blocks = cfg.Blocks.ToArray(); Entry = mainEntryBlock; LabelMap = labelMap }
+    let tBuild = swTotal.ElapsedMilliseconds
+    let (code, _, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
+    let tTotal = swTotal.ElapsedMilliseconds
+    if tTotal > 200L then
+        eprintfn "[jit-codegen] total=%dms (compile=%dms emit=%dms) blocks=%d codeSize=%d" tTotal tBuild (tTotal-tBuild) cfg.Blocks.Count code.Length
     (code, labelOffsets)

@@ -45,6 +45,7 @@
     <!-- Compile: JS AST → HighLang -->
     <Compile Include="Compile\ModuleLoader.fs" />
     <Compile Include="Compile\JsToHL.fs" />
+    <Compile Include="Compile\BaselineJIT.fs" />
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
 

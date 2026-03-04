@@ -143,23 +143,33 @@ let movReg32Mem (dst: Reg) (src: Reg) =
 /// MOV r32, [r64+disp8]
 let movReg32MemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
     let r = optRex dst (enum 0) src
-    if r <> 0uy then [| r; 0x8Buy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy); byte disp |]
-    else [| 0x8Buy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + byte src; byte disp |]
+    if lo src = 4 then  // RSP/R12 needs SIB byte
+        if r <> 0uy then [| r; 0x8Buy; modrm 0b01 (lo dst) 4; 0x24uy; byte disp |]
+        else [| 0x8Buy; modrm 0b01 (lo dst) 4; 0x24uy; byte disp |]
+    else
+        if r <> 0uy then [| r; 0x8Buy; modrm 0b01 (lo dst) (lo src); byte disp |]
+        else [| 0x8Buy; modrm 0b01 (lo dst) (lo src); byte disp |]
 
 /// MOV [r64], r8  (store byte)
 let movMemReg8 (dst: Reg) (src: Reg) =
     let needsRex = int dst >= 8 || int src >= 4
-    if needsRex then
-        let r = 0x40uy ||| (if int src >= 8 then 0x04uy else 0uy) ||| (if int dst >= 8 then 0x01uy else 0uy)
-        [| r; 0x88uy; ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]
+    let r = if needsRex then 0x40uy ||| (if int src >= 8 then 0x04uy else 0uy) ||| (if int dst >= 8 then 0x01uy else 0uy) else 0uy
+    if lo dst = 4 then  // RSP/R12 needs SIB byte
+        if r <> 0uy then [| r; 0x88uy; modrm 0b00 (lo src) 4; 0x24uy |]
+        else [| 0x88uy; modrm 0b00 (lo src) 4; 0x24uy |]
     else
-        [| 0x88uy; ((byte src &&& 7uy) <<< 3) + byte dst |]
+        if r <> 0uy then [| r; 0x88uy; modrm 0b00 (lo src) (lo dst) |]
+        else [| 0x88uy; modrm 0b00 (lo src) (lo dst) |]
 
 /// MOV [r64], r32  (store dword)
 let movMemReg32 (dst: Reg) (src: Reg) =
     let r = optRex src (enum 0) dst
-    if r <> 0uy then [| r; 0x89uy; ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]
-    else [| 0x89uy; ((byte src &&& 7uy) <<< 3) + byte dst |]
+    if lo dst = 4 then  // RSP/R12 needs SIB byte
+        if r <> 0uy then [| r; 0x89uy; modrm 0b00 (lo src) 4; 0x24uy |]
+        else [| 0x89uy; modrm 0b00 (lo src) 4; 0x24uy |]
+    else
+        if r <> 0uy then [| r; 0x89uy; modrm 0b00 (lo src) (lo dst) |]
+        else [| 0x89uy; modrm 0b00 (lo src) (lo dst) |]
 
 /// MOV [r64+disp8], r32  (store dword with signed 8-bit displacement)
 let movMemDisp8Reg32 (dst: Reg) (disp: int8) (src: Reg) =
@@ -173,19 +183,29 @@ let movMemDisp8Reg32 (dst: Reg) (disp: int8) (src: Reg) =
 
 /// MOVZX r64, byte [r64]
 let movzxRegMemByte (dst: Reg) (src: Reg) =
-    [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
-       0x0Fuy; 0xB6uy; ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]
+    let rexByte = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+    if lo src = 4 then  // RSP/R12 needs SIB byte
+        [| rexByte; 0x0Fuy; 0xB6uy; modrm 0b00 (lo dst) 4; 0x24uy |]
+    else
+        [| rexByte; 0x0Fuy; 0xB6uy; modrm 0b00 (lo dst) (lo src) |]
 
 /// MOVZX r64, word [r64]
 let movzxRegMemWord (dst: Reg) (src: Reg) =
-    [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
-       0x0Fuy; 0xB7uy; ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy) |]
+    let rexByte = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
+    if lo src = 4 then  // RSP/R12 needs SIB byte
+        [| rexByte; 0x0Fuy; 0xB7uy; modrm 0b00 (lo dst) 4; 0x24uy |]
+    else
+        [| rexByte; 0x0Fuy; 0xB7uy; modrm 0b00 (lo dst) (lo src) |]
 
 /// MOV [r64], r16  (store word)
 let movMemReg16 (dst: Reg) (src: Reg) =
     let r = optRex src (enum 0) dst
-    if r <> 0uy then [| 0x66uy; r; 0x89uy; ((byte src &&& 7uy) <<< 3) + (byte dst &&& 7uy) |]
-    else [| 0x66uy; 0x89uy; ((byte src &&& 7uy) <<< 3) + byte dst |]
+    if lo dst = 4 then  // RSP/R12 needs SIB byte
+        if r <> 0uy then [| 0x66uy; r; 0x89uy; modrm 0b00 (lo src) 4; 0x24uy |]
+        else [| 0x66uy; 0x89uy; modrm 0b00 (lo src) 4; 0x24uy |]
+    else
+        if r <> 0uy then [| 0x66uy; r; 0x89uy; modrm 0b00 (lo src) (lo dst) |]
+        else [| 0x66uy; 0x89uy; modrm 0b00 (lo src) (lo dst) |]
 
 // ============================================================================
 // Memory operand with ADD

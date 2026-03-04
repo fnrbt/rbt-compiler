@@ -53,7 +53,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
-        Ident.gen (sprintf "%s_phi%d" (Ident.name v) counter)
+        Ident.gen (Ident.name v + "_phi" + string counter)
 
     // Collect all variables that have definitions (SLet or SSet)
     // Also include function parameters as definitions at the entry block
@@ -112,7 +112,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
-        Ident.gen (sprintf "%s_%d" (Ident.name v) counter)
+        Ident.gen (Ident.name v + "_" + string counter)
 
     // Per-variable stack of current SSA name
     let stacks = System.Collections.Generic.Dictionary<Ident, Ident list>()

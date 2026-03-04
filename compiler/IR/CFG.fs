@@ -128,28 +128,29 @@ let buildCFG (name: Ident) (params: Var list) (entry: BlockId)
 
 /// Compute predecessor lists from successor edges
 let computePreds (cfg: FunCFG) : FunCFG =
-    // Reset all pred lists
-    let mutable preds: Map<BlockId, BlockId list> = Map.empty
+    let preds = System.Collections.Generic.Dictionary<BlockId, BlockId list>()
     for KeyValue(id, _) in cfg.Blocks do
-        preds <- Map.add id [] preds
+        preds.[id] <- []
 
     // Add predecessor for each successor edge
     for KeyValue(id, block) in cfg.Blocks do
         for succ in block.Succs do
-            match Map.tryFind succ preds with
-            | Some ps -> preds <- Map.add succ (id :: ps) preds
-            | None -> preds <- Map.add succ [id] preds
+            match preds.TryGetValue(succ) with
+            | true, ps -> preds.[succ] <- id :: ps
+            | false, _ -> preds.[succ] <- [id]
         match block.ExnSucc with
         | Some handler ->
-            match Map.tryFind handler preds with
-            | Some ps -> preds <- Map.add handler (id :: ps) preds
-            | None -> preds <- Map.add handler [id] preds
+            match preds.TryGetValue(handler) with
+            | true, ps -> preds.[handler] <- id :: ps
+            | false, _ -> preds.[handler] <- [id]
         | None -> ()
 
     // Update blocks
     let blocks' =
         cfg.Blocks |> Map.map (fun id block ->
-            block.Preds <- (Map.tryFind id preds |> Option.defaultValue [])
+            match preds.TryGetValue(id) with
+            | true, ps -> block.Preds <- ps
+            | false, _ -> block.Preds <- []
             block)
     { cfg with Blocks = blocks' }
 

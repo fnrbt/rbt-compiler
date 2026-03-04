@@ -17,4 +17,4 @@ let ns ((_, ns): Ident) : int = ns
 let isSource ((_, ns): Ident) : bool = ns = Source
 let isGen ((_, ns): Ident) : bool = ns <> Source
 let toLabel ((n, ns): Ident) : string =
-    if ns = Source then n else sprintf "%s$%d" n ns
+    if ns = Source then n else n + "$" + string ns

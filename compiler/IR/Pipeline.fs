@@ -80,16 +80,30 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let core = HLToCore.convert m
+    let t1 = sw.ElapsedMilliseconds
     let core = ClosureConvert.convert core
+    let t2 = sw.ElapsedMilliseconds
     let cfg = CoreToCFG.convert core
+    let t3 = sw.ElapsedMilliseconds
 
     // Compile each function (may be empty when functions come through Main via LetRec)
-    let functions = cfg.Functions |> List.map (fun f ->
-        compileFunctionBlocks f.Name f.Params f.Entry f.Blocks)
+    let functions = cfg.Functions |> List.mapi (fun i f ->
+        let sfn = System.Diagnostics.Stopwatch.StartNew()
+        let result = compileFunctionBlocks f.Name f.Params f.Entry f.Blocks
+        let tfn = sfn.ElapsedMilliseconds
+        if tfn > 100L then
+            eprintfn "[cps-func] '%s' compiled in %dms (blocks=%d)" (Ident.toLabel f.Name) tfn (List.length f.Blocks)
+        result)
+    let t4 = sw.ElapsedMilliseconds
 
     // Compile main (includes LetRec-bound functions as TLetRec dispatch blocks)
     let main = compileMainBlocks cfg.MainEntry cfg.MainBlocks
+    let t5 = sw.ElapsedMilliseconds
+
+    if t5 > 500L then
+        eprintfn "[cps-pipeline] hlToCore=%dms closureConvert=%dms coreToCfg=%dms functions=%dms main=%dms total=%dms" t1 (t2-t1) (t3-t2) (t4-t3) (t5-t4) t5
 
     // Keep CPS direct for now; contification can be reintroduced once catch-handler
     // continuation naming is made robust across all lowering paths.

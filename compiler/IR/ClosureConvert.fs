@@ -33,12 +33,12 @@ type private FreshGen() =
     /// Generate a compiler-generated variable (Gen namespace, so isSourceVar returns false)
     member _.Fresh(prefix: string) : C.Var =
         counter <- counter + 1
-        Ident.gen (sprintf "%s_%d" prefix counter)
+        Ident.gen (prefix + "_" + string counter)
     /// Generate a capturable variable (Source namespace, so isSourceVar returns true).
     /// Used for materialized sibling closure vars that nested closures need to capture.
     member _.FreshCapturable(prefix: string) : C.Var =
         counter <- counter + 1
-        Ident.src (sprintf "%s_sib%d" prefix counter)
+        Ident.src (prefix + "_sib" + string counter)
 
 // ============================================================================
 // Free variable analysis
@@ -594,16 +594,34 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     | C.THalt e -> C.THalt(rewriteExpr ctx e)
     | C.TSeq(stmts, term) ->
         C.TSeq(stmts |> List.map (rewriteStmt ctx), rewriteTerm ctx term)
-    | C.TSeqTerm(t1, t2) ->
-        let t1' = rewriteTerm ctx t1
-        // Propagate boxing decisions from t1 to t2 via the mutable BoxAccum.
-        // convertLetRec records new boxes in BoxAccum so sibling TLetRec groups see them.
-        let updatedBoxedVars =
-            ctx.BoxAccum |> Seq.fold (fun acc kv ->
-                if Map.containsKey kv.Key acc then acc
-                else Map.add kv.Key kv.Value acc) ctx.BoxedVars
-        let ctx2 = if updatedBoxedVars = ctx.BoxedVars then ctx else { ctx with BoxedVars = updatedBoxedVars }
-        C.TSeqTerm(t1', rewriteTerm ctx2 t2)
+    | C.TSeqTerm _ ->
+        // Iterative processing of TSeqTerm chains to avoid deep stack growth (200K+ nodes)
+        let frames = ResizeArray<C.Term>()
+        let mutable cur = t
+        let mutable curCtx = ctx
+        let mutable looping = true
+        while looping do
+            match cur with
+            | C.TSeqTerm(t1, t2) ->
+                frames.Add(rewriteTerm curCtx t1)
+                // Propagate boxing decisions from t1 to t2 via the mutable BoxAccum
+                if curCtx.BoxAccum.Count > 0 then
+                    let mutable newBoxed = curCtx.BoxedVars
+                    let mutable anyNew = false
+                    for kv in curCtx.BoxAccum do
+                        if not (Map.containsKey kv.Key newBoxed) then
+                            newBoxed <- Map.add kv.Key kv.Value newBoxed
+                            anyNew <- true
+                    if anyNew then curCtx <- { curCtx with BoxedVars = newBoxed }
+                cur <- t2
+            | _ -> looping <- false
+        // Process final term
+        let last = rewriteTerm curCtx cur
+        // Rebuild chain right-to-left
+        let mutable result = last
+        for i = frames.Count - 1 downto 0 do
+            result <- C.TSeqTerm(frames.[i], result)
+        result
     | C.TIf(cond, thn, els) ->
         C.TIf(rewriteExpr ctx cond, rewriteTerm ctx thn, rewriteTerm ctx els)
     | C.TBlock body -> C.TBlock(rewriteTerm ctx body)

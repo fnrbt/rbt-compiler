@@ -74,7 +74,7 @@ type private LowerCtx = {
     ModuleFuncs: Map<string, CFunc>  // Module-level functions for CallSym resolution
     Blocks: ResizeArray<CBlock>
     LabelScopes: Stack<Dictionary<string, int>>
-    mutable TopLevelLabels: Map<string, int>  // Top-level labels for function calls
+    TopLevelLabels: Dictionary<string, int>  // Top-level labels for function calls
     PendingForwardJoinLabels: HashSet<string>
 }
 
@@ -110,16 +110,16 @@ let private resolveLabel (ctx: LowerCtx) (name: string) : int =
     | Some idx -> idx
     | None ->
         // Fallback: check global labels (for cross-scope jumps like exception handlers)
-        match ctx.TopLevelLabels.TryFind(name) with
-        | Some idx -> idx
-        | None when name.StartsWith("join_K_") ->
+        match ctx.TopLevelLabels.TryGetValue(name) with
+        | true, idx -> idx
+        | false, _ when name.StartsWith("join_K_") ->
             // Forward-reference support for generated labels that may be emitted
             // before their defining LabelBlock.
             let idx = newBlock ctx
-            ctx.TopLevelLabels <- ctx.TopLevelLabels |> Map.add name idx
+            ctx.TopLevelLabels.[name] <- idx
             ctx.PendingForwardJoinLabels.Add(name) |> ignore
             idx
-        | None -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
+        | false, _ -> failwithf "Undefined label '%s' in %s" name ctx.FuncName
 
 let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
     // Flatten right-nested Seq chains iteratively to avoid stack overflow
@@ -193,8 +193,8 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
             if scope.ContainsKey(label) then
                 failwithf "Duplicate label '%s' in %s" label ctx.FuncName
             let blockIdx =
-                match ctx.TopLevelLabels.TryFind(label) with
-                | Some idx when label.StartsWith("join_K_") ->
+                match ctx.TopLevelLabels.TryGetValue(label) with
+                | true, idx when label.StartsWith("join_K_") ->
                     ctx.PendingForwardJoinLabels.Remove(label) |> ignore
                     idx
                 | _ -> newBlock ctx
@@ -202,7 +202,7 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
             created.Add(blockIdx)
 
             // Record all labels for cross-scope Goto/Br fallback resolution
-            ctx.TopLevelLabels <- ctx.TopLevelLabels |> Map.add label blockIdx
+            ctx.TopLevelLabels.[label] <- blockIdx
 
         // Push scope
         ctx.LabelScopes.Push(scope)
@@ -238,18 +238,42 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
         continuation
 
 let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : CFunc =
+    // Count S tree size for diagnostics
+    let mutable sNodeCount = 0
+    let mutable sLabelBlockCount = 0
+    let mutable sLabelItemCount = 0
+    let countStack = Stack<S>()
+    countStack.Push(body)
+    while countStack.Count > 0 do
+        sNodeCount <- sNodeCount + 1
+        match countStack.Pop() with
+        | Nil | Instr _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallAddr _ | LeaLabel _ -> ()
+        | Br _ -> ()
+        | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
+        | LabelBlock items ->
+            sLabelBlockCount <- sLabelBlockCount + 1
+            sLabelItemCount <- sLabelItemCount + items.Length
+            for (_, s) in items do countStack.Push(s)
+    if sNodeCount > 100000 then
+        eprintfn "[lowerToCfg] S tree: %d nodes, %d LabelBlocks, %d label items" sNodeCount sLabelBlockCount sLabelItemCount
+
+    // Pre-allocate based on S tree size (each label item + deadblocks ≈ 2.5 blocks)
+    let estimatedBlocks = sLabelItemCount * 3 + 100
     let ctx = {
         FuncName = funcName
         ModuleFuncs = moduleFuncs
-        Blocks = ResizeArray<CBlock>()
+        Blocks = ResizeArray<CBlock>(estimatedBlocks)
         LabelScopes = Stack<Dictionary<string, int>>()
-        TopLevelLabels = Map.empty
+        TopLevelLabels = Dictionary<string, int>(sLabelItemCount)
         PendingForwardJoinLabels = HashSet<string>()
     }
 
     // Create entry block
+    let swLower = System.Diagnostics.Stopwatch.StartNew()
     let entry = newBlock ctx
     let cur = lowerStmt ctx body entry
+    if sNodeCount > 100000 then
+        eprintfn "[lowerToCfg] lowerStmt took %dms for %d blocks" swLower.ElapsedMilliseconds ctx.Blocks.Count
 
     // Implicit ret if unterminated
     let lastBlock = ctx.Blocks.[cur]
@@ -260,126 +284,66 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         let missing = ctx.PendingForwardJoinLabels |> Seq.head
         failwithf "Undefined label '%s' in %s" missing ctx.FuncName
 
-    { Blocks = ctx.Blocks.ToArray(); Entry = entry; LabelMap = ctx.TopLevelLabels }
+    { Blocks = ctx.Blocks.ToArray(); Entry = entry; LabelMap = ctx.TopLevelLabels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq }
 
 // ============================================================================
 // Passes - Optimization and placement
 // ============================================================================
 
-/// P1: Branch folding (iterate to fixpoint)
-let private branchFolding (func: CFunc) : bool =
-    let mutable changed = false
+/// P1: Branch folding — single pass with path compression
+let private runBranchFolding (func: CFunc) =
     let blocks = func.Blocks
+    let n = blocks.Length
 
-    // Build predecessor map
-    let preds = Array.create blocks.Length []
-    for i = 0 to blocks.Length - 1 do
+    // Resolve target through chains of empty forwarders (path compression)
+    // resolved.[i] = ultimate target of block i (if empty forwarder chain), or -1
+    let resolved = Array.create n -1  // -1 = not computed
+
+    let rec resolve idx =
+        if resolved.[idx] >= 0 then resolved.[idx]
+        elif blocks.[idx].Insns.Count = 0 then
+            match blocks.[idx].Term with
+            | Some (CJmp tgt) ->
+                resolved.[idx] <- idx  // Mark in-progress to break cycles
+                let r = resolve tgt
+                resolved.[idx] <- r
+                r
+            | Some CRet ->
+                resolved.[idx] <- idx
+                idx
+            | _ ->
+                resolved.[idx] <- idx
+                idx
+        else
+            resolved.[idx] <- idx
+            idx
+
+    // Resolve all blocks
+    for i = 0 to n - 1 do
+        resolve i |> ignore
+
+    // Apply resolutions: redirect all jump targets through resolved chains
+    for i = 0 to n - 1 do
         match blocks.[i].Term with
         | Some (CJmp tgt) ->
-            preds.[tgt] <- i :: preds.[tgt]
-        | Some (CJcc(_, t, f)) ->
-            preds.[t] <- i :: preds.[t]
-            preds.[f] <- i :: preds.[f]
-        | _ -> ()
-
-    // Helper: is block an empty forwarder? (no insns, just CJmp)
-    let isEmptyForwarder idx =
-        blocks.[idx].Insns.Count = 0 &&
-        match blocks.[idx].Term with
-        | Some (CJmp _) -> true
-        | _ -> false
-
-    // Helper: is block just a ret? (no insns, CRet)
-    let isJustRet idx =
-        blocks.[idx].Insns.Count = 0 &&
-        match blocks.[idx].Term with
-        | Some CRet -> true
-        | _ -> false
-
-    // Helper: redirect block's term to new target
-    let redirect fromIdx oldTgt newTgt =
-        let block = blocks.[fromIdx]
-        match block.Term with
-        | Some (CJmp tgt) when tgt = oldTgt ->
-            block.Term <- Some (CJmp newTgt)
-            changed <- true
-        | Some (CJcc(cond, t, f)) ->
-            let newT = if t = oldTgt then newTgt else t
-            let newF = if f = oldTgt then newTgt else f
-            if newT <> t || newF <> f then
-                block.Term <- Some (CJcc(cond, newT, newF))
-                changed <- true
-        | _ -> ()
-
-    // 1. Remove empty forwarders: [] ; CJmp(T) => redirect preds to T
-    for idx = 0 to blocks.Length - 1 do
-        if isEmptyForwarder idx then
-            match blocks.[idx].Term with
-            | Some (CJmp target) ->
-                for predIdx in preds.[idx] do
-                    redirect predIdx idx target
-            | _ -> ()
-
-    // 2. Jump-to-ret: [...] CJmp(B) where B is just CRet => replace with CRet
-    for idx = 0 to blocks.Length - 1 do
-        match blocks.[idx].Term with
-        | Some (CJmp target) when isJustRet target ->
-            blocks.[idx].Term <- Some CRet
-            changed <- true
-        | _ -> ()
-
-    // 3. Ret back-propagation: if B is just CRet, propagate to preds
-    for idx = 0 to blocks.Length - 1 do
-        if isJustRet idx then
-            for predIdx in preds.[idx] do
-                match blocks.[predIdx].Term with
-                | Some (CJmp tgt) when tgt = idx ->
-                    blocks.[predIdx].Term <- Some CRet
-                    changed <- true
-                | Some (CJcc(cond, t, f)) ->
-                    // If both arms go to ret, replace with ret
-                    if (t = idx || isJustRet t) && (f = idx || isJustRet f) then
-                        blocks.[predIdx].Term <- Some CRet
-                        changed <- true
-                | _ -> ()
-
-    // 4. Chain jump→jump: A→B and B→C => A→C
-    for idx = 0 to blocks.Length - 1 do
-        match blocks.[idx].Term with
-        | Some (CJmp target) ->
-            if isEmptyForwarder target then
-                match blocks.[target].Term with
-                | Some (CJmp finalTarget) ->
-                    blocks.[idx].Term <- Some (CJmp finalTarget)
-                    changed <- true
+            let r = resolved.[tgt]
+            if r <> tgt then blocks.[i].Term <- Some (CJmp r)
+            // Jump-to-ret: if resolved target is empty CRet block, inline the ret
+            if blocks.[r].Insns.Count = 0 then
+                match blocks.[r].Term with
+                | Some CRet -> blocks.[i].Term <- Some CRet
                 | _ -> ()
         | Some (CJcc(cond, t, f)) ->
-            let newT =
-                if isEmptyForwarder t then
-                    match blocks.[t].Term with
-                    | Some (CJmp finalT) -> finalT
-                    | _ -> t
-                else t
-            let newF =
-                if isEmptyForwarder f then
-                    match blocks.[f].Term with
-                    | Some (CJmp finalF) -> finalF
-                    | _ -> f
-                else f
-            if newT <> t || newF <> f then
-                blocks.[idx].Term <- Some (CJcc(cond, newT, newF))
-                changed <- true
+            let rt = resolved.[t]
+            let rf = resolved.[f]
+            // Check if both arms resolve to ret
+            let tIsRet = blocks.[rt].Insns.Count = 0 && blocks.[rt].Term = Some CRet
+            let fIsRet = blocks.[rf].Insns.Count = 0 && blocks.[rf].Term = Some CRet
+            if tIsRet && fIsRet then
+                blocks.[i].Term <- Some CRet
+            elif rt <> t || rf <> f then
+                blocks.[i].Term <- Some (CJcc(cond, rt, rf))
         | _ -> ()
-
-    changed
-
-/// Run branch folding to fixpoint
-let private runBranchFolding (func: CFunc) =
-    let mutable iterations = 0
-    let mutable keepGoing = true
-    while keepGoing && iterations < 100 do
-        keepGoing <- branchFolding func
-        iterations <- iterations + 1
 
 /// P2: Block placement and fall-through formation
 type private BlockOrder = {
@@ -388,36 +352,46 @@ type private BlockOrder = {
 }
 
 let private blockPlacement (func: CFunc) : BlockOrder =
-    // Simple DFS ordering from entry
-    let visited = HashSet<int>()
-    let order = ResizeArray<int>()
+    // Iterative DFS ordering from entry
+    let n = func.Blocks.Length
+    let visited = HashSet<int>(n)
+    let order = ResizeArray<int>(n)
+    let stack = Stack<int>(256)
+    // Reusable successor buffer to avoid per-iteration allocation
+    let succs = ResizeArray<int>(8)
 
-    let rec visit idx =
-        if not (visited.Contains(idx)) && idx < func.Blocks.Length then
-            visited.Add(idx) |> ignore
-            order.Add(idx)
+    let inline processBlock () =
+        while stack.Count > 0 do
+            let idx = stack.Pop()
+            if idx < n && not (visited.Contains(idx)) then
+                visited.Add(idx) |> ignore
+                order.Add(idx)
 
-            // Call/LEA targets are code references that must be emitted even if
-            // they are not reachable via CFG jump edges.
-            for insn in func.Blocks.[idx].Insns do
-                match insn with
-                | CCallLabel tgt | CLeaLabel(_, tgt) -> visit tgt
-                | _ -> ()
+                succs.Clear()
+                for insn in func.Blocks.[idx].Insns do
+                    match insn with
+                    | CCallLabel tgt | CLeaLabel(_, tgt) -> succs.Add(tgt)
+                    | _ -> ()
 
-            match func.Blocks.[idx].Term with
-            | Some (CJmp tgt) -> visit tgt
-            | Some (CJcc(_, t, f)) ->
-                // Visit true branch first (hot path)
-                visit t
-                visit f
-            | Some CRet | None -> ()
+                match func.Blocks.[idx].Term with
+                | Some (CJmp tgt) -> succs.Add(tgt)
+                | Some (CJcc(_, t, f)) ->
+                    succs.Add(t)
+                    succs.Add(f)
+                | Some CRet | None -> ()
 
-    // Visit from entry point
-    visit func.Entry
+                // Push in reverse order so first successor is popped first
+                for i = succs.Count - 1 downto 0 do
+                    stack.Push(succs.[i])
+
+    stack.Push(func.Entry)
+    processBlock()
 
     // Also visit all top-level labels (functions) that might only be called, not jumped to
-    for (KeyValue(label, blockIdx)) in func.LabelMap do
-        visit blockIdx
+    for (KeyValue(_label, blockIdx)) in func.LabelMap do
+        if not (visited.Contains(blockIdx)) then
+            stack.Push(blockIdx)
+            processBlock()
 
     // Mark fall-through opportunities
     let orderArr = order.ToArray()
@@ -490,9 +464,7 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     let t0 = sw.ElapsedMilliseconds
     let ordering = blockPlacement func
     let t1 = sw.ElapsedMilliseconds
-    let jumpSizes = jumpRelaxation func ordering
-
-    let code = ResizeArray<byte>()
+    let code = ResizeArray<byte>(func.Blocks.Length * 16)  // Pre-size: ~16 bytes per block avg
     let blockOffsets = Array.create func.Blocks.Length -1
     let jumpPatches = ResizeArray<JumpPatch>()
     let callPatches = ResizeArray<CallPatch>()

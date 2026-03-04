@@ -171,6 +171,9 @@ type ICDataAllocator() =
 /// Module-level IC data allocator (lives for the process lifetime)
 let private icDataAllocator = ICDataAllocator()
 
+/// Public accessor for baseline JIT to allocate IC data slots
+let allocICSlot () : nativeint = icDataAllocator.Allocate()
+
 // ============================================================================
 // Compilation Context (minimal)
 // ============================================================================

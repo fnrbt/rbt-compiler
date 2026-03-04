@@ -23,8 +23,9 @@ let mutable private checkpointShapeCount: int64 = 0L
 let mutable private checkpointValidityCell: int64 = 0L
 let mutable private checkpointSaved = false
 
-// Cached compiled bridge prelude delegate — compiled once, re-executed on each navigation.
-let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap option = None
+// Cached compiled bridge prelude delegates — compiled once, re-executed on each navigation.
+// Split into sections for faster compilation (super-linear compile time).
+let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap list option = None
 
 /// Reset JS runtime to post-prelude state.
 /// Call before compiling/running each page's bridge prelude + scripts.
@@ -122,25 +123,40 @@ let runWithBuiltinAccess (code: string) : JsValue =
 
 /// Run the bridge prelude (compiled once, cached, re-executed on each navigation).
 /// Must call resetForNavigation() before this to reset heap state.
-let runBridgePrelude (code: string) : JsValue =
+/// Accepts a list of JS sections that are compiled independently for speed.
+let runBridgePrelude (sections: string list) : JsValue =
     let jit = ensureJitInitialized()
-    let func =
+    let funcs =
         match cachedBridgePrelude with
         | Some cached -> cached
         | None ->
             let sw = System.Diagnostics.Stopwatch.StartNew()
-            let compiled = compileWithBuiltinAccess jit code
+            let totalChars = sections |> List.sumBy (fun s -> s.Length)
+            eprintfn "[bridge-prelude] compiling %d sections (%d chars)..." sections.Length totalChars
+            // Bridge prelude always uses optimizing pipeline (baseline has bridge bugs)
+            let savedBaseline = Js.Compile.Compile.useBaselineJIT
+            Js.Compile.Compile.useBaselineJIT <- false
+            let compiled =
+                sections |> List.mapi (fun i section ->
+                    let sw2 = System.Diagnostics.Stopwatch.StartNew()
+                    let c = compileWithBuiltinAccess jit section
+                    eprintfn "[bridge-prelude] section %d/%d: %d chars in %dms" (i+1) sections.Length section.Length sw2.ElapsedMilliseconds
+                    c)
+            Js.Compile.Compile.useBaselineJIT <- savedBaseline
+            eprintfn "[bridge-prelude] all sections compiled in %dms" sw.ElapsedMilliseconds
             cachedBridgePrelude <- Some compiled
             compiled
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = runWithHeap func
-    let postShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
-    JsValue.FromBits(int32 result)
+    let mutable lastResult = 0L
+    for func in funcs do
+        lastResult <- runWithHeap func
+    JsValue.FromBits(int32 lastResult)
 
 let private safeTopLevelDisplay (v: JsValue) : string option =
     let bits = v.Bits
+    eprintfn "[display] bits=%d (0x%08X) tag=%d isSmi=%b isUndef=%b" bits bits (bits &&& 7) (isSmi bits) (isUndefined bits)
     if isUndefined bits then None
     elif isNull bits then Some "null"
     elif isBool bits then Some(if toBool bits then "true" else "false")
@@ -3702,6 +3718,30 @@ let private mainInner (args: string[]) =
         Js.Compile.Compile.dumpLazyCompileStats()
         eprintfn "Compiled OK"
         0
+    elif args.Length > 1 && args.[0] = "--baseline-run" then
+        Js.Compile.Compile.useBaselineJIT <- true
+        let filePath = args.[1]
+        if not (System.IO.File.Exists filePath) then
+            eprintfn "Error: file not found: %s" filePath
+            1
+        else
+            let code = System.IO.File.ReadAllText(filePath)
+            try
+                let result = run code
+                match Js.Runtime.Context.flushConsoleOutput() with
+                | Some output -> printf "%s" output
+                | None -> ()
+                match safeTopLevelDisplay result with
+                | Some display -> printfn "%s" display
+                | None -> ()
+                0
+            with ex ->
+                match Js.Runtime.Context.flushConsoleOutput() with
+                | Some output -> printf "%s" output
+                | None -> ()
+                eprintfn "Error: %s" ex.Message
+                eprintfn "  %s" (ex.StackTrace.Split('\n').[0])
+                1
     elif args.Length > 1 && args.[0] = "--run" then
         let filePath = args.[1]
         if not (System.IO.File.Exists filePath) then
