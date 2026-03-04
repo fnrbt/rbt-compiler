@@ -636,12 +636,17 @@ var Object = {
         for (var ei = 0; ei < ks.length; ei++) { es.push([ks[ei], obj[ks[ei]]]); }
         return es;
     },
-    assign: function(target, source) {
-        if (source !== undefined && source !== null) {
-            var keys = $obj_keys_enum(source);
-            for (var i = 0; i < keys.length; i++) {
-                target[keys[i]] = source[keys[i]];
+    assign: function(target) {
+        var ai = 1;
+        while (ai < arguments.length) {
+            var source = arguments[ai];
+            if (source !== undefined && source !== null) {
+                var keys = $obj_keys_enum(source);
+                for (var i = 0; i < keys.length; i++) {
+                    target[keys[i]] = source[keys[i]];
+                }
             }
+            ai = ai + 1;
         }
         return target;
     },

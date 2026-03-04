@@ -5978,23 +5978,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Math.random builtin (LCG pseudo-random, returns HeapNumber in [0, 1))
         // =========================================================================
         define "math_random" <@ fun (dummy: Val) ->
-            // Use a simple LCG with state stored at a fixed context offset
-            // For now, use allocPtr as a cheap "random" seed source
+            // LCG using allocPtr as seed source
             let seed = allocPtr()
             let next = seed * 6364136223846793005L + 1442695040888963407L
-            // Convert to [0, 1): take bits 33-63 (30 bits), divide by 2^30
-            let frac = (next >>> 33) &&& 0x3FFFFFFFL  // 30 bits
-            // Build float64: exponent = 1023 (for 1.xxx), mantissa = frac << 22
-            // Result is 1.0 + frac/2^30 -> subtract 1.0
-            // Simpler: use the integer as Smi for now (not ideal but functional)
-            // Actually, create a proper float in [0, 1)
-            // Method: bits = 0x3FF0000000000000 | (frac << 22) gives [1.0, 2.0)
-            // Then subtract 1.0: result = that - 1.0
-            let bits = 0x3FF0000000000000L ||| (frac <<< 22)
-            // Subtract 1.0: for [1.0, 2.0) -> [0.0, 1.0), we need to adjust exponent
-            // Actually just return a fraction using integer Smi for simplicity
-            // Real implementation would need float subtraction
-            Num.create bits  // Returns [1.0, 2.0), not ideal but acceptable
+            // Take 30 bits, construct float in [1.0, 2.0), then subtract 1.0 for [0.0, 1.0)
+            let frac = (next >>> 33) &&& 0x3FFFFFFFL
+            let bits12 = 0x3FF0000000000000L ||| (frac <<< 22)  // [1.0, 2.0)
+            let one = 0x3FF0000000000000L  // 1.0 in IEEE 754
+            let bits01 = FloatI.sub bits12 one  // [0.0, 1.0)
+            Num.create bits01
         @>
 
         // =========================================================================
