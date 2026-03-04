@@ -6188,16 +6188,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else 0
             // Count leading zeros of lower 32 bits
             if n = 0 then mkSmi 32
+            elif n < 0 then mkSmi 0  // bit 31 is set
             else
-                let mutable count = 0
+                let mutable count = 1  // bit 31 is 0
                 let mutable v = n
-                if v &&& 0x7FFF0000 = 0 && v >= 0 then count <- count + 16; v <- v <<< 16
-                elif v < 0 then count <- 0  // bit 31 is set
-                else
-                    if v &&& 0x7F000000 = 0 && v >= 0 then count <- count + 8; v <- v <<< 8
-                    if v &&& 0x70000000 = 0 && v >= 0 then count <- count + 4; v <- v <<< 4
-                    if v &&& 0x40000000 = 0 && v >= 0 then count <- count + 2; v <- v <<< 2
-                    if v &&& 0x40000000 = 0 && v >= 0 then count <- count + 1
+                if v >= 0 && v < 0x10000 then count <- count + 16; v <- v <<< 16
+                if v >= 0 && v < 0x1000000 then count <- count + 8; v <- v <<< 8
+                if v >= 0 && v < 0x10000000 then count <- count + 4; v <- v <<< 4
+                if v >= 0 && v < 0x40000000 then count <- count + 2; v <- v <<< 2
+                if v < 0 then count <- count - 1
                 mkSmi count
         @>
 

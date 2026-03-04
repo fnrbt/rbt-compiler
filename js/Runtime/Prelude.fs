@@ -226,13 +226,15 @@ __ArrayProto.entries = function() {
     for (var ei = 0; ei < self.length; ei++) { r.push([ei, self[ei]]); }
     return r;
 };
-__ArrayProto.flat = function() {
+__ArrayProto.flat = function(depth) {
     var self = $this_arg();
+    if (depth === undefined) depth = 1;
     var result = [];
     for (var fi = 0; fi < self.length; fi++) {
         var item = self[fi];
-        if ($arr_is_array(item)) {
-            for (var fj = 0; fj < item.length; fj++) { result.push(item[fj]); }
+        if (depth > 0 && $arr_is_array(item)) {
+            var sub = item.flat(depth - 1);
+            for (var fj = 0; fj < sub.length; fj++) { result.push(sub[fj]); }
         } else {
             result.push(item);
         }
