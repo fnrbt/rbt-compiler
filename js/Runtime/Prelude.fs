@@ -1016,7 +1016,7 @@ var JSON = {
 
         function parseValue() {
             skipWs();
-            if (pos >= len) return undefined;
+            if (pos >= len) throw new SyntaxError("Unexpected end of JSON input");
             var c = s.charCodeAt(pos);
             if (c === 123) return parseObject();
             if (c === 91) return parseArray();
@@ -1024,7 +1024,8 @@ var JSON = {
             if (c === 116) { pos = pos + 4; return true; }
             if (c === 102) { pos = pos + 5; return false; }
             if (c === 110) { pos = pos + 4; return null; }
-            return parseNumber();
+            if (c === 45 || (c >= 48 && c <= 57)) return parseNumber();
+            throw new SyntaxError("Unexpected token " + s.charAt(pos) + " in JSON");
         }
 
         function parseString() {
