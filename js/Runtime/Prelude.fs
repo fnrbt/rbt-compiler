@@ -483,7 +483,6 @@ __StringProto.replace = function(search, replacement) {
             if (m === null) { result = result + remaining; break; }
             var matched = m[0];
             var mlen = matched.length;
-            if (mlen === 0) mlen = 1;
             result = result + remaining.substring(0, pos);
             if (typeof replacement === 'function') {
                 result = result + replacement(matched, pos, self);
@@ -516,7 +515,13 @@ __StringProto.replace = function(search, replacement) {
                 }
                 result = result + rout;
             }
-            remaining = remaining.substring(pos + mlen);
+            if (mlen === 0) {
+                // Zero-width match: include current char and advance by 1
+                if (pos < remaining.length) result = result + remaining.charAt(pos);
+                remaining = remaining.substring(pos + 1);
+            } else {
+                remaining = remaining.substring(pos + mlen);
+            }
             if (!isGlobal) { result = result + remaining; break; }
         }
         return result;
