@@ -2403,6 +2403,92 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Num.create resultBits
         @>
 
+        // Relational comparison slow path: converts both to Number, returns difference as heap float
+        // Caller uses sign to determine <, >, <=, >= result
+        define "js_relcmp" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable fa = 0L
+            let mutable fb = 0L
+            if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then fa <- Num.bits absA
+                elif htA = 1L then
+                    let s = absA
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    let mutable hasDot = 0L
+                    let mutable fracScale = 1L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then
+                            if hasDot = 0L then r <- r * 10L + (c - 48L)
+                            else r <- r * 10L + (c - 48L); fracScale <- fracScale * 10L
+                            valid <- 1L; i <- i + 1L
+                        elif c = 46L && hasDot = 0L then hasDot <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then
+                        let intVal = if neg = 1L then -r else r
+                        if hasDot = 1L then
+                            fa <- FloatI.div (FloatI.fromInt intVal) (FloatI.fromInt fracScale)
+                        else
+                            fa <- FloatI.fromInt intVal
+                    else
+                        if i = len && len = 0L then fa <- FloatI.fromInt 0L
+                        else fa <- 0x7FF8000000000000L
+                else fa <- 0x7FF8000000000000L
+            elif a = 5 then fa <- FloatI.fromInt 1L
+            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
+            else fa <- 0x7FF8000000000000L
+            if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then fb <- Num.bits absB
+                elif htB = 1L then
+                    let s = absB
+                    let len = Str.length s
+                    let mutable r = 0L
+                    let mutable i = 0L
+                    let mutable neg = 0L
+                    let mutable hasDot = 0L
+                    let mutable fracScale = 1L
+                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                    if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                    elif i < len && Str.get s i = 43L then i <- i + 1L
+                    let mutable valid = 0L
+                    while i < len do
+                        let c = Str.get s i
+                        if c >= 48L && c <= 57L then
+                            if hasDot = 0L then r <- r * 10L + (c - 48L)
+                            else r <- r * 10L + (c - 48L); fracScale <- fracScale * 10L
+                            valid <- 1L; i <- i + 1L
+                        elif c = 46L && hasDot = 0L then hasDot <- 1L; i <- i + 1L
+                        else i <- len + 1L
+                    if valid = 1L then
+                        let intVal = if neg = 1L then -r else r
+                        if hasDot = 1L then
+                            fb <- FloatI.div (FloatI.fromInt intVal) (FloatI.fromInt fracScale)
+                        else
+                            fb <- FloatI.fromInt intVal
+                    else
+                        if i = len && len = 0L then fb <- FloatI.fromInt 0L
+                        else fb <- 0x7FF8000000000000L
+                else fb <- 0x7FF8000000000000L
+            elif b = 5 then fb <- FloatI.fromInt 1L
+            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
+            else fb <- 0x7FF8000000000000L
+            Num.create (FloatI.sub fa fb)
+        @>
+
         // =========================================================================
         // toString: Smi integer to string conversion
         // =========================================================================
