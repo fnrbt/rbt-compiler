@@ -95,7 +95,13 @@ __ArrayProto.lastIndexOf = function(elem) {
     return -1;
 };
 __ArrayProto.includes = function(elem) { return $method_arr_includes($this_arg(), elem); };
-__ArrayProto.concat = function(other) { return $method_arr_concat($this_arg(), other); };
+__ArrayProto.concat = function() {
+    var result = $this_arg();
+    for (var ci = 0; ci < arguments.length; ci++) {
+        result = $method_arr_concat(result, arguments[ci]);
+    }
+    return result;
+};
 __ArrayProto.forEach = function(fn) {
     var self = $this_arg();
     for (var fi = 0; fi < self.length; fi++) { fn(self[fi], fi, self); }
