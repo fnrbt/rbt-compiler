@@ -1843,12 +1843,64 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let exp = (bits >>> 52) &&& 0x7FFL
                 let man = bits &&& 0x000FFFFFFFFFFFFFL
                 if exp = 0x7FFL then
-                    if man <> 0L then Str.open_ (Str.literal "NaN")
-                    elif sign = 1L then Str.open_ (Str.literal "-Infinity")
-                    else Str.open_ (Str.literal "Infinity")
+                    // NaN/Infinity: return the same way regular numbers do (allocate inline)
+                    if man <> 0L then
+                        // "NaN"
+                        let strLen = 3L
+                        let s = Str.create strLen
+                        Str.set s 0L 78L  // 'N'
+                        Str.set s 1L 97L  // 'a'
+                        Str.set s 2L 78L  // 'N'
+                        let totalBytes = 4L + strLen * 2L
+                        let aligned = (totalBytes + 7L) &&& -8L
+                        allocPtrSet (s + aligned) |> ignore
+                        s
+                    elif sign = 1L then
+                        // "-Infinity"
+                        let strLen = 9L
+                        let s = Str.create strLen
+                        Str.set s 0L 45L   // '-'
+                        Str.set s 1L 73L   // 'I'
+                        Str.set s 2L 110L  // 'n'
+                        Str.set s 3L 102L  // 'f'
+                        Str.set s 4L 105L  // 'i'
+                        Str.set s 5L 110L  // 'n'
+                        Str.set s 6L 105L  // 'i'
+                        Str.set s 7L 116L  // 't'
+                        Str.set s 8L 121L  // 'y'
+                        let totalBytes = 4L + strLen * 2L
+                        let aligned = (totalBytes + 7L) &&& -8L
+                        allocPtrSet (s + aligned) |> ignore
+                        s
+                    else
+                        // "Infinity"
+                        let strLen = 8L
+                        let s = Str.create strLen
+                        Str.set s 0L 73L   // 'I'
+                        Str.set s 1L 110L  // 'n'
+                        Str.set s 2L 102L  // 'f'
+                        Str.set s 3L 105L  // 'i'
+                        Str.set s 4L 110L  // 'n'
+                        Str.set s 5L 105L  // 'i'
+                        Str.set s 6L 116L  // 't'
+                        Str.set s 7L 121L  // 'y'
+                        let totalBytes = 4L + strLen * 2L
+                        let aligned = (totalBytes + 7L) &&& -8L
+                        allocPtrSet (s + aligned) |> ignore
+                        s
                 elif exp = 0L && man = 0L then
-                    if sign = 1L then Str.open_ (Str.literal "-0")
-                    else Str.open_ (Str.literal "0")
+                    // "0" or "-0"
+                    if sign = 1L then
+                        let s = Str.create 2L
+                        Str.set s 0L 45L  // '-'
+                        Str.set s 1L 48L  // '0'
+                        allocPtrSet (s + 8L) |> ignore  // 4+4 = 8 aligned
+                        s
+                    else
+                        let s = Str.create 1L
+                        Str.set s 0L 48L  // '0'
+                        allocPtrSet (s + 8L) |> ignore  // 4+2 = 6, aligned to 8
+                        s
                 else
                     let e = exp - 1023L
                     let fullMan = (1L <<< 52) ||| man
@@ -2719,12 +2771,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let exp = (bits >>> 52) &&& 0x7FFL
                     let man = bits &&& 0x000FFFFFFFFFFFFFL
                     if exp = 0x7FFL then
-                        if man <> 0L then Str.literal "NaN"
-                        elif sign = 1L then Str.literal "-Infinity"
-                        else Str.literal "Infinity"
+                        if man <> 0L then
+                            let ns = Str.create 3L
+                            Str.set ns 0L 78L; Str.set ns 1L 97L; Str.set ns 2L 78L
+                            Str.finish ns
+                        elif sign = 1L then
+                            let ns = Str.create 9L
+                            Str.set ns 0L 45L; Str.set ns 1L 73L; Str.set ns 2L 110L
+                            Str.set ns 3L 102L; Str.set ns 4L 105L; Str.set ns 5L 110L
+                            Str.set ns 6L 105L; Str.set ns 7L 116L; Str.set ns 8L 121L
+                            Str.finish ns
+                        else
+                            let ns = Str.create 8L
+                            Str.set ns 0L 73L; Str.set ns 1L 110L; Str.set ns 2L 102L
+                            Str.set ns 3L 105L; Str.set ns 4L 110L; Str.set ns 5L 105L
+                            Str.set ns 6L 116L; Str.set ns 7L 121L
+                            Str.finish ns
                     elif exp = 0L && man = 0L then
-                        if sign = 1L then Str.literal "-0"
-                        else Str.literal "0"
+                        if sign = 1L then
+                            let ns = Str.create 2L
+                            Str.set ns 0L 45L; Str.set ns 1L 48L
+                            Str.finish ns
+                        else
+                            let ns = Str.create 1L
+                            Str.set ns 0L 48L
+                            Str.finish ns
                     else
                         let e = exp - 1023L
                         let fullMan = (1L <<< 52) ||| man

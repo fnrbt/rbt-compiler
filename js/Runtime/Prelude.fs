@@ -460,7 +460,7 @@ var __BooleanProto = {
     valueOf: function() { return $this_arg(); }
 };
 
-var Number = function(x) { if (x === undefined) return 0; return $to_number(x); };
+var Number = function(x) { if (arguments.length === 0) return 0; return $to_number(x); };
 Number.isNaN = function(x) { return $number_isNaN(x); };
 Number.isFinite = function(x) { return $number_isFinite(x); };
 Number.isInteger = function(x) { return $number_isInteger(x); };
@@ -474,6 +474,7 @@ Number.POSITIVE_INFINITY = 1/0;
 Number.NEGATIVE_INFINITY = -(1/0);
 Number.MAX_VALUE = 1.7976931348623157e+308;
 Number.MIN_VALUE = 5e-324;
+Number.isSafeInteger = function(x) { return Number.isInteger(x) && x >= -9007199254740991 && x <= 9007199254740991; };
 Number.prototype = __NumberProto;
 
 var Boolean = function(x) { if (x) return true; return false; };
@@ -696,6 +697,7 @@ __StringProto.at = function(index) {
 };
 __StringProto.padStart = function(targetLength, padString) {
     var self = $this_arg();
+    if (self.length >= targetLength) return self;
     if (padString === undefined) padString = " ";
     while (self.length < targetLength) {
         self = padString + self;
@@ -704,6 +706,7 @@ __StringProto.padStart = function(targetLength, padString) {
 };
 __StringProto.padEnd = function(targetLength, padString) {
     var self = $this_arg();
+    if (self.length >= targetLength) return self;
     if (padString === undefined) padString = " ";
     while (self.length < targetLength) {
         self = self + padString;
@@ -946,6 +949,13 @@ var Object = {
     hasOwn: function(obj, key) {
         return $obj_get_prop_flags(obj, key) !== -1;
     },
+    defineProperties: function(obj, props) {
+        var keys = $obj_keys(props);
+        for (var di = 0; di < keys.length; di++) {
+            Object.defineProperty(obj, keys[di], props[keys[di]]);
+        }
+        return obj;
+    },
     prototype: __ObjectProto
 };
 
@@ -1130,21 +1140,33 @@ var console = {
     log: function(...args) {
         for (var i = 0; i < args.length; i++) {
             if (i > 0) { $console_log_space(0); }
-            $console_log_val(args[i]);
+            var v = args[i];
+            if (typeof v === "number") {
+                $console_log_val("" + v);
+            }
+            else { $console_log_val(v); }
         }
         $console_log_newline(0);
     },
     warn: function(...args) {
         for (var i = 0; i < args.length; i++) {
             if (i > 0) { $console_log_space(0); }
-            $console_log_val(args[i]);
+            var v = args[i];
+            if (typeof v === "number") {
+                $console_log_val("" + v);
+            }
+            else { $console_log_val(v); }
         }
         $console_log_newline(0);
     },
     error: function(...args) {
         for (var i = 0; i < args.length; i++) {
             if (i > 0) { $console_log_space(0); }
-            $console_log_val(args[i]);
+            var v = args[i];
+            if (typeof v === "number") {
+                $console_log_val("" + v);
+            }
+            else { $console_log_val(v); }
         }
         $console_log_newline(0);
     }

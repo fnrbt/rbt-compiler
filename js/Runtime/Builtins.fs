@@ -1647,6 +1647,11 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     value
             else
 
+            // Strings (tag=1) and Numbers (tag=0) are immutable primitives — ignore property sets
+            if headerTag = 1L || headerTag = 0L then
+                value
+            else
+
             // 1. Hash the string property name (FNV-1a)
             let s = Str.open_ (int32 nameStr)
             let strLen = Str.length s
