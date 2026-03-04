@@ -396,7 +396,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 elif tag = 6L then
                     protoOff <- regexpProtoOffset  // RegExp
 
-            // Phase 2: Scan prototype if needed
+            // Phase 2: Scan prototype chain if needed (walks full chain)
             let icDataBase = load64i(ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i(ctxAddr + icSlotCountOffset)
             let icDataEnd = icDataBase + icSlotCount * polyICDataSize
@@ -406,25 +406,65 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 let protoRaw = load64i(ctxAddr + protoOff)
                 if protoRaw <> 0L then
                     let heapBaseP = load64i(ctxAddr + heapBaseOffset)
-                    let protoAbs = protoRaw + heapBaseP
-                    let protoShapeId = int64 (load32i(protoAbs + 4L))
                     let stBaseP = load64i(ctxAddr + shapeTableOffset)
-                    let protoTableIdx = protoShapeId >>> 8
-                    let protoDescAddr = stBaseP + protoTableIdx * shapeDescSize
-                    let protoPropCount = int64 (load32i(protoDescAddr + propCountOffset))
-                    let rec scanProto (blk: int64) (j: int64) (i: int64) : int64 =
-                        if i < protoPropCount then
-                            if j >= maxPB then
-                                let nb = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                                scanProto nb 0L i
+                    // Walk prototype chain iteratively
+                    let mutable chainResult = 3L
+                    let mutable curProtoAbs = protoRaw + heapBaseP
+                    let mutable chainWalking = 1L
+                    while chainWalking > 0L do
+                        // Follow forwarding pointers
+                        let mutable curFwdH = int64 (load32i curProtoAbs) &&& 0xFFL
+                        while curFwdH = 7L do
+                            let curFwd = int64 (load32i(curProtoAbs + 4L))
+                            curProtoAbs <- curFwd + heapBaseP
+                            curFwdH <- int64 (load32i curProtoAbs) &&& 0xFFL
+                        let curShapeId = int64 (load32i(curProtoAbs + 4L))
+                        let curTableIdx = curShapeId >>> 8
+                        let curDescAddr = stBaseP + curTableIdx * shapeDescSize
+                        let curPropCount = int64 (load32i(curDescAddr + propCountOffset))
+                        // Scan this proto's properties
+                        let mutable pFound = -1L
+                        let mutable pfIsGetter = 0L
+                        let mutable pb = curDescAddr
+                        let mutable pj = 0L
+                        let mutable pi = 0L
+                        while pi < curPropCount && pFound < 0L do
+                            if pj >= maxPB then
+                                pb <- load64i(pb + shapeHeaderSize + maxPB * propDescSize)
+                                pj <- 0L
+                            let d = pb + shapeHeaderSize + pj * propDescSize
+                            if load64i(d + descNameHashOffset) = propHash then
+                                let rawSI = int64 (load32i(d + descSlotIndexOffset))
+                                let si = rawSI &&& 0xFFFFL
+                                let pFlags = (rawSI >>> 16) &&& 0xFFL
+                                pFound <- int64 (load32i(curProtoAbs + 8L + si * 4L))
+                                if (pFlags &&& 8L) <> 0L then
+                                    pfIsGetter <- 1L
                             else
-                                let d = blk + shapeHeaderSize + j * propDescSize
-                                if load64i(d + descNameHashOffset) = propHash then
-                                    let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
-                                    int64 (load32i(protoAbs + 8L + si * 4L))
-                                else scanProto blk (j + 1L) (i + 1L)
-                        else 3L
-                    scanProto protoDescAddr 0L 0L
+                                pj <- pj + 1L
+                                pi <- pi + 1L
+                        if pFound >= 0L then
+                            if pfIsGetter <> 0L then
+                                store64i(ctxAddr + accessorGetterFnOffset) pFound |> ignore
+                                store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                chainResult <- 0x7L
+                            else
+                                chainResult <- pFound
+                            chainWalking <- 0L
+                        else
+                            // Check if this proto has __proto__ (HAS_PROTO flag)
+                            let curFlags = int64 (load32i(curDescAddr + flagsOffset))
+                            if (curFlags &&& 1L) <> 1L then
+                                chainWalking <- 0L
+                            else
+                                let nextProtoRaw = int64 (load32i(curProtoAbs + 8L))
+                                let signBit = nextProtoRaw &&& 0x80000000L
+                                let nextPVal = if signBit > 0L then nextProtoRaw ||| 0xFFFFFFFF00000000L else nextProtoRaw
+                                if (nextPVal &&& 7L) <> 0L || nextPVal = 0L then
+                                    chainWalking <- 0L
+                                else
+                                    curProtoAbs <- nextPVal + heapBaseP
+                    chainResult
                 else 3L
             elif protoOff = -1L then
                 earlyResult
@@ -843,30 +883,57 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 elif tag2 = 6L then
                     protoOff2 <- regexpProtoOffset  // RegExp
 
-            // Phase 2: Scan prototype if needed
+            // Phase 2: Scan prototype chain if needed (walks full chain)
             if protoOff2 >= 0L then
                 let protoRaw2 = load64i(ctxAddr + protoOff2)
                 if protoRaw2 <> 0L then
                     let heapBaseP2 = load64i(ctxAddr + heapBaseOffset)
-                    let protoAbs2 = protoRaw2 + heapBaseP2
-                    let protoShapeId2 = int64 (load32i(protoAbs2 + 4L))
                     let stBaseP2 = load64i(ctxAddr + shapeTableOffset)
-                    let protoTableIdx2 = protoShapeId2 >>> 8
-                    let protoDescAddr2 = stBaseP2 + protoTableIdx2 * shapeDescSize
-                    let protoPropCount2 = int64 (load32i(protoDescAddr2 + propCountOffset))
-                    let rec scanP2 (blk: int64) (j: int64) (i: int64) : int64 =
-                        if i < protoPropCount2 then
-                            if j >= maxPB then
-                                let nb = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                                scanP2 nb 0L i
+                    // Walk prototype chain iteratively
+                    let mutable chainResult2 = 3L
+                    let mutable curProtoAbs2 = protoRaw2 + heapBaseP2
+                    let mutable chainWalking2 = 1L
+                    while chainWalking2 > 0L do
+                        let mutable curFwdH2 = int64 (load32i curProtoAbs2) &&& 0xFFL
+                        while curFwdH2 = 7L do
+                            let curFwd2 = int64 (load32i(curProtoAbs2 + 4L))
+                            curProtoAbs2 <- curFwd2 + heapBaseP2
+                            curFwdH2 <- int64 (load32i curProtoAbs2) &&& 0xFFL
+                        let curShapeId2 = int64 (load32i(curProtoAbs2 + 4L))
+                        let curTableIdx2 = curShapeId2 >>> 8
+                        let curDescAddr2 = stBaseP2 + curTableIdx2 * shapeDescSize
+                        let curPropCount2 = int64 (load32i(curDescAddr2 + propCountOffset))
+                        let mutable pFound2 = -1L
+                        let mutable pb2 = curDescAddr2
+                        let mutable pj2 = 0L
+                        let mutable pi2 = 0L
+                        while pi2 < curPropCount2 && pFound2 < 0L do
+                            if pj2 >= maxPB then
+                                pb2 <- load64i(pb2 + shapeHeaderSize + maxPB * propDescSize)
+                                pj2 <- 0L
+                            let d = pb2 + shapeHeaderSize + pj2 * propDescSize
+                            if load64i(d + descNameHashOffset) = propHash then
+                                let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
+                                pFound2 <- int64 (load32i(curProtoAbs2 + 8L + si * 4L))
                             else
-                                let d = blk + shapeHeaderSize + j * propDescSize
-                                if load64i(d + descNameHashOffset) = propHash then
-                                    let si = (int64 (load32i(d + descSlotIndexOffset))) &&& 0xFFFFL
-                                    int64 (load32i(protoAbs2 + 8L + si * 4L))
-                                else scanP2 blk (j + 1L) (i + 1L)
-                        else 3L
-                    scanP2 protoDescAddr2 0L 0L
+                                pj2 <- pj2 + 1L
+                                pi2 <- pi2 + 1L
+                        if pFound2 >= 0L then
+                            chainResult2 <- pFound2
+                            chainWalking2 <- 0L
+                        else
+                            let curFlags2 = int64 (load32i(curDescAddr2 + flagsOffset))
+                            if (curFlags2 &&& 1L) <> 1L then
+                                chainWalking2 <- 0L
+                            else
+                                let nextProtoRaw2 = int64 (load32i(curProtoAbs2 + 8L))
+                                let signBit2 = nextProtoRaw2 &&& 0x80000000L
+                                let nextPVal2 = if signBit2 > 0L then nextProtoRaw2 ||| 0xFFFFFFFF00000000L else nextProtoRaw2
+                                if (nextPVal2 &&& 7L) <> 0L || nextPVal2 = 0L then
+                                    chainWalking2 <- 0L
+                                else
+                                    curProtoAbs2 <- nextPVal2 + heapBaseP2
+                    chainResult2
                 else 3L
             elif protoOff2 = -1L then
                 earlyResult2
