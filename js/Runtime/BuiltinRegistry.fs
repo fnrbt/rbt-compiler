@@ -3822,7 +3822,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let entrySize = 8L + numSlots * 4L
 
             let mutable resultVal = 2  // null
-            let mutable tryPos = int64 fromPos
+            let mutable tryPos = int64 (fromPos >>> 3)  // untag SMI
             let mutable searching = 1L
 
             while searching = 1L && tryPos <= sLen do

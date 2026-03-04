@@ -462,29 +462,58 @@ var __StringProto = {};
 __StringProto.replace = function(search, replacement) {
     var self = $this_arg();
     if ($is_regex(search)) {
-        if (typeof replacement === 'function') {
-            var isGlobal = $regex_is_global(search);
-            var result = "";
-            var remaining = self;
-            for (;;) {
-                var m = remaining.match(search);
-                if (m === null || m === undefined) { result = result + remaining; break; }
-                var matched = m[0];
-                var pos = remaining.indexOf(matched);
-                var mlen = matched.length;
-                if (mlen === 0) mlen = 1;
-                result = result + remaining.substring(0, pos) + replacement(matched);
-                remaining = remaining.substring(pos + mlen);
-                if (!isGlobal) { result = result + remaining; break; }
+        var isGlobal = $regex_is_global(search);
+        var result = "";
+        var remaining = self;
+        for (;;) {
+            var pos = $str_search_re(remaining, search);
+            if (pos < 0) { result = result + remaining; break; }
+            var m = $regex_exec_from(search, remaining, 0);
+            if (m === null) { result = result + remaining; break; }
+            var matched = m[0];
+            var mlen = matched.length;
+            if (mlen === 0) mlen = 1;
+            result = result + remaining.substring(0, pos);
+            if (typeof replacement === 'function') {
+                result = result + replacement(matched, pos, self);
+            } else {
+                // Process $1, $2, $&, $` etc. in replacement
+                var r = "" + replacement;
+                var rout = "";
+                var ri = 0;
+                while (ri < r.length) {
+                    if (r.charCodeAt(ri) === 36 && ri + 1 < r.length) {
+                        var nc = r.charCodeAt(ri + 1);
+                        if (nc === 38) { rout = rout + matched; ri = ri + 2; }
+                        else if (nc === 96) { rout = rout + self.substring(0, pos); ri = ri + 2; }
+                        else if (nc === 39) { rout = rout + remaining.substring(pos + mlen); ri = ri + 2; }
+                        else if (nc >= 49 && nc <= 57) {
+                            var gn = nc - 48;
+                            if (ri + 2 < r.length && r.charCodeAt(ri + 2) >= 48 && r.charCodeAt(ri + 2) <= 57) {
+                                var gn2 = gn * 10 + (r.charCodeAt(ri + 2) - 48);
+                                if (gn2 < m.length) { rout = rout + (m[gn2] !== undefined ? m[gn2] : ""); ri = ri + 3; }
+                                else if (gn < m.length) { rout = rout + (m[gn] !== undefined ? m[gn] : ""); ri = ri + 2; }
+                                else { rout = rout + "$"; ri = ri + 1; }
+                            } else {
+                                if (gn < m.length) rout = rout + (m[gn] !== undefined ? m[gn] : "");
+                                else rout = rout + "$" + r.charAt(ri + 1);
+                                ri = ri + 2;
+                            }
+                        } else if (nc === 36) { rout = rout + "$"; ri = ri + 2; }
+                        else { rout = rout + "$"; ri = ri + 1; }
+                    } else { rout = rout + r.charAt(ri); ri = ri + 1; }
+                }
+                result = result + rout;
             }
-            return result;
+            remaining = remaining.substring(pos + mlen);
+            if (!isGlobal) { result = result + remaining; break; }
         }
-        return $str_replace_re(self, search, replacement);
+        return result;
     }
     if (typeof replacement === 'function') {
         var pos = self.indexOf(search);
         if (pos === -1) return self;
-        return self.substring(0, pos) + replacement(search) + self.substring(pos + search.length);
+        return self.substring(0, pos) + replacement(search, pos, self) + self.substring(pos + search.length);
     }
     return $method_str_replace(self, search, replacement);
 };
@@ -912,7 +941,7 @@ __RegExpProto.test = function(str) {
 };
 __RegExpProto.exec = function(str) {
     var re = $this_arg();
-    var result = $str_match_re(str, re);
+    var result = $regex_exec_from(re, str, 0);
     if (result !== null) {
         result.index = $str_search_re(str, re);
         result.input = str;
