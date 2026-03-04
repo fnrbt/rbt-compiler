@@ -850,14 +850,17 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
+            // Both-SMI check: verify both tags are exactly 1 (not 3=undefined or 5=true)
             Instr(X64.movRegReg Reg.RDX Reg.RAX)
-            Instr(andImm32 Reg.RDX 1)
+            Instr(andImm32 Reg.RDX 7)
+            Instr(X64.subImm32 Reg.RDX 1)
             LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "not_both_smi", "smi_chkB"))
+                ("smi_chkA", Br(Cond.CZero(Reg.RDX), "smi_chkB", "not_both_smi"))
                 ("smi_chkB", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "not_both_smi", "smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "smi", "not_both_smi")
                 ])
                 ("smi", seqList [
                     // 32-bit CMP so signed conditions use bit 31 as sign
@@ -871,14 +874,25 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("not_both_smi", seqList [
                     Instr(X64.push Reg.RAX)  // save original a
                     Instr(X64.push Reg.RCX)  // save original b
-                    // Classify A: tag check
+                    // Classify A: check low 3-bit tag (0=heap, 1=smi, 2+=null/undef/bool → slow)
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CZero(Reg.RDX), "chk_a_heap", "a_is_smi")
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CZero(Reg.RDX), "chk_a_heap", "chk_a_smi_or_special")
+                ])
+                ("chk_a_smi_or_special", seqList [
+                    // RDX = tag & 7; if tag == 1 → SMI, else (2,3,4,5) → special → slow
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "a_is_smi", "cmp_slow")
                 ])
                 // A is SMI: check if B is a heap number → fast float path
                 ("a_is_smi", seqList [
-                    // B must be heap (we already know not both SMI and A is SMI)
+                    // B could be heap, null, undefined, bool — check tag
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CZero(Reg.RDX), "a_smi_b_heap", "cmp_slow")
+                ])
+                ("a_smi_b_heap", seqList [
+                    // B is heap: check heap tag for HeapNumber
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(X64.addRegReg Reg.RDX Reg.R14)
                     Instr(movzxRegMemByte Reg.RDX Reg.RDX)
@@ -893,11 +907,15 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     // 0=Number, 1=String, other=slow
                     Br(Cond.CZero(Reg.RDX), "a_is_num", "chk_a_str")
                 ])
-                // A is HeapNumber: check B type
+                // A is HeapNumber: check B type (tag & 7)
                 ("a_is_num", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CNotZero(Reg.RDX), "float_a_heap_b_smi", "chk_b_for_anum")
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CZero(Reg.RDX), "chk_b_for_anum", "chk_b_smi_for_anum")
+                ])
+                ("chk_b_smi_for_anum", seqList [
+                    Instr(X64.subImm32 Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "float_a_heap_b_smi", "cmp_slow")
                 ])
                 ("chk_b_for_anum", seqList [
                     // B is heap: check if HeapNumber
@@ -911,11 +929,11 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.subImm32 Reg.RDX 1)
                     Br(Cond.CZero(Reg.RDX), "a_is_str", "cmp_slow")
                 ])
-                // A is string: check if B is also a string
+                // A is string: check if B is also a string (check tag & 7 first)
                 ("a_is_str", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImm32 Reg.RDX 1)
-                    Br(Cond.CNotZero(Reg.RDX), "cmp_slow", "chk_b_str_tag")
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CZero(Reg.RDX), "chk_b_str_tag", "cmp_slow")
                 ])
                 ("chk_b_str_tag", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
@@ -1014,6 +1032,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("float_op", seqList [
                     Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
                     Instr(floatCC Reg.RAX)
+                    Instr(setnp Reg.RDX)       // RDX=1 if not NaN
+                    Instr(andRegReg Reg.RAX Reg.RDX) // clear result if NaN
                     Instr(movzxRegByte Reg.RAX Reg.RAX)
                     Instr(X64.addImm32 Reg.RAX 4)
                     Instr(X64.addImm32 Reg.RSP 16)  // discard saved originals
@@ -1052,6 +1072,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RAX)
                     Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
                     Instr(floatCC Reg.RAX)
+                    Instr(setnp Reg.RDX)       // RDX=1 if not NaN
+                    Instr(andRegReg Reg.RAX Reg.RDX) // clear result if NaN
                     Instr(movzxRegByte Reg.RAX Reg.RAX)
                     Instr(X64.addImm32 Reg.RAX 4)
                     yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
