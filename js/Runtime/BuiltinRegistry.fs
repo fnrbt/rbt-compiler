@@ -5990,6 +5990,145 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // =========================================================================
+        // Bitwise operations: handle both SMI and float operands, return tagged result
+        // JS bitwise ops: convert operands to int32, operate, return Number
+        // Result may exceed SMI range [-2^28, 2^28-1], so box as float if needed
+        // =========================================================================
+
+        // Helper: convert tagged JS value to int32 (as 64-bit for operations)
+        // Returns: plain int64 value (NOT tagged)
+        // Used inline in each bitwise builtin below
+
+        // ToInt32: sign-extend from 32 bits (applies to all signed bitwise ops)
+        // ToUint32: mask to 32-bit unsigned (for >>>)
+
+        define "js_bitand" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable ia = 0L
+            let mutable ib = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            if tagB = 1 then ib <- int64 (decodeSmi b)
+            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            // ToInt32 both operands
+            let ia32 = (ia <<< 32) >>> 32
+            let ib32 = (ib <<< 32) >>> 32
+            let result = ia32 &&& ib32
+            if result >= -268435456L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
+        @>
+
+        define "js_bitor" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable ia = 0L
+            let mutable ib = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            if tagB = 1 then ib <- int64 (decodeSmi b)
+            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            let ia32 = (ia <<< 32) >>> 32
+            let ib32 = (ib <<< 32) >>> 32
+            let result = ia32 ||| ib32
+            if result >= -268435456L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
+        @>
+
+        define "js_bitxor" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable ia = 0L
+            let mutable ib = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            if tagB = 1 then ib <- int64 (decodeSmi b)
+            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            let ia32 = (ia <<< 32) >>> 32
+            let ib32 = (ib <<< 32) >>> 32
+            let result = ia32 ^^^ ib32
+            if result >= -268435456L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
+        @>
+
+        define "js_bitnot" <@ fun (a: Val) ->
+            let tagA = a &&& 7
+            let mutable ia = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            // ToInt32 then bitwise NOT
+            let ia32 = (ia <<< 32) >>> 32
+            let result = ia32 ^^^ -1L
+            // Sign-extend result from 32 bits
+            let result32 = (result <<< 32) >>> 32
+            if result32 >= -268435456L && result32 <= 268435455L then
+                mkSmi (int32 result32)
+            else
+                Num.create (FloatI.fromInt result32)
+        @>
+
+        define "js_shl" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable ia = 0L
+            let mutable ib = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            if tagB = 1 then ib <- int64 (decodeSmi b)
+            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            let ia32 = (ia <<< 32) >>> 32
+            let shifted = ia32 <<< int (ib &&& 31L)
+            // Sign-extend from 32 bits
+            let result = (shifted <<< 32) >>> 32
+            if result >= -268435456L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
+        @>
+
+        define "js_shr" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable ia = 0L
+            let mutable ib = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            if tagB = 1 then ib <- int64 (decodeSmi b)
+            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            // ToInt32 then arithmetic right shift
+            let ia32 = (ia <<< 32) >>> 32
+            let result = ia32 >>> int (ib &&& 31L)
+            if result >= -268435456L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
+        @>
+
+        define "js_ushr" <@ fun (a: Val) (b: Val) ->
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            let mutable ia = 0L
+            let mutable ib = 0L
+            if tagA = 1 then ia <- int64 (decodeSmi a)
+            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            if tagB = 1 then ib <- int64 (decodeSmi b)
+            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            // ToUint32: mask to unsigned 32-bit
+            let ua = ia &&& 0xFFFFFFFFL
+            let result = ua >>> int (ib &&& 31L)
+            if result >= 0L && result <= 268435455L then
+                mkSmi (int32 result)
+            else
+                Num.create (FloatI.fromInt result)
+        @>
+
+        // =========================================================================
         // Date.now builtin (returns 0 as Smi - real time requires host callback)
         // Uses allocPtr as a very rough proxy for "time passing"
         // =========================================================================

@@ -808,50 +808,31 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
     | BinOp.Ne -> compileSimple JsNe
     | BinOp.StrictEq -> compileSimple JsStrictEq
     | BinOp.StrictNe -> compileSimple JsStrictNe
-    // Bitwise — untag Smi, operate, retag
+    // Bitwise — call runtime builtins that handle both SMI and float operands
     | BinOp.BitAnd ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let result = HL.Op(IAnd W64, [untagL; untagR])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+        (HL.Builtin("js_bitand", [l; r]), lpre @ rpre)
     | BinOp.BitOr ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let result = HL.Op(IOr W64, [untagL; untagR])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+        (HL.Builtin("js_bitor", [l; r]), lpre @ rpre)
     | BinOp.BitXor ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let result = HL.Op(IXor W64, [untagL; untagR])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [result; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+        (HL.Builtin("js_bitxor", [l; r]), lpre @ rpre)
     | BinOp.Shl ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let shifted = HL.Op(IShl W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+        (HL.Builtin("js_shl", [l; r]), lpre @ rpre)
     | BinOp.Shr ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+        (HL.Builtin("js_shr", [l; r]), lpre @ rpre)
     | BinOp.UShr ->
         let (l, lpre) = compileExpr ctx left
         let (r, rpre) = compileExpr ctx right
-        // Unsigned right shift: mask to 32-bit first
-        let untagL = HL.Op(IAnd W64, [HL.Op(IShr W64, [l; HL.Const 3L]); HL.Const 0xFFFFFFFFL])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), lpre @ rpre)
+        (HL.Builtin("js_ushr", [l; r]), lpre @ rpre)
     // In: "prop" in obj → check if property exists
     // Two-step: 1) obj_get_prop_flags for own props (handles undefined values)
     //           2) obj_get_by_name fallback for prototype chain
@@ -940,12 +921,7 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         (HL.Builtin("typeof_to_str", [e]), pre)
     | BitNot ->
         let (e, pre) = compileExpr ctx operand
-        // ~x: untag, NOT, mask to 32-bit, retag
-        let untagged = HL.Op(IShr W64, [e; HL.Const 3L])
-        let notted = HL.Op(IXor W64, [untagged; HL.Const -1L])
-        // Sign-extend from 32 bits
-        let masked = HL.Op(IShl W64, [HL.Op(IAnd W64, [notted; HL.Const 0xFFFFFFFFL]); HL.Const 3L])
-        (HL.Op(IOr W64, [masked; HL.Const Js.Value.Tagged.Tag.Smi]), pre)
+        (HL.Builtin("js_bitnot", [e]), pre)
     | Void ->
         let (e, pre) = compileExpr ctx operand
         (jsUndefined, pre @ [e])
