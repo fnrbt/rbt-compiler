@@ -33,8 +33,37 @@ __ArrayProto.slice = function(start, end) {
 };
 __ArrayProto.splice = function(start, deleteCount) {
     var self = $this_arg();
-    if (deleteCount === undefined) deleteCount = self.length - start;
-    return $method_arr_splice(self, start, deleteCount);
+    var len = self.length;
+    var s = start;
+    if (s < 0) s = len + s;
+    if (s < 0) s = 0;
+    if (s > len) s = len;
+    if (deleteCount === undefined) deleteCount = len - s;
+    var dc = deleteCount;
+    if (dc < 0) dc = 0;
+    if (dc > len - s) dc = len - s;
+    var items = [];
+    var i = 2;
+    while (i < arguments.length) {
+        items[items.length] = arguments[i];
+        i = i + 1;
+    }
+    var removed = $method_arr_splice(self, s, dc);
+    var insertCount = items.length;
+    if (insertCount > 0) {
+        var curLen = self.length;
+        i = curLen - 1;
+        while (i >= s) {
+            self[i + insertCount] = self[i];
+            i = i - 1;
+        }
+        i = 0;
+        while (i < insertCount) {
+            self[s + i] = items[i];
+            i = i + 1;
+        }
+    }
+    return removed;
 };
 __ArrayProto.join = function(sep) {
     var self = $this_arg();
