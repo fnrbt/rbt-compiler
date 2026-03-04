@@ -227,6 +227,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         let arrLen = (int64 (load32i ptr)) >>> 16
                         earlyResult <- (arrLen <<< 3) ||| 1L    // encode as Smi
                         protoOff <- -1L
+                    elif propHash = protoNameHash then
+                        // __proto__ on array → return ArrayProtoAddr
+                        earlyResult <- load64i(ctxAddr + arrayProtoOffset)
+                        protoOff <- -1L
                     else
                         // Array expando companion lookup: companion object pointer at +4
                         let companionRaw = int64 (load32i(ptr + 4L))
@@ -669,6 +673,10 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         // Array header is packed: [tag:16|length:16] at offset 0.
                         let arrLen = (int64 (load32i ptr2)) >>> 16
                         earlyResult2 <- (arrLen <<< 3) ||| 1L
+                        protoOff2 <- -1L
+                    elif propHash = protoNameHash then
+                        // __proto__ on array → return ArrayProtoAddr
+                        earlyResult2 <- load64i(ctxAddr + arrayProtoOffset)
                         protoOff2 <- -1L
                     else
                         // Array expando companion lookup: companion object pointer at +4

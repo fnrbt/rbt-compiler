@@ -514,8 +514,14 @@ __StringProto.padEnd = function(targetLen, fillStr) {
     if (fillStr === undefined) fillStr = " ";
     return $method_str_padEnd($this_arg(), targetLen, fillStr);
 };
-__StringProto.match = function(re) { return $str_match_re($this_arg(), re); };
-__StringProto.search = function(re) { return $str_search_re($this_arg(), re); };
+__StringProto.match = function(re) {
+    if (typeof re === "string") re = RegExp(re);
+    return $str_match_re($this_arg(), re);
+};
+__StringProto.search = function(re) {
+    if (typeof re === "string") re = RegExp(re);
+    return $str_search_re($this_arg(), re);
+};
 __StringProto.at = function(idx) {
     var self = $this_arg();
     if (idx < 0) idx = self.length + idx;
@@ -924,9 +930,116 @@ var console = {
     }
 };
 
-var Date = {
-    now: function() { return $date_now(0); }
+var __DateProto = {};
+__DateProto.getTime = function() { return $this_arg().__ts; };
+__DateProto.valueOf = function() { return $this_arg().__ts; };
+__DateProto.getFullYear = function() {
+    var t = $this_arg().__ts;
+    var d = 0; var y = 1970; var m = 0;
+    var daysInMonth = [31,28,31,30,31,30,31,31,30,31,30,31];
+    if (t < 0) return 1970;
+    var days = Math.floor(t / 86400000);
+    while (true) {
+        var isLeap = (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+        var diy = isLeap ? 366 : 365;
+        if (days < diy) return y;
+        days = days - diy;
+        y = y + 1;
+    }
 };
+__DateProto.getMonth = function() {
+    var t = $this_arg().__ts;
+    if (t < 0) return 0;
+    var days = Math.floor(t / 86400000);
+    var y = 1970;
+    while (true) {
+        var isLeap = (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+        var diy = isLeap ? 366 : 365;
+        if (days < diy) {
+            var daysInMonth = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (var mi = 0; mi < 12; mi++) {
+                if (days < daysInMonth[mi]) return mi;
+                days = days - daysInMonth[mi];
+            }
+            return 11;
+        }
+        days = days - diy;
+        y = y + 1;
+    }
+};
+__DateProto.getDate = function() {
+    var t = $this_arg().__ts;
+    if (t < 0) return 1;
+    var days = Math.floor(t / 86400000);
+    var y = 1970;
+    while (true) {
+        var isLeap = (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+        var diy = isLeap ? 366 : 365;
+        if (days < diy) {
+            var daysInMonth = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (var mi = 0; mi < 12; mi++) {
+                if (days < daysInMonth[mi]) return days + 1;
+                days = days - daysInMonth[mi];
+            }
+            return days + 1;
+        }
+        days = days - diy;
+        y = y + 1;
+    }
+};
+__DateProto.getHours = function() { return Math.floor($this_arg().__ts / 3600000) % 24; };
+__DateProto.getMinutes = function() { return Math.floor($this_arg().__ts / 60000) % 60; };
+__DateProto.getSeconds = function() { return Math.floor($this_arg().__ts / 1000) % 60; };
+__DateProto.getMilliseconds = function() { return $this_arg().__ts % 1000; };
+__DateProto.toISOString = function() {
+    var d = $this_arg();
+    var y = d.getFullYear();
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    var h = d.getHours();
+    var min = d.getMinutes();
+    var s = d.getSeconds();
+    var pad = function(n) { return n < 10 ? "0" + n : "" + n; };
+    return y + "-" + pad(m) + "-" + pad(day) + "T" + pad(h) + ":" + pad(min) + ":" + pad(s) + ".000Z";
+};
+__DateProto.toString = function() { return $this_arg().toISOString(); };
+__DateProto.toJSON = function() { return $this_arg().toISOString(); };
+var Date = function(a, b, c, d, e, f, g) {
+    var obj = {};
+    obj.__proto__ = __DateProto;
+    if (a === undefined) {
+        obj.__ts = $date_now(0);
+    } else if (typeof a === "string") {
+        obj.__ts = $date_now(0);
+    } else if (b !== undefined) {
+        // new Date(year, month, day, hours, min, sec, ms)
+        var year = a;
+        var month = b;
+        var dy = c !== undefined ? c : 1;
+        var hr = d !== undefined ? d : 0;
+        var mn = e !== undefined ? e : 0;
+        var sc = f !== undefined ? f : 0;
+        var ms = g !== undefined ? g : 0;
+        // Simplified: compute from parts
+        var days = 0;
+        for (var yi = 1970; yi < year; yi++) {
+            var isLeap = (yi % 4 === 0 && yi % 100 !== 0) || (yi % 400 === 0);
+            days = days + (isLeap ? 366 : 365);
+        }
+        var isLeapY = (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
+        var dim = [31, isLeapY ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (var mi = 0; mi < month; mi++) days = days + dim[mi];
+        days = days + dy - 1;
+        obj.__ts = days * 86400000 + hr * 3600000 + mn * 60000 + sc * 1000 + ms;
+    } else {
+        obj.__ts = a;
+    }
+    return obj;
+};
+Date.now = function() { return $date_now(0); };
+Date.parse = function(s) { return $date_now(0); };
+Date.UTC = function(y, m, d, h, mn, s, ms) { return new Date(y, m, d || 1, h || 0, mn || 0, s || 0, ms || 0).getTime(); };
+Date.prototype = __DateProto;
 
 var __symbolRegistry = {};
 var Symbol = function(description) {
