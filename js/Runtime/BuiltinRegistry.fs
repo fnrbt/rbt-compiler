@@ -1257,9 +1257,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     Str.set strAddr writePos 115L; writePos <- writePos + 1L  // 's'
                     Str.set strAddr writePos 101L; writePos <- writePos + 1L  // 'e'
                 elif elemTag = 0 && value <> 0 then
-                    // Heap pointer: check if string (heap tag = 1)
-                    let absElem = toAbsolute value
-                    let heapTag = load8i absElem
+                    // Heap pointer: follow forwarding pointers then check type
+                    let mutable absElem = toAbsolute value
+                    let mutable heapTag = load8i absElem
+                    while heapTag = 7L do
+                        let fwdE = load32i(absElem + 4L)
+                        absElem <- toAbsolute (int32 fwdE)
+                        heapTag <- load8i absElem
                     if heapTag = 1L then
                         // String element: copy its bytes
                         let elemLen = Str.length absElem
@@ -1268,6 +1272,116 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             Str.set strAddr writePos (Str.get absElem k)
                             writePos <- writePos + 1L
                             k <- k + 1L
+                    elif heapTag = 4L then
+                        // Nested array: join sub-elements with comma (1 level)
+                        let subLen = (int64 (load32i absElem)) >>> 16
+                        let mutable si = 0L
+                        while si < subLen do
+                            if si > 0L then
+                                Str.set strAddr writePos 44L  // ','
+                                writePos <- writePos + 1L
+                            let subVal = int64 (load32i(absElem + 8L + si * 4L))
+                            let subTag = subVal &&& 7L
+                            if subTag = 1L then
+                                let subNum = subVal >>> 3
+                                if subNum = 0L then
+                                    Str.set strAddr writePos 48L
+                                    writePos <- writePos + 1L
+                                else
+                                    let mutable sn = subNum
+                                    if sn < 0L then
+                                        Str.set strAddr writePos 45L
+                                        writePos <- writePos + 1L
+                                        sn <- 0L - sn
+                                    let mutable sdc = 0L
+                                    let mutable stmp = sn
+                                    while stmp > 0L do sdc <- sdc + 1L; stmp <- stmp / 10L
+                                    let mutable spos = writePos + sdc - 1L
+                                    stmp <- sn
+                                    while stmp > 0L do
+                                        Str.set strAddr spos (stmp % 10L + 48L)
+                                        spos <- spos - 1L
+                                        stmp <- stmp / 10L
+                                    writePos <- writePos + sdc
+                            elif subTag = 0L && subVal <> 0L then
+                                let mutable subAbs = toAbsolute (int32 subVal)
+                                let mutable subHT = load8i subAbs
+                                while subHT = 7L do
+                                    let sfwd = load32i(subAbs + 4L)
+                                    subAbs <- toAbsolute (int32 sfwd)
+                                    subHT <- load8i subAbs
+                                if subHT = 1L then
+                                    let subStrLen = Str.length subAbs
+                                    let mutable sk = 0L
+                                    while sk < subStrLen do
+                                        Str.set strAddr writePos (Str.get subAbs sk)
+                                        writePos <- writePos + 1L
+                                        sk <- sk + 1L
+                            // null/undefined sub-elements: write nothing
+                            si <- si + 1L
+                    elif heapTag = 0L then
+                        // Heap number: convert to string inline
+                        let bits = Num.bits absElem
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& 0x000FFFFFFFFFFFFFL
+                        let sign = (bits >>> 63) &&& 1L
+                        if exp = 0x7FFL then
+                            if man <> 0L then
+                                // NaN
+                                Str.set strAddr writePos 78L; writePos <- writePos + 1L  // N
+                                Str.set strAddr writePos 97L; writePos <- writePos + 1L  // a
+                                Str.set strAddr writePos 78L; writePos <- writePos + 1L  // N
+                            elif sign = 1L then
+                                // -Infinity
+                                Str.set strAddr writePos 45L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 73L; writePos <- writePos + 1L; Str.set strAddr writePos 110L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 102L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 110L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 116L; writePos <- writePos + 1L; Str.set strAddr writePos 121L; writePos <- writePos + 1L
+                            else
+                                // Infinity
+                                Str.set strAddr writePos 73L; writePos <- writePos + 1L; Str.set strAddr writePos 110L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 102L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 110L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
+                                Str.set strAddr writePos 116L; writePos <- writePos + 1L; Str.set strAddr writePos 121L; writePos <- writePos + 1L
+                        elif exp = 0L && man = 0L then
+                            Str.set strAddr writePos 48L; writePos <- writePos + 1L  // "0"
+                        else
+                            // Integer part only (simplified: handles most integers)
+                            let e = exp - 1023L
+                            let fullMan = (1L <<< 52) ||| man
+                            if e >= 0L && e < 52L then
+                                let intPart = fullMan >>> int (52L - e)
+                                if sign = 1L then
+                                    Str.set strAddr writePos 45L; writePos <- writePos + 1L
+                                let mutable n = intPart
+                                let mutable dc = 0L
+                                let mutable tmp = n
+                                if tmp = 0L then dc <- 1L
+                                else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                                let mutable pos = writePos + dc - 1L
+                                if n = 0L then Str.set strAddr writePos 48L
+                                else
+                                    while n > 0L do
+                                        Str.set strAddr pos (n % 10L + 48L)
+                                        pos <- pos - 1L
+                                        n <- n / 10L
+                                writePos <- writePos + dc
+                            elif e >= 52L then
+                                if sign = 1L then
+                                    Str.set strAddr writePos 45L; writePos <- writePos + 1L
+                                let mutable n = fullMan <<< int (e - 52L)
+                                let mutable dc = 0L
+                                let mutable tmp = n
+                                while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                                let mutable pos = writePos + dc - 1L
+                                while n > 0L do
+                                    Str.set strAddr pos (n % 10L + 48L)
+                                    pos <- pos - 1L
+                                    n <- n / 10L
+                                writePos <- writePos + dc
+                            // else fractional only: write "0" (simplified)
+                    // else: object → write nothing (undefined/null elements empty per spec)
                 // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
                 i <- i + 1L
             // Write uniform header with final length, then finalize
