@@ -1228,6 +1228,17 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             if headerTag = 4L then
                 let s = Str.open_ (int32 nameStr)
                 let strLen = Str.length s
+                // Check for "length" assignment
+                if strLen = 6L && Str.get s 0L = 108L && Str.get s 1L = 101L && Str.get s 2L = 110L && Str.get s 3L = 103L && Str.get s 4L = 116L && Str.get s 5L = 104L then
+                    // Set array length: decode Smi value and update packed header
+                    let newLen =
+                        if value &&& 7L = 1L then value >>> 3  // Smi
+                        else 0L
+                    let oldHeader = int64 (load32i rawAbsPtr)
+                    let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
+                    store32i rawAbsPtr (int32 newHeader) |> ignore
+                    value
+                else
                 // Parse numeric index
                 let mutable idx = 0L
                 let mutable valid = 1L
