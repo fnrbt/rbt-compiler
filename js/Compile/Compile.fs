@@ -3660,6 +3660,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
     // JSON.stringify: register marker functions, then batch-compile all 4 builtins

@@ -738,10 +738,49 @@ var Object = {
     },
     getOwnPropertyNames: function(obj) { return $obj_keys(obj); },
     create: function(proto) { var obj = {}; obj.__proto__ = proto; return obj; },
-    freeze: function(obj) { return obj; },
-    seal: function(obj) { return obj; },
-    isFrozen: function(obj) { return false; },
-    isSealed: function(obj) { return false; },
+    freeze: function(obj) {
+        if (obj === null || obj === undefined || typeof obj !== "object") return obj;
+        var keys = $obj_keys_enum(obj);
+        for (var fi2 = 0; fi2 < keys.length; fi2++) {
+            var curFlags = $obj_get_prop_flags(obj, keys[fi2]);
+            var enumBit = (curFlags === 7 || curFlags === -1) ? 2 : (curFlags & 2);
+            $obj_set_prop_flags(obj, keys[fi2], 0 + enumBit);
+        }
+        $obj_prevent_extensions(obj);
+        return obj;
+    },
+    seal: function(obj) {
+        if (obj === null || obj === undefined || typeof obj !== "object") return obj;
+        var keys = $obj_keys_enum(obj);
+        for (var si2 = 0; si2 < keys.length; si2++) {
+            var curFlags2 = $obj_get_prop_flags(obj, keys[si2]);
+            var writBit = (curFlags2 === 7 || curFlags2 === -1) ? 1 : (curFlags2 & 1);
+            var enumBit2 = (curFlags2 === 7 || curFlags2 === -1) ? 2 : (curFlags2 & 2);
+            $obj_set_prop_flags(obj, keys[si2], writBit + enumBit2);
+        }
+        $obj_prevent_extensions(obj);
+        return obj;
+    },
+    isFrozen: function(obj) {
+        if (obj === null || obj === undefined || typeof obj !== "object") return true;
+        var keys = $obj_keys_enum(obj);
+        for (var fi3 = 0; fi3 < keys.length; fi3++) {
+            var f = $obj_get_prop_flags(obj, keys[fi3]);
+            if (f === 7 || f === -1) return false;
+            if ((f & 1) !== 0 || (f & 4) !== 0) return false;
+        }
+        return !Object.isExtensible(obj);
+    },
+    isSealed: function(obj) {
+        if (obj === null || obj === undefined || typeof obj !== "object") return true;
+        var keys = $obj_keys_enum(obj);
+        for (var si3 = 0; si3 < keys.length; si3++) {
+            var f2 = $obj_get_prop_flags(obj, keys[si3]);
+            if (f2 === 7 || f2 === -1) return false;
+            if ((f2 & 4) !== 0) return false;
+        }
+        return !Object.isExtensible(obj);
+    },
     fromEntries: function(iterable) {
         var obj = {};
         for (var fi = 0; fi < iterable.length; fi++) {
@@ -757,6 +796,15 @@ var Object = {
             if (a === 0 && b === 0) return 1/a === 1/b;
         }
         return a === b;
+    },
+    preventExtensions: function(obj) {
+        if (obj === null || obj === undefined || typeof obj !== "object") return obj;
+        $obj_prevent_extensions(obj);
+        return obj;
+    },
+    isExtensible: function(obj) {
+        if (obj === null || obj === undefined || typeof obj !== "object") return false;
+        return $obj_is_extensible(obj) === 1;
     },
     hasOwn: function(obj, key) {
         return $obj_get_prop_flags(obj, key) !== -1;
@@ -1689,8 +1737,8 @@ var Reflect = {
     getOwnPropertyDescriptor: function(target, prop) {
         return Object.getOwnPropertyDescriptor(target, prop);
     },
-    isExtensible: function() { return true; },
-    preventExtensions: function() { return false; }
+    isExtensible: function(target) { return Object.isExtensible(target); },
+    preventExtensions: function(target) { Object.preventExtensions(target); return true; }
 };
 g.Reflect = Reflect;
 

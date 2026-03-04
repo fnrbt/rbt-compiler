@@ -1738,6 +1738,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                     // Getter-only property (bit 3): assignment is a no-op in non-strict mode.
                                     value
                             else
+                                // Check if property is non-writable (bit 7 = has-flags, bit 0 = writable)
+                                if (propFlags &&& 0x80L) <> 0L && (propFlags &&& 1L) = 0L then
+                                    value  // non-writable property: silently ignore write
+                                else
                                 // Normal property: overwrite slot value, invalidate validity cell
                                 let slotAddr = absPtr + 8L + si * 4L
                                 store32i slotAddr (int32 value) |> ignore
@@ -1817,6 +1821,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                     protoAbs <- nextAbs
                                     protoDA <- nextDescA
                 if setterFound <> 0L then setterFound
+                else
+                // Check NON_EXTENSIBLE flag (bit 2 in shape flags) - prevent adding new properties
+                let curFlags3 = int64 (load32i(curDescAddr + flagsFieldOffset))
+                if (curFlags3 &&& 4L) <> 0L then value  // non-extensible: silently ignore new property
                 else
                 // 4. Check shape transition cache on parent shape
                 // Skip if propCount > maxPropsForTransCacheL (descriptors overlap transition area)
@@ -2957,6 +2965,126 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 int64 (mkSmi (-1))
     @>
     defineBuiltin "obj_get_prop_flags" quot.Raw
+
+/// Prevent extensions on an object (clone shape, set NON_EXTENSIBLE bit 2)
+/// Parameters: obj (heap offset)
+/// Returns: 0 (unused)
+let createObjPreventExtensionsBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let maxPB = int64 MaxPropsPerBlock
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                let mutable absPtr = obj + QMarkers.heapBase()
+                let mutable hdrTag = int64 (load32i absPtr) &&& 0xFFL
+                while hdrTag = 7L do
+                    let fwd = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwd + QMarkers.heapBase()
+                    hdrTag <- int64 (load32i absPtr) &&& 0xFFL
+                let curShapeId = int64 (load32i(absPtr + 4L))
+                let curTableIdx = curShapeId >>> 8
+                let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
+                let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset))
+
+                // Clone shape and set NON_EXTENSIBLE flag (bit 2)
+                let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
+
+                store32i(newDescAddr + propCountFieldOffset) (load32i(curDescAddr + propCountFieldOffset)) |> ignore
+                store32i(newDescAddr + objectSizeFieldOffset) (load32i(curDescAddr + objectSizeFieldOffset)) |> ignore
+                let oldFlags = int64 (load32i(curDescAddr + flagsFieldOffset))
+                store32i(newDescAddr + flagsFieldOffset) (int32 (oldFlags ||| 4L)) |> ignore  // set bit 2
+                store32i(newDescAddr + validityCellIdxFieldOffset) 0 |> ignore
+
+                // Invalidate old validity cell
+                let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
+                if oldCellIdx > 0L then
+                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                    store32i(vcBase + oldCellIdx) 0 |> ignore
+                    ()
+
+                // Copy property descriptors (chain-aware)
+                let mutable srcBlk = curDescAddr
+                let mutable srcJ = 0L
+                let mutable dstBlk = newDescAddr
+                let mutable dstJ = 0L
+                let mutable i = 0L
+                while i < curPropCount do
+                    if srcJ >= maxPB then
+                        srcBlk <- load64i(srcBlk + shapeHeaderSize + maxPB * propDescSize)
+                        srcJ <- 0L
+                    if dstJ >= maxPB then
+                        let ovIdx = load64i(ctxAddr + shapeCountOffset)
+                        store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
+                        let ovAddr = load64i(ctxAddr + shapeTableOffset) + ovIdx * shapeDescSize
+                        let linkDesc = dstBlk + shapeHeaderSize + maxPB * propDescSize
+                        store64i linkDesc ovAddr |> ignore
+                        store32i(linkDesc + descSlotIndexOffset) 0xFFFF |> ignore
+                        dstBlk <- ovAddr
+                        dstJ <- 0L
+                    let srcDesc = srcBlk + shapeHeaderSize + srcJ * propDescSize
+                    let dstDesc = dstBlk + shapeHeaderSize + dstJ * propDescSize
+                    store64i(dstDesc + descNameHashOffset) (load64i(srcDesc + descNameHashOffset)) |> ignore
+                    store32i(dstDesc + descSlotIndexOffset) (load32i(srcDesc + descSlotIndexOffset)) |> ignore
+                    store32i(dstDesc + descNameStrOffset) (load32i(srcDesc + descNameStrOffset)) |> ignore
+                    srcJ <- srcJ + 1L
+                    dstJ <- dstJ + 1L
+                    i <- i + 1L
+
+                store32i(absPtr + 4L) (int32 newShapeId) |> ignore
+                0L
+            else 0L
+    @>
+    defineBuiltin "obj_prevent_extensions" quot.Raw
+
+/// Check if an object is extensible (NON_EXTENSIBLE bit 2 is NOT set)
+/// Parameters: obj (heap offset)
+/// Returns: Smi(1) if extensible, Smi(0) if not extensible
+let createObjIsExtensibleBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                let mutable absPtr = obj + QMarkers.heapBase()
+                let mutable hdrTag = int64 (load32i absPtr) &&& 0xFFL
+                while hdrTag = 7L do
+                    let fwd = int64 (load32i(absPtr + 4L))
+                    absPtr <- fwd + QMarkers.heapBase()
+                    hdrTag <- int64 (load32i absPtr) &&& 0xFFL
+                let curShapeId = int64 (load32i(absPtr + 4L))
+                let curTableIdx = curShapeId >>> 8
+                let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
+                let flags = int64 (load32i(curDescAddr + flagsFieldOffset))
+                if (flags &&& 4L) <> 0L then
+                    int64 (mkSmi 0)  // non-extensible
+                else
+                    int64 (mkSmi 1)  // extensible
+            else
+                int64 (mkSmi 0)  // primitives are not extensible
+    @>
+    defineBuiltin "obj_is_extensible" quot.Raw
 
 /// Object.keys with enumerable filtering
 /// Parameters: obj (heap offset)
