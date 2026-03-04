@@ -2664,17 +2664,48 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                         let descAddr = shapeTableBase + tableIndex * shapeDescSize
                         let propCount = int64 (load32i(descAddr + propCountFieldOffset))
-                        let arr = Arr.create propCount
+                        // First pass: count non-symbol properties
+                        let mutable blk0 = descAddr
+                        let mutable j0 = 0L
+                        let mutable i0 = 0L
+                        let mutable keyCount = 0L
+                        while i0 < propCount do
+                            if j0 >= maxPB then
+                                blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                                j0 <- 0L
+                            let pd0 = blk0 + shapeHeaderSize + j0 * propDescSize
+                            let ns0 = int64 (load32i(pd0 + descNameStrOffset))
+                            let nsAbs0 = ns0 + QMarkers.heapBase()
+                            let c0a = load16i(nsAbs0 + 4L)
+                            if c0a <> 0x40L then
+                                keyCount <- keyCount + 1L
+                            else
+                                let c1a = load16i(nsAbs0 + 6L)
+                                if c1a <> 0x40L then keyCount <- keyCount + 1L
+                            j0 <- j0 + 1L
+                            i0 <- i0 + 1L
+                        let arr = Arr.create keyCount
+                        // Second pass: collect non-symbol property names
                         let mutable blk = descAddr
                         let mutable j = 0L
                         let mutable i = 0L
+                        let mutable ki = 0L
                         while i < propCount do
                             if j >= maxPB then
                                 blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
                                 j <- 0L
                             let pd = blk + shapeHeaderSize + j * propDescSize
                             let nameStr = load32i(pd + descNameStrOffset)
-                            Arr.set arr i nameStr
+                            let nsAbs = int64 nameStr + QMarkers.heapBase()
+                            let c0 = load16i(nsAbs + 4L)
+                            if c0 <> 0x40L then
+                                Arr.set arr ki nameStr
+                                ki <- ki + 1L
+                            else
+                                let c1 = load16i(nsAbs + 6L)
+                                if c1 <> 0x40L then
+                                    Arr.set arr ki nameStr
+                                    ki <- ki + 1L
                             j <- j + 1L
                             i <- i + 1L
                         int64 (Arr.finish arr)
@@ -3240,7 +3271,7 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     let curTableIdx = curShapeId >>> 8
                     let descAddr = shapeTableBase + curTableIdx * shapeDescSize
                     let propCount = int64 (load32i(descAddr + propCountFieldOffset))
-                    // First pass: count enumerable, non-deleted properties (chain-aware, flags in SlotIndex)
+                    // First pass: count enumerable, non-deleted, non-symbol properties
                     let mutable blk1 = descAddr
                     let mutable bj1 = 0L
                     let mutable i1 = 0L
@@ -3259,11 +3290,20 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                                 if (rawFlags &&& 0x80L) <> 0L then
                                     (rawFlags &&& 0x2L) <> 0L  // bit 1 = enumerable
                                 else true  // default: enumerable
-                            if isEnum then enumCount <- enumCount + 1L
+                            if isEnum then
+                                // Skip symbol properties (name starts with "@@")
+                                let ns = int64 (load32i(pd + descNameStrOffset))
+                                let nsAbs = ns + QMarkers.heapBase()
+                                let c0 = load16i(nsAbs + 4L)
+                                if c0 <> 0x40L then
+                                    enumCount <- enumCount + 1L
+                                else
+                                    let c1 = load16i(nsAbs + 6L)
+                                    if c1 <> 0x40L then enumCount <- enumCount + 1L
                         bj1 <- bj1 + 1L
                         i1 <- i1 + 1L
                     let arr = Arr.create enumCount
-                    // Second pass: collect enumerable, non-deleted keys (chain-aware)
+                    // Second pass: collect enumerable, non-deleted, non-symbol keys
                     let mutable blk2 = descAddr
                     let mutable bj2 = 0L
                     let mutable i2 = 0L
@@ -3284,8 +3324,17 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                                 else true
                             if isEnum then
                                 let nameStr = load32i(pd + descNameStrOffset)
-                                Arr.set arr arrIdx nameStr
-                                arrIdx <- arrIdx + 1L
+                                // Skip symbol properties (name starts with "@@")
+                                let nsAbs2 = int64 nameStr + QMarkers.heapBase()
+                                let c0b = load16i(nsAbs2 + 4L)
+                                if c0b <> 0x40L then
+                                    Arr.set arr arrIdx nameStr
+                                    arrIdx <- arrIdx + 1L
+                                else
+                                    let c1b = load16i(nsAbs2 + 6L)
+                                    if c1b <> 0x40L then
+                                        Arr.set arr arrIdx nameStr
+                                        arrIdx <- arrIdx + 1L
                         bj2 <- bj2 + 1L
                         i2 <- i2 + 1L
                     int64 (Arr.finish arr)
