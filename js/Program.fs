@@ -75,6 +75,11 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initDomBridge jit
         // Initialize TypeError throw stub (property access on null/undefined)
         Js.Compile.Compile.initTypeErrorThrow jit
+        // Register real Date.now() — overrides the placeholder from BuiltinRegistry
+        Js.Compile.Compile.registerDomBuiltin1 jit "date_now"
+            (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->
+                let ms = float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                Js.Compile.Compile.domFloat ms))
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)

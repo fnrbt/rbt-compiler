@@ -1484,7 +1484,7 @@ and private parseTryCatch state =
                     )
             ev, parseBlock state
         else
-            "__unused_err", []
+            "", []  // empty string = no catch clause at all
     let finallyBody =
         if matchTok state TFinally then
             Some (parseBlock state)

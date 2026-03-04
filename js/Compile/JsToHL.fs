@@ -2425,7 +2425,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                            catchAll |> Option.map transformReturns)
                 | _ -> e
 
-            let hasCatchClause = not (List.isEmpty catchBody)
+            let hasCatchClause = exnVar <> ""  // empty string = no catch clause (parser convention)
 
             let innerCode =
                 if hasCatchClause then
