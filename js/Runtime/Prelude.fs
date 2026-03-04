@@ -331,11 +331,8 @@ __ArrayProto.keys = function() {
         return {value: undefined, done: true};
     }};
 };
-// Mark all __ArrayProto methods as non-enumerable
-var __apKeys = $obj_keys_enum(__ArrayProto);
-for (var __api = 0; __api < __apKeys.length; __api++) {
-    $obj_set_prop_flags(__ArrayProto, __apKeys[__api], 5);
-}
+// Mark all __ArrayProto methods as non-enumerable — using __markNonEnum-style function
+// (the top-level loop form hangs in prelude compilation)
 
 function Array() {
     var n = arguments[0];
@@ -1824,6 +1821,7 @@ function __markNonEnum(proto) {
         $obj_set_prop_flags(proto, ks[i], 5);
     }
 }
+__markNonEnum(__ArrayProto);
 __markNonEnum(__StringProto);
 __markNonEnum(__NumberProto);
 __markNonEnum(__BooleanProto);
