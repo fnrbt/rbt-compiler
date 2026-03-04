@@ -1416,13 +1416,25 @@ var Function = function(a, b, c, d) {
     return function() { return globalThis; };
 };
 
-var Error = function(msg) { this.name = "Error"; this.message = msg !== undefined ? msg : ""; };
-var TypeError = function(msg) { this.name = "TypeError"; this.message = msg !== undefined ? msg : ""; };
-var RangeError = function(msg) { this.name = "RangeError"; this.message = msg !== undefined ? msg : ""; };
-var SyntaxError = function(msg) { this.name = "SyntaxError"; this.message = msg !== undefined ? msg : ""; };
-var ReferenceError = function(msg) { this.name = "ReferenceError"; this.message = msg !== undefined ? msg : ""; };
-var URIError = function(msg) { this.name = "URIError"; this.message = msg !== undefined ? msg : ""; };
-var EvalError = function(msg) { this.name = "EvalError"; this.message = msg !== undefined ? msg : ""; };
+var Error = function(msg) { this.name = "Error"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+var TypeError = function(msg) { this.name = "TypeError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+TypeError.prototype = Object.create(Error.prototype);
+TypeError.prototype.constructor = TypeError;
+var RangeError = function(msg) { this.name = "RangeError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+RangeError.prototype = Object.create(Error.prototype);
+RangeError.prototype.constructor = RangeError;
+var SyntaxError = function(msg) { this.name = "SyntaxError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+SyntaxError.prototype = Object.create(Error.prototype);
+SyntaxError.prototype.constructor = SyntaxError;
+var ReferenceError = function(msg) { this.name = "ReferenceError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+ReferenceError.prototype = Object.create(Error.prototype);
+ReferenceError.prototype.constructor = ReferenceError;
+var URIError = function(msg) { this.name = "URIError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+URIError.prototype = Object.create(Error.prototype);
+URIError.prototype.constructor = URIError;
+var EvalError = function(msg) { this.name = "EvalError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+EvalError.prototype = Object.create(Error.prototype);
+EvalError.prototype.constructor = EvalError;
 
 // Map constructor (simple array-backed implementation)
 var Map = function(entries) {

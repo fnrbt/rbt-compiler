@@ -1763,6 +1763,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
                 ("smi", seqList [
+                    // Save original tagged values for overflow fallback
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RCX)
                     Instr(X64.movsxd Reg.RAX)
                     Instr(X64.sarImm Reg.RAX 3)
                     Instr(X64.movsxd Reg.RCX)
@@ -1770,8 +1773,20 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.imulRegReg Reg.RAX Reg.RCX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImm32 Reg.RAX 1)
+                    // Check if tagged result fits in signed 32-bit range
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.movsxd Reg.RDX)
+                    Br(Cond.CNotEqual(Reg.RAX, Reg.RDX), "mul_overflow", "mul_ok")
+                ])
+                ("mul_ok", seqList [
+                    Instr(X64.addImm32 Reg.RSP 16)  // discard saved values
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
+                ])
+                ("mul_overflow", seqList [
+                    Instr(X64.pop Reg.RCX)   // restore original tagged b
+                    Instr(X64.pop Reg.RAX)   // restore original tagged a
+                    Goto "slow"
                 ])
                 yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)

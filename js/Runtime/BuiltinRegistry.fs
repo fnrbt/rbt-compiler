@@ -3564,8 +3564,90 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         store8i (regexpAddr + atomStart + 2L) (afterPc &&& 0xFFL) |> ignore
                                         store8i (regexpAddr + atomStart + 3L) (bodyPc / 256L) |> ignore
                                         store8i (regexpAddr + atomStart + 4L) (bodyPc &&& 0xFFL) |> ignore
-                        elif q = 123L then  // '{' counted repetition - skip for now
-                            _dummy <- 0L
+                        elif q = 123L then  // '{' counted repetition
+                            ppos <- ppos + 1L  // skip '{'
+                            // Parse minimum count
+                            let mutable minCount = 0L
+                            while ppos < patLen && Str.get patStr ppos >= 48L && Str.get patStr ppos <= 57L do
+                                minCount <- minCount * 10L + (Str.get patStr ppos - 48L)
+                                ppos <- ppos + 1L
+                            let mutable maxCount = minCount
+                            let mutable unbounded = 0L
+                            if ppos < patLen && Str.get patStr ppos = 44L then  // ','
+                                ppos <- ppos + 1L
+                                if ppos < patLen && Str.get patStr ppos >= 48L && Str.get patStr ppos <= 57L then
+                                    maxCount <- 0L
+                                    while ppos < patLen && Str.get patStr ppos >= 48L && Str.get patStr ppos <= 57L do
+                                        maxCount <- maxCount * 10L + (Str.get patStr ppos - 48L)
+                                        ppos <- ppos + 1L
+                                else
+                                    unbounded <- 1L  // {n,}
+                            if ppos < patLen && Str.get patStr ppos = 125L then  // '}'
+                                ppos <- ppos + 1L
+                            let atomLen = bpos - atomStart
+                            // Check for lazy modifier '?'
+                            let mutable isLazy = 0L
+                            if ppos < patLen && Str.get patStr ppos = 63L then
+                                isLazy <- 1L
+                                ppos <- ppos + 1L
+                            // Emit minCount-1 mandatory copies of the atom
+                            let mutable ci = 1L
+                            while ci < minCount do
+                                let mutable cj = 0L
+                                while cj < atomLen do
+                                    store8i (regexpAddr + bpos) (load8i(regexpAddr + atomStart + cj)) |> ignore
+                                    bpos <- bpos + 1L
+                                    cj <- cj + 1L
+                                ci <- ci + 1L
+                            if unbounded = 1L then
+                                // {n,}: after mandatory copies, add + loop on last copy
+                                let lastBodyStart = bpos
+                                // Copy body once more for the loop iteration
+                                let mutable cj = 0L
+                                while cj < atomLen do
+                                    store8i (regexpAddr + bpos) (load8i(regexpAddr + atomStart + cj)) |> ignore
+                                    bpos <- bpos + 1L
+                                    cj <- cj + 1L
+                                // Append SPLIT (like + quantifier)
+                                store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
+                                let bodyPc = lastBodyStart - 16L
+                                let afterPc = bpos + 5L - 16L
+                                if isLazy = 0L then
+                                    store8i (regexpAddr + bpos + 1L) (bodyPc / 256L) |> ignore
+                                    store8i (regexpAddr + bpos + 2L) (bodyPc &&& 0xFFL) |> ignore
+                                    store8i (regexpAddr + bpos + 3L) (afterPc / 256L) |> ignore
+                                    store8i (regexpAddr + bpos + 4L) (afterPc &&& 0xFFL) |> ignore
+                                else
+                                    store8i (regexpAddr + bpos + 1L) (afterPc / 256L) |> ignore
+                                    store8i (regexpAddr + bpos + 2L) (afterPc &&& 0xFFL) |> ignore
+                                    store8i (regexpAddr + bpos + 3L) (bodyPc / 256L) |> ignore
+                                    store8i (regexpAddr + bpos + 4L) (bodyPc &&& 0xFFL) |> ignore
+                                bpos <- bpos + 5L
+                            elif maxCount > minCount then
+                                // {n,m}: add maxCount-minCount optional copies
+                                let mutable ci2 = 0L
+                                while ci2 < maxCount - minCount do
+                                    let splitPos = bpos
+                                    store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
+                                    let bodyPc = splitPos + 5L - 16L
+                                    bpos <- bpos + 5L
+                                    let mutable cj = 0L
+                                    while cj < atomLen do
+                                        store8i (regexpAddr + bpos) (load8i(regexpAddr + atomStart + cj)) |> ignore
+                                        bpos <- bpos + 1L
+                                        cj <- cj + 1L
+                                    let afterPc = bpos - 16L
+                                    if isLazy = 0L then
+                                        store8i (regexpAddr + splitPos + 1L) (bodyPc / 256L) |> ignore
+                                        store8i (regexpAddr + splitPos + 2L) (bodyPc &&& 0xFFL) |> ignore
+                                        store8i (regexpAddr + splitPos + 3L) (afterPc / 256L) |> ignore
+                                        store8i (regexpAddr + splitPos + 4L) (afterPc &&& 0xFFL) |> ignore
+                                    else
+                                        store8i (regexpAddr + splitPos + 1L) (afterPc / 256L) |> ignore
+                                        store8i (regexpAddr + splitPos + 2L) (afterPc &&& 0xFFL) |> ignore
+                                        store8i (regexpAddr + splitPos + 3L) (bodyPc / 256L) |> ignore
+                                        store8i (regexpAddr + splitPos + 4L) (bodyPc &&& 0xFFL) |> ignore
+                                    ci2 <- ci2 + 1L
 
             // Emit MATCH instruction
             store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
@@ -5455,10 +5537,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let fullMan = (1L <<< 52) ||| (bits &&& 0x000FFFFFFFFFFFFFL)
                     if exp = 0x7FFL then x  // NaN/Inf: return as-is
                     elif unbiased >= 52L then
-                        // Large integer: extract and return as Smi if fits
-                        let intVal = fullMan <<< int (unbiased - 52L)
-                        if sign = 1L then mkSmi (int32 (0L - intVal))
-                        else mkSmi (int32 intVal)
+                        // Large integer: already exact, return as-is (heap number)
+                        x
                     elif unbiased < 0L then
                         // |value| < 1
                         if sign = 0L then mkSmi 0  // positive: floor → 0
@@ -5469,11 +5549,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fracMask = (1L <<< int fracBits) - 1L
                         let hasFrac = (bits &&& fracMask) <> 0L
                         let intPart = fullMan >>> int fracBits
-                        if sign = 1L then
-                            if hasFrac then mkSmi (int32 (0L - intPart - 1L))  // floor(-3.7) = -4
-                            else mkSmi (int32 (0L - intPart))
+                        let intVal = if sign = 1L then
+                                        if hasFrac then 0L - intPart - 1L
+                                        else 0L - intPart
+                                     else intPart
+                        // Check if result fits in SMI range (29-bit signed)
+                        if intVal > 268435455L || intVal < -268435456L then
+                            // Too large for SMI: strip fractional bits and return heap float
+                            if sign = 1L && hasFrac then
+                                Num.create (FloatI.fromInt intVal)
+                            else
+                                Num.create (bits &&& ~~~fracMask)
                         else
-                            mkSmi (int32 intPart)
+                            mkSmi (int32 intVal)
                 else x
             else x
         @>
@@ -5493,9 +5581,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let fullMan = (1L <<< 52) ||| (bits &&& 0x000FFFFFFFFFFFFFL)
                     if exp = 0x7FFL then x  // NaN/Inf
                     elif unbiased >= 52L then
-                        let intVal = fullMan <<< int (unbiased - 52L)
-                        if sign = 1L then mkSmi (int32 (0L - intVal))
-                        else mkSmi (int32 intVal)
+                        // Large integer: already exact, return as-is
+                        x
                     elif unbiased < 0L then
                         if sign <> 0L then mkSmi 0  // negative: ceil → 0
                         else mkSmi 1  // positive: ceil → 1
@@ -5504,11 +5591,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fracMask = (1L <<< int fracBits) - 1L
                         let hasFrac = (bits &&& fracMask) <> 0L
                         let intPart = fullMan >>> int fracBits
-                        if sign = 1L then
-                            mkSmi (int32 (0L - intPart))  // ceil(-3.7) = -3
+                        let intVal = if sign = 1L then 0L - intPart
+                                     else if hasFrac then intPart + 1L
+                                     else intPart
+                        if intVal > 268435455L || intVal < -268435456L then
+                            Num.create (FloatI.fromInt intVal)
                         else
-                            if hasFrac then mkSmi (int32 (intPart + 1L))  // ceil(3.2) = 4
-                            else mkSmi (int32 intPart)
+                            mkSmi (int32 intVal)
                 else x
             else x
         @>
@@ -5528,9 +5617,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let fullMan = (1L <<< 52) ||| (bits &&& 0x000FFFFFFFFFFFFFL)
                     if exp = 0x7FFL then x  // NaN/Inf
                     elif unbiased >= 52L then
-                        let intVal = fullMan <<< int (unbiased - 52L)
-                        if sign = 1L then mkSmi (int32 (0L - intVal))
-                        else mkSmi (int32 intVal)
+                        // Large integer: already exact, return as-is
+                        x
                     elif unbiased < -1L then
                         mkSmi 0  // |value| < 0.5 → 0
                     elif unbiased = -1L then
@@ -5542,12 +5630,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let halfBit = 1L <<< (int fracBits - 1)
                         let frac = bits &&& fracMask
                         let intPart = fullMan >>> int fracBits
-                        if sign = 0L then
-                            if frac >= halfBit then mkSmi (int32 (intPart + 1L))
-                            else mkSmi (int32 intPart)
+                        let intVal = if sign = 0L then
+                                        if frac >= halfBit then intPart + 1L
+                                        else intPart
+                                     else
+                                        if frac > halfBit then 0L - intPart - 1L
+                                        else 0L - intPart
+                        if intVal > 268435455L || intVal < -268435456L then
+                            Num.create (FloatI.fromInt intVal)
                         else
-                            if frac > halfBit then mkSmi (int32 (0L - intPart - 1L))
-                            else mkSmi (int32 (0L - intPart))
+                            mkSmi (int32 intVal)
                 else x
             else x
         @>
