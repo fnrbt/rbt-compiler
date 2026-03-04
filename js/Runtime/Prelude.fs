@@ -489,7 +489,30 @@ __StringProto.replace = function(search, replacement) {
     return $method_str_replace(self, search, replacement);
 };
 __StringProto.split = function(sep, limit) {
-    var result = $method_str_split($this_arg(), sep);
+    var self = $this_arg();
+    if ($is_regex(sep)) {
+        // Regex split: use search for position, match for matched text
+        var result = [];
+        var lastEnd = 0;
+        while (lastEnd <= self.length) {
+            var remaining = self.substring(lastEnd);
+            var idx = $str_search_re(remaining, sep);
+            if (idx < 0) break;
+            var m = $str_match_re(remaining, sep);
+            result.push(remaining.substring(0, idx));
+            var matchLen = m[0].length;
+            if (matchLen === 0) matchLen = 1;
+            lastEnd = lastEnd + idx + matchLen;
+        }
+        result.push(self.substring(lastEnd));
+        if (limit !== undefined && limit < result.length) {
+            var trimmed = [];
+            for (var i = 0; i < limit; i++) trimmed.push(result[i]);
+            return trimmed;
+        }
+        return result;
+    }
+    var result = $method_str_split(self, sep);
     if (limit !== undefined && limit < result.length) {
         var trimmed = [];
         for (var i = 0; i < limit; i++) trimmed.push(result[i]);
@@ -539,7 +562,13 @@ __StringProto.padEnd = function(targetLen, fillStr) {
 };
 __StringProto.match = function(re) {
     if (typeof re === "string") re = RegExp(re);
-    return $str_match_re($this_arg(), re);
+    var self = $this_arg();
+    var result = $str_match_re(self, re);
+    if (result !== null) {
+        result.index = $str_search_re(self, re);
+        result.input = self;
+    }
+    return result;
 };
 __StringProto.search = function(re) {
     if (typeof re === "string") re = RegExp(re);
@@ -884,6 +913,10 @@ __RegExpProto.test = function(str) {
 __RegExpProto.exec = function(str) {
     var re = $this_arg();
     var result = $str_match_re(str, re);
+    if (result !== null) {
+        result.index = $str_search_re(str, re);
+        result.input = str;
+    }
     return result;
 };
 
