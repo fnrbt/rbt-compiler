@@ -1216,6 +1216,30 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3  // return undefined
         @>
 
+        // Get regex source string (returns the stored source pattern)
+        define "regex_get_source" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 0 && value <> 0 then
+                let addr = toAbsolute value
+                let heapTag = load8i addr
+                if heapTag = 6L then
+                    load32i (addr + 12L)  // sourceOffset (compressed ptr)
+                else 3  // undefined
+            else 3
+        @>
+
+        // Get regex flags byte as SMI (bit 0=g, 1=i, 2=m, 3=s)
+        define "regex_get_flags_bits" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 0 && value <> 0 then
+                let addr = toAbsolute value
+                let heapTag = load8i addr
+                if heapTag = 6L then
+                    mkSmi (int32 (load8i (addr + 1L)))
+                else mkSmi 0
+            else mkSmi 0
+        @>
+
         // =========================================================================
         // Array.join builtin
         // =========================================================================

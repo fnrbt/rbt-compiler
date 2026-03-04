@@ -24,7 +24,15 @@ __ArrayProto.push = function(...items) {
 };
 __ArrayProto.pop = function() { return $method_arr_pop($this_arg()); };
 __ArrayProto.shift = function() { return $method_arr_shift($this_arg()); };
-__ArrayProto.unshift = function(value) { return $method_arr_unshift($this_arg(), value); };
+__ArrayProto.unshift = function(a, b, c, d, e) {
+    var self = $this_arg();
+    if (e !== undefined) { $method_arr_unshift(self, e); $method_arr_unshift(self, d); $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+    else if (d !== undefined) { $method_arr_unshift(self, d); $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+    else if (c !== undefined) { $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+    else if (b !== undefined) { $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+    else if (a !== undefined) { $method_arr_unshift(self, a); }
+    return self.length;
+};
 __ArrayProto.slice = function(start, end) {
     var self = $this_arg();
     var len = self.length;
@@ -1927,6 +1935,27 @@ __markNonEnum(__NumberProto);
 __markNonEnum(__BooleanProto);
 __markNonEnum(__FunctionProto);
 __markNonEnum(__RegExpProto);
+Object.defineProperty(__RegExpProto, "source", { get: function() {
+    return $regex_get_source($this_arg());
+}});
+Object.defineProperty(__RegExpProto, "flags", { get: function() {
+    var bits = $regex_get_flags_bits($this_arg());
+    var f = "";
+    if (bits & 1) f = f + "g";
+    if (bits & 2) f = f + "i";
+    if (bits & 4) f = f + "m";
+    if (bits & 8) f = f + "s";
+    return f;
+}});
+Object.defineProperty(__RegExpProto, "global", { get: function() {
+    return ($regex_get_flags_bits($this_arg()) & 1) !== 0;
+}});
+Object.defineProperty(__RegExpProto, "ignoreCase", { get: function() {
+    return ($regex_get_flags_bits($this_arg()) & 2) !== 0;
+}});
+Object.defineProperty(__RegExpProto, "multiline", { get: function() {
+    return ($regex_get_flags_bits($this_arg()) & 4) !== 0;
+}});
 __markNonEnum(__DateProto);
 
 // Store prototypes and prebuilt objects in runtime context
