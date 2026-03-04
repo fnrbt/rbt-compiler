@@ -3680,6 +3680,43 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     store8i (regexpAddr + atomStart + 5L + si) (load8i (regexpAddr + atomStart + si)) |> ignore
                                     si <- si - 1L
                                 bpos <- bpos + 5L  // account for inserted SPLIT
+                                // Fix up internal SPLIT/GOTO targets within shifted bytecode
+                                let mutable fp = atomStart + 5L  // start of shifted code
+                                let shiftedEnd = atomStart + 5L + atomLen
+                                while fp < shiftedEnd do
+                                    let fop = load8i (regexpAddr + fp)
+                                    let finst = fop / 4L
+                                    if finst = 1L then  // GOTO: 3 bytes
+                                        let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                        let oldAbs = oldT + 16L
+                                        if oldAbs >= atomStart && oldAbs < atomStart + atomLen then
+                                            let newT = oldT + 5L
+                                            store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
+                                            store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
+                                        fp <- fp + 3L
+                                    elif finst = 2L then  // SPLIT: 5 bytes
+                                        let oldT1 = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                        let oldA1 = oldT1 + 16L
+                                        if oldA1 >= atomStart && oldA1 < atomStart + atomLen then
+                                            let newT1 = oldT1 + 5L
+                                            store8i (regexpAddr + fp + 1L) (newT1 / 256L) |> ignore
+                                            store8i (regexpAddr + fp + 2L) (newT1 &&& 0xFFL) |> ignore
+                                        let oldT2 = load8i (regexpAddr + fp + 3L) * 256L + load8i (regexpAddr + fp + 4L)
+                                        let oldA2 = oldT2 + 16L
+                                        if oldA2 >= atomStart && oldA2 < atomStart + atomLen then
+                                            let newT2 = oldT2 + 5L
+                                            store8i (regexpAddr + fp + 3L) (newT2 / 256L) |> ignore
+                                            store8i (regexpAddr + fp + 4L) (newT2 &&& 0xFFL) |> ignore
+                                        fp <- fp + 5L
+                                    elif finst = 0L then  // CHR
+                                        let bcD2 = Utf8.decode (regexpAddr + 16L) (fp - 16L + 1L)
+                                        fp <- fp + 1L + (bcD2 &&& 7L)
+                                    elif finst = 3L then fp <- fp + 3L  // SAVE
+                                    elif finst = 8L then  // BRACKET
+                                        let cnt = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                        fp <- fp + 3L + cnt * 2L
+                                    elif finst = 9L then fp <- fp + 3L  // BACKREF
+                                    else fp <- fp + 1L  // ANY, END, START, MATCH, WBOUND etc
                                 // Write SPLIT at atomStart
                                 let bodyPc = atomStart + 5L - 16L  // pc of body (after SPLIT)
                                 store8i (regexpAddr + atomStart) (2L * 4L) |> ignore  // SPLIT
