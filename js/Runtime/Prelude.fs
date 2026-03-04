@@ -88,7 +88,10 @@ __ArrayProto.sort = function(compareFn) {
     }
     return $method_arr_sort_numeric(self);
 };
-__ArrayProto.indexOf = function(elem) { return $method_arr_indexOf($this_arg(), elem); };
+__ArrayProto.indexOf = function(elem, fromIndex) {
+    if (fromIndex !== undefined) return $method_arr_indexOf_from($this_arg(), elem, fromIndex);
+    return $method_arr_indexOf($this_arg(), elem);
+};
 __ArrayProto.lastIndexOf = function(elem) {
     var self = $this_arg();
     for (var i = self.length - 1; i >= 0; i--) { if (self[i] === elem) return i; }

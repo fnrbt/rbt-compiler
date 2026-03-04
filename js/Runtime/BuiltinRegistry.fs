@@ -1788,12 +1788,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif a = 2 then strA <- Str.open_ (Str.literal "null")
                 elif a = 3 then strA <- Str.open_ (Str.literal "undefined")
                 elif tagA = 0 && a <> 0 then
-                    let htA2 = load8i (toAbsolute a)
+                    // Follow forwarding pointers (tag=7 means relocated object)
+                    let mutable absA = toAbsolute a
+                    let mutable htA2 = load8i absA
+                    while htA2 = 7L do
+                        let fwdOfsA = load32i(absA + 4L)
+                        absA <- toAbsolute (int32 fwdOfsA)
+                        htA2 <- load8i absA
                     if htA2 = 0L then
-                        strA <- numToAbsStr (toAbsolute a)
+                        strA <- numToAbsStr absA
                     elif htA2 = 4L then
                         // Array: join elements with comma (like Array.toString)
-                        let absA = toAbsolute a
                         let arrLen = (int64 (load32i absA)) >>> 16
                         if arrLen = 0L then
                             strA <- Str.open_ (Str.literal "")
@@ -1886,12 +1891,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif b = 2 then strB <- Str.open_ (Str.literal "null")
                 elif b = 3 then strB <- Str.open_ (Str.literal "undefined")
                 elif tagB = 0 && b <> 0 then
-                    let htB2 = load8i (toAbsolute b)
+                    // Follow forwarding pointers (tag=7 means relocated object)
+                    let mutable absB = toAbsolute b
+                    let mutable htB2 = load8i absB
+                    while htB2 = 7L do
+                        let fwdOfsB = load32i(absB + 4L)
+                        absB <- toAbsolute (int32 fwdOfsB)
+                        htB2 <- load8i absB
                     if htB2 = 0L then
-                        strB <- numToAbsStr (toAbsolute b)
+                        strB <- numToAbsStr absB
                     elif htB2 = 4L then
                         // Array: join elements with comma
-                        let absB = toAbsolute b
                         let arrLen = (int64 (load32i absB)) >>> 16
                         if arrLen = 0L then
                             strB <- Str.open_ (Str.literal "")
@@ -2310,8 +2320,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif id = 4 then Str.literal "@@4"
                 else Str.literal "@@0"
             elif value &&& 7 = 0 && value <> 0 then
-                let absVal = toAbsolute value
-                let heapTag = load8i absVal
+                // Follow forwarding pointers (tag=7 means relocated object)
+                let mutable absVal = toAbsolute value
+                let mutable heapTag = load8i absVal
+                while heapTag = 7L do
+                    let fwdOfs = load32i(absVal + 4L)
+                    absVal <- toAbsolute (int32 fwdOfs)
+                    heapTag <- load8i absVal
+                let value = toOffset absVal
                 if heapTag = 1L then
                     // Heap string pass-through
                     value
