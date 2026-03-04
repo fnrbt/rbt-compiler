@@ -1791,6 +1791,70 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let htA2 = load8i (toAbsolute a)
                     if htA2 = 0L then
                         strA <- numToAbsStr (toAbsolute a)
+                    elif htA2 = 4L then
+                        // Array: join elements with comma (like Array.toString)
+                        let absA = toAbsolute a
+                        let arrLen = (int64 (load32i absA)) >>> 16
+                        if arrLen = 0L then
+                            strA <- Str.open_ (Str.literal "")
+                        else
+                            // Reserve space for element string pointers (8 bytes each)
+                            let elemBuf = allocPtr()
+                            allocPtrSet (elemBuf + arrLen * 8L) |> ignore
+                            let mutable totalLen = 0L
+                            let mutable ei = 0L
+                            while ei < arrLen do
+                                let elem = int64 (load32i(absA + 8L + ei * 4L))
+                                let elemTag = elem &&& 7L
+                                let mutable elemStr = 0L
+                                if elemTag = 1L then
+                                    let num = int64 (decodeSmi (int32 elem))
+                                    let isNeg = num < 0L
+                                    let mutable n = if isNeg then -num else num
+                                    let mutable dc = 0L
+                                    let mutable tmp = n
+                                    if tmp = 0L then dc <- 1L
+                                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                                    let sl = if isNeg then dc + 1L else dc
+                                    let ns = Str.create sl
+                                    let mutable pos = sl - 1L
+                                    if n = 0L then Str.set ns 0L 48L
+                                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
+                                    if isNeg then Str.set ns 0L 45L
+                                    elemStr <- ns
+                                    let alignE = (8L + sl * 2L + 7L) &&& -8L
+                                    allocPtrSet (ns + alignE) |> ignore
+                                elif elem = 3L || elem = 2L then
+                                    elemStr <- Str.open_ (Str.literal "")
+                                elif elem = 5L then elemStr <- Str.open_ (Str.literal "true")
+                                elif elem = 4L then elemStr <- Str.open_ (Str.literal "false")
+                                elif elemTag = 0L && elem <> 0L then
+                                    let htE = load8i (toAbsolute (int32 elem))
+                                    if htE = 0L then elemStr <- numToAbsStr (toAbsolute (int32 elem))
+                                    elif htE = 1L then elemStr <- toAbsolute (int32 elem)
+                                    else elemStr <- Str.open_ (Str.literal "[object Object]")
+                                else
+                                    elemStr <- Str.open_ (Str.literal "")
+                                store64i (elemBuf + ei * 8L) elemStr |> ignore
+                                totalLen <- totalLen + Str.length elemStr
+                                ei <- ei + 1L
+                            // Add commas between elements
+                            totalLen <- totalLen + arrLen - 1L
+                            let result = Str.create totalLen
+                            let mutable pos = 0L
+                            let mutable ei2 = 0L
+                            while ei2 < arrLen do
+                                if ei2 > 0L then
+                                    Str.set result pos 44L  // comma
+                                    pos <- pos + 1L
+                                let eStr = load64i (elemBuf + ei2 * 8L)
+                                let eLen = Str.length eStr
+                                Str.copy result pos eStr 0L eLen
+                                pos <- pos + eLen
+                                ei2 <- ei2 + 1L
+                            strA <- result
+                            let alignR = (8L + totalLen * 2L + 7L) &&& -8L
+                            allocPtrSet (result + alignR) |> ignore
                     else
                         strA <- Str.open_ (Str.literal "[object Object]")
                 else
@@ -1825,6 +1889,69 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let htB2 = load8i (toAbsolute b)
                     if htB2 = 0L then
                         strB <- numToAbsStr (toAbsolute b)
+                    elif htB2 = 4L then
+                        // Array: join elements with comma
+                        let absB = toAbsolute b
+                        let arrLen = (int64 (load32i absB)) >>> 16
+                        if arrLen = 0L then
+                            strB <- Str.open_ (Str.literal "")
+                        else
+                            // Reserve space for element string pointers
+                            let elemBuf = allocPtr()
+                            allocPtrSet (elemBuf + arrLen * 8L) |> ignore
+                            let mutable totalLen = 0L
+                            let mutable ei = 0L
+                            while ei < arrLen do
+                                let elem = int64 (load32i(absB + 8L + ei * 4L))
+                                let elemTag = elem &&& 7L
+                                let mutable elemStr = 0L
+                                if elemTag = 1L then
+                                    let num = int64 (decodeSmi (int32 elem))
+                                    let isNeg = num < 0L
+                                    let mutable n = if isNeg then -num else num
+                                    let mutable dc = 0L
+                                    let mutable tmp = n
+                                    if tmp = 0L then dc <- 1L
+                                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                                    let sl = if isNeg then dc + 1L else dc
+                                    let ns = Str.create sl
+                                    let mutable pos = sl - 1L
+                                    if n = 0L then Str.set ns 0L 48L
+                                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
+                                    if isNeg then Str.set ns 0L 45L
+                                    elemStr <- ns
+                                    let alignE = (8L + sl * 2L + 7L) &&& -8L
+                                    allocPtrSet (ns + alignE) |> ignore
+                                elif elem = 3L || elem = 2L then
+                                    elemStr <- Str.open_ (Str.literal "")
+                                elif elem = 5L then elemStr <- Str.open_ (Str.literal "true")
+                                elif elem = 4L then elemStr <- Str.open_ (Str.literal "false")
+                                elif elemTag = 0L && elem <> 0L then
+                                    let htE = load8i (toAbsolute (int32 elem))
+                                    if htE = 0L then elemStr <- numToAbsStr (toAbsolute (int32 elem))
+                                    elif htE = 1L then elemStr <- toAbsolute (int32 elem)
+                                    else elemStr <- Str.open_ (Str.literal "[object Object]")
+                                else
+                                    elemStr <- Str.open_ (Str.literal "")
+                                store64i (elemBuf + ei * 8L) elemStr |> ignore
+                                totalLen <- totalLen + Str.length elemStr
+                                ei <- ei + 1L
+                            totalLen <- totalLen + arrLen - 1L
+                            let result = Str.create totalLen
+                            let mutable pos = 0L
+                            let mutable ei2 = 0L
+                            while ei2 < arrLen do
+                                if ei2 > 0L then
+                                    Str.set result pos 44L
+                                    pos <- pos + 1L
+                                let eStr = load64i (elemBuf + ei2 * 8L)
+                                let eLen = Str.length eStr
+                                Str.copy result pos eStr 0L eLen
+                                pos <- pos + eLen
+                                ei2 <- ei2 + 1L
+                            strB <- result
+                            let alignR = (8L + totalLen * 2L + 7L) &&& -8L
+                            allocPtrSet (result + alignR) |> ignore
                     else
                         strB <- Str.open_ (Str.literal "[object Object]")
                 else

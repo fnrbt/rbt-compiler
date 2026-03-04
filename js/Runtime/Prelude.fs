@@ -602,8 +602,20 @@ __StringProto.matchAll = function(regexp) {
 };
 
 var String = function(x) { if (x === undefined) return ""; return $to_string(x); };
-String.fromCharCode = function(code) { return $str_fromCharCode(code); };
-String.fromCodePoint = function(code) { return $str_fromCharCode(code); };
+String.fromCharCode = function() {
+    var result = "";
+    for (var i = 0; i < arguments.length; i++) {
+        result = result + $str_fromCharCode(arguments[i]);
+    }
+    return result;
+};
+String.fromCodePoint = function() {
+    var result = "";
+    for (var i = 0; i < arguments.length; i++) {
+        result = result + $str_fromCharCode(arguments[i]);
+    }
+    return result;
+};
 String.prototype = __StringProto;
 
 var __ObjectProto = {
