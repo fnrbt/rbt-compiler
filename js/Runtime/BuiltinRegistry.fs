@@ -2720,11 +2720,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         elif Str.get s i = 43L then  // '+'
                             i <- i + 1L
                         let mutable valid = 0L
+                        let mutable hasDot = 0L
+                        let mutable fracDiv = 1L
+                        let mutable fracPart = 0L
+                        let mutable hasE = 0L
+                        let mutable eSign = 1L
+                        let mutable eVal = 0L
                         while i < len do
                             let c = Str.get s i
-                            if c >= 48L && c <= 57L then
-                                result <- result * 10L + (c - 48L)
+                            if hasE = 1L then
+                                if c >= 48L && c <= 57L then
+                                    eVal <- eVal * 10L + (c - 48L)
+                                elif c = 43L then eSign <- 1L  // '+'
+                                elif c = 45L then eSign <- -1L // '-'
+                                else i <- i + len + 1L  // break
+                            elif c >= 48L && c <= 57L then
+                                if hasDot = 1L then
+                                    fracPart <- fracPart * 10L + (c - 48L)
+                                    fracDiv <- fracDiv * 10L
+                                else
+                                    result <- result * 10L + (c - 48L)
                                 valid <- 1L
+                            elif c = 46L && hasDot = 0L then  // '.'
+                                hasDot <- 1L
+                            elif (c = 101L || c = 69L) && valid = 1L then // 'e' or 'E'
+                                hasE <- 1L
                             else
                                 i <- i + len + 1L  // sentinel break
                             i <- i + 1L
@@ -2741,7 +2761,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     trailOk <- 0L
                                     ti <- len
                         if valid = 1L && trailOk = 1L then
-                            mkSmi (int32 (if neg = 1L then -result else result))
+                            if hasDot = 1L || hasE = 1L then
+                                // Float result: use float arithmetic
+                                let mutable fval = FloatI.fromInt result
+                                if hasDot = 1L then
+                                    let frac = FloatI.div (FloatI.fromInt fracPart) (FloatI.fromInt fracDiv)
+                                    fval <- FloatI.add fval frac
+                                if neg = 1L then
+                                    fval <- FloatI.sub 0L fval  // negate: 0.0 - val
+                                if hasE = 1L then
+                                    let mutable ep = eVal * eSign
+                                    let mutable mul = FloatI.fromInt 1L
+                                    let ten = FloatI.fromInt 10L
+                                    if ep > 0L then
+                                        while ep > 0L do
+                                            mul <- FloatI.mul mul ten
+                                            ep <- ep - 1L
+                                        fval <- FloatI.mul fval mul
+                                    elif ep < 0L then
+                                        while ep < 0L do
+                                            mul <- FloatI.mul mul ten
+                                            ep <- ep + 1L
+                                        fval <- FloatI.div fval mul
+                                Num.create fval
+                            else
+                                mkSmi (int32 (if neg = 1L then -result else result))
                         else Num.create 0x7FF8000000000000L  // NaN
                 elif ht = 0L then
                     // Heap number: pass through

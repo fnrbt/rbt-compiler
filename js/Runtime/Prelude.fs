@@ -465,7 +465,15 @@ __StringProto.replace = function(search, replacement) {
     }
     return $method_str_replace(self, search, replacement);
 };
-__StringProto.split = function(sep) { return $method_str_split($this_arg(), sep); };
+__StringProto.split = function(sep, limit) {
+    var result = $method_str_split($this_arg(), sep);
+    if (limit !== undefined && limit < result.length) {
+        var trimmed = [];
+        for (var i = 0; i < limit; i++) trimmed.push(result[i]);
+        return trimmed;
+    }
+    return result;
+};
 __StringProto.charAt = function(idx) { return $method_str_charAt($this_arg(), idx); };
 __StringProto.charCodeAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
 __StringProto.substring = function(start, end) {
