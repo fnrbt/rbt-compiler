@@ -2016,6 +2016,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
+    let stringProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
     let prototypeHash3 = hashPropertyName "prototype"
     let objectProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset3 = 0L
@@ -2070,7 +2071,65 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                         if valid = 1L && idx < sLen then
                             // Return single-char string (UTF-16: 2 bytes per code unit)
                             int64 (Str.char (load16i(absPtr + 4L + idx * 2L)))
-                        else 3L  // undefined
+                        else
+                            // Not "length" or numeric: walk String.prototype chain
+                            let rec hashLoopS (i: int64) (h: int64) : int64 =
+                                if i < strLen then
+                                    let ch = Str.get s i
+                                    let h' = (h ^^^ ch) * 0x100000001b3L
+                                    hashLoopS (i + 1L) h'
+                                else h
+                            let hashS = hashLoopS 0L (~~~0x340d631b7bdddcdaL)
+                            let strProtoOff = load64i(ctxAddr + stringProtoOffset3)
+                            if strProtoOff <> 0L && (strProtoOff &&& 7L) = 0L then
+                                let mutable curProtoAbsS = strProtoOff + QMarkers.heapBase()
+                                let mutable chainResultS = 3L
+                                let mutable walkingS = 1L
+                                let mutable isGetterS = 0L
+                                while walkingS > 0L do
+                                    let curShapeIdS = int64 (load32i(curProtoAbsS + 4L))
+                                    let tableIndexS = curShapeIdS >>> 8
+                                    let shapeTableBaseS = load64i(ctxAddr + shapeTableOffset)
+                                    let descAddrS = shapeTableBaseS + tableIndexS * shapeDescSize
+                                    let propCountS = int64 (load32i(descAddrS + propCountFieldOffset))
+                                    let mutable foundS = -1L
+                                    let mutable blkS = descAddrS
+                                    let mutable bjS = 0L
+                                    let mutable ciS = 0L
+                                    while ciS < propCountS && foundS < 0L do
+                                        if bjS >= maxPB then
+                                            blkS <- load64i(blkS + shapeHeaderSize + maxPB * propDescSize)
+                                            bjS <- 0L
+                                        let pdS = blkS + shapeHeaderSize + bjS * propDescSize
+                                        if load64i(pdS + descNameHashOffset) = hashS then
+                                            let rawSIS = int64 (load32i(pdS + descSlotIndexOffset))
+                                            let siS = rawSIS &&& 0xFFFFL
+                                            let flagsS = (rawSIS >>> 16) &&& 0xFFL
+                                            foundS <- int64 (load32i(curProtoAbsS + 8L + siS * 4L))
+                                            if (flagsS &&& 8L) <> 0L then
+                                                isGetterS <- 1L
+                                        else
+                                            bjS <- bjS + 1L
+                                            ciS <- ciS + 1L
+                                    if foundS >= 0L then
+                                        chainResultS <- foundS
+                                        walkingS <- 0L
+                                    else
+                                        let curFlagsS = int64 (load32i(descAddrS + flagsFieldOffset))
+                                        if (curFlagsS &&& 1L) <> 1L then
+                                            walkingS <- 0L
+                                        else
+                                            let nextProtoRawS = int64 (load32i(curProtoAbsS + 8L))
+                                            if (nextProtoRawS &&& 7L) <> 0L || nextProtoRawS = 0L then
+                                                walkingS <- 0L
+                                            else
+                                                curProtoAbsS <- nextProtoRawS + QMarkers.heapBase()
+                                if isGetterS <> 0L then
+                                    store64i(ctxAddr + accessorGetterFnOffset) chainResultS |> ignore
+                                    store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                    0x7L  // accessor sentinel
+                                else chainResultS
+                            else 3L
                 elif heapTag = 4L then
                     // Array: check for "length" or numeric index
                     let arrLen = (int64 (load32i absPtr)) >>> 16

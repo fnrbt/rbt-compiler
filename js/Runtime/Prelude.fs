@@ -1958,6 +1958,36 @@ Object.defineProperty(__RegExpProto, "multiline", { get: function() {
 }});
 __markNonEnum(__DateProto);
 
+// String iterator for for...of
+__StringProto[Symbol.iterator] = function() {
+    var s = "" + $this_arg();
+    var i = 0;
+    var len = s.length;
+    return {
+        next: function() {
+            if (i >= len) return { value: undefined, done: true };
+            var ch = s.charAt(i);
+            i = i + 1;
+            return { value: ch, done: false };
+        }
+    };
+};
+
+// Array iterator for for...of
+__ArrayProto[Symbol.iterator] = function() {
+    var arr = $this_arg();
+    var i = 0;
+    var len = arr.length;
+    return {
+        next: function() {
+            if (i >= len) return { value: undefined, done: true };
+            var v = arr[i];
+            i = i + 1;
+            return { value: v, done: false };
+        }
+    };
+};
+
 // Store prototypes and prebuilt objects in runtime context
 $context_set("string_proto", __StringProto);
 $context_set("number_proto", __NumberProto);

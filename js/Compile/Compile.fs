@@ -187,6 +187,16 @@ let syncShapeTable () =
                     Marshal.WriteInt32(descAddr + 8n, slotIndex)  // SlotIndex in low 16 bits, flags=0 in upper
                     Marshal.WriteInt32(descAddr + 12n, nameStr)
                     slotInBlock <- slotInBlock + 1
+    // Patch ProtoCtorShape: make 'constructor' property non-enumerable
+    // (writable=1, enumerable=0, configurable=1 → flags=5, raw=5|0x80=0x85)
+    let protoCtorId = Js.Object.Shape.registry.ProtoCtorShape.Id
+    let protoCtorDescAddr = nativeint (shapeTableBase + (protoCtorId >>> 8) * int64 ShapeDescriptorSize)
+    // constructor is the only property (index 0); SlotIndex at header(16) + NameHash(8) = offset 24
+    let ctorSlotAddr = protoCtorDescAddr + 24n
+    let ctorSlotIdx = 1  // slot index (slot 0 = __proto__, slot 1 = constructor)
+    let ctorFlags = 0x85  // 0x80 (flags-present) | 5 (writable+configurable, not enumerable)
+    Marshal.WriteInt32(ctorSlotAddr, ctorSlotIdx ||| (ctorFlags <<< 16))
+
     // Update ShapeTableBase and ShapeCount in context buffer.
     // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT
     // builtins allocate new shapes beyond all managed shapes.
