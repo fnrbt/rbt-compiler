@@ -1543,9 +1543,12 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // ownVarJsNames = JS names locally declared (params, var, body-level let/const)
     let paramJsNames = allParams |> List.map Id.name |> Set.ofList
     let restJsName = match restParam with Some r -> Set.singleton r | None -> Set.empty
+    // Named function expressions: the function name is visible inside the body (for recursion)
+    let funcExprName = match name with Some n -> Set.singleton n | None -> Set.empty
     let ownVarJsNames = Set.union paramJsNames
                             (Set.union bodyDeclared
-                                (Set.union bodyLetConst restJsName))
+                                (Set.union bodyLetConst
+                                    (Set.union restJsName funcExprName)))
     // ownVars = HL names (for DeclaredVars/FunctionScopeVars). Includes fresh HL names
     // from parent Renames for captured block-scoped variables.
     let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))

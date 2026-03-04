@@ -540,6 +540,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     oJ <- oJ + 1L
                     oIdx <- oIdx + 1L
 
+            // Check for deleted property sentinel (tag 7 = Reserved2, used by delete operator)
+            if ownFound = 7L && ownIsGetter = 0L then
+                ownFound <- -1L  // treat deleted property as not found, fall through to prototype chain
+
             if ownFound >= 0L then
                 if ownIsGetter <> 0L then
                     // Getter property: store fn+this in context, return sentinel
@@ -604,6 +608,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 else
                                     pj <- pj + 1L
                                     pi <- pi + 1L
+                            // Check for deleted property on prototype
+                            if pf = 7L && pfIsGetter = 0L then
+                                pf <- -1L  // treat as not found on this proto
+
                             if pf >= 0L then
                                 if pfIsGetter <> 0L then
                                     // Getter on prototype: fn=pf, this=original obj

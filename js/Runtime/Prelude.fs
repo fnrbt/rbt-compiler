@@ -73,8 +73,8 @@ __ArrayProto.join = function(sep) {
 __ArrayProto.reverse = function() { return $method_arr_reverse($this_arg()); };
 __ArrayProto.sort = function(compareFn) {
     var self = $this_arg();
+    var len = self.length;
     if (compareFn) {
-        var len = self.length;
         for (var si = 0; si < len; si++) {
             for (var sj = si + 1; sj < len; sj++) {
                 if (compareFn(self[si], self[sj]) > 0) {
@@ -86,7 +86,17 @@ __ArrayProto.sort = function(compareFn) {
         }
         return self;
     }
-    return $method_arr_sort_numeric(self);
+    // Default: lexicographic string comparison per JS spec
+    for (var si = 0; si < len; si++) {
+        for (var sj = si + 1; sj < len; sj++) {
+            if (("" + self[si]) > ("" + self[sj])) {
+                var tmp = self[si];
+                self[si] = self[sj];
+                self[sj] = tmp;
+            }
+        }
+    }
+    return self;
 };
 __ArrayProto.indexOf = function(elem, fromIndex) {
     if (fromIndex !== undefined) return $method_arr_indexOf_from($this_arg(), elem, fromIndex);

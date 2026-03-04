@@ -1320,7 +1320,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // null/undefined sub-elements: write nothing
                             si <- si + 1L
                     elif heapTag = 0L then
-                        // Heap number: convert to string inline
+                        // Heap number: full float-to-string conversion
                         let bits = Num.bits absElem
                         let exp = (bits >>> 52) &&& 0x7FFL
                         let man = bits &&& 0x000FFFFFFFFFFFFFL
@@ -1347,13 +1347,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         elif exp = 0L && man = 0L then
                             Str.set strAddr writePos 48L; writePos <- writePos + 1L  // "0"
                         else
-                            // Integer part only (simplified: handles most integers)
                             let e = exp - 1023L
                             let fullMan = (1L <<< 52) ||| man
-                            if e >= 0L && e < 52L then
-                                let intPart = fullMan >>> int (52L - e)
+                            if e >= 52L then
+                                // Large integer: no fractional part
                                 if sign = 1L then
                                     Str.set strAddr writePos 45L; writePos <- writePos + 1L
+                                let mutable n = fullMan <<< int (e - 52L)
+                                let mutable dc = 0L
+                                let mutable tmp = n
+                                while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                                let mutable pos = writePos + dc - 1L
+                                while n > 0L do
+                                    Str.set strAddr pos (n % 10L + 48L)
+                                    pos <- pos - 1L
+                                    n <- n / 10L
+                                writePos <- writePos + dc
+                            elif e >= 0L then
+                                // Has integer part, may have fractional part
+                                let fracBits = 52L - e
+                                let fracMask = (1L <<< int fracBits) - 1L
+                                let intPart = fullMan >>> int fracBits
+                                let fracPart = fullMan &&& fracMask
+                                if sign = 1L then
+                                    Str.set strAddr writePos 45L; writePos <- writePos + 1L
+                                // Write integer part
                                 let mutable n = intPart
                                 let mutable dc = 0L
                                 let mutable tmp = n
@@ -1367,20 +1385,45 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         pos <- pos - 1L
                                         n <- n / 10L
                                 writePos <- writePos + dc
-                            elif e >= 52L then
+                                // Write fractional part if any
+                                if fracPart <> 0L then
+                                    Str.set strAddr writePos 46L; writePos <- writePos + 1L  // '.'
+                                    let mutable fv = fracPart
+                                    let mutable fd = 0L
+                                    let mutable maxFD = 15L
+                                    // Generate fractional digits into temp area
+                                    let fracStart = writePos
+                                    while fd < maxFD && fv > 0L do
+                                        fv <- fv * 10L
+                                        let digit = fv >>> int fracBits
+                                        Str.set strAddr writePos (digit + 48L)
+                                        writePos <- writePos + 1L
+                                        fv <- fv &&& fracMask
+                                        fd <- fd + 1L
+                                    // Trim trailing zeros
+                                    while writePos > fracStart && (Str.get strAddr (writePos - 1L)) = 48L do
+                                        writePos <- writePos - 1L
+                            else
+                                // |value| < 1.0 (negative exponent)
                                 if sign = 1L then
                                     Str.set strAddr writePos 45L; writePos <- writePos + 1L
-                                let mutable n = fullMan <<< int (e - 52L)
-                                let mutable dc = 0L
-                                let mutable tmp = n
-                                while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                                let mutable pos = writePos + dc - 1L
-                                while n > 0L do
-                                    Str.set strAddr pos (n % 10L + 48L)
-                                    pos <- pos - 1L
-                                    n <- n / 10L
-                                writePos <- writePos + dc
-                            // else fractional only: write "0" (simplified)
+                                Str.set strAddr writePos 48L; writePos <- writePos + 1L  // "0"
+                                Str.set strAddr writePos 46L; writePos <- writePos + 1L  // "."
+                                let totalShift = 52L - e
+                                let mutable fv = fullMan
+                                let mutable fd = 0L
+                                let mutable maxFD = 17L
+                                let fracStart = writePos
+                                while fd < maxFD && fv > 0L do
+                                    fv <- fv * 10L
+                                    let digit = fv >>> int totalShift
+                                    Str.set strAddr writePos (digit + 48L)
+                                    writePos <- writePos + 1L
+                                    fv <- fv &&& ((1L <<< int totalShift) - 1L)
+                                    fd <- fd + 1L
+                                // Trim trailing zeros
+                                while writePos > fracStart && (Str.get strAddr (writePos - 1L)) = 48L do
+                                    writePos <- writePos - 1L
                     // else: object → write nothing (undefined/null elements empty per spec)
                 // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
                 i <- i + 1L
