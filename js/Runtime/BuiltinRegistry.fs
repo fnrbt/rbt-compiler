@@ -1188,6 +1188,34 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else 4
         @>
 
+        // Get regex lastIndex as SMI
+        define "regex_get_last_index" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 0 then
+                if value <> 0 then
+                    let addr = toAbsolute value
+                    let heapTag = load8i addr
+                    if heapTag = 6L then
+                        let li = int64 (load32i (addr + 4L))
+                        mkSmi (int32 li)
+                    else mkSmi 0
+                else mkSmi 0
+            else mkSmi 0
+        @>
+
+        // Set regex lastIndex from SMI
+        define "regex_set_last_index" <@ fun (reVal: Val) (idxVal: Val) ->
+            let tag = reVal &&& 7
+            if tag = 0 then
+                if reVal <> 0 then
+                    let addr = toAbsolute reVal
+                    let heapTag = load8i addr
+                    if heapTag = 6L then
+                        let idx = idxVal >>> 3  // untag SMI
+                        store32i (addr + 4L) (int32 idx) |> ignore
+            3  // return undefined
+        @>
+
         // =========================================================================
         // Array.join builtin
         // =========================================================================

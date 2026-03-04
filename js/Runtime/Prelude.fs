@@ -590,7 +590,13 @@ __StringProto.substr = function(start, length) {
 };
 __StringProto.startsWith = function(prefix) { return $method_str_startsWith($this_arg(), prefix); };
 __StringProto.endsWith = function(suffix) { return $method_str_endsWith($this_arg(), suffix); };
-__StringProto.includes = function(search) { return $method_str_includes($this_arg(), search); };
+__StringProto.includes = function(search, fromIndex) {
+    var self = $this_arg();
+    if (fromIndex !== undefined && fromIndex > 0) {
+        return self.indexOf(search, fromIndex) !== -1;
+    }
+    return $method_str_includes(self, search);
+};
 __StringProto.repeat = function(count) { return $method_str_repeat($this_arg(), count); };
 __StringProto.padStart = function(targetLen, fillStr) {
     if (fillStr === undefined) fillStr = " ";
@@ -952,10 +958,17 @@ __RegExpProto.test = function(str) {
 };
 __RegExpProto.exec = function(str) {
     var re = $this_arg();
-    var result = $regex_exec_from(re, str, 0);
+    var fromPos = 0;
+    if ($regex_is_global(re)) fromPos = $regex_get_last_index(re);
+    var result = $regex_exec_from(re, str, fromPos);
     if (result !== null) {
-        result.index = $str_search_re(str, re);
+        result.index = fromPos + $str_search_re(str.substring(fromPos), re);
         result.input = str;
+        if ($regex_is_global(re)) {
+            $regex_set_last_index(re, result.index + result[0].length);
+        }
+    } else {
+        if ($regex_is_global(re)) $regex_set_last_index(re, 0);
     }
     return result;
 };
