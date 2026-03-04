@@ -358,6 +358,7 @@ var Math = {
     ceil: function(x) { return $math_ceil(x); },
     round: function(x) { return $math_round(x); },
     max: function(...args) {
+        if (args.length === 0) return -1/0;
         var result = args[0];
         for (var i = 1; i < args.length; i++) {
             if (args[i] > result) result = args[i];
@@ -365,6 +366,7 @@ var Math = {
         return result;
     },
     min: function(...args) {
+        if (args.length === 0) return 1/0;
         var result = args[0];
         for (var i = 1; i < args.length; i++) {
             if (args[i] < result) result = args[i];
