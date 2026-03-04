@@ -2130,8 +2130,35 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.truncate32 Reg.RAX)
             Instr(X64.truncate32 Reg.RCX)
             LabelBlock [
-                // 1. Bit-equal → false (same value)
-                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "false", "not_bit_eq"))
+                // 1. Bit-equal → check for NaN (NaN !== NaN must be true)
+                ("entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "bit_eq_nan_chk", "not_bit_eq"))
+                // Bit-equal: check if it's a heap number that might be NaN
+                ("bit_eq_nan_chk", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                // tag & 1 != 0 → Smi/bool/null/undef, not NaN → false
+                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "false", "bit_eq_heap"))
+                // It's a heap object. Check heap tag byte for Number (0)
+                ("bit_eq_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                // heapTag != 0 → not a number, bit-equal means false
+                ("bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), "false", "bit_eq_nan"))
+                // It's a heap number. Check for NaN
+                ("bit_eq_nan", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
+                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)  // NaN sets parity
+                    Instr(setp Reg.RDX)   // 1 if NaN (parity set)
+                    Instr(movzxRegByte Reg.RDX Reg.RDX)
+                    Instr(X64.addImm32 Reg.RDX 4)  // 5=true (NaN), 4=false (normal)
+                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Goto "done"
+                ])
                 // 2. Type filter: (a | b) & 6 — non-numeric singleton → true
                 ("not_bit_eq", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
@@ -2285,7 +2312,29 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             LabelBlock [
-                ("eq_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_true", "eq_smi_chk"))
+                ("eq_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_bit_eq_nan", "eq_smi_chk"))
+                // Bit-equal: check for NaN (NaN == NaN must be false)
+                ("eq_bit_eq_nan", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("eq_bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "eq_true", "eq_bit_eq_heap"))
+                ("eq_bit_eq_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                // HeapTag.Number = 0; if not number, equal
+                ("eq_bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), "eq_true", "eq_bit_eq_nantest"))
+                ("eq_bit_eq_nantest", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
+                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)
+                    Instr(setp Reg.RDX)   // 1 if NaN
+                    Instr(movzxRegByte Reg.RDX Reg.RDX)
+                ])
+                ("eq_bit_eq_result", Br(Cond.CNotZero(Reg.RDX), "eq_false", "eq_true"))
                 // Both Smi (tag & 7 == 1): different values means not equal
                 ("eq_smi_chk", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
@@ -2340,7 +2389,29 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
             LabelBlock [
-                ("ne_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_false", "ne_smi_chk"))
+                ("ne_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_bit_eq_nan", "ne_smi_chk"))
+                // Bit-equal: check for NaN (NaN != NaN must be true)
+                ("ne_bit_eq_nan", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("ne_bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "ne_false", "ne_bit_eq_heap"))
+                ("ne_bit_eq_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                // HeapTag.Number = 0; if not number, not-equal is false (they're equal)
+                ("ne_bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), "ne_false", "ne_bit_eq_nantest"))
+                ("ne_bit_eq_nantest", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
+                    Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)
+                    Instr(setp Reg.RDX)   // 1 if NaN
+                    Instr(movzxRegByte Reg.RDX Reg.RDX)
+                ])
+                ("ne_bit_eq_result", Br(Cond.CNotZero(Reg.RDX), "ne_true", "ne_false"))
                 // Both Smi: different values means not equal
                 ("ne_smi_chk", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)

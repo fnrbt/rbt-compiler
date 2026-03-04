@@ -192,18 +192,18 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | EFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        Set.difference bodyVars (Set.ofList cleanParams)
+        Set.difference bodyVars (Set.ofList ("arguments" :: cleanParams))
     | EAwait expr -> exprFreeVars expr
     | EAsyncFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        Set.difference bodyVars (Set.ofList cleanParams)
+        Set.difference bodyVars (Set.ofList ("arguments" :: cleanParams))
     | EYield expr -> exprFreeVars expr
     | EYieldStar expr -> exprFreeVars expr
     | EGeneratorFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        Set.difference bodyVars (Set.ofList cleanParams)
+        Set.difference bodyVars (Set.ofList ("arguments" :: cleanParams))
     | ETemplateLiteral(_, exprs) ->
         exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ESpread e -> exprFreeVars e
@@ -251,14 +251,14 @@ and stmtFreeVars (stmt: Stmt) : string list =
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         // Strip "..." prefix from rest params for free var analysis
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        Set.difference bodyVars (Set.ofList (name :: cleanParams)) |> Set.toList
+        Set.difference bodyVars (Set.ofList ("arguments" :: name :: cleanParams)) |> Set.toList
     | SAsyncFunction(name, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
-        Set.difference bodyVars (Set.ofList (name :: parameters)) |> Set.toList
+        Set.difference bodyVars (Set.ofList ("arguments" :: name :: parameters)) |> Set.toList
     | SGeneratorFunction(name, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
-        Set.difference bodyVars (Set.ofList (name :: cleanParams)) |> Set.toList
+        Set.difference bodyVars (Set.ofList ("arguments" :: name :: cleanParams)) |> Set.toList
     | SReturn(Some e) -> exprFreeVars e |> Set.toList
     | SReturn None -> []
     | SBreak _ | SContinue _ | SEmpty -> []

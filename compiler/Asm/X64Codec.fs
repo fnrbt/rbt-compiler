@@ -231,6 +231,7 @@ let setae (dst: Reg) = setcc 0x93uy dst
 let setb  (dst: Reg) = setcc 0x92uy dst
 let setbe (dst: Reg) = setcc 0x96uy dst
 let setnp (dst: Reg) = setcc 0x9Buy dst
+let setp  (dst: Reg) = setcc 0x9Auy dst
 
 // ============================================================================
 // Miscellaneous

@@ -186,7 +186,8 @@ let private funDefFreeVars (funs: C.FunDef list) : Map<Ident, Set<Ident>> =
 
     let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
     funs |> List.map (fun f ->
-        let bound = Set.union funNames (Set.ofList f.Params)
+        let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+        let bound = Set.union funNames (Set.union (Set.ofList f.Params) restBound)
         let fv = freeVarsTerm f.Body bound
         // Remove only lexical let-bindings from free vars; do not remove SSet
         // targets, since those are often captured outer variables.
@@ -919,8 +920,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     let kept = capturableInlineCandidates |> List.filter (fun f -> not (Set.contains f.Name cyclic))
                     lifted, kept
 
-        // Merge all lambda-lifted functions (cyclic + separately-called)
-        let lambdaLifted = cyclicLifted @ extraLambdaLifted
+        // Functions with rest params can't use inline dispatch because
+        // the body reads args from the call frame (js_arg_count/js_args_base),
+        // but inline dispatch passes args via SSet — no call frame exists.
+        let restLifted, capturableInline =
+            capturableInline |> List.partition (fun f -> f.Rest.IsSome)
+
+        // Merge all lambda-lifted functions (cyclic + separately-called + rest-param)
+        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted
 
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
