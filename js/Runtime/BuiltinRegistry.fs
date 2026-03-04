@@ -2917,7 +2917,29 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif ht = 0L then
                     // Heap number: pass through
                     value
-                else Num.create 0x7FF8000000000000L  // object/array/function → NaN
+                elif ht = 4L then
+                    // Array: convert to primitive first
+                    // [] → "" → 0; [1] → "1" → 1; [1,2] → "1,2" → NaN
+                    let arrLen = (int64 (load32i abs)) >>> 16
+                    if arrLen = 0L then 1  // [] → 0 (Smi)
+                    elif arrLen = 1L then
+                        // Single element: convert that element to number
+                        let elem = int64 (load32i(abs + 8L))
+                        let elemTag = elem &&& 7L
+                        if elemTag = 1L then int32 elem  // already SMI
+                        elif elemTag = 0L && elem <> 0L then
+                            let elemHt = load8i (toAbsolute (int32 elem))
+                            if elemHt = 0L then int32 elem  // heap number passthrough
+                            elif elemHt = 1L then
+                                // String element: recurse by calling self pattern
+                                // For simplicity, just return NaN for non-trivial cases
+                                Num.create 0x7FF8000000000000L
+                            else Num.create 0x7FF8000000000000L
+                        elif elem = 2L then 1  // [null] → 0
+                        elif elem = 3L then Num.create 0x7FF8000000000000L  // [undefined] → NaN
+                        else Num.create 0x7FF8000000000000L
+                    else Num.create 0x7FF8000000000000L  // multi-element → NaN
+                else Num.create 0x7FF8000000000000L  // object/function → NaN
             elif tag = 4 then 1  // false → 0
             elif tag = 5 then mkSmi 1  // true → 1
             elif value = 2 then 1  // null → 0

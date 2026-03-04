@@ -603,7 +603,10 @@ __StringProto.matchAll = function(regexp) {
     return { next: function() { return {value: undefined, done: true}; }};
 };
 
-var String = function(x) { if (x === undefined) return ""; return $to_string(x); };
+var String = function(x) {
+    if (x === undefined) return "undefined";
+    return $to_string(x);
+};
 String.fromCharCode = function() {
     var result = "";
     for (var i = 0; i < arguments.length; i++) {
