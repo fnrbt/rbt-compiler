@@ -2109,8 +2109,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 [HL.Set(valTmp, valExpr)] @ emitGlobalVarWrite ctx varName (HL.Var valTmp)
             else
                 [HL.Set(hlVarName, valExpr)]
-        let result = HL.seqList (opre @ [
-            HL.Set(iterTmp, HL.Builtin("obj_keys_enum", [o]))
+        // Call __forin_keys(obj) which walks the prototype chain
+        let forinFnTmp = fresh ctx "fifn"
+        let (forinFnExpr, forinPre) = emitGlobalVarRead ctx "__forin_keys"
+        let result = HL.seqList (opre @ forinPre @ [
+            HL.Set(forinFnTmp, forinFnExpr)
+            HL.Set(iterTmp, HL.Call(HL.Var forinFnTmp, [jsUndefined; o]))
         ] @ lenPre @ [
             HL.Set(lenTmp, lenExpr)
             HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))

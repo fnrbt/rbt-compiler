@@ -331,6 +331,11 @@ __ArrayProto.keys = function() {
         return {value: undefined, done: true};
     }};
 };
+// Mark all __ArrayProto methods as non-enumerable
+var __apKeys = $obj_keys_enum(__ArrayProto);
+for (var __api = 0; __api < __apKeys.length; __api++) {
+    $obj_set_prop_flags(__ArrayProto, __apKeys[__api], 5);
+}
 
 function Array() {
     var n = arguments[0];
@@ -670,6 +675,31 @@ var __ObjectProto = {
         return $this_arg();
     }
 };
+// Mark __ObjectProto methods as non-enumerable (writable+configurable = 5)
+$obj_set_prop_flags(__ObjectProto, "hasOwnProperty", 5);
+$obj_set_prop_flags(__ObjectProto, "toString", 5);
+$obj_set_prop_flags(__ObjectProto, "propertyIsEnumerable", 5);
+$obj_set_prop_flags(__ObjectProto, "isPrototypeOf", 5);
+$obj_set_prop_flags(__ObjectProto, "valueOf", 5);
+
+function __forin_keys(obj) {
+    if (obj === null || obj === undefined) return [];
+    var result = $obj_keys_enum(obj);
+    var cur = obj.__proto__;
+    while (cur !== null && cur !== undefined) {
+        var pk = $obj_keys_enum(cur);
+        for (var fi = 0; fi < pk.length; fi++) {
+            var k = pk[fi];
+            var dup = false;
+            for (var fj = 0; fj < result.length; fj++) {
+                if (result[fj] === k) { dup = true; break; }
+            }
+            if (!dup) result.push(k);
+        }
+        cur = cur.__proto__;
+    }
+    return result;
+}
 
 var Object = {
     __call__: function(x) { if (x === null || x === undefined) return {}; return x; },
@@ -1772,6 +1802,7 @@ g.__ArrayProto = __ArrayProto; g.__StringProto = __StringProto;
 g.__NumberProto = __NumberProto; g.__BooleanProto = __BooleanProto;
 g.__ObjectProto = __ObjectProto; g.__FunctionProto = __FunctionProto;
 g.__RegExpProto = __RegExpProto;
+g.__forin_keys = __forin_keys;
 
 // TypeError objects on globalThis (needed by bridge)
 g.__TypeErrorNullObj = __TypeErrorNullObj;
@@ -1785,6 +1816,20 @@ __NumberProto.__proto__ = __ObjectProto;
 __BooleanProto.__proto__ = __ObjectProto;
 __RegExpProto.__proto__ = __ObjectProto;
 __DateProto.__proto__ = __ObjectProto;
+
+// Mark all built-in prototype methods as non-enumerable (writable+configurable = 5)
+function __markNonEnum(proto) {
+    var ks = $obj_keys_enum(proto);
+    for (var i = 0; i < ks.length; i++) {
+        $obj_set_prop_flags(proto, ks[i], 5);
+    }
+}
+__markNonEnum(__StringProto);
+__markNonEnum(__NumberProto);
+__markNonEnum(__BooleanProto);
+__markNonEnum(__FunctionProto);
+__markNonEnum(__RegExpProto);
+__markNonEnum(__DateProto);
 
 // Store prototypes and prebuilt objects in runtime context
 $context_set("string_proto", __StringProto);
