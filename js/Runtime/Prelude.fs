@@ -611,7 +611,13 @@ __StringProto.substr = function(start, length) {
     if (length === undefined) length = self.length - start;
     return $method_str_substr(self, start, length);
 };
-__StringProto.startsWith = function(prefix) { return $method_str_startsWith($this_arg(), prefix); };
+__StringProto.startsWith = function(prefix, position) {
+    var self = $this_arg();
+    if (position !== undefined && position > 0) {
+        self = self.substring(position);
+    }
+    return $method_str_startsWith(self, prefix);
+};
 __StringProto.endsWith = function(suffix) { return $method_str_endsWith($this_arg(), suffix); };
 __StringProto.includes = function(search, fromIndex) {
     var self = $this_arg();

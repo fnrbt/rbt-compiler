@@ -3526,9 +3526,11 @@ let createJsonStringifyBuiltin () : Builtin =
     let quot = <@
         fun (value: int64) ->
             let buf = QMarkers.allocPtr()
+            // Use buf+0 as scratch depth counter (header written at end)
+            store32i buf 0 |> ignore
             let finalPos = jsonWrite buf 0L value
-            if finalPos = -1L then
-                int64 3  // undefined
+            if finalPos < 0L then
+                int64 3  // undefined (or error from circular ref)
             else
                 let header = (finalPos <<< 16) ||| 0x4201L
                 store32i buf (int32 header) |> ignore
@@ -3732,6 +3734,11 @@ let createJsonWriteBuiltin () : Builtin =
 let createJsonWriteArrBuiltin () : Builtin =
     let quot = <@
         fun (buf: int64) (pos: int64) (arrVal: int64) ->
+            // Depth check to prevent circular reference infinite recursion
+            let depth = int64 (load32i buf)
+            if depth > 100L then -1L
+            else
+            store32i buf (int32 (depth + 1L)) |> ignore
             // Follow forwarding pointers for relocated arrays
             let mutable absPtr = arrVal + QMarkers.heapBase()
             let mutable ht = load8i absPtr
@@ -3743,7 +3750,7 @@ let createJsonWriteArrBuiltin () : Builtin =
             let mutable wp = pos + 1L
             let arrLen = (int64 (load32i absPtr)) >>> 16
             let mutable i = 0L
-            while i < arrLen do
+            while i < arrLen && wp >= 0L do
                 if i > 0L then
                     store16i (buf + 4L + wp * 2L) 44L |> ignore
                     wp <- wp + 1L
@@ -3758,6 +3765,9 @@ let createJsonWriteArrBuiltin () : Builtin =
                 else
                     wp <- newPos
                 i <- i + 1L
+            store32i buf (int32 depth) |> ignore  // restore depth
+            if wp < 0L then -1L
+            else
             store16i (buf + 4L + wp * 2L) 93L |> ignore  // ']'
             wp + 1L
     @>
@@ -3775,6 +3785,11 @@ let createJsonWriteObjBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (buf: int64) (pos: int64) (objVal: int64) ->
+            // Depth check to prevent circular reference infinite recursion
+            let depth = int64 (load32i buf)
+            if depth > 100L then -1L
+            else
+            store32i buf (int32 (depth + 1L)) |> ignore
             let absPtr = objVal + QMarkers.heapBase()
             store16i (buf + 4L + pos * 2L) 123L |> ignore  // '{'
             let mutable wp = pos + 1L
@@ -3787,7 +3802,7 @@ let createJsonWriteObjBuiltin (ctxAddr: int64) : Builtin =
             let mutable bj = 0L
             let mutable i = 0L
             let mutable first = 1L
-            while i < propCount do
+            while i < propCount && wp >= 0L do
                 if bj >= maxPB then
                     blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
                     bj <- 0L
@@ -3822,6 +3837,9 @@ let createJsonWriteObjBuiltin (ctxAddr: int64) : Builtin =
                     wp <- jsonWrite buf wp pval
                 bj <- bj + 1L
                 i <- i + 1L
+            store32i buf (int32 depth) |> ignore  // restore depth
+            if wp < 0L then -1L
+            else
             store16i (buf + 4L + wp * 2L) 125L |> ignore  // '}'
             wp + 1L
     @>
