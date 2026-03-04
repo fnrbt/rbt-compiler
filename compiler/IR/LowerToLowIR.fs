@@ -55,6 +55,9 @@ let mutable heapBaseAddr: int64 = 0L
 /// Track funcTable indices for Linearity continuation functions
 let mutable private linearityFuncTableIndices = System.Collections.Generic.Dictionary<string, int>()
 
+/// Map function Ident → user-visible parameter count (for function.length)
+let mutable private funcUserParamCounts = System.Collections.Generic.Dictionary<Ident, int>()
+
 /// Get all Linearity funcTable indices for patching after compilation
 let getLinearityFuncTableIndices() =
     linearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
@@ -406,6 +409,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let newAllocPtrReg = fresh ctx
             let smiIdx = reserveFuncTableSlot (Ident.toLabel funcName)
             let headerVal = 3L ||| (0x42L <<< 8) ||| ((2L + int64 numCaptures) <<< 16)
+            // function.length: store user-visible param count as SMI in companion slot
+            let companionVal =
+                match funcUserParamCounts.TryGetValue(funcName) with
+                | true, pc -> (int64 pc <<< 3) ||| 1L  // SMI-encoded param count
+                | false, _ -> 3L  // undefined (fallback for continuations)
             // Pre-compute capture atoms
             let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
             frames.Add(fun b ->
@@ -422,7 +430,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
                                 Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
                                     Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
-                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit 3L,
+                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit companionVal,
                                             storeCaps captureAtoms b))))))))
             cur <- body
 
@@ -777,6 +785,13 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     for (name, idx) in preseedIndices do
         linearityFuncTableIndices.[name] <- idx
     preseedIndices <- []
+    // Build function param count map for function.length support
+    funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
+    for f in prog.Functions do
+        let hasThis = not (List.isEmpty f.Params) && f.Params.Head = Ident.gen "this"
+        let hasEnv = hasThis && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
+        let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0)
+        funcUserParamCounts.[f.Name] <- userParams
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 
