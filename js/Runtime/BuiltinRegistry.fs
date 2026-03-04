@@ -1905,21 +1905,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Str.open_ (Str.finish s)
             let tagA = a &&& 7
             let tagB = b &&& 7
-            // Check if either operand is a heap string
+            // Check if either operand is a heap string or non-Number object
+            // (arrays/objects need ToPrimitive which calls toString)
             let mutable isStrA = 0L
             let mutable isStrB = 0L
             if tagA = 0 && a <> 0 then
                 let htA = load8i (toAbsolute a)
-                if htA = 1L then isStrA <- 1L
+                if htA <> 0L then isStrA <- 1L  // any non-Number heap type
             if tagB = 0 && b <> 0 then
                 let htB = load8i (toAbsolute b)
-                if htB = 1L then isStrB <- 1L
+                if htB <> 0L then isStrB <- 1L  // any non-Number heap type
             if isStrA = 1L || isStrB = 1L then
                 // String concatenation path
                 // Convert a to string if needed
                 let mutable strA = 0L
-                if isStrA = 1L then
-                    strA <- toAbsolute a
+                if tagA = 0 && a <> 0 && (load8i (toAbsolute a)) = 1L then
+                    strA <- toAbsolute a  // A is a heap string, use directly
                 elif tagA = 1 then
                     // Smi: convert to decimal string
                     let num = int64 (decodeSmi a)
@@ -2023,8 +2024,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     strA <- Str.open_ (Str.literal "undefined")
                 // Convert b to string if needed
                 let mutable strB = 0L
-                if isStrB = 1L then
-                    strB <- toAbsolute b
+                if tagB = 0 && b <> 0 && (load8i (toAbsolute b)) = 1L then
+                    strB <- toAbsolute b  // B is a heap string, use directly
                 elif tagB = 1 then
                     let num = int64 (decodeSmi b)
                     let isNeg = num < 0L
