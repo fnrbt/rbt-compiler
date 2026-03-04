@@ -3023,9 +3023,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             i <- len
                         i <- i + 1L
                 if valid = 1L then
-                    mkSmi (int32 (if neg = 1L then -result else result))
-                else 3  // undefined (NaN approx)
-            else 3
+                    let v = if neg = 1L then -result else result
+                    if v >= -268435456L && v <= 268435455L then
+                        mkSmi (int32 v)
+                    else
+                        Num.create (FloatI.fromInt v)
+                else Num.create 0x7FF8000000000000L  // NaN
+            else Num.create 0x7FF8000000000000L  // NaN
         @>
 
         // parseInt with explicit radix (2-36)
@@ -3071,9 +3075,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         i <- len + 1L  // break
                 if valid = 1L then
-                    mkSmi (int32 (if neg = 1L then -result else result))
-                else 3  // NaN
-            else 3
+                    let v = if neg = 1L then -result else result
+                    if v >= -268435456L && v <= 268435455L then
+                        mkSmi (int32 v)
+                    else
+                        Num.create (FloatI.fromInt v)
+                else Num.create 0x7FF8000000000000L  // NaN
+            else Num.create 0x7FF8000000000000L  // NaN
         @>
 
         // Number: convert value to number as Smi (identity for Smi, parse strings)
@@ -3106,6 +3114,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             i <- i + 1L
                         elif Str.get s i = 43L then  // '+'
                             i <- i + 1L
+                        // Check for hex (0x/0X), binary (0b/0B), octal (0o/0O)
+                        let mutable radixMode = 0L  // 0=decimal, 16=hex, 2=binary, 8=octal
+                        if i + 1L < len && Str.get s i = 48L then  // '0'
+                            let nx = Str.get s (i + 1L)
+                            if nx = 120L || nx = 88L then radixMode <- 16L; i <- i + 2L       // 'x'/'X'
+                            elif nx = 98L || nx = 66L then radixMode <- 2L; i <- i + 2L       // 'b'/'B'
+                            elif nx = 111L || nx = 79L then radixMode <- 8L; i <- i + 2L      // 'o'/'O'
                         let mutable valid = 0L
                         let mutable hasDot = 0L
                         let mutable fracDiv = 1L
@@ -3113,28 +3128,49 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let mutable hasE = 0L
                         let mutable eSign = 1L
                         let mutable eVal = 0L
-                        while i < len do
-                            let c = Str.get s i
-                            if hasE = 1L then
-                                if c >= 48L && c <= 57L then
-                                    eVal <- eVal * 10L + (c - 48L)
-                                elif c = 43L then eSign <- 1L  // '+'
-                                elif c = 45L then eSign <- -1L // '-'
-                                else i <- i + len + 1L  // break
-                            elif c >= 48L && c <= 57L then
-                                if hasDot = 1L then
-                                    fracPart <- fracPart * 10L + (c - 48L)
-                                    fracDiv <- fracDiv * 10L
+                        if radixMode = 16L then
+                            while i < len do
+                                let c = Str.get s i
+                                if c >= 48L && c <= 57L then result <- result * 16L + (c - 48L); valid <- 1L
+                                elif c >= 97L && c <= 102L then result <- result * 16L + (c - 87L); valid <- 1L
+                                elif c >= 65L && c <= 70L then result <- result * 16L + (c - 55L); valid <- 1L
+                                else i <- i + len + 1L
+                                i <- i + 1L
+                        elif radixMode = 2L then
+                            while i < len do
+                                let c = Str.get s i
+                                if c = 48L || c = 49L then result <- result * 2L + (c - 48L); valid <- 1L
+                                else i <- i + len + 1L
+                                i <- i + 1L
+                        elif radixMode = 8L then
+                            while i < len do
+                                let c = Str.get s i
+                                if c >= 48L && c <= 55L then result <- result * 8L + (c - 48L); valid <- 1L
+                                else i <- i + len + 1L
+                                i <- i + 1L
+                        else
+                            while i < len do
+                                let c = Str.get s i
+                                if hasE = 1L then
+                                    if c >= 48L && c <= 57L then
+                                        eVal <- eVal * 10L + (c - 48L)
+                                    elif c = 43L then eSign <- 1L  // '+'
+                                    elif c = 45L then eSign <- -1L // '-'
+                                    else i <- i + len + 1L  // break
+                                elif c >= 48L && c <= 57L then
+                                    if hasDot = 1L then
+                                        fracPart <- fracPart * 10L + (c - 48L)
+                                        fracDiv <- fracDiv * 10L
+                                    else
+                                        result <- result * 10L + (c - 48L)
+                                    valid <- 1L
+                                elif c = 46L && hasDot = 0L then  // '.'
+                                    hasDot <- 1L
+                                elif (c = 101L || c = 69L) && valid = 1L then // 'e' or 'E'
+                                    hasE <- 1L
                                 else
-                                    result <- result * 10L + (c - 48L)
-                                valid <- 1L
-                            elif c = 46L && hasDot = 0L then  // '.'
-                                hasDot <- 1L
-                            elif (c = 101L || c = 69L) && valid = 1L then // 'e' or 'E'
-                                hasE <- 1L
-                            else
-                                i <- i + len + 1L  // sentinel break
-                            i <- i + 1L
+                                    i <- i + len + 1L  // sentinel break
+                                i <- i + 1L
                         // Check trailing chars are only whitespace
                         let mutable trailOk = 1L
                         if i > len then
@@ -3172,7 +3208,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         fval <- FloatI.div fval mul
                                 Num.create fval
                             else
-                                mkSmi (int32 (if neg = 1L then -result else result))
+                                let v = if neg = 1L then -result else result
+                                if v >= -268435456L && v <= 268435455L then
+                                    mkSmi (int32 v)
+                                else
+                                    Num.create (FloatI.fromInt v)
                         else Num.create 0x7FF8000000000000L  // NaN
                 elif ht = 0L then
                     // Heap number: pass through
