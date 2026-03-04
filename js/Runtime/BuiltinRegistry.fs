@@ -6954,13 +6954,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let digs = int64 (decodeSmi digits)
                     let bits = Num.bits abs
                     let sign = (bits >>> 63) &&& 1L
-                    // Multiply by 10^digs to shift decimal part to integer, round
+                    // Strip sign for correct rounding, multiply by 10^digs, round
+                    let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
                     let scale = FloatI.pow (FloatI.fromInt 10L) (FloatI.fromInt digs)
-                    let scaled = FloatI.mul bits scale
+                    let scaled = FloatI.mul absBits scale
                     // Round by adding 0.5 before truncation (0x3FE0000000000000 = 0.5 in IEEE 754)
                     let rounded = FloatI.add scaled 0x3FE0000000000000L
                     let mutable intVal = FloatI.toInt rounded
-                    if intVal < 0L then intVal <- -intVal
                     // Split into integer and decimal parts
                     let mutable pow10 = 1L
                     let mutable di = 0L

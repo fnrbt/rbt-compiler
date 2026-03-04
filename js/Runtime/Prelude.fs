@@ -883,7 +883,14 @@ var Object = {
         };
     },
     getOwnPropertyNames: function(obj) { return $obj_keys(obj); },
-    create: function(proto) { var obj = {}; obj.__proto__ = proto; return obj; },
+    create: function(proto, props) {
+        var obj = {};
+        obj.__proto__ = proto;
+        if (props !== undefined) {
+            Object.defineProperties(obj, props);
+        }
+        return obj;
+    },
     freeze: function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return obj;
         var keys = $obj_keys_enum(obj);
