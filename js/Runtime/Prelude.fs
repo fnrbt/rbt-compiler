@@ -1353,7 +1353,7 @@ var _promRes = function(p, value) {
             var ch = children[ci];
             var onF = ch.__onFulfilled;
             if (typeof onF === 'function') {
-                _promRes(ch, onF(value));
+                try { _promRes(ch, onF(value)); } catch(e) { _promRej(ch, e); }
             } else {
                 _promRes(ch, value);
             }
@@ -1371,7 +1371,7 @@ var _promRej = function(p, reason) {
             var ch = children[ci];
             var onR = ch.__onRejected;
             if (typeof onR === 'function') {
-                _promRes(ch, onR(reason));
+                try { _promRes(ch, onR(reason)); } catch(e) { _promRej(ch, e); }
             } else {
                 _promRej(ch, reason);
             }
@@ -1388,7 +1388,7 @@ _PromProto.then = function(onFulfilled, onRejected) {
         $microtask_enqueue(function() {
             var val = self.__value;
             if (typeof onFulfilled === 'function') {
-                _promRes(child, onFulfilled(val));
+                try { _promRes(child, onFulfilled(val)); } catch(e) { _promRej(child, e); }
             } else {
                 _promRes(child, val);
             }
@@ -1398,7 +1398,7 @@ _PromProto.then = function(onFulfilled, onRejected) {
         $microtask_enqueue(function() {
             var reason = self.__value;
             if (typeof onRejected === 'function') {
-                _promRes(child, onRejected(reason));
+                try { _promRes(child, onRejected(reason)); } catch(e) { _promRej(child, e); }
             } else {
                 _promRej(child, reason);
             }
