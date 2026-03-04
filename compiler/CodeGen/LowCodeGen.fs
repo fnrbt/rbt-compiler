@@ -1705,10 +1705,28 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ])
                 ("smi", seqList [
                     // Both Smi: add tagged values, subtract tag
+                    // Save originals for overflow fallback
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RCX)
+                    // Sign-extend 32-bit tagged values to 64-bit before arithmetic
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.movsxd Reg.RCX)
                     Instr(X64.addRegReg Reg.RAX Reg.RCX)
                     Instr(X64.subImm32 Reg.RAX 1)
+                    // Check overflow: does result fit in signed 32 bits?
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.movsxd Reg.RDX)
+                    Br(Cond.CNotEqual(Reg.RAX, Reg.RDX), "add_overflow", "add_ok")
+                ])
+                ("add_ok", seqList [
+                    Instr(X64.addImm32 Reg.RSP 16)  // discard saved values
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
+                ])
+                ("add_overflow", seqList [
+                    Instr(X64.pop Reg.RCX)   // restore original tagged b
+                    Instr(X64.pop Reg.RAX)   // restore original tagged a
+                    Goto "slow"
                 ])
                 yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
@@ -1734,10 +1752,28 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Br(Cond.CNotZero(Reg.RDX), "slow", "smi")
                 ])
                 ("smi", seqList [
+                    // Save originals for overflow fallback
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RCX)
+                    // Sign-extend 32-bit tagged values to 64-bit before arithmetic
+                    Instr(X64.movsxd Reg.RAX)
+                    Instr(X64.movsxd Reg.RCX)
                     Instr(subRegReg Reg.RAX Reg.RCX)
                     Instr(X64.addImm32 Reg.RAX 1)
+                    // Check overflow: does result fit in signed 32 bits?
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.movsxd Reg.RDX)
+                    Br(Cond.CNotEqual(Reg.RAX, Reg.RDX), "sub_overflow", "sub_ok")
+                ])
+                ("sub_ok", seqList [
+                    Instr(X64.addImm32 Reg.RSP 16)
                     Instr(X64.truncate32 Reg.RAX)
                     Goto "done"
+                ])
+                ("sub_overflow", seqList [
+                    Instr(X64.pop Reg.RCX)
+                    Instr(X64.pop Reg.RAX)
+                    Goto "slow"
                 ])
                 yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)

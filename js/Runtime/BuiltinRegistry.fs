@@ -2210,7 +2210,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Try Smi result first
             let resultBits = FloatI.sub fa fb
             let ri = FloatI.toInt resultBits
-            if FloatI.fromInt ri = resultBits && ri >= -1073741824L && ri <= 1073741823L then
+            if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
                 mkSmi (int32 ri)
             else
                 Num.create resultBits
@@ -2273,7 +2273,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else fb <- 0x7FF8000000000000L
             let resultBits = FloatI.mul fa fb
             let ri = FloatI.toInt resultBits
-            if FloatI.fromInt ri = resultBits && ri >= -1073741824L && ri <= 1073741823L then
+            if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
                 mkSmi (int32 ri)
             else
                 Num.create resultBits
@@ -2397,7 +2397,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let truncQ = FloatI.fromInt (FloatI.toInt quotient)
             let resultBits = FloatI.sub fa (FloatI.mul truncQ fb)
             let ri = FloatI.toInt resultBits
-            if FloatI.fromInt ri = resultBits && ri >= -1073741824L && ri <= 1073741823L then
+            if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
                 mkSmi (int32 ri)
             else
                 Num.create resultBits
