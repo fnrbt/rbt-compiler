@@ -873,7 +873,7 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
         let fullCheck = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
                               HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
-        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(flagsTmp, flagsExpr); fullCheck])
+        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(resTmp, HL.Const(SpecialValues.falseValue())); HL.Set(flagsTmp, flagsExpr); fullCheck])
     // InstanceOf: x instanceof Ctor → walk __proto__ chain checking against Ctor.prototype
     | BinOp.InstanceOf ->
         let (l, lpre) = compileExpr ctx left
@@ -906,6 +906,7 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         (HL.Var resTmp, lpre @ rpre @ [
             HL.Set(objTmp, l)
             HL.Set(ctorTmp, r)
+            HL.Set(resTmp, HL.Const(SpecialValues.falseValue()))
             HL.If(isHeap,
                 HL.seqList (ctorProtoPre @ [
                     HL.Set(ctorProtoTmp, ctorProtoExpr)
@@ -1268,7 +1269,7 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
         let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
         let fullCheck = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
                               HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
-        (HL.Var resTmp, [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(flagsTmp, flagsExpr); fullCheck])
+        (HL.Var resTmp, [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(resTmp, HL.Const(SpecialValues.falseValue())); HL.Set(flagsTmp, flagsExpr); fullCheck])
     | BinOp.InstanceOf ->
         // Check obj.__proto__ === Ctor.prototype
         let objTmp = fresh ctx "iobj"
@@ -1283,6 +1284,7 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
         (HL.Var resTmp, [
             HL.Set(objTmp, l)
             HL.Set(ctorTmp, r)
+            HL.Set(resTmp, HL.Const(SpecialValues.falseValue()))
             HL.If(isHeap,
                 HL.seqList (protoPre @ [
                     HL.Set(protoTmp, protoExpr)

@@ -2128,11 +2128,17 @@ let domFloat (d: float) : int64 =
        d = System.Math.Floor(d) && d >= -1073741824.0 && d <= 1073741823.0 then
         domInt (int d)
     else
+        // Sync heap from JIT context before allocating (JIT may have bumped R12 past heap.nextFree)
         let heap = Js.Runtime.Heap.get()
+        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+        if jitAllocPtr > 0L then
+            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
         let ptr = heap.AllocRaw(12)
         let header = 0 ||| (0x42 <<< 8) ||| (2 <<< 16)
         Marshal.WriteInt32(ptr, header)
         Marshal.WriteInt64(ptr + 4n, System.BitConverter.DoubleToInt64Bits d)
+        // Sync context from heap so JIT's R12 picks up the new position
+        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
         int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
 
 /// Register a JsCall-convention trampoline for BridgeClass methods.

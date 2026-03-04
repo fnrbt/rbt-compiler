@@ -623,7 +623,25 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             result <- C.TSeqTerm(frames.[i], result)
         result
     | C.TIf(cond, thn, els) ->
-        C.TIf(rewriteExpr ctx cond, rewriteTerm ctx thn, rewriteTerm ctx els)
+        // Track box allocations created inside conditional branches.
+        // If a TLetRec inside a branch boxes a variable (adding to BoxAccum),
+        // the allocation is conditional — it won't run if the branch is dead.
+        // We hoist a "guard" allocation before the TIf so the box variable is
+        // always defined.  If the branch does run, its allocation overwrites
+        // the guard (both closures share the branch-allocated box).
+        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
+        let thn' = rewriteTerm ctx thn
+        let els' = rewriteTerm ctx els
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (savedKeys.Contains kv.Key) then
+                    yield (kv.Key, kv.Value) ]
+        if newBoxEntries.IsEmpty then
+            C.TIf(rewriteExpr ctx cond, thn', els')
+        else
+            let hoistStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
+            C.TSeq(hoistStmts, C.TIf(rewriteExpr ctx cond, thn', els'))
     | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
     | C.TLoop body -> C.TLoop(rewriteTerm ctx body)
     | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr ctx))
@@ -700,7 +718,15 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
     let initialEscaping =
         let funEsc = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
         let bodyEsc = escapingAddrsTerm body
-        Set.intersect funcNames (Set.union funEsc bodyEsc)
+        let result = Set.intersect funcNames (Set.union funEsc bodyEsc)
+        if traceCC && not (Set.isEmpty result) then
+            let fromFun = Set.intersect funcNames funEsc
+            let fromBody = Set.intersect funcNames bodyEsc
+            if not (Set.isEmpty fromFun) then
+                eprintfn "[CC-ESC] from fun bodies: %s" (fromFun |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
+            if not (Set.isEmpty fromBody) then
+                eprintfn "[CC-ESC] from body: %s" (fromBody |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
+        result
 
     // Nested letrecs inside an escaping function can reference outer captures via EnvVars.
     // Those functions must be closure-converted as well; otherwise EEnvGet can appear in
