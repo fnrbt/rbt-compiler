@@ -27,8 +27,19 @@ __ArrayProto.shift = function() { return $method_arr_shift($this_arg()); };
 __ArrayProto.unshift = function(value) { return $method_arr_unshift($this_arg(), value); };
 __ArrayProto.slice = function(start, end) {
     var self = $this_arg();
+    var len = self.length;
     if (start === undefined) start = 0;
-    if (end === undefined) end = self.length;
+    if (start < 0) start = len + start;
+    if (start < 0) start = 0;
+    if (end === undefined) end = len;
+    if (end < 0) end = len + end;
+    if (end > len) end = len;
+    if (!Array.isArray(self)) {
+        // Array-like object: use property access
+        var result = [];
+        for (var i = start; i < end; i++) result.push(self[i]);
+        return result;
+    }
     return $method_arr_slice(self, start, end);
 };
 __ArrayProto.splice = function(start, deleteCount) {
