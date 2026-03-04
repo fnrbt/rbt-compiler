@@ -82,6 +82,28 @@ type ShapeRegistry() =
         shapes.[shapeId] <- shape
         shape
 
+    /// Proto+constructor shape: slot 0 = __proto__, slot 1 = constructor
+    /// Used by auto-create function.prototype to include constructor property
+    let protoCtorShape =
+        let shapeId = (nextCounter <<< 8) ||| heapTagObject
+        nextCounter <- nextCounter + 1L
+        let propertyMap = Dictionary()
+        propertyMap.["constructor"] <- 1
+        let shape = {
+            Id = shapeId
+            Parent = Some protoBaseShape
+            PropertyName = Some "constructor"
+            PropertyIndex = 1
+            Transitions = Dictionary()
+            PropertyMap = propertyMap
+            SlotCount = 2  // slot 0 = proto, slot 1 = constructor
+            HasProto = true
+            IsProxy = false
+        }
+        shapes.[shapeId] <- shape
+        protoBaseShape.Transitions.["constructor"] <- shape
+        shape
+
     /// Companion shape for functions with a single "prototype" property at slot 0
     /// Used by getProperty to lazily auto-create function.prototype
     let funcProtoCompanionShape =
@@ -124,6 +146,7 @@ type ShapeRegistry() =
 
     member _.EmptyShape = emptyShape
     member _.ProtoBaseShape = protoBaseShape
+    member _.ProtoCtorShape = protoCtorShape
     member _.FuncProtoCompanionShape = funcProtoCompanionShape
     member _.ProxyShape = proxyShape
 

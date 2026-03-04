@@ -1698,6 +1698,15 @@ g.__RegExpProto = __RegExpProto;
 g.__TypeErrorNullObj = __TypeErrorNullObj;
 g.__TypeErrorUndefinedObj = __TypeErrorUndefinedObj;
 
+// Connect prototype chains: all built-in prototypes inherit from Object.prototype
+__ArrayProto.__proto__ = __ObjectProto;
+__StringProto.__proto__ = __ObjectProto;
+__FunctionProto.__proto__ = __ObjectProto;
+__NumberProto.__proto__ = __ObjectProto;
+__BooleanProto.__proto__ = __ObjectProto;
+__RegExpProto.__proto__ = __ObjectProto;
+__DateProto.__proto__ = __ObjectProto;
+
 // Store prototypes and prebuilt objects in runtime context
 $context_set("string_proto", __StringProto);
 $context_set("number_proto", __NumberProto);

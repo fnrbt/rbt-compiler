@@ -171,6 +171,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset1 = 0L  // ContextOffsets.AllocPtr
     let protoBaseShapeId1 = int64 (Js.Object.Shape.registry.ProtoBaseShape.Id)
+    let protoCtorShapeId1 = int64 (Js.Object.Shape.registry.ProtoCtorShape.Id)
     let funcProtoCompShapeId1 = int64 (Js.Object.Shape.registry.FuncProtoCompanionShape.Id)
     let companionSlots1 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize1 = (8L + companionSlots1 * 4L + 7L) &&& ~~~7L
@@ -294,10 +295,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         protoOff <- -1L
                     elif propHash = prototypeHash then
                         // Auto-create function.prototype lazily
-                        // 1. Allocate prototype object (empty, with Object.prototype as __proto__)
+                        // 1. Allocate prototype object (with __proto__ and constructor)
                         let protoAllocPtr = load64i(ctxAddr + allocPtrOffset1)
                         store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
-                        store32i (protoAllocPtr + 4L) (int32 protoBaseShapeId1) |> ignore
+                        store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId1) |> ignore
                         let mutable pzi = 8L
                         while pzi < 512L do
                             store64i (protoAllocPtr + pzi) 0L |> ignore
@@ -307,6 +308,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             store32i (protoAllocPtr + 8L) (int32 objProtoVal) |> ignore
                         else
                             store32i (protoAllocPtr + 8L) 2 |> ignore
+                        // Set constructor = this function (slot 1, offset 12)
+                        store32i (protoAllocPtr + 12L) (int32 obj) |> ignore
                         let hb1 = load64i(ctxAddr + heapBaseOffset)
                         let protoObjOff1 = protoAllocPtr - hb1
                         if hasExistingComp = 0L then
@@ -634,6 +637,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let objectProtoOffset2 = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset2 = 0L
     let protoBaseShapeId2 = int64 (Js.Object.Shape.registry.ProtoBaseShape.Id)
+    let protoCtorShapeId2 = int64 (Js.Object.Shape.registry.ProtoCtorShape.Id)
     let funcProtoCompShapeId2 = int64 (Js.Object.Shape.registry.FuncProtoCompanionShape.Id)
     let companionSlots2 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize2 = (8L + companionSlots2 * 4L + 7L) &&& ~~~7L
@@ -740,10 +744,10 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult2 <- companionResult
                         protoOff2 <- -1L
                     elif propHash = prototypeHash2 then
-                        // Auto-create function.prototype lazily
+                        // Auto-create function.prototype lazily (with constructor)
                         let protoAllocPtr2 = load64i(ctxAddr + allocPtrOffset2)
                         store32i protoAllocPtr2 (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
-                        store32i (protoAllocPtr2 + 4L) (int32 protoBaseShapeId2) |> ignore
+                        store32i (protoAllocPtr2 + 4L) (int32 protoCtorShapeId2) |> ignore
                         let mutable pzi2 = 8L
                         while pzi2 < 512L do
                             store64i (protoAllocPtr2 + pzi2) 0L |> ignore
@@ -753,6 +757,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             store32i (protoAllocPtr2 + 8L) (int32 objProtoVal2) |> ignore
                         else
                             store32i (protoAllocPtr2 + 8L) 2 |> ignore
+                        store32i (protoAllocPtr2 + 12L) (int32 obj) |> ignore  // constructor = this function
                         let hb2 = load64i(ctxAddr + heapBaseOffset)
                         let protoObjOff2 = protoAllocPtr2 - hb2
                         if hasExistingComp2 = 0L then
@@ -1921,6 +1926,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let objectProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset3 = 0L
     let protoBaseShapeId3 = int64 (Js.Object.Shape.registry.ProtoBaseShape.Id)
+    let protoCtorShapeId3 = int64 (Js.Object.Shape.registry.ProtoCtorShape.Id)
     let funcProtoCompShapeId3 = int64 (Js.Object.Shape.registry.FuncProtoCompanionShape.Id)
     let companionSlots3 = int64 Js.Object.JsObject.MAX_SLOTS
     let companionObjSize3 = (8L + companionSlots3 * 4L + 7L) &&& ~~~7L
@@ -2171,10 +2177,10 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             if protoResult <> 3L then protoResult
                             elif heapTag <> 3L || hash <> prototypeHash3 then protoResult
                             else
-                                // Auto-create prototype on function with existing companion
+                                // Auto-create prototype on function with existing companion (with constructor)
                                 let protoAllocPtrE = load64i(ctxAddr + allocPtrOffset3)
                                 store32i protoAllocPtrE (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
-                                store32i (protoAllocPtrE + 4L) (int32 protoBaseShapeId3) |> ignore
+                                store32i (protoAllocPtrE + 4L) (int32 protoCtorShapeId3) |> ignore
                                 let mutable pziE = 8L
                                 while pziE < 512L do
                                     store64i (protoAllocPtrE + pziE) 0L |> ignore
@@ -2184,6 +2190,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                     store32i (protoAllocPtrE + 8L) (int32 objProtoValE) |> ignore
                                 else
                                     store32i (protoAllocPtrE + 8L) 2 |> ignore
+                                store32i (protoAllocPtrE + 12L) (int32 obj) |> ignore  // constructor
                                 let hbE = load64i(ctxAddr + heapBaseOffset)
                                 let protoObjOffE = protoAllocPtrE - hbE
                                 store64i(ctxAddr + allocPtrOffset3) (protoAllocPtrE + 512L) |> ignore
@@ -2245,10 +2252,10 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                 else h3
                             let hash3 = hashLoop3 0L (~~~0x340d631b7bdddcdaL)
                             if hash3 = prototypeHash3 then
-                                // Auto-create function.prototype (no companion)
+                                // Auto-create function.prototype (no companion, with constructor)
                                 let protoAllocPtr3 = load64i(ctxAddr + allocPtrOffset3)
                                 store32i protoAllocPtr3 (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
-                                store32i (protoAllocPtr3 + 4L) (int32 protoBaseShapeId3) |> ignore
+                                store32i (protoAllocPtr3 + 4L) (int32 protoCtorShapeId3) |> ignore
                                 let mutable pzi3 = 8L
                                 while pzi3 < 512L do
                                     store64i (protoAllocPtr3 + pzi3) 0L |> ignore
@@ -2258,6 +2265,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                     store32i (protoAllocPtr3 + 8L) (int32 objProtoVal3) |> ignore
                                 else
                                     store32i (protoAllocPtr3 + 8L) 2 |> ignore
+                                store32i (protoAllocPtr3 + 12L) (int32 obj) |> ignore  // constructor
                                 let hb3 = load64i(ctxAddr + heapBaseOffset)
                                 let protoObjOff3 = protoAllocPtr3 - hb3
                                 let afterProto3 = protoAllocPtr3 + 512L
