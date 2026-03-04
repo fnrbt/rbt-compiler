@@ -1297,10 +1297,19 @@ Date.UTC = function(y, m, d, h, mn, s, ms) { return new Date(y, m, d || 1, h || 
 Date.prototype = __DateProto;
 
 var __symbolRegistry = {};
+var __SymbolProto = {
+    toString: function() {
+        var d = $this_arg().description;
+        if (d === undefined) return "Symbol()";
+        return "Symbol(" + d + ")";
+    },
+    valueOf: function() { return $this_arg(); }
+};
 var Symbol = function(description) {
     var sym = $symbol_alloc(0);
     if (description !== undefined) sym.description = "" + description;
     else sym.description = undefined;
+    sym.__proto__ = __SymbolProto;
     return sym;
 };
 Symbol.iterator = $symbol_wellknown(1);

@@ -905,6 +905,33 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             needsClosureConversion |> Set.fold (fun acc name ->
                 Set.union acc (Map.find name freeVarsMap)) Set.empty
 
+        // Also collect free vars of non-escaping functions that may need env-captured vars
+        // (e.g., for creating inline closures when calling escaping siblings)
+        let otherFreeVars =
+            funs |> List.fold (fun acc f ->
+                if Set.contains f.Name needsClosureConversion then acc
+                else Set.union acc (Map.find f.Name freeVarsMap)) Set.empty
+        let allNeededFreeVars = Set.union closureFreeVars otherFreeVars
+
+        // Extract env-captured variables into locals before the LetRec. This makes
+        // them available as EVar to non-escaping functions (which don't have an env
+        // parameter and can't use EEnvGet). The SLet is emitted in the enclosing
+        // function's scope where the env parameter IS available.
+        let envExtractStmts =
+            allNeededFreeVars
+            |> Set.toList
+            |> List.choose (fun v ->
+                match Map.tryFind v ctx.EnvVars with
+                | Some slot -> Some (C.SLet(v, C.EEnvGet slot))
+                | None -> None)
+        // Remove extracted vars from EnvVars — they're now locals
+        let strippedEnvVars =
+            envExtractStmts |> List.fold (fun acc stmt ->
+                match stmt with
+                | C.SLet(v, _) -> Map.remove v acc
+                | _ -> acc) ctx.EnvVars
+        let ctx = { ctx with EnvVars = strippedEnvVars }
+
         let needsBoxing =
             Set.intersect closureFreeVars allMutated
             |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
@@ -1032,8 +1059,13 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             if allFuns.IsEmpty then innerBody
             else C.TLetRec(allFuns, innerBody)
 
-        if boxAllocStmts.IsEmpty then result
-        else C.TSeq(boxAllocStmts, result)
+        let withBoxAllocs =
+            if boxAllocStmts.IsEmpty then result
+            else C.TSeq(boxAllocStmts, result)
+
+        // Wrap with env-extract stmts (hoists env-captured vars into locals)
+        if envExtractStmts.IsEmpty then withBoxAllocs
+        else C.TSeq(envExtractStmts, withBoxAllocs)
 
 // ============================================================================
 // Entry point
