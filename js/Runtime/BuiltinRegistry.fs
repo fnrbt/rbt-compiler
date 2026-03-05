@@ -1923,8 +1923,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else
                     let e = exp - 1023L
                     let fullMan = (1L <<< 52) ||| man
-                    if e >= 52L then
-                        // Large integer: no fractional part
+                    if e >= 52L && (e - 52L) <= 10L then
+                        // Integer that fits in int64: shift won't overflow (53+10=63 bits max)
                         let mutable intVal = fullMan <<< int (e - 52L)
                         let mutable digitCount = 0L
                         let mutable tmp = intVal
@@ -1940,6 +1940,102 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pos <- pos - 1L
                         if sign = 1L then Str.set s 0L 45L
                         Str.open_ (Str.finish s)
+                    elif e >= 52L then
+                        // Large integer: too big for int64, compute digits from mantissa
+                        // Extract significant digits from mantissa
+                        let mutable intPart = fullMan
+                        let mutable sigDigitCount = 0L
+                        let mutable tmpSig = intPart
+                        while tmpSig > 0L do
+                            sigDigitCount <- sigDigitCount + 1L
+                            tmpSig <- tmpSig / 10L
+                        // Total digits = significant digits + trailing zeros from 2^(e-52) contribution
+                        // The number is fullMan * 2^(e-52)
+                        // fullMan has sigDigitCount significant decimal digits
+                        // We need to multiply fullMan by 2^(e-52) = 5^(e-52) * 10^(e-52) / 5^(e-52) ... no
+                        // Simpler: multiply fullMan by 2 repeatedly, (e-52) times
+                        // But that could overflow. Instead: multiply and carry digit-by-digit
+                        // Use a digit buffer on the heap
+                        let maxDigits = 64L  // enough for any double (max ~309 digits, but integers max ~22)
+                        let digitBuf = allocPtr()  // use alloc space as temp buffer
+                        // Reserve space for digit buffer (advance allocPtr past it)
+                        allocPtrSet (digitBuf + maxDigits) |> ignore
+                        // Fill initial digits from fullMan
+                        let mutable n = intPart
+                        let mutable pos = maxDigits - 1L
+                        while n > 0L do
+                            store8i (digitBuf + pos) (int32 (n % 10L)) |> ignore
+                            n <- n / 10L
+                            pos <- pos - 1L
+                        let firstDigit = pos + 1L
+                        let mutable numDigits = maxDigits - firstDigit
+                        // Multiply by 2, (e-52) times
+                        let mutable mulCount = e - 52L
+                        while mulCount > 0L do
+                            let mutable carry = 0L
+                            let mutable i = maxDigits - 1L
+                            let start = maxDigits - numDigits
+                            while i >= start do
+                                let d = int64 (load8i (digitBuf + i)) * 2L + carry
+                                store8i (digitBuf + i) (int32 (d % 10L)) |> ignore
+                                carry <- d / 10L
+                                i <- i - 1L
+                            if carry > 0L then
+                                // Extend left
+                                let newStart = start - 1L
+                                store8i (digitBuf + newStart) (int32 carry) |> ignore
+                                numDigits <- numDigits + 1L
+                            mulCount <- mulCount - 1L
+                        let digitStart = maxDigits - numDigits
+                        if numDigits > 21L then
+                            // Exponential notation: e.g. "1e+21"
+                            // Limit to 17 significant digits (double has ~15-17 decimal digits)
+                            // then trim trailing zeros
+                            let mutable sigCount = if numDigits > 17L then 17L else numDigits
+                            while sigCount > 1L && (int64 (load8i (digitBuf + digitStart + sigCount - 1L))) = 0L do
+                                sigCount <- sigCount - 1L
+                            let expVal = numDigits - 1L
+                            // Count digits in exponent
+                            let mutable expDigits = 0L
+                            let mutable tmpExp = expVal
+                            while tmpExp > 0L do
+                                expDigits <- expDigits + 1L
+                                tmpExp <- tmpExp / 10L
+                            // Format: [sign]d[.ddd]e+exp
+                            let hasDot = sigCount > 1L
+                            let dotLen = if hasDot then 1L + sigCount - 1L else 0L // '.' + frac digits
+                            let strLen = (if sign = 1L then 1L else 0L) + 1L + dotLen + 2L + expDigits  // sign + first_digit + dot_frac + "e+" + exp
+                            let s = Str.create strLen
+                            let mutable wp = 0L
+                            if sign = 1L then Str.set s wp 45L; wp <- wp + 1L
+                            Str.set s wp (int64 (load8i (digitBuf + digitStart)) + 48L); wp <- wp + 1L
+                            if hasDot then
+                                Str.set s wp 46L; wp <- wp + 1L  // '.'
+                                let mutable fi = 1L
+                                while fi < sigCount do
+                                    Str.set s wp (int64 (load8i (digitBuf + digitStart + fi)) + 48L)
+                                    wp <- wp + 1L; fi <- fi + 1L
+                            Str.set s wp 101L; wp <- wp + 1L  // 'e'
+                            Str.set s wp 43L; wp <- wp + 1L   // '+'
+                            // Write exponent digits
+                            let mutable ep = wp + expDigits - 1L
+                            let mutable ev = expVal
+                            while ev > 0L do
+                                Str.set s ep (ev % 10L + 48L)
+                                ev <- ev / 10L; ep <- ep - 1L
+                            Str.open_ (Str.finish s)
+                        else
+                            // Normal notation
+                            let strLen = if sign = 1L then numDigits + 1L else numDigits
+                            let s = Str.create strLen
+                            let strStart = if sign = 1L then 1L else 0L
+                            if sign = 1L then Str.set s 0L 45L
+                            let mutable di = 0L
+                            while di < numDigits do
+                                let d = int64 (load8i (digitBuf + digitStart + di))
+                                Str.set s (strStart + di) (d + 48L)
+                                di <- di + 1L
+                            Str.open_ (Str.finish s)
                     elif e >= 0L then
                         let fracBits = 52L - e
                         let fracMask = (1L <<< int fracBits) - 1L
@@ -2814,8 +2910,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         let e = exp - 1023L
                         let fullMan = (1L <<< 52) ||| man
-                        if e >= 52L then
-                            // Large integer: no fractional part
+                        if e >= 52L && (e - 52L) <= 10L then
+                            // Integer that fits in int64: shift won't overflow (53+10=63 bits max)
                             let mutable intVal = fullMan <<< int (e - 52L)
                             let mutable digitCount = 0L
                             let mutable tmp = intVal
@@ -2831,6 +2927,78 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 pos <- pos - 1L
                             if sign = 1L then Str.set s 0L 45L  // '-'
                             Str.finish s
+                        elif e >= 52L then
+                            // Large integer: too big for int64, use digit-by-digit multiply
+                            let mutable intPart = fullMan
+                            let maxDigits = 64L
+                            let digitBuf = allocPtr()
+                            allocPtrSet (digitBuf + maxDigits) |> ignore
+                            let mutable n = intPart
+                            let mutable pos = maxDigits - 1L
+                            while n > 0L do
+                                store8i (digitBuf + pos) (int32 (n % 10L)) |> ignore
+                                n <- n / 10L
+                                pos <- pos - 1L
+                            let mutable numDigits = maxDigits - pos - 1L
+                            let mutable mulCount = e - 52L
+                            while mulCount > 0L do
+                                let mutable carry = 0L
+                                let mutable i = maxDigits - 1L
+                                let start = maxDigits - numDigits
+                                while i >= start do
+                                    let d = int64 (load8i (digitBuf + i)) * 2L + carry
+                                    store8i (digitBuf + i) (int32 (d % 10L)) |> ignore
+                                    carry <- d / 10L
+                                    i <- i - 1L
+                                if carry > 0L then
+                                    let newStart = start - 1L
+                                    store8i (digitBuf + newStart) (int32 carry) |> ignore
+                                    numDigits <- numDigits + 1L
+                                mulCount <- mulCount - 1L
+                            let digitStart = maxDigits - numDigits
+                            if numDigits > 21L then
+                                // Exponential notation
+                                let mutable sigCount = if numDigits > 17L then 17L else numDigits
+                                while sigCount > 1L && (int64 (load8i (digitBuf + digitStart + sigCount - 1L))) = 0L do
+                                    sigCount <- sigCount - 1L
+                                let expVal = numDigits - 1L
+                                let mutable expDigits = 0L
+                                let mutable tmpExp = expVal
+                                while tmpExp > 0L do
+                                    expDigits <- expDigits + 1L
+                                    tmpExp <- tmpExp / 10L
+                                let hasDot = sigCount > 1L
+                                let dotLen = if hasDot then 1L + sigCount - 1L else 0L
+                                let strLen = (if sign = 1L then 1L else 0L) + 1L + dotLen + 2L + expDigits
+                                let s = Str.create strLen
+                                let mutable wp = 0L
+                                if sign = 1L then Str.set s wp 45L; wp <- wp + 1L
+                                Str.set s wp (int64 (load8i (digitBuf + digitStart)) + 48L); wp <- wp + 1L
+                                if hasDot then
+                                    Str.set s wp 46L; wp <- wp + 1L
+                                    let mutable fi = 1L
+                                    while fi < sigCount do
+                                        Str.set s wp (int64 (load8i (digitBuf + digitStart + fi)) + 48L)
+                                        wp <- wp + 1L; fi <- fi + 1L
+                                Str.set s wp 101L; wp <- wp + 1L  // 'e'
+                                Str.set s wp 43L; wp <- wp + 1L   // '+'
+                                let mutable ep = wp + expDigits - 1L
+                                let mutable ev = expVal
+                                while ev > 0L do
+                                    Str.set s ep (ev % 10L + 48L)
+                                    ev <- ev / 10L; ep <- ep - 1L
+                                Str.finish s
+                            else
+                                let strLen = if sign = 1L then numDigits + 1L else numDigits
+                                let s = Str.create strLen
+                                let strStart = if sign = 1L then 1L else 0L
+                                if sign = 1L then Str.set s 0L 45L
+                                let mutable di = 0L
+                                while di < numDigits do
+                                    let d = int64 (load8i (digitBuf + digitStart + di))
+                                    Str.set s (strStart + di) (d + 48L)
+                                    di <- di + 1L
+                                Str.finish s
                         elif e >= 0L then
                             // Has integer and possibly fractional part
                             let fracBits = 52L - e
