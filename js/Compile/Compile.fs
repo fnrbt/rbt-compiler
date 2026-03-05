@@ -3154,6 +3154,25 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let jzZeroLenPos = buf.Position
     buf.Emit(X64.jeRel32 0)                           // JE .zero_len (patch later)
 
+    // Stack alignment: we will push N (array elems) + 3 (closure, argCount, thisArg),
+    // then CALL pushes ret addr. We want RSP % 16 == 0 before CALL so callee enters
+    // with RSP % 16 == 8 (correct per SysV for managed callbacks).
+    // Compute: expected RSP = R15 - (N+3)*8. If not 16-aligned, push a dummy pad.
+    buf.Emit(X64.movRegReg Reg.R9 Reg.RAX)            // save array base in R9
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addImm32 Reg.R8 3)                   // R8 = N + 3
+    buf.Emit(X64.shlImm Reg.R8 3)                     // R8 = (N+3) * 8
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    buf.Emit(subRegReg Reg.RAX Reg.R8)                 // RAX = R15 - (N+3)*8
+    buf.Emit(andImm32 Reg.RAX 0xF)                     // RAX = expected RSP & 0xF
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzNoAlignPadPos = buf.Position
+    buf.Emit(X64.jeRel32 0)                            // JE .no_pad (already aligned)
+    buf.Emit(X64.push Reg.RAX)                         // dummy padding push
+    let noAlignPadPos = buf.Position
+    buf.PatchInt32(jzNoAlignPadPos + 2, noAlignPadPos - (jzNoAlignPadPos + 6))
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R9)            // restore array base
+
     // Push array elements in reverse order: args[len-1]..args[0]
     // Element i is at [RAX + 8 + i*4], 32-bit sign-extended to 64-bit
     // Start from i = len-1, go down to 0
@@ -3225,7 +3244,17 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // .zero_len: same as no_args
     buf.PatchInt32(jzZeroLenPos + 2, noArgsPos - (jzZeroLenPos + 6))
 
-    // Push closure only, argCount=1, thisArg
+    // Push closure only, argCount=1, thisArg (3 pushes)
+    // Alignment: check if R15 - 3*8 is 16-aligned; if not, pad
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RAX 24)                 // RAX = R15 - 24
+    buf.Emit(andImm32 Reg.RAX 0xF)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzNoArgsPadPos = buf.Position
+    buf.Emit(X64.jeRel32 0)                            // JE .no_pad
+    buf.Emit(X64.push Reg.RAX)                         // alignment padding
+    let noArgsPadPos = buf.Position
+    buf.PatchInt32(jzNoArgsPadPos + 2, noArgsPadPos - (jzNoArgsPadPos + 6))
     buf.Emit(X64.push Reg.RBX)                       // closure
     buf.Emit(X64.movImm64 Reg.RAX 1UL)               // argCount = 1
     buf.Emit(X64.push Reg.RAX)
@@ -3536,7 +3565,17 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
     buf.Emit(movRegMem Reg.RSI Reg.RSI)                   // RSI = code pointer
 
-    // Push closure as first arg
+    // Push closure as first arg (3 pushes total)
+    // Alignment: check if R15 - 3*8 is 16-aligned; if not, pad
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RAX 24)
+    buf.Emit(andImm32 Reg.RAX 0xF)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzGetPadPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.push Reg.RAX)                         // alignment padding
+    let getNoPadPos = buf.Position
+    buf.PatchInt32(jzGetPadPos + 2, getNoPadPos - (jzGetPadPos + 6))
     buf.Emit(X64.push Reg.RBX)
     // Push argCount = 1 (closure only)
     buf.Emit(X64.movImm64 Reg.RAX 1UL)
@@ -3631,7 +3670,17 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
     buf.Emit(movRegMem Reg.RSI Reg.RSI)  // RSI = code pointer
 
-    // Call the closure: push closure, argCount=1, thisArg
+    // Call the closure: push closure, argCount=1, thisArg (3 pushes)
+    // Alignment: check if R15 - 3*8 is 16-aligned; if not, pad
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RAX 24)                 // RAX = R15 - 24
+    buf.Emit(andImm32 Reg.RAX 0xF)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzMtPadPos = buf.Position
+    buf.Emit(X64.jeRel32 0)                            // JE .no_pad
+    buf.Emit(X64.push Reg.RAX)                         // alignment padding
+    let mtNoPadPos = buf.Position
+    buf.PatchInt32(jzMtPadPos + 2, mtNoPadPos - (jzMtPadPos + 6))
     buf.Emit(X64.push Reg.RBX)           // closure (env)
     buf.Emit(X64.movImm64 Reg.RAX 1UL)
     buf.Emit(X64.push Reg.RAX)           // argCount = 1
