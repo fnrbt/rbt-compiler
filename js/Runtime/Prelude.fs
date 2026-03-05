@@ -1062,6 +1062,10 @@ var Object = {
             return obj;
         }
         var value = desc.value;
+        // Clear accessor flags first so obj_set_prop doesn't treat this as a no-op
+        if (existingFlags !== -1 && ((existingFlags & 8) !== 0 || (existingFlags & 16) !== 0)) {
+            $obj_set_prop_flags(obj, key, 7);
+        }
         $obj_set_prop(obj, key, value);
         var w = desc.writable;
         var e2 = desc.enumerable;
