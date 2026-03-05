@@ -1039,12 +1039,102 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addImm32 Reg.RSP 16)  // discard saved originals
                     Goto "done"
                 ])
-                // Slow path: restore originals, call js_relcmp(a, b)
+                // Slow path: restore originals, ToPrimitive conversion, then call js_relcmp(a, b)
                 ("cmp_slow", seqList [
                     Instr(X64.pop Reg.RCX)   // restore original b
                     Instr(X64.pop Reg.RAX)   // restore original a
                     storeContextField 0 allocPtrReg
                     yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    if (toPrimNumAddr <> 0L || toPrimStrAddr <> 0L) && fnApplyAddr <> 0L then
+                        Instr(X64.push Reg.RCX)   // save b
+                        Goto "rel_conv_a_chk"
+                    else
+                        Goto "rel_call"
+                ])
+                // --- ToPrimitive conversion for operand A (in RAX) ---
+                ("rel_conv_a_chk", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "rel_conv_a_done", "rel_conv_a_null")
+                ])
+                ("rel_conv_a_null", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_a_prim", "rel_conv_a_done")
+                ])
+                ("rel_conv_a_prim", seqList [
+                    Instr(X64.push Reg.RAX)   // save original a
+                    Instr(X64.push Reg.RAX)   // arg for to_primitive_number
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_a_call", "rel_conv_a_noval")
+                ])
+                ("rel_conv_a_noval", seqList [
+                    Instr(X64.pop Reg.RAX)   // restore original a
+                    Goto "rel_conv_a_done"
+                ])
+                ("rel_conv_a_call", seqList [
+                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
+                    Instr(X64.push Reg.RSI)  // argsArray
+                    Instr(X64.push Reg.RDX)  // thisArg
+                    Instr(X64.push Reg.RAX)  // fn
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Goto "rel_conv_a_done"
+                ])
+                ("rel_conv_a_done", seqList [
+                    Instr(X64.pop Reg.RCX)    // restore b
+                    Instr(X64.push Reg.RAX)   // save converted a
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    storeContextField 0 allocPtrReg
+                    Goto "rel_conv_b_chk"
+                ])
+                // --- ToPrimitive conversion for operand B (in RAX) ---
+                ("rel_conv_b_chk", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "rel_conv_b_done", "rel_conv_b_null")
+                ])
+                ("rel_conv_b_null", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_b_prim", "rel_conv_b_done")
+                ])
+                ("rel_conv_b_prim", seqList [
+                    Instr(X64.push Reg.RAX)   // save original b
+                    Instr(X64.push Reg.RAX)   // arg for to_primitive_number
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_b_call", "rel_conv_b_noval")
+                ])
+                ("rel_conv_b_noval", seqList [
+                    Instr(X64.pop Reg.RAX)   // restore original b
+                    Goto "rel_conv_b_done"
+                ])
+                ("rel_conv_b_call", seqList [
+                    Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Goto "rel_conv_b_done"
+                ])
+                ("rel_conv_b_done", seqList [
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)  // RCX = converted b
+                    Instr(X64.pop Reg.RAX)    // RAX = converted a
+                    Goto "rel_call"
+                ])
+                // Call js_relcmp with converted operands
+                ("rel_call", seqList [
                     Instr(X64.push Reg.RCX)   // arg b
                     Instr(X64.push Reg.RAX)   // arg a
                     Instr(X64.movImm64 Reg.RAX (uint64 relcmpAddr))

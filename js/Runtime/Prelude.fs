@@ -530,7 +530,21 @@ var __BooleanProto = {
     valueOf: function() { return $this_arg(); }
 };
 
-var Number = function(x) { if (arguments.length === 0) return 0; return $to_number(x); };
+var __toNumber = function(x) {
+    if (typeof x === "object" && x !== null) {
+        if (typeof x.valueOf === "function") {
+            var prim = x.valueOf();
+            if (typeof prim !== "object" || prim === null) return $to_number(prim);
+        }
+        if (typeof x.toString === "function") {
+            var str = x.toString();
+            if (typeof str === "string") return $to_number(str);
+        }
+        return 0/0;
+    }
+    return $to_number(x);
+};
+var Number = function(x) { if (arguments.length === 0) return 0; return __toNumber(x); };
 Number.isNaN = function(x) { return $number_isNaN(x); };
 Number.isFinite = function(x) { return $number_isFinite(x); };
 Number.isInteger = function(x) { return $number_isInteger(x); };

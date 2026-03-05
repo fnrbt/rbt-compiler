@@ -958,8 +958,8 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         let coerced = HL.Let([tmp], HL.Builtin("to_number", [e]), HL.JsOp(JsNeg, [HL.Var tmp]))
         (coerced, pre)
     | Pos ->
-        let (e, pre) = compileExpr ctx operand
-        (HL.Builtin("to_number", [e]), pre)
+        // Compile +x as a call to Number(x) which handles valueOf via __toNumber
+        compileExpr ctx (ECall(EVar "Number", [operand]))
     | Not ->
         let (e, pre) = compileExpr ctx operand
         (HL.Builtin("js_not", [e]), pre)
