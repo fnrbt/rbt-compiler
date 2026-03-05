@@ -153,6 +153,18 @@ let private readNumber state =
                         else int c - int 'A' + 10
                 hexVal <- hexVal * 16.0 + float d
             TNumber hexVal
+        elif not (atEnd state) && (peek state = 'o' || peek state = 'O') then
+            advance state |> ignore  // skip 'o'
+            let mutable octVal = 0.0
+            while not (atEnd state) && (peek state >= '0' && peek state <= '7') do
+                octVal <- octVal * 8.0 + float (int (advance state) - int '0')
+            TNumber octVal
+        elif not (atEnd state) && (peek state = 'b' || peek state = 'B') then
+            advance state |> ignore  // skip 'b'
+            let mutable binVal = 0.0
+            while not (atEnd state) && (peek state = '0' || peek state = '1') do
+                binVal <- binVal * 2.0 + float (int (advance state) - int '0')
+            TNumber binVal
         else
             while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
                 sb.Append(advance state) |> ignore
