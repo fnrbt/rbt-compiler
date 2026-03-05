@@ -2676,6 +2676,22 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.push Reg.RCX)   // save b
                     Instr(X64.push Reg.RAX)   // save original a for thisArg
                     storeContextField 0 allocPtrReg
+                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
+                    if toPrimNumAddr <> 0L then
+                        Instr(X64.push Reg.RAX)   // arg for to_primitive_number
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_apply", "eq_conv_a_trystr")
+                    else
+                        Goto "eq_conv_a_trystr"
+                ])
+                ("eq_conv_a_trystr", seqList [
+                    // valueOf not found, try toString — original a still on stack top
+                    Instr(X64.pop Reg.RAX)    // pop original a
+                    Instr(X64.push Reg.RAX)   // re-push for later use
+                    storeContextField 0 allocPtrReg
                     Instr(X64.push Reg.RAX)   // arg for to_primitive_string
                     Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
                     Instr(X64.callReg Reg.RAX)
@@ -2689,17 +2705,71 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Goto "eq_conv_b"
                 ])
                 ("eq_conv_a_apply", seqList [
+                    // Stack: [original a][b]; RAX = found fn
                     Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
+                    Instr(X64.push Reg.RDX)  // re-push original a (for toString fallback)
                     storeContextField 0 allocPtrReg
                     Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
                     Instr(X64.push Reg.RSI)   // argsArray = undefined
                     Instr(X64.push Reg.RDX)   // thisArg = original a
-                    Instr(X64.push Reg.RAX)   // fn = toString closure
+                    Instr(X64.push Reg.RAX)   // fn
                     Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
                     Instr(X64.callReg Reg.RAX)
                     Instr(X64.addImm32 Reg.RSP 24)
                     loadContextField allocPtrReg 0
-                    // RAX = converted a
+                    // RAX = result of ToPrimitive call; check if still an object
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_a_prim_ok", "eq_conv_a_chk_result")
+                ])
+                ("eq_conv_a_chk_result", seqList [
+                    // tag=0: could be null(0), HeapNumber(ht=0), HeapString(ht=1), or still an Object
+                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_chk_ht", "eq_conv_a_prim_ok") // null is primitive
+                ])
+                ("eq_conv_a_chk_ht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    // ht 0=Number, 1=String → primitive; ht >= 2 → still object, try toString
+                    Instr(X64.movImm32 Reg.RSI 2u)
+                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "eq_conv_a_prim_ok", "eq_conv_a_fallback_str")
+                ])
+                ("eq_conv_a_fallback_str", seqList [
+                    // valueOf returned an object; try toString on original a
+                    Instr(X64.pop Reg.RAX)   // pop original a (re-pushed earlier)
+                    Instr(X64.push Reg.RAX)  // re-push again
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RAX)   // arg for to_primitive_string
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_apply_str", "eq_conv_a_prim_ok_orig")
+                ])
+                ("eq_conv_a_apply_str", seqList [
+                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    // RAX = toString result
+                    Instr(X64.pop Reg.RCX)   // restore b
+                    Goto "eq_conv_b"
+                ])
+                ("eq_conv_a_prim_ok_orig", seqList [
+                    // toString not found either; use original a
+                    Instr(X64.pop Reg.RAX)   // pop original a
+                    Instr(X64.pop Reg.RCX)   // pop b
+                    Goto "eq_conv_b"
+                ])
+                ("eq_conv_a_prim_ok", seqList [
+                    // RAX has a primitive result
+                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original a
                     Instr(X64.pop Reg.RCX)   // restore b
                     Goto "eq_conv_b"
                 ])
@@ -2721,6 +2791,22 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.push Reg.RAX)   // save converted a
                     Instr(X64.push Reg.RCX)   // save original b for thisArg
                     storeContextField 0 allocPtrReg
+                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
+                    if toPrimNumAddr <> 0L then
+                        Instr(X64.push Reg.RCX)   // arg for to_primitive_number
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_apply", "eq_conv_b_trystr")
+                    else
+                        Goto "eq_conv_b_trystr"
+                ])
+                ("eq_conv_b_trystr", seqList [
+                    // valueOf not found, try toString — original b still on stack top
+                    Instr(X64.pop Reg.RCX)    // pop original b
+                    Instr(X64.push Reg.RCX)   // re-push for later use
+                    storeContextField 0 allocPtrReg
                     Instr(X64.push Reg.RCX)   // arg for to_primitive_string
                     Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
                     Instr(X64.callReg Reg.RAX)
@@ -2734,7 +2820,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Goto "eq_slow"
                 ])
                 ("eq_conv_b_apply", seqList [
+                    // Stack: [original b][converted a]; RAX = found fn
                     Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
+                    Instr(X64.push Reg.RDX)  // re-push original b (for toString fallback)
                     storeContextField 0 allocPtrReg
                     Instr(X64.movImm64 Reg.RSI 3UL)
                     Instr(X64.push Reg.RSI)
@@ -2744,7 +2832,56 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.callReg Reg.RAX)
                     Instr(X64.addImm32 Reg.RSP 24)
                     loadContextField allocPtrReg 0
+                    // Check if result is still an object
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_b_prim_ok", "eq_conv_b_chk_result")
+                ])
+                ("eq_conv_b_chk_result", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_chk_ht2", "eq_conv_b_prim_ok")
+                ])
+                ("eq_conv_b_chk_ht2", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.movImm32 Reg.RSI 2u)
+                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "eq_conv_b_prim_ok", "eq_conv_b_fallback_str")
+                ])
+                ("eq_conv_b_fallback_str", seqList [
+                    // valueOf returned object; try toString on original b
+                    Instr(X64.pop Reg.RCX)   // pop original b
+                    Instr(X64.push Reg.RCX)  // re-push
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_apply_str", "eq_conv_b_prim_ok_orig")
+                ])
+                ("eq_conv_b_apply_str", seqList [
+                    Instr(X64.pop Reg.RDX)   // original b (thisArg)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    Instr(X64.pop Reg.RAX)   // restore converted a
+                    Goto "eq_slow"
+                ])
+                ("eq_conv_b_prim_ok_orig", seqList [
+                    Instr(X64.pop Reg.RCX)   // pop original b (use as-is)
+                    Instr(X64.pop Reg.RAX)   // restore converted a
+                    Goto "eq_slow"
+                ])
+                ("eq_conv_b_prim_ok", seqList [
                     Instr(X64.movRegReg Reg.RCX Reg.RAX)  // b = converted result
+                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original b
                     Instr(X64.pop Reg.RAX)   // restore converted a
                     Goto "eq_slow"
                 ])
@@ -2864,6 +3001,21 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.push Reg.RCX)
                     Instr(X64.push Reg.RAX)
                     storeContextField 0 allocPtrReg
+                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
+                    if toPrimNumAddr <> 0L then
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_apply", "ne_conv_a_trystr")
+                    else
+                        Goto "ne_conv_a_trystr"
+                ])
+                ("ne_conv_a_trystr", seqList [
+                    Instr(X64.pop Reg.RAX)    // pop original a
+                    Instr(X64.push Reg.RAX)   // re-push
+                    storeContextField 0 allocPtrReg
                     Instr(X64.push Reg.RAX)
                     Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
                     Instr(X64.callReg Reg.RAX)
@@ -2877,6 +3029,45 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Goto "ne_conv_b"
                 ])
                 ("ne_conv_a_apply", seqList [
+                    // Stack: [original a][b]; RAX = found fn
+                    Instr(X64.pop Reg.RDX)   // original a
+                    Instr(X64.push Reg.RDX)  // re-push for toString fallback
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    // Check if result is still an object
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_a_prim_ok", "ne_conv_a_chk_result")
+                ])
+                ("ne_conv_a_chk_result", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_chk_ht", "ne_conv_a_prim_ok")
+                ])
+                ("ne_conv_a_chk_ht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.movImm32 Reg.RSI 2u)
+                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "ne_conv_a_prim_ok", "ne_conv_a_fallback_str")
+                ])
+                ("ne_conv_a_fallback_str", seqList [
+                    Instr(X64.pop Reg.RAX)   // pop original a
+                    Instr(X64.push Reg.RAX)  // re-push
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_apply_str", "ne_conv_a_prim_ok_orig")
+                ])
+                ("ne_conv_a_apply_str", seqList [
                     Instr(X64.pop Reg.RDX)
                     storeContextField 0 allocPtrReg
                     Instr(X64.movImm64 Reg.RSI 3UL)
@@ -2887,6 +3078,16 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.callReg Reg.RAX)
                     Instr(X64.addImm32 Reg.RSP 24)
                     loadContextField allocPtrReg 0
+                    Instr(X64.pop Reg.RCX)
+                    Goto "ne_conv_b"
+                ])
+                ("ne_conv_a_prim_ok_orig", seqList [
+                    Instr(X64.pop Reg.RAX)
+                    Instr(X64.pop Reg.RCX)
+                    Goto "ne_conv_b"
+                ])
+                ("ne_conv_a_prim_ok", seqList [
+                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original a
                     Instr(X64.pop Reg.RCX)
                     Goto "ne_conv_b"
                 ])
@@ -2908,6 +3109,21 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.push Reg.RAX)
                     Instr(X64.push Reg.RCX)
                     storeContextField 0 allocPtrReg
+                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
+                    if toPrimNumAddr <> 0L then
+                        Instr(X64.push Reg.RCX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 toPrimNumAddr))
+                        Instr(X64.callReg Reg.RAX)
+                        Instr(X64.addImm32 Reg.RSP 8)
+                        loadContextField allocPtrReg 0
+                        Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_apply", "ne_conv_b_trystr")
+                    else
+                        Goto "ne_conv_b_trystr"
+                ])
+                ("ne_conv_b_trystr", seqList [
+                    Instr(X64.pop Reg.RCX)    // pop original b
+                    Instr(X64.push Reg.RCX)   // re-push
+                    storeContextField 0 allocPtrReg
                     Instr(X64.push Reg.RCX)
                     Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
                     Instr(X64.callReg Reg.RAX)
@@ -2921,6 +3137,45 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Goto "ne_slow"
                 ])
                 ("ne_conv_b_apply", seqList [
+                    // Stack: [original b][converted a]; RAX = found fn
+                    Instr(X64.pop Reg.RDX)   // original b
+                    Instr(X64.push Reg.RDX)  // re-push for toString fallback
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    // Check if result is still an object
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_b_prim_ok", "ne_conv_b_chk_result")
+                ])
+                ("ne_conv_b_chk_result", seqList [
+                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_chk_ht2", "ne_conv_b_prim_ok")
+                ])
+                ("ne_conv_b_chk_ht2", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(X64.movImm32 Reg.RSI 2u)
+                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "ne_conv_b_prim_ok", "ne_conv_b_fallback_str")
+                ])
+                ("ne_conv_b_fallback_str", seqList [
+                    Instr(X64.pop Reg.RCX)   // pop original b
+                    Instr(X64.push Reg.RCX)  // re-push
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_apply_str", "ne_conv_b_prim_ok_orig")
+                ])
+                ("ne_conv_b_apply_str", seqList [
                     Instr(X64.pop Reg.RDX)
                     storeContextField 0 allocPtrReg
                     Instr(X64.movImm64 Reg.RSI 3UL)
@@ -2932,6 +3187,17 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addImm32 Reg.RSP 24)
                     loadContextField allocPtrReg 0
                     Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    Instr(X64.pop Reg.RAX)
+                    Goto "ne_slow"
+                ])
+                ("ne_conv_b_prim_ok_orig", seqList [
+                    Instr(X64.pop Reg.RCX)
+                    Instr(X64.pop Reg.RAX)
+                    Goto "ne_slow"
+                ])
+                ("ne_conv_b_prim_ok", seqList [
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)  // discard saved original b
                     Instr(X64.pop Reg.RAX)
                     Goto "ne_slow"
                 ])
