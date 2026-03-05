@@ -2027,11 +2027,14 @@ and private compileTemplateLiteral (ctx: CompileCtx) (parts: string list) (exprs
         if i < exprs.Length then
             let (e, epre) = compileExpr ctx exprs.[i]
             allPre <- allPre @ epre
-            // Convert expression to string via builtin
-            let asStr = HL.Builtin("to_string", [e])
+            // Convert expression to string via JsAdd with existing string (triggers ToPrimitive/toString)
             result <- Some (match result with
-                           | None -> asStr
-                           | Some prev -> HL.JsOp(JsAdd, [prev; asStr]))
+                           | None ->
+                               // No string part yet: use "" + expr to coerce to string
+                               let (emptyStr, emptyPre) = emitStringAlloc ctx ""
+                               allPre <- allPre @ emptyPre
+                               HL.JsOp(JsAdd, [emptyStr; e])
+                           | Some prev -> HL.JsOp(JsAdd, [prev; e]))
 
     match result with
     | Some r -> (r, allPre)
