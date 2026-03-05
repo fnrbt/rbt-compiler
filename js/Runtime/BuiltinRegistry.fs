@@ -6959,6 +6959,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else 3
         @>
 
+        // proxy_get_handler: get the handler (slot 2) from a proxy object, or undefined
+        let proxyShapeId5 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
+        define "proxy_get_handler" <@ fun (obj: Val) ->
+            let tag = obj &&& 7
+            if tag = 0 && obj <> 0 then
+                let absObj = toAbsolute obj
+                let heapTag = load8i absObj
+                if heapTag = 2 then
+                    let shapeId = load32i (absObj + 4L)
+                    if shapeId = proxyShapeId5 then
+                        load32i(absObj + 16L) // slot 2: handler
+                    else 3
+                else 3
+            else 3
+        @>
+
         // obj_get_prototype: read __proto__ from slot 0
         // For objects created with Object.create(proto), slot 0 holds the prototype
         define "obj_get_prototype" <@ fun (obj: Val) ->

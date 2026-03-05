@@ -949,15 +949,24 @@ function __sortKeys(raw) {
 }
 var Object = {
     __call__: function(x) { if (x === null || x === undefined) return {}; return x; },
-    keys: function(obj) { return __sortKeys($obj_keys_enum(obj)); },
+    keys: function(obj) {
+        var handler = $proxy_get_handler(obj);
+        if (handler !== undefined && typeof handler.ownKeys === "function") {
+            return handler.ownKeys($proxy_get_target(obj));
+        }
+        if (handler !== undefined) {
+            return __sortKeys($obj_keys_enum($proxy_get_target(obj)));
+        }
+        return __sortKeys($obj_keys_enum(obj));
+    },
     values: function(obj) {
-        var ks = __sortKeys($obj_keys_enum(obj));
+        var ks = Object.keys(obj);
         var vs = [];
         for (var vi = 0; vi < ks.length; vi++) { vs.push(obj[ks[vi]]); }
         return vs;
     },
     entries: function(obj) {
-        var ks = __sortKeys($obj_keys_enum(obj));
+        var ks = Object.keys(obj);
         var es = [];
         for (var ei = 0; ei < ks.length; ei++) { es.push([ks[ei], obj[ks[ei]]]); }
         return es;
