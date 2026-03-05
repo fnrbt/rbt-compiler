@@ -211,6 +211,10 @@ type CompileCtx = {
     FunctionParamCounts: System.Collections.Generic.Dictionary<string, int>
     /// Functions with rest params: funcName -> rest start index
     RestParamFunctions: System.Collections.Generic.Dictionary<string, int>
+    /// Pending finally calls to run before break/continue (from enclosing try/finally)
+    /// Each entry is (finCall, loopDepthAtTryEntry) — only applies when break/continue
+    /// exits past the try body boundary
+    PendingFinallyCalls: (HL.Expr * int) list
 }
 
 /// Function expression JS-visible names: maps gen ident label → original JS name
@@ -251,7 +255,8 @@ let private makeCtx () =
       AsyncPromiseVar = None
       GeneratorStateVar = None
       FunctionParamCounts = System.Collections.Generic.Dictionary()
-      RestParamFunctions = System.Collections.Generic.Dictionary() }
+      RestParamFunctions = System.Collections.Generic.Dictionary()
+      PendingFinallyCalls = [] }
 
 // ============================================================================
 // Heap Allocation Helpers
@@ -2450,32 +2455,56 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     // --- Break/Continue ---
     | SBreak labelOpt ->
-        match labelOpt with
-        | Some label ->
-            match Map.tryFind label ctx.Labels with
-            | Some (labelDepth, _) ->
-                let depth = ctx.LoopDepth - labelDepth - 1
-                HL.Break(depth, [])
+        let breakExpr =
+            match labelOpt with
+            | Some label ->
+                match Map.tryFind label ctx.Labels with
+                | Some (labelDepth, _) ->
+                    let depth = ctx.LoopDepth - labelDepth - 1
+                    HL.Break(depth, [])
+                | None -> HL.Break(0, [])
             | None -> HL.Break(0, [])
-        | None -> HL.Break(0, [])
+        // Prepend pending finally calls that the break exits past
+        let breakDepth = match breakExpr with HL.Break(d, _) -> d | _ -> 0
+        let targetLoopDepth = ctx.LoopDepth - breakDepth - 1
+        let applicableCalls = ctx.PendingFinallyCalls |> List.choose (fun (call, tryLoopDepth) ->
+            if targetLoopDepth < tryLoopDepth then Some call else None)
+        match applicableCalls with
+        | [] -> breakExpr
+        | calls -> HL.seqList (calls @ [breakExpr])
 
     | SContinue labelOpt ->
-        match labelOpt with
-        | Some label ->
-            match Map.tryFind label ctx.Labels with
-            | Some (labelDepth, incrOpt) ->
-                let depth = ctx.LoopDepth - labelDepth - 1
-                match incrOpt with
-                | Some incr -> HL.Seq(incr, HL.Continue depth)
-                | None -> HL.Continue depth
-            | None ->
-                match ctx.ForLoopIncr with
-                | Some incr -> HL.Seq(incr, HL.Continue 0)
-                | None -> HL.Continue 0
-        | None ->
-            match ctx.ForLoopIncr with
-            | Some incr -> HL.Seq(incr, HL.Continue 0)
-            | None -> HL.Continue 0
+        // First determine the continue depth
+        let contDepth =
+            match labelOpt with
+            | Some label ->
+                match Map.tryFind label ctx.Labels with
+                | Some (labelDepth, _) -> ctx.LoopDepth - labelDepth - 1
+                | None -> 0
+            | None -> 0
+        let incrExpr =
+            match labelOpt with
+            | Some label ->
+                match Map.tryFind label ctx.Labels with
+                | Some (_, incrOpt) -> incrOpt
+                | None -> ctx.ForLoopIncr
+            | None -> ctx.ForLoopIncr
+        // Prepend pending finally calls that the continue exits past
+        // Finally must run BEFORE the for-loop increment
+        let targetLoopDepth = ctx.LoopDepth - contDepth  // continue targets same loop, not parent
+        let applicableCalls = ctx.PendingFinallyCalls |> List.choose (fun (call, tryLoopDepth) ->
+            if targetLoopDepth <= tryLoopDepth then Some call else None)
+        let contExpr =
+            match incrExpr with
+            | Some incr -> HL.Seq(incr, HL.Continue contDepth)
+            | None -> HL.Continue contDepth
+        match applicableCalls with
+        | [] -> contExpr
+        | calls ->
+            // For continue: calls must run before increment
+            match incrExpr with
+            | Some incr -> HL.seqList (applicableCalls @ [incr; HL.Continue contDepth])
+            | None -> HL.seqList (applicableCalls @ [HL.Continue contDepth])
 
     // --- Throw ---
     | SThrow expr ->
@@ -2489,9 +2518,18 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let names = collectDirectLetConst stmts
             List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) names code
         let tryLetConst = collectDirectLetConst tryBody |> Set.ofList
-        let tryCtx = if tryLetConst.IsEmpty then ctx
-                     else { ctx with DeclaredVars = Set.union ctx.DeclaredVars tryLetConst
-                                     FunctionScopeVars = Set.union ctx.FunctionScopeVars tryLetConst }
+
+        // For try/finally, allocate the finally function name BEFORE compiling the try body
+        // so that break/continue inside try can call it via PendingFinallyCalls
+        let finFuncName = match finallyBody with Some _ -> Some (fresh ctx "fin") | None -> None
+        let finCallExpr = match finFuncName with Some fn -> Some (HL.Call(HL.Var fn, [jsUndefined])) | None -> None
+
+        let tryCtx0 = if tryLetConst.IsEmpty then ctx
+                      else { ctx with DeclaredVars = Set.union ctx.DeclaredVars tryLetConst
+                                      FunctionScopeVars = Set.union ctx.FunctionScopeVars tryLetConst }
+        let tryCtx = match finCallExpr with
+                     | Some fc -> { tryCtx0 with PendingFinallyCalls = (fc, ctx.LoopDepth) :: tryCtx0.PendingFinallyCalls }
+                     | None -> tryCtx0
         let tryCode = tryBody |> List.map (compileStmt tryCtx) |> HL.seqList |> wrapLetConst tryBody
 
         match finallyBody with
@@ -2502,7 +2540,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             //   1. Before each return in the try/catch bodies
             //   2. The exception handler (before rethrowing)
             //   3. The normal completion path
-            let finFuncName = fresh ctx "fin"
+            //   4. Before break/continue that exit the try body
+            let finFuncName = finFuncName.Value
             // Keep JS function calling convention consistent: helper functions
             // must use gen "this" as their first parameter.
             let finThisParam = Id.gen "this"
