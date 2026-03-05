@@ -1078,10 +1078,20 @@ var __FunctionProto = {
             }
             return $fn_apply(fn, thisArg, callArgs);
         };
+    },
+    toString: function() {
+        var fn = $this_arg();
+        var n = $bc_func_get_name(fn);
+        if (n === undefined) n = "";
+        return "function " + n + "() { [native code] }";
     }
 };
 
 var __RegExpProto = {};
+__RegExpProto.toString = function() {
+    var re = $this_arg();
+    return "/" + $regex_get_source(re) + "/" + re.flags;
+};
 __RegExpProto.test = function(str) {
     var re = $this_arg();
     return $regex_test(re, str);
@@ -1117,6 +1127,11 @@ var JSON = {
         } else if (typeof space === "string") {
             indent = space;
         }
+        var allowedKeys = null;
+        if (Array.isArray(replacer)) {
+            allowedKeys = {};
+            for (var ri = 0; ri < replacer.length; ri++) allowedKeys[replacer[ri]] = true;
+        }
         function ser(key, val, depth) {
             if (val !== null && typeof val === "object" && typeof val.toJSON === "function") val = val.toJSON(key);
             if (typeof replacer === "function") val = replacer(key, val);
@@ -1140,10 +1155,11 @@ var JSON = {
                 return "[" + parts.join(",") + "]";
             }
             if (typeof val === "object") {
-                var keys = Object.keys(val);
+                var keys = allowedKeys !== null ? replacer : Object.keys(val);
                 if (keys.length === 0) return "{}";
                 var entries = [];
                 for (var ki = 0; ki < keys.length; ki++) {
+                    if (!(keys[ki] in val)) continue;
                     var v = ser(keys[ki], val[keys[ki]], depth + 1);
                     if (v !== undefined) {
                         entries.push('"' + keys[ki] + '":' + (indent ? " " : "") + v);
