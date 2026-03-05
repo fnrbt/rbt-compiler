@@ -142,23 +142,30 @@ __ArrayProto.concat = function() {
     }
     return result;
 };
-__ArrayProto.forEach = function(fn) {
+__ArrayProto.forEach = function(fn, thisArg) {
     var self = $this_arg();
     for (var fi = 0; fi < self.length; fi++) {
-        if (fi in self) fn(self[fi], fi, self);
+        if (fi in self) {
+            if (thisArg !== undefined) fn.call(thisArg, self[fi], fi, self);
+            else fn(self[fi], fi, self);
+        }
     }
 };
-__ArrayProto.map = function(fn) {
+__ArrayProto.map = function(fn, thisArg) {
     var self = $this_arg();
     var res = [];
-    for (var mi = 0; mi < self.length; mi++) { res.push(fn(self[mi], mi, self)); }
+    for (var mi = 0; mi < self.length; mi++) {
+        if (thisArg !== undefined) res.push(fn.call(thisArg, self[mi], mi, self));
+        else res.push(fn(self[mi], mi, self));
+    }
     return res;
 };
-__ArrayProto.filter = function(fn) {
+__ArrayProto.filter = function(fn, thisArg) {
     var self = $this_arg();
     var res = [];
     for (var fi2 = 0; fi2 < self.length; fi2++) {
-        if (fn(self[fi2], fi2, self)) { res.push(self[fi2]); }
+        var pass = thisArg !== undefined ? fn.call(thisArg, self[fi2], fi2, self) : fn(self[fi2], fi2, self);
+        if (pass) { res.push(self[fi2]); }
     }
     return res;
 };
@@ -170,31 +177,35 @@ __ArrayProto.reduce = function(fn, init) {
     while (ri < self.length) { acc = fn(acc, self[ri], ri, self); ri = ri + 1; }
     return acc;
 };
-__ArrayProto.find = function(fn) {
+__ArrayProto.find = function(fn, thisArg) {
     var self = $this_arg();
     for (var fi3 = 0; fi3 < self.length; fi3++) {
-        if (fn(self[fi3], fi3, self)) return self[fi3];
+        var match = thisArg !== undefined ? fn.call(thisArg, self[fi3], fi3, self) : fn(self[fi3], fi3, self);
+        if (match) return self[fi3];
     }
     return undefined;
 };
-__ArrayProto.findIndex = function(fn) {
+__ArrayProto.findIndex = function(fn, thisArg) {
     var self = $this_arg();
     for (var fi4 = 0; fi4 < self.length; fi4++) {
-        if (fn(self[fi4], fi4, self)) return fi4;
+        var match2 = thisArg !== undefined ? fn.call(thisArg, self[fi4], fi4, self) : fn(self[fi4], fi4, self);
+        if (match2) return fi4;
     }
     return -1;
 };
-__ArrayProto.every = function(fn) {
+__ArrayProto.every = function(fn, thisArg) {
     var self = $this_arg();
     for (var ei = 0; ei < self.length; ei++) {
-        if (!fn(self[ei], ei, self)) return false;
+        var pass2 = thisArg !== undefined ? fn.call(thisArg, self[ei], ei, self) : fn(self[ei], ei, self);
+        if (!pass2) return false;
     }
     return true;
 };
-__ArrayProto.some = function(fn) {
+__ArrayProto.some = function(fn, thisArg) {
     var self = $this_arg();
     for (var si2 = 0; si2 < self.length; si2++) {
-        if (fn(self[si2], si2, self)) return true;
+        var pass3 = thisArg !== undefined ? fn.call(thisArg, self[si2], si2, self) : fn(self[si2], si2, self);
+        if (pass3) return true;
     }
     return false;
 };
@@ -1892,7 +1903,8 @@ Map.prototype = {};
 Map.prototype.set = function(key, value) {
     var i = 0;
     while (i < this.__keys.length) {
-        if (this.__keys[i] === key) {
+        var k = this.__keys[i];
+        if (k === key || (k !== k && key !== key)) {
             this.__vals[i] = value;
             return this;
         }
@@ -1906,7 +1918,8 @@ Map.prototype.set = function(key, value) {
 Map.prototype.get = function(key) {
     var i = 0;
     while (i < this.__keys.length) {
-        if (this.__keys[i] === key) return this.__vals[i];
+        var k = this.__keys[i];
+        if (k === key || (k !== k && key !== key)) return this.__vals[i];
         i = i + 1;
     }
     return undefined;
@@ -1914,7 +1927,8 @@ Map.prototype.get = function(key) {
 Map.prototype.has = function(key) {
     var i = 0;
     while (i < this.__keys.length) {
-        if (this.__keys[i] === key) return true;
+        var k = this.__keys[i];
+        if (k === key || (k !== k && key !== key)) return true;
         i = i + 1;
     }
     return false;
@@ -1922,7 +1936,8 @@ Map.prototype.has = function(key) {
 Map.prototype.delete = function(key) {
     var i = 0;
     while (i < this.__keys.length) {
-        if (this.__keys[i] === key) {
+        var k = this.__keys[i];
+        if (k === key || (k !== k && key !== key)) {
             this.__keys.splice(i, 1);
             this.__vals.splice(i, 1);
             this.size = this.__keys.length;
@@ -1989,7 +2004,8 @@ Set.prototype = {};
 Set.prototype.add = function(value) {
     var i = 0;
     while (i < this.__items.length) {
-        if (this.__items[i] === value) return this;
+        var item = this.__items[i];
+        if (item === value || (item !== item && value !== value)) return this;
         i = i + 1;
     }
     this.__items.push(value);
@@ -1999,7 +2015,8 @@ Set.prototype.add = function(value) {
 Set.prototype.has = function(value) {
     var i = 0;
     while (i < this.__items.length) {
-        if (this.__items[i] === value) return true;
+        var item = this.__items[i];
+        if (item === value || (item !== item && value !== value)) return true;
         i = i + 1;
     }
     return false;
@@ -2007,7 +2024,8 @@ Set.prototype.has = function(value) {
 Set.prototype.delete = function(value) {
     var i = 0;
     while (i < this.__items.length) {
-        if (this.__items[i] === value) {
+        var item = this.__items[i];
+        if (item === value || (item !== item && value !== value)) {
             this.__items.splice(i, 1);
             this.size = this.__items.length;
             return true;
