@@ -662,9 +662,10 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | EObject props -> compileObjectLiteral ctx props
 
     // --- Function expression ---
-    | EFunction(name, parms, body) -> compileFunctionExpr ctx name parms body false false
-    | EAsyncFunction(name, parms, body) -> compileFunctionExpr ctx name parms body true false
-    | EGeneratorFunction(name, parms, body) -> compileFunctionExpr ctx name parms body false true
+    | EFunction(name, parms, body) -> compileFunctionExpr ctx name parms body false false false
+    | EArrowFunction(parms, body) -> compileFunctionExpr ctx None parms body false false true
+    | EAsyncFunction(name, parms, body) -> compileFunctionExpr ctx name parms body true false false
+    | EGeneratorFunction(name, parms, body) -> compileFunctionExpr ctx name parms body false true false
 
     // --- Await ---
     | EAwait inner ->
@@ -1511,7 +1512,7 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
 // Function Expression Compilation
 // ============================================================================
 
-and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: string list) (body: Stmt list) (isAsync: bool) (isGenerator: bool) : HL.Expr * HL.Expr list =
+and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: string list) (body: Stmt list) (isAsync: bool) (isGenerator: bool) (isArrow: bool) : HL.Expr * HL.Expr list =
     // Clean rest params
     let (cleanParms, restParam) =
         match parms with
@@ -1524,8 +1525,10 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
             else
                 (parms, None)
 
-    // All JS functions take __this as first parameter (gen "this" = compiler-generated)
-    let allParams = Id.gen "this" :: (cleanParms |> List.map Id.src)
+    // All JS functions take __this as first parameter (calling convention).
+    // Arrow functions get a throwaway name so `this` in body captures enclosing scope's this.
+    let thisParam = if isArrow then fresh ctx "arrowThis" else Id.gen "this"
+    let allParams = thisParam :: (cleanParms |> List.map Id.src)
 
     // Record param count for the function.
     // Use fresh ident for named function expressions to avoid shadowing outer variables
@@ -2644,7 +2647,7 @@ let rec private preRegisterShapesExpr (shapes: ShapeRegistryAdapter) (expr: Expr
         preRegisterShapesExpr shapes c; preRegisterShapesExpr shapes t; preRegisterShapesExpr shapes e
     | EIndex(a, i) -> preRegisterShapesExpr shapes a; preRegisterShapesExpr shapes i
     | ENew(c, args) -> preRegisterShapesExpr shapes c; args |> List.iter (preRegisterShapesExpr shapes)
-    | EFunction(_, _, body) | EAsyncFunction(_, _, body) | EGeneratorFunction(_, _, body) ->
+    | EFunction(_, _, body) | EArrowFunction(_, body) | EAsyncFunction(_, _, body) | EGeneratorFunction(_, _, body) ->
         body |> List.iter (preRegisterShapesStmt shapes)
     | ETemplateLiteral(_, exprs) -> exprs |> List.iter (preRegisterShapesExpr shapes)
     | ESpread e -> preRegisterShapesExpr shapes e

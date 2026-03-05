@@ -805,7 +805,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     // Build function name map for function.name support
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     for f in prog.Functions do
-        let hasThis = not (List.isEmpty f.Params) && f.Params.Head = Ident.gen "this"
+        let hasThis = not (List.isEmpty f.Params) && Ident.isGen f.Params.Head
         let hasEnv = hasThis && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0)
         funcUserParamCounts.[f.Name] <- userParams
@@ -832,14 +832,15 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
         }
-        // When JsCallConvention and first param is gen "this":
+        // When JsCallConvention: first param is always the implicit __this arg
+        // (gen "this" for normal functions, a throwaway name for arrow functions).
         // param 0 (this) comes from [RBP+16], params 1+ from [RBP+32+]
-        let hasThisParam = jsCallConvention && not (List.isEmpty f.Params) && f.Params.Head = Ident.gen "this"
+        let hasThisParam = jsCallConvention && not (List.isEmpty f.Params)
         let hasEnvParam = hasThisParam && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
         ctx.HasEnvParam <- hasEnvParam
         if hasThisParam then
-            // gen "this" gets vreg 0 (loaded from [RBP+16] by codegen prologue)
-            ctx.Vars.[Ident.gen "this"] <- 0
+            // First param (this/arrowThis) gets vreg 0 (loaded from [RBP+16] by codegen prologue)
+            ctx.Vars.[f.Params.Head] <- 0
             // Remaining params get vregs 1, 2, ... (loaded from [RBP+32+] by prologue)
             f.Params.Tail |> List.iteri (fun i p -> ctx.Vars.[p] <- i + 1)
             ctx.NextVReg <- List.length f.Params

@@ -366,7 +366,7 @@ and private tryParseArrowFunction state =
         if peek state = TArrow then
             advance state |> ignore
             let body = parseArrowBody state
-            Some (EFunction(None, [name], body))
+            Some (EArrowFunction([name], body))
         else
             // Not an arrow function, restore position
             state.Pos <- startPos
@@ -403,7 +403,7 @@ and private tryParseArrowFunction state =
                             SExpr(EAssign(EVar name, defaultVal)),
                             None))
                 let body = parseArrowBody state
-                Some (EFunction(None, params, defaultStmts @ body))
+                Some (EArrowFunction(params, defaultStmts @ body))
             else
                 // Not arrow, restore and return None
                 state.Pos <- startPos
@@ -1567,10 +1567,11 @@ and private parseClassDecl state =
         | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, List.map (rewriteThisExpr selfVar) exprs)
         | ESpread e -> ESpread(rewriteThisExpr selfVar e)
         | EAwait e -> EAwait(rewriteThisExpr selfVar e)
+        | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map (rewriteThisStmt selfVar) body)  // Arrow inherits this
         | EFunction _ | EAsyncFunction _ -> expr  // Don't recurse into nested functions
         | _ -> expr
 
-    let rec rewriteThisStmt selfVar stmt =
+    and rewriteThisStmt selfVar stmt =
         match stmt with
         | SExpr e -> SExpr(rewriteThisExpr selfVar e)
         | SVar(n, Some e) -> SVar(n, Some(rewriteThisExpr selfVar e))

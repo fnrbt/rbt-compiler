@@ -58,6 +58,7 @@ and Expr =
     | ETernary of Expr * Expr * Expr     // cond ? then : else
     // Function expression
     | EFunction of string option * string list * Stmt list  // function name(params) { body }
+    | EArrowFunction of string list * Stmt list  // (params) => { body } — captures this from enclosing scope
     // Async/await
     | EAwait of Expr                     // await expr
     | EAsyncFunction of string option * string list * Stmt list  // async function name(params) { body }
@@ -193,6 +194,10 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         Set.difference bodyVars (Set.ofList ("arguments" :: cleanParams))
+    | EArrowFunction(parameters, body) ->
+        let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList cleanParams)  // no "arguments" exclusion for arrows
     | EAwait expr -> exprFreeVars expr
     | EAsyncFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
@@ -344,6 +349,7 @@ let rec private rewriteExpr (expr: Expr) : Expr =
     | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteExpr lhs, rewriteExpr rhs)
     | ETernary(c, t, f) -> ETernary(rewriteExpr c, rewriteExpr t, rewriteExpr f)
     | EFunction(name, parms, body) -> EFunction(name, parms, body |> List.map rewriteStmt)
+    | EArrowFunction(parms, body) -> EArrowFunction(parms, body |> List.map rewriteStmt)
     | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, body |> List.map rewriteStmt)
     | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, body |> List.map rewriteStmt)
     | EAwait e -> EAwait(rewriteExpr e)
