@@ -1163,15 +1163,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Array.isArray builtin
         // =========================================================================
 
-        // Check if a value is a JsArray (heap pointer with tag byte = 4 or 5)
-        // Also handles forwarding pointers (tag byte = 7) for relocated arrays
+        // Check if a value is a JsArray (heap pointer with tag byte = 4)
         define "arr_is_array" <@ fun (value: Val) ->
             let tag = value &&& 7
             if tag = 0 then
                 if value <> 0 then
                     let a = Arr.open_ value
                     let heapTag = load8i a
-                    if heapTag = 4L || heapTag = 5L then 5 else 4  // true/false
+                    if heapTag = 4L then 5 else 4  // true/false
                 else 4
             else 4
         @>
