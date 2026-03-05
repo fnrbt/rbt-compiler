@@ -1278,6 +1278,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             while ci < arrLen do
                                 Arr.set newArr ci (load32i(rawAbsPtr + 8L + ci * 4L))
                                 ci <- ci + 1L
+                            // Fill gap between old length and new index with undefined (3)
+                            while ci < idx do
+                                Arr.set newArr ci 3
+                                ci <- ci + 1L
                             // Preserve per-array companion pointer (+4 slot) on relocation.
                             store32i (newArr + 4L) (load32i(rawAbsPtr + 4L)) |> ignore
                             Arr.set newArr idx (int32 value)
@@ -1290,6 +1294,11 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             store32i (rawAbsPtr + 4L) newOffset |> ignore
                         else
                             // No collision: write in place and grow length.
+                            // Fill gap between old length and new index with undefined (3)
+                            let mutable fi = arrLen
+                            while fi < idx do
+                                store32i(rawAbsPtr + 8L + fi * 4L) 3 |> ignore
+                                fi <- fi + 1L
                             store32i(rawAbsPtr + 8L + idx * 4L) (int32 value) |> ignore
                             let newLen = idx + 1L
                             let oldHeader = int64 (load32i rawAbsPtr)
@@ -2154,8 +2163,10 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             else valid <- 0L
                             pi <- pi + 1L
                         if valid = 1L && idx < arrLen then
-                            // Return element (32-bit value at offset 4 + idx*4)
-                            int64 (load32i(absPtr + 8L + idx * 4L))
+                            // Return element (32-bit value at offset 8 + idx*4)
+                            let elemVal = int64 (load32i(absPtr + 8L + idx * 4L))
+                            // Check for deleted sentinel (7 = Reserved2 tag from delete operator)
+                            if elemVal = 7L then 3L else elemVal
                         else
                             // Not numeric/out of bounds: check array expando companion first
                             let rec hashLoop2 (i: int64) (h: int64) : int64 =

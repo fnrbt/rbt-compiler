@@ -940,10 +940,11 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         | EIndex(obj, idx) ->
             let (o, pre1) = compileExpr ctx obj
             let (i, pre2) = compileExpr ctx idx
+            let (strKey, keyPre) = emitKeyToString ctx i
             let tmp = fresh ctx "del"
             (HL.Const(SpecialValues.trueValue()),
-             pre1 @ pre2 @ [
-                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; i; HL.Const deletedSentinel]))
+             pre1 @ pre2 @ keyPre @ [
+                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; strKey; HL.Const deletedSentinel]))
              ])
         | _ ->
             let (_, pre) = compileExpr ctx operand
