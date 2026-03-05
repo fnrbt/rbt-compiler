@@ -972,13 +972,13 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         // Smi(-1) = not found (allow delete), Smi(flags) where (flags & 4)=configurable
         // In Smi encoding, configurable bit is at bit position 3 (4 << 1 = 8)
         let configurableBitSmi = 8L // 4 << 1 in Smi encoding
-        let emitDelete o nameExpr pre =
+        let emitNormalDelete o nameExpr =
             let flagsTmp = fresh ctx "dflg"
             let resultTmp = fresh ctx "delr"
             let deleteTmp = fresh ctx "del"
             let smiNegOne = -1L // Smi(-1) = (-1 << 1) | 1 = -1
-            (HL.Var resultTmp,
-             pre @ [
+            (resultTmp,
+             [
                 HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()));
                 HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [o; nameExpr]));
                 // Allow delete if: not found (-1) or configurable bit set
@@ -989,6 +989,26 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
                             HL.Set(deleteTmp, HL.Builtin("obj_set_prop", [o; nameExpr; HL.Const deletedSentinel]));
                             HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))],
                         HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))))
+             ])
+        let emitDelete o nameExpr pre =
+            // Check if object is a Proxy with deleteProperty trap
+            let trapTmp = fresh ctx "dtrap"
+            let targetTmp = fresh ctx "dtgt"
+            let callTmp = fresh ctx "dcall"
+            let (normalResult, normalStmts) = emitNormalDelete o nameExpr
+            (HL.Var normalResult,
+             pre @ [
+                HL.Set(trapTmp, HL.Builtin("proxy_get_delete_trap", [o]));
+                HL.If(HL.Op(ICmp(W64, Ne), [HL.Var trapTmp; HL.Const 3L]),
+                    // Proxy path: call deleteProperty(target, prop)
+                    // HL.Call convention: first arg is 'this', rest are arguments
+                    HL.seqList [
+                        HL.Set(targetTmp, HL.Builtin("proxy_get_target", [o]));
+                        HL.Set(callTmp, HL.Call(HL.Var trapTmp, [HL.Const 3L; HL.Var targetTmp; nameExpr]));
+                        HL.Set(normalResult, HL.Const(SpecialValues.trueValue()))
+                    ],
+                    // Normal path
+                    HL.seqList normalStmts)
              ])
         match operand with
         | EProperty(obj, prop) ->

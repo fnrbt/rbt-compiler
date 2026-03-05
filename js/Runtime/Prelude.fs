@@ -1651,6 +1651,11 @@ var parseFloat = function(s) {
 Number.parseFloat = parseFloat;
 
 var _PromProto = {};
+var __asyncNewPromise = function(value) {
+    var p = {__state: 0, __value: value, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
+    p.__proto__ = _PromProto;
+    return p;
+};
 
 // Resolve a promise. Uses __children array (child promise objects) instead of closures.
 var _promRes = function(p, value) {
@@ -2203,7 +2208,11 @@ var Proxy = function(target, handler) {
     var getTrap = typeof handler.get === "function" ? handler.get : function(t, p) { return t[p]; };
     var setTrap = typeof handler.set === "function" ? handler.set : function(t, p, v) { t[p] = v; return true; };
     var hasTrap = typeof handler.has === "function" ? handler.has : function(t, p) { return p in t; };
-    return $proxy_create(target, handler, getTrap, setTrap, hasTrap);
+    var proxy = $proxy_create(target, handler, getTrap, setTrap, hasTrap);
+    if (typeof handler.deleteProperty === "function") {
+        $proxy_set_delete_trap(proxy, handler.deleteProperty);
+    }
+    return proxy;
 };
 g.Proxy = Proxy;
 

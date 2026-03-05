@@ -6689,7 +6689,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // proxy_create: allocate a Proxy object with PROXY shape
-        // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap
+        // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap, [6]=deleteTrap
         let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
         define "proxy_create" <@ fun (target: Val) (handler: Val) (getTrap: Val) (setTrap: Val) (hasTrap: Val) ->
             let objAddr = allocPtr()
@@ -6708,6 +6708,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store32i (objAddr + 20L) getTrap |> ignore // slot 3: handler.get trap
             store32i (objAddr + 24L) setTrap |> ignore // slot 4: handler.set trap
             store32i (objAddr + 28L) hasTrap |> ignore // slot 5: handler.has trap
+            // slot 6 (deleteTrap) set separately via proxy_set_delete_trap
             allocPtrSet (objAddr + 512L) |> ignore
             toOffset objAddr
         @>
@@ -6745,6 +6746,49 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else 3  // not proxy shape
                 else 3  // not object
             else 3  // not heap pointer
+        @>
+
+        // proxy_set_delete_trap: set slot 6 (deleteProperty trap) on a proxy object
+        define "proxy_set_delete_trap" <@ fun (proxy: Val) (deleteTrap: Val) ->
+            let tag = proxy &&& 7
+            if tag = 0 && proxy <> 0 then
+                let absObj = toAbsolute proxy
+                store32i (absObj + 32L) deleteTrap |> ignore  // slot 6
+            else ()
+            3 // return undefined
+        @>
+
+        // proxy_get_delete_trap: check if obj is a Proxy, return delete trap or undefined
+        let proxyShapeId3 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
+        define "proxy_get_delete_trap" <@ fun (obj: Val) ->
+            let tag = obj &&& 7
+            if tag = 0 && obj <> 0 then
+                let absObj = toAbsolute obj
+                let heapTag = load8i absObj
+                if heapTag = 2 then
+                    let shapeId = load32i (absObj + 4L)
+                    if shapeId = proxyShapeId3 then
+                        let deleteTrap = load32i(absObj + 32L) // slot 6
+                        deleteTrap
+                    else 3
+                else 3
+            else 3
+        @>
+
+        // proxy_get_target: get the target (slot 1) from a proxy object
+        let proxyShapeId4 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
+        define "proxy_get_target" <@ fun (obj: Val) ->
+            let tag = obj &&& 7
+            if tag = 0 && obj <> 0 then
+                let absObj = toAbsolute obj
+                let heapTag = load8i absObj
+                if heapTag = 2 then
+                    let shapeId = load32i (absObj + 4L)
+                    if shapeId = proxyShapeId4 then
+                        load32i(absObj + 12L) // slot 1: target
+                    else 3
+                else 3
+            else 3
         @>
 
         // obj_get_prototype: read __proto__ from slot 0
