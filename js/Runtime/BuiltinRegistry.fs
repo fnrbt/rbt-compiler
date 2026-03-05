@@ -3695,6 +3695,44 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store8i (regexpAddr + altStart + 5L + si) (load8i (regexpAddr + altStart + si)) |> ignore
                             si <- si - 1L
                         bpos <- bpos + 5L
+                        // Fix up internal SPLIT/GOTO targets within shifted bytecode
+                        let mutable fp = altStart + 5L  // start of shifted code
+                        let shiftedEnd = altStart + 5L + altLen
+                        while fp < shiftedEnd do
+                            let fop = load8i (regexpAddr + fp)
+                            let finst = fop / 4L
+                            if finst = 1L then  // GOTO: 3 bytes
+                                let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                let oldAbs = oldT + 16L
+                                if oldAbs >= altStart && oldAbs <= altStart + altLen then
+                                    let newT = oldT + 5L
+                                    store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
+                                    store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
+                                fp <- fp + 3L
+                            elif finst = 2L then  // SPLIT: 5 bytes
+                                let oldT1 = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                let oldA1 = oldT1 + 16L
+                                if oldA1 >= altStart && oldA1 <= altStart + altLen then
+                                    let newT1 = oldT1 + 5L
+                                    store8i (regexpAddr + fp + 1L) (newT1 / 256L) |> ignore
+                                    store8i (regexpAddr + fp + 2L) (newT1 &&& 0xFFL) |> ignore
+                                let oldT2 = load8i (regexpAddr + fp + 3L) * 256L + load8i (regexpAddr + fp + 4L)
+                                let oldA2 = oldT2 + 16L
+                                if oldA2 >= altStart && oldA2 <= altStart + altLen then
+                                    let newT2 = oldT2 + 5L
+                                    store8i (regexpAddr + fp + 3L) (newT2 / 256L) |> ignore
+                                    store8i (regexpAddr + fp + 4L) (newT2 &&& 0xFFL) |> ignore
+                                fp <- fp + 5L
+                            elif finst = 0L then  // CHR
+                                let bcD2 = Utf8.decode (regexpAddr + 16L) (fp - 16L + 1L)
+                                fp <- fp + 1L + (bcD2 &&& 7L)
+                            elif finst = 3L then fp <- fp + 3L  // SAVE
+                            elif finst = 8L then  // BRACKET
+                                let cnt = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                fp <- fp + 3L + cnt * 2L
+                            elif finst = 9L then fp <- fp + 3L  // BACKREF
+                            elif finst = 11L then fp <- fp + 3L  // ASSERT_START
+                            else fp <- fp + 1L  // ANY, END, START, MATCH, WBOUND, ASSERT_END etc
                         // Write SPLIT at altStart: t1 = altStart+5 (first alt), t2 = bpos+3 (second alt, past GOTO)
                         let t1Pc = altStart + 5L - 16L
                         let t2Pc = bpos + 3L - 16L
