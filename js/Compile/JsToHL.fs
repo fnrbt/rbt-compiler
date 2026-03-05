@@ -842,19 +842,33 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let objTmp = fresh ctx "inobj"
         let resTmp = fresh ctx "inres"
         let (strKey, keyPre) = emitKeyToString ctx l
+        // Check for Proxy has trap first
+        let proxyCheckTmp = fresh ctx "proxyIn"
+        let proxyCheckExpr = HL.Builtin("proxy_check_in", [HL.Var objTmp; strKey])
+        let proxyHasResultTmp = fresh ctx "proxyHasR"
+        let proxyPath = HL.seqList [
+            HL.Set(proxyHasResultTmp, HL.Builtin("invoke_accessor_getter", [HL.Const 3L]))
+            // Convert truthy/falsy result to boolean
+            HL.Set(resTmp, HL.JsOp(JsNot, [HL.JsOp(JsNot, [HL.Var proxyHasResultTmp])]))
+        ]
+        // Normal path: obj_get_prop_flags + prototype chain fallback
         let flagsTmp = fresh ctx "inflags"
         let flagsExpr = HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; strKey])
-        // obj_get_prop_flags returns Smi(-1) = -7 when not found, else Smi(flags)
         let notFoundSmi = int64 ((-1 <<< 3) ||| 1) // Smi(-1) = -7
         let isOwn = HL.Op(ICmp(W64, Ne), [HL.Var flagsTmp; HL.Const notFoundSmi])
-        // Fallback: check prototype chain via obj_get_by_name
         let valTmp = fresh ctx "inval"
         let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
         let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
         let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
-        let fullCheck = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
-                              HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
-        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(resTmp, HL.Const(SpecialValues.falseValue())); HL.Set(flagsTmp, flagsExpr); fullCheck])
+        let normalPath = HL.seqList [HL.Set(flagsTmp, flagsExpr)
+                                     HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
+                                           HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))]
+        let isSentinel = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var proxyCheckTmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L])
+        let fullCheck = HL.If(isSentinel, proxyPath, normalPath)
+        (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @
+            [HL.Set(resTmp, HL.Const(SpecialValues.falseValue()))
+             HL.Set(proxyCheckTmp, proxyCheckExpr)
+             fullCheck])
     // InstanceOf: x instanceof Ctor → walk __proto__ chain checking against Ctor.prototype
     | BinOp.InstanceOf ->
         let (l, lpre) = compileExpr ctx left

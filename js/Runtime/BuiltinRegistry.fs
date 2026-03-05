@@ -6698,6 +6698,41 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             toOffset objAddr
         @>
 
+        // proxy_check_in: check if obj is a Proxy and set up hasTrap for invoke_accessor_getter
+        // Returns 0x7 (accessor sentinel) if Proxy with hasTrap, else 3 (undefined)
+        let proxyShapeId2 = int32 (Js.Object.Shape.registry.ProxyShape.Id)
+        let pciGetterFnOff = Js.Runtime.Context.ContextOffsets.AccessorGetterFn
+        let pciThisObjOff = Js.Runtime.Context.ContextOffsets.AccessorThisObj
+        let pciTargetOff = Js.Runtime.Context.ContextOffsets.ProxyTarget
+        let pciPropKeyOff = Js.Runtime.Context.ContextOffsets.ProxyPropKey
+        let pciReceiverOff = Js.Runtime.Context.ContextOffsets.ProxyReceiver
+        define "proxy_check_in" <@ fun (obj: Val) (propKey: Val) ->
+            let tag = obj &&& 7
+            if tag = 0 && obj <> 0 then
+                let absObj = toAbsolute obj
+                let heapTag = load8i absObj
+                if heapTag = 2 then
+                    let shapeId = load32i (absObj + 4L)
+                    if shapeId = proxyShapeId2 then
+                        // It's a Proxy — get hasTrap (slot 5)
+                        let hasTrap = int64 (load32i(absObj + 28L))
+                        if hasTrap <> 3 && (hasTrap &&& 7L) = 0L && hasTrap <> 0L then
+                            // Set up trampoline context
+                            let ctxP = contextBase()
+                            let target = int64 (load32i(absObj + 12L))
+                            let handler = int64 (load32i(absObj + 16L))
+                            store64i(ctxP + pciGetterFnOff) hasTrap |> ignore
+                            store64i(ctxP + pciThisObjOff) handler |> ignore
+                            store64i(ctxP + pciTargetOff) target |> ignore
+                            store64i(ctxP + pciPropKeyOff) propKey |> ignore
+                            store64i(ctxP + pciReceiverOff) obj |> ignore
+                            0x7  // accessor sentinel
+                        else 3  // no hasTrap
+                    else 3  // not proxy shape
+                else 3  // not object
+            else 3  // not heap pointer
+        @>
+
         // obj_get_prototype: read __proto__ from slot 0
         // For objects created with Object.create(proto), slot 0 holds the prototype
         define "obj_get_prototype" <@ fun (obj: Val) ->
