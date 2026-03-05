@@ -470,8 +470,12 @@ and private parseNewExpr state =
         ENew(ctor, [])
 
 and private parseCall state =
-    postfix state parsePrimary [
-        TLParen, (fun state expr ->
+    let mutable expr = parsePrimary state
+    let mutable cont = true
+    while cont do
+        match peek state with
+        | TLParen ->
+            advance state |> ignore
             let args = if check state TRParen then []
                        else sepByUntil state TRParen TComma (fun state ->
                            if peek state = TDotDotDot then
@@ -480,8 +484,9 @@ and private parseCall state =
                            else
                                parseAssignment state)
             expect state TRParen
-            ECall(expr, args))
-        TDot, (fun state expr ->
+            expr <- ECall(expr, args)
+        | TDot ->
+            advance state |> ignore
             let tok = advance state
             let propOpt =
                 match tok with
@@ -537,24 +542,46 @@ and private parseCall state =
                 | EVar className ->
                     match Map.tryFind className state.StaticMethods with
                     | Some methods when Set.contains prop methods ->
-                        EVar(className + "$" + prop)
-                    | _ -> EProperty(expr, prop)
-                | _ -> EProperty(expr, prop)
-            | None -> failwith "Expected property name after '.'")
-        TQuestionDot, (fun state expr ->
+                        expr <- EVar(className + "$" + prop)
+                    | _ -> expr <- EProperty(expr, prop)
+                | _ -> expr <- EProperty(expr, prop)
+            | None -> failwith "Expected property name after '.'"
+        | TQuestionDot ->
+            advance state |> ignore
             match advance state with
             | TIdent prop ->
-                // a?.b desugars to: (a === null || a === undefined) ? undefined : a.b
                 let nullCheck = EBinary(StrictEq, expr, ENull)
                 let undefCheck = EBinary(StrictEq, expr, EUndefined)
                 let isNullish = EBinary(Or, nullCheck, undefCheck)
-                ETernary(isNullish, EUndefined, EProperty(expr, prop))
-            | _ -> failwith "Expected property name after '?.'")
-        TLBracket, (fun state expr ->
+                expr <- ETernary(isNullish, EUndefined, EProperty(expr, prop))
+            | _ -> failwith "Expected property name after '?.'"
+        | TLBracket ->
+            advance state |> ignore
             let index = parseExpr state
             expect state TRBracket
-            EIndex(expr, index))
-    ]
+            expr <- EIndex(expr, index)
+        | TTemplateHead _ ->
+            // Tagged template: tag`hello ${x} world` -> tag(["hello ", " world"], x)
+            let headText = match advance state with TTemplateHead s -> s | _ -> ""
+            let parts = ResizeArray<string>()
+            let exprs = ResizeArray<Expr>()
+            parts.Add(headText)
+            let mutable finished = false
+            while not finished do
+                let e = parseExpr state
+                exprs.Add(e)
+                match advance state with
+                | TTemplateMiddle s -> parts.Add(s)
+                | TTemplateTail s -> parts.Add(s); finished <- true
+                | _ -> failwith "Expected template middle or tail"
+            let stringsArray = EArray(parts |> Seq.map (fun s -> EString s) |> Seq.toList)
+            expr <- ECall(expr, stringsArray :: (Seq.toList exprs))
+        | TTemplateNoSub _ ->
+            // Tagged template with no substitutions: tag`hello` -> tag(["hello"])
+            let text = match advance state with TTemplateNoSub s -> s | _ -> ""
+            expr <- ECall(expr, [EArray [EString text]])
+        | _ -> cont <- false
+    expr
 
 and private parseUnary state =
     match peek state with
