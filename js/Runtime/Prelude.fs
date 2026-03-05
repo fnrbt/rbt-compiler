@@ -351,20 +351,7 @@ __ArrayProto.reduceRight = function(fn, init) {
     while (i >= 0) { acc = fn(acc, self[i], i, self); i = i - 1; }
     return acc;
 };
-__ArrayProto.every = function(fn) {
-    var self = $this_arg();
-    for (var ei = 0; ei < self.length; ei++) {
-        if (!fn(self[ei], ei, self)) return false;
-    }
-    return true;
-};
-__ArrayProto.some = function(fn) {
-    var self = $this_arg();
-    for (var si = 0; si < self.length; si++) {
-        if (fn(self[si], si, self)) return true;
-    }
-    return false;
-};
+// every/some already defined above with thisArg support
 __ArrayProto.lastIndexOf = function(val, fromIdx) {
     var self = $this_arg();
     var start = fromIdx !== undefined ? fromIdx : self.length - 1;
