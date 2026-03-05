@@ -151,6 +151,7 @@ let rec private parsePrimary state =
         | TFunction -> parseFunctionExpr state
         | TNew -> parseNewExpr state
         | TAsync -> parseAsyncFunctionExpr state
+        | TClass -> parseClassExpr state
         | TSlash | TSlashAssign ->
             // Re-lex as regex literal from original input
             parseRegexLiteral state
@@ -1544,13 +1545,27 @@ and private parseTryCatch state =
 /// class Foo { constructor(x) { this.x = x; } getX() { return this.x; } }
 /// becomes:
 /// function Foo(x) { this.x = x; this.getX = function() { return this.x; }; }
+and private parseClassExpr state =
+    // class expression: class [Name] { ... } → (function() { class [Name] { ... }; return [Name]; })()
+    expect state TClass
+    let className =
+        match peek state with
+        | TIdent _ -> match advance state with TIdent n -> n | _ -> ""
+        | _ -> "__ClassExpr_" + string (destructTmpCounter <- destructTmpCounter + 1; destructTmpCounter)
+    let body = parseClassBody state className
+    // Wrap in IIFE that declares the class and returns the constructor
+    let stmts = match body with SBlock ss -> ss | s -> [s]
+    ECall(EFunction(None, [], stmts @ [SReturn(Some (EVar className))]), [])
+
 and private parseClassDecl state =
     expect state TClass
     let className =
         match advance state with
         | TIdent name -> name
         | _ -> failwith "Expected class name"
+    parseClassBody state className
 
+and private parseClassBody state className =
     // Optional: extends ParentClass
     let parentClass =
         if matchTok state TExtends then
