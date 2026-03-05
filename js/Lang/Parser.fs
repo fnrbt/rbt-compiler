@@ -1588,7 +1588,12 @@ and private parseClassBody state className =
     let mutable methods: (string * bool * bool * string list * Stmt list) list = []
     let mutable staticMethods: (string * bool * bool * string list * Stmt list) list = []
 
+    let mutable staticFields: (string * Expr) list = []
+    let mutable instanceFields: (string * Expr) list = []
+
     while not (check state TRBrace) && not (atEnd state) do
+        // Skip semicolons (empty statements in class body)
+        if matchTok state TSemi then () else
         let isStatic = matchTok state TStatic
         let methodName =
             match advance state with
@@ -1603,15 +1608,31 @@ and private parseClassBody state className =
                 (propName, methodName = "get", methodName = "set")
             else
                 (methodName, false, false)
-        let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
-        if actualName = "constructor" then
-            constructorParams <- parameters
-            constructorBody <- defaultStmts @ body
-        elif isStatic then
-            staticMethods <- staticMethods @ [(actualName, false, false, parameters, defaultStmts @ body)]
+        // Check for class field (= expr or ; or } after name, not method with parentheses)
+        if check state TAssign || check state TSemi || check state TRBrace then
+            // Class field declaration
+            let value =
+                if matchTok state TAssign then
+                    let expr = parseExpr state
+                    ignore (matchTok state TSemi) // optional semicolon
+                    expr
+                else
+                    ignore (matchTok state TSemi) // optional semicolon
+                    EUndefined
+            if isStatic then
+                staticFields <- staticFields @ [(actualName, value)]
+            else
+                instanceFields <- instanceFields @ [(actualName, value)]
         else
-            methods <- methods @ [(actualName, isGetter, isSetter, parameters, defaultStmts @ body)]
+            let (parameters, defaultStmts) = parseParametersWithDefaults state
+            let body = parseBlock state
+            if actualName = "constructor" then
+                constructorParams <- parameters
+                constructorBody <- defaultStmts @ body
+            elif isStatic then
+                staticMethods <- staticMethods @ [(actualName, false, false, parameters, defaultStmts @ body)]
+            else
+                methods <- methods @ [(actualName, isGetter, isSetter, parameters, defaultStmts @ body)]
 
     expect state TRBrace
 
@@ -1696,7 +1717,11 @@ and private parseClassBody state className =
             else ctorBody'
         | None -> constructorBody
 
-    let fullBody = constructorBody'
+    // Prepend instance field initializers to constructor body: this.field = value
+    let instanceFieldInits =
+        instanceFields |> List.map (fun (name, value) ->
+            SExpr(EAssign(EProperty(EThis, name), value)))
+    let fullBody = instanceFieldInits @ constructorBody'
 
     // Rewrite super references in method bodies for child classes
     let rewriteSuperInBody body =
@@ -1808,11 +1833,17 @@ and private parseClassBody state className =
             protoChain @ parentStaticCopies
         | None -> []
 
+    // Static field initializers: ClassName.field = value
+    let staticFieldStmts =
+        staticFields |> List.map (fun (name, value) ->
+            SExpr(EAssign(EProperty(EVar className, name), value)))
+
     let allStmts =
         [SFunction(className, constructorParams, fullBody)]
         @ inheritStmts
         @ protoMethodStmts
         @ staticStmts
+        @ staticFieldStmts
 
     match allStmts with
     | [single] -> single
