@@ -2470,6 +2470,7 @@ let createToPrimitiveStringBuiltin (ctxAddr: int64) : Builtin =
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let maxPB = int64 MaxPropsPerBlock
     let toStringHash = hashPropertyName "toString"
+    let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
 
     let quot = <@
         fun (obj: int64) ->
@@ -2482,12 +2483,21 @@ let createToPrimitiveStringBuiltin (ctxAddr: int64) : Builtin =
                     let fwd = int64 (load32i(absPtr + 4L))
                     absPtr <- fwd + QMarkers.heapBase()
                     heapTag <- load8i absPtr
-                if heapTag = 2L then
+                if heapTag = 2L || heapTag = 4L then
+                    // For arrays, start from ArrayProto (context) to find toString
+                    let mutable startAbs = absPtr
+                    if heapTag = 4L then
+                        // Array: look up toString from __ArrayProto stored in context
+                        let arrProtoOff = load64i(ctxAddr + arrayProtoOffset)
+                        if arrProtoOff <> 0L && (arrProtoOff &&& 7L) = 0L then
+                            startAbs <- arrProtoOff + QMarkers.heapBase()
+                        else
+                            startAbs <- 0L
                     let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                     // Walk prototype chain: search each object's shape for toString
                     let mutable found = 0L
-                    let mutable curAbs = absPtr
-                    let mutable walking = 1L
+                    let mutable curAbs = startAbs
+                    let mutable walking = if startAbs = 0L then 0L else 1L
                     while walking = 1L && found = 0L do
                         let shapeId = int64 (load32i(curAbs + 4L))
                         let tableIndex = shapeId >>> 8

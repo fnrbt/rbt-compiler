@@ -87,7 +87,13 @@ __ArrayProto.splice = function(start, deleteCount) {
 __ArrayProto.join = function(sep) {
     var self = $this_arg();
     if (sep === undefined) sep = ",";
-    return $method_arr_join(self, sep);
+    var result = "";
+    for (var ji = 0; ji < self.length; ji++) {
+        if (ji > 0) result = result + sep;
+        var item = self[ji];
+        if (item !== null && item !== undefined) result = result + item;
+    }
+    return result;
 };
 __ArrayProto.reverse = function() { return $method_arr_reverse($this_arg()); };
 __ArrayProto.sort = function(compareFn) {
