@@ -629,6 +629,25 @@ __StringProto.replace = function(search, replacement) {
         if (pos === -1) return self;
         return self.substring(0, pos) + replacement(search, pos, self) + self.substring(pos + search.length);
     }
+    // Process $$ in replacement string for non-regex path
+    var rep = "" + replacement;
+    if (rep.indexOf("$") !== -1) {
+        var pos = self.indexOf(search);
+        if (pos === -1) return self;
+        var rout = "";
+        var ri = 0;
+        while (ri < rep.length) {
+            if (rep.charCodeAt(ri) === 36 && ri + 1 < rep.length) {
+                var nc = rep.charCodeAt(ri + 1);
+                if (nc === 36) { rout = rout + "$"; ri = ri + 2; }
+                else if (nc === 38) { rout = rout + search; ri = ri + 2; }
+                else if (nc === 96) { rout = rout + self.substring(0, pos); ri = ri + 2; }
+                else if (nc === 39) { rout = rout + self.substring(pos + search.length); ri = ri + 2; }
+                else { rout = rout + "$"; ri = ri + 1; }
+            } else { rout = rout + rep.charAt(ri); ri = ri + 1; }
+        }
+        return self.substring(0, pos) + rout + self.substring(pos + search.length);
+    }
     return $method_str_replace(self, search, replacement);
 };
 __StringProto.split = function(sep, limit) {
