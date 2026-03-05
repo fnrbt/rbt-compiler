@@ -1368,19 +1368,22 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
             HL.Set(methodTmp, mExpr)
         ] @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
 
-    // General call: expr(args) → call with undefined as __this
+    // General call: expr(args) → call with globalThis as __this (sloppy mode)
     | _ ->
         let (f, fpre) = compileExpr ctx callee
+        let globalThisObj =
+            if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
+            else HL.Var (Id.gen "globalThis")
         if hasSpread then
             let (argsArr, argsPre) = buildSpreadArgs ctx args
             let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [f; jsUndefined; argsArr]))])
+            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [f; globalThisObj; argsArr]))])
         else
             let compiledArgs = args |> List.map (compileExpr ctx)
             let argsPre = compiledArgs |> List.collect snd
             let argExprs = compiledArgs |> List.map fst
             let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Call(f, [jsUndefined] @ argExprs))])
+            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Call(f, [globalThisObj] @ argExprs))])
 
 // ============================================================================
 // New Expression Compilation

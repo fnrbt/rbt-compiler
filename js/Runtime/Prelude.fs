@@ -891,6 +891,21 @@ var Object = {
         return target;
     },
     defineProperty: function(obj, key, desc) {
+        // Check if property exists and is non-configurable
+        var existingFlags = $obj_get_prop_flags(obj, key);
+        if (existingFlags !== -1 && (existingFlags & 4) === 0) {
+            // Property exists and is non-configurable
+            var newVal = desc.value;
+            var oldVal = $obj_get_by_name(obj, key);
+            if (desc.get !== undefined || desc.set !== undefined) {
+                throw new TypeError("Cannot redefine property: " + key);
+            }
+            if (newVal !== undefined && newVal !== oldVal) {
+                throw new TypeError("Cannot redefine property: " + key);
+            }
+            // Allow no-op redefinition of same value
+            return obj;
+        }
         var getter = desc.get;
         var setter = desc.set;
         if (getter !== undefined || setter !== undefined) {
