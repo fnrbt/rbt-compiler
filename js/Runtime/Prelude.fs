@@ -394,7 +394,7 @@ function Array() {
     return r;
 }
 Array.isArray = function(x) { return $arr_is_array(x); };
-Array.from = function(arr, mapFn) {
+Array.from = function(arr, mapFn, thisArg) {
     var result = [];
     var iterFn = arr[Symbol.iterator];
     if (iterFn) {
@@ -403,12 +403,12 @@ Array.from = function(arr, mapFn) {
         while (true) {
             var r = iter.next();
             if (r.done) break;
-            result.push(mapFn ? mapFn(r.value, idx) : r.value);
+            result.push(mapFn ? (thisArg !== undefined ? mapFn.call(thisArg, r.value, idx) : mapFn(r.value, idx)) : r.value);
             idx = idx + 1;
         }
     } else {
         for (var j = 0; j < arr.length; j++) {
-            result.push(mapFn ? mapFn(arr[j], j) : arr[j]);
+            result.push(mapFn ? (thisArg !== undefined ? mapFn.call(thisArg, arr[j], j) : mapFn(arr[j], j)) : arr[j]);
         }
     }
     return result;
