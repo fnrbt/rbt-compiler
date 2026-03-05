@@ -1702,18 +1702,27 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allPar
 
     // The body function needs its OWN genState variable name, distinct from gsVar.
     let bodyGsVar = fresh ctx "bodyGS"
-    let bodyExtraParams : Ident list = bodyGsVar :: (cleanParms |> List.map Id.src)
+    // Use fresh parameter names for body function to avoid name collision with
+    // outer generator parameters. This prevents false boxing in closure conversion
+    // when body mutates a parameter (e.g., start = start + 1) — the body's param
+    // is a distinct ident from the outer scope's param passed by gen_next.
+    let bodyParamFresh = cleanParms |> List.map (fun p -> (p, fresh ctx ("gp_" + p)))
+    let bodyExtraParams : Ident list = bodyGsVar :: (bodyParamFresh |> List.map snd)
     let bodyParams : Ident list = [Id.gen "this"; Id.gen "genInput"] @ bodyExtraParams
     let bodyParamJsNames = bodyParams |> List.map Id.name |> Set.ofList
     let ownVarJsNames = Set.union bodyParamJsNames (Set.union bodyDeclared bodyLetConst)
     let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
-    let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
+    // Add renames so references to original param names in body resolve to fresh names
+    let bodyRenames =
+        bodyParamFresh |> List.fold (fun acc (origName, freshId) ->
+            Map.add origName freshId acc) capturedRenames
+    let capturedHlNames = bodyRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let bodyOwnVars = Set.union ownVarJsNames capturedHlNames
     let bodyFuncScope = Set.union ctx.FunctionScopeVars bodyOwnVars
     let bodyGsLabel = Id.toLabel bodyGsVar
     let bodyCtx = { ctx with
                       DeclaredVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
-                      Renames = capturedRenames
+                      Renames = bodyRenames
                       FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
                       GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
                       LoopDepth = 0
