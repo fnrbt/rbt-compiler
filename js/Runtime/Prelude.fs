@@ -1092,15 +1092,18 @@ var Object = {
             $obj_set_prop_flags(obj, key, flags);
             return obj;
         }
-        var value = desc.value;
+        var hasValue = "value" in desc;
+        var value = hasValue ? desc.value : undefined;
         // Clear accessor flags first so obj_set_prop doesn't treat this as a no-op
         if (existingFlags !== -1 && ((existingFlags & 8) !== 0 || (existingFlags & 16) !== 0)) {
             $obj_set_prop_flags(obj, key, 7);
         }
-        $obj_set_prop(obj, key, value);
-        var w = desc.writable;
-        var e2 = desc.enumerable;
-        var c2 = desc.configurable;
+        if (hasValue) {
+            $obj_set_prop(obj, key, value);
+        }
+        var w = "writable" in desc ? desc.writable : (existingFlags !== -1 ? (existingFlags & 1) !== 0 : false);
+        var e2 = "enumerable" in desc ? desc.enumerable : (existingFlags !== -1 ? (existingFlags & 2) !== 0 : false);
+        var c2 = "configurable" in desc ? desc.configurable : (existingFlags !== -1 ? (existingFlags & 4) !== 0 : false);
         var flags2 = 0;
         if (w) flags2 = flags2 + 1;
         if (e2) flags2 = flags2 + 2;
