@@ -1028,8 +1028,29 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         | EIndex(obj, idx) ->
             let (o, pre1) = compileExpr ctx obj
             let (i, pre2) = compileExpr ctx idx
+            // For arrays with numeric index, write deleted sentinel to element slot
+            let objTmp = fresh ctx "delobj"
+            let idxTmp = fresh ctx "delidx"
+            let arrResTmp = fresh ctx "delares"
+            let isArr = HL.Builtin("arr_is_array", [HL.Var objTmp])
+            let arrDelete = HL.seqList [
+                // arr_set decodes the SMI index internally
+                HL.Set(fresh ctx "_", HL.Builtin("arr_set", [HL.Var objTmp; HL.Var idxTmp; HL.Const deletedSentinel]))
+                HL.Set(arrResTmp, HL.Const(SpecialValues.trueValue()))
+            ]
             let (strKey, keyPre) = emitKeyToString ctx i
-            emitDelete o strKey (pre1 @ pre2 @ keyPre)
+            let (normalResult, normalPre) = emitDelete (HL.Var objTmp) strKey []
+            let objDelete = HL.seqList (keyPre @ normalPre @ [HL.Set(arrResTmp, normalResult)])
+            // Check: is array AND index is SMI (numeric)?
+            let isSmi = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var idxTmp; HL.Const 7L]); HL.Const 1L])
+            (HL.Var arrResTmp,
+             pre1 @ pre2 @ [
+                HL.Set(objTmp, o)
+                HL.Set(idxTmp, i)
+                HL.If(HL.Op(ICmp(W64, Ne), [isArr; HL.Const(SpecialValues.falseValue())]),
+                    HL.If(isSmi, arrDelete, objDelete),
+                    objDelete)
+             ])
         | _ ->
             let (_, pre) = compileExpr ctx operand
             (HL.Const(SpecialValues.trueValue()), pre)
