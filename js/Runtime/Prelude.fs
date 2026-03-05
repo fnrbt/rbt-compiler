@@ -874,6 +874,7 @@ var __ObjectProto = {
     },
     toString: function() {
         var self = $this_arg();
+        if (typeof self === "object" && self !== null && self.__proto__ === __DateProto) return "[object Date]";
         return $obj_tostring_tag(self);
     },
     propertyIsEnumerable: function(key) {
