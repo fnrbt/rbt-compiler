@@ -118,8 +118,10 @@ __ArrayProto.sort = function(compareFn) {
     return self;
 };
 __ArrayProto.indexOf = function(elem, fromIndex) {
-    if (fromIndex !== undefined) return $method_arr_indexOf_from($this_arg(), elem, fromIndex);
-    return $method_arr_indexOf($this_arg(), elem);
+    var self = $this_arg();
+    var start = fromIndex !== undefined ? (fromIndex < 0 ? Math.max(self.length + fromIndex, 0) : fromIndex) : 0;
+    for (var ii = start; ii < self.length; ii++) { if (self[ii] === elem) return ii; }
+    return -1;
 };
 __ArrayProto.lastIndexOf = function(elem) {
     var self = $this_arg();
