@@ -3291,30 +3291,43 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     absPtr <- fwd + QMarkers.heapBase()
                     heapTag <- load8i absPtr
                 if heapTag = 4L then
-                    // Array: return string keys "0", "1", ..., "n-1"
+                    // Array: return string keys for non-hole, non-deleted indices
                     let arrLen = (int64 (load32i absPtr)) >>> 16
-                    let arr = Arr.create arrLen
+                    // First pass: count valid (non-gap, non-deleted) elements
+                    let mutable countIdx = 0L
+                    let mutable validCount = 0L
+                    while countIdx < arrLen do
+                        let elemVal = int64 (load32i(absPtr + 8L + countIdx * 4L))
+                        // Skip undefined (3 = holes) and deleted sentinel (7)
+                        if elemVal <> 3L && elemVal <> 7L then
+                            validCount <- validCount + 1L
+                        countIdx <- countIdx + 1L
+                    let arr = Arr.create validCount
                     let arrVal = Arr.finish arr  // reserve element space
                     let mutable idx = 0L
+                    let mutable outIdx = 0L
                     while idx < arrLen do
-                        // Count digits in idx
-                        let mutable temp1 = idx
-                        let mutable digs = 1L
-                        while temp1 >= 10L do
-                            digs <- digs + 1L
-                            temp1 <- temp1 / 10L
-                        // Create string and write digits
-                        let s = Str.create digs
-                        if idx = 0L then
-                            Str.set s 0L 48L  // '0'
-                        else
-                            let mutable temp2 = idx
-                            let mutable pos = digs - 1L
-                            while temp2 > 0L do
-                                Str.set s pos (temp2 % 10L + 48L)
-                                temp2 <- temp2 / 10L
-                                pos <- pos - 1L
-                        Arr.set arr idx (Str.finish s)
+                        let elemVal2 = int64 (load32i(absPtr + 8L + idx * 4L))
+                        if elemVal2 <> 3L && elemVal2 <> 7L then
+                            // Count digits in idx
+                            let mutable temp1 = idx
+                            let mutable digs = 1L
+                            while temp1 >= 10L do
+                                digs <- digs + 1L
+                                temp1 <- temp1 / 10L
+                            // Create string and write digits
+                            let s = Str.create digs
+                            if idx = 0L then
+                                Str.set s 0L 48L  // '0'
+                            else
+                                let mutable temp2 = idx
+                                let mutable pos = digs - 1L
+                                while temp2 > 0L do
+                                    Str.set s pos (temp2 % 10L + 48L)
+                                    temp2 <- temp2 / 10L
+                                    pos <- pos - 1L
+                            Arr.set arr outIdx (Str.finish s)
+                            outIdx <- outIdx + 1L
                         idx <- idx + 1L
                     int64 arrVal
                 else

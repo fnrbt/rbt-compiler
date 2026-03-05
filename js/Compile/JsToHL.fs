@@ -973,13 +973,13 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
         // Helper: emit delete with configurable check
         // obj_get_prop_flags returns Smi-encoded flags; bit2=configurable
         // Smi(-1) = not found (allow delete), Smi(flags) where (flags & 4)=configurable
-        // In Smi encoding, configurable bit is at bit position 3 (4 << 1 = 8)
-        let configurableBitSmi = 8L // 4 << 1 in Smi encoding
+        // In Smi encoding (n << 3 | 1), configurable bit 2 is at bit position 5: 4 << 3 = 32
+        let configurableBitSmi = 32L // 4 << 3 in Smi encoding
         let emitNormalDelete o nameExpr =
             let flagsTmp = fresh ctx "dflg"
             let resultTmp = fresh ctx "delr"
             let deleteTmp = fresh ctx "del"
-            let smiNegOne = -1L // Smi(-1) = (-1 << 1) | 1 = -1
+            let smiNegOne = int64 ((-1 <<< 3) ||| 1) // Smi(-1) = -7
             (resultTmp,
              [
                 HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()));
@@ -989,6 +989,8 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
                     HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
                     HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
                         HL.seqList [
+                            // Clear non-writable flag so obj_set_prop can write the sentinel
+                            HL.Set(deleteTmp, HL.Builtin("obj_set_prop_flags", [o; nameExpr; HL.Const(int64 ((7 <<< 3) ||| 1))]));
                             HL.Set(deleteTmp, HL.Builtin("obj_set_prop", [o; nameExpr; HL.Const deletedSentinel]));
                             HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))],
                         HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))))
