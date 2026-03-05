@@ -707,7 +707,13 @@ __StringProto.startsWith = function(prefix, position) {
     }
     return $method_str_startsWith(self, prefix);
 };
-__StringProto.endsWith = function(suffix) { return $method_str_endsWith($this_arg(), suffix); };
+__StringProto.endsWith = function(suffix, endPosition) {
+    var self = $this_arg();
+    if (endPosition !== undefined) {
+        self = self.substring(0, endPosition);
+    }
+    return $method_str_endsWith(self, suffix);
+};
 __StringProto.includes = function(search, fromIndex) {
     var self = $this_arg();
     if (fromIndex !== undefined && fromIndex > 0) {
