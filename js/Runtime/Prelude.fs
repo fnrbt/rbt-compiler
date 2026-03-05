@@ -191,11 +191,6 @@ __ArrayProto.some = function(fn) {
     return false;
 };
 __ArrayProto.fill = function(value) { return $method_arr_fill($this_arg(), value); };
-__ArrayProto.at = function(idx) {
-    var self = $this_arg();
-    if (idx < 0) idx = self.length + idx;
-    return self[idx];
-};
 __ArrayProto.findLast = function(fn) {
     var self = $this_arg();
     for (var fli = self.length - 1; fli >= 0; fli--) {
@@ -661,11 +656,6 @@ __StringProto.search = function(re) {
     if (typeof re === "string") re = RegExp(re);
     return $str_search_re($this_arg(), re);
 };
-__StringProto.at = function(idx) {
-    var self = $this_arg();
-    if (idx < 0) idx = self.length + idx;
-    return self.charAt(idx);
-};
 __StringProto.concat = function() {
     var self = $this_arg();
     for (var sci = 0; sci < arguments.length; sci++) {
@@ -924,6 +914,7 @@ var Object = {
         return obj;
     },
     getPrototypeOf: function(obj) { return $obj_get_prototype(obj); },
+    setPrototypeOf: function(obj, proto) { obj.__proto__ = proto; return obj; },
     getOwnPropertyDescriptor: function(obj, key) {
         var flags = $obj_get_prop_flags(obj, key);
         if (flags === -1) return undefined;
