@@ -267,6 +267,7 @@ __ArrayProto.flat = function(depth) {
     if (depth === undefined) depth = 1;
     var result = [];
     for (var fi = 0; fi < self.length; fi++) {
+        if (!(fi in self)) continue;
         var item = self[fi];
         if (depth > 0 && $arr_is_array(item)) {
             var sub = item.flat(depth - 1);
