@@ -623,16 +623,29 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                 match elem with
                 | ESpread inner ->
                     let (e, epre) = compileExpr ctx inner
-                    // Spread: iterate inner array and push each element
+                    // Spread: convert source to array via Array.from (handles iterables),
+                    // then iterate with index/length.
                     let srcTmp = fresh ctx "src"
+                    let srcArr = fresh ctx "srcarr"
                     let srcLen = fresh ctx "srclen"
                     let srcVal = fresh ctx "srcval"
                     let srcIdx = fresh ctx "srcidx"
                     let one = HL.Const((1L <<< 3) ||| 1L)
-                    let (lenExpr, lenPre) = emitPropGet ctx (HL.Var srcTmp) "length"
-                    let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var srcTmp) (HL.Var srcIdx)
+                    // Array.from(src) — converts iterables (Set, Map, generators) to plain arrays
+                    let (arrayFromExpr, arrayFromPre) = emitGlobalVarRead ctx "Array"
+                    let arrayFromTmp = fresh ctx "arrFrom"
+                    let (fromMethod, fromPre) = emitPropGet ctx (HL.Var arrayFromTmp) "from"
+                    let fromTmp = fresh ctx "fromFn"
+                    let convertedTmp = fresh ctx "converted"
+                    let (lenExpr, lenPre) = emitPropGet ctx (HL.Var srcArr) "length"
+                    let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var srcArr) (HL.Var srcIdx)
                     pre <- pre @ epre @ [
                         HL.Set(srcTmp, e)
+                    ] @ arrayFromPre @ [
+                        HL.Set(arrayFromTmp, arrayFromExpr)
+                    ] @ fromPre @ [
+                        HL.Set(fromTmp, fromMethod)
+                        HL.Set(srcArr, HL.Call(HL.Var fromTmp, [HL.Var arrayFromTmp; HL.Var srcTmp]))
                     ] @ lenPre @ [
                         HL.Set(srcLen, lenExpr)
                         HL.Set(srcIdx, HL.Const((0L <<< 3) ||| 1L))
@@ -1303,15 +1316,26 @@ and private buildSpreadArgs (ctx: CompileCtx) (args: Expr list) : HL.Expr * HL.E
         match arg with
         | ESpread inner ->
             let (e, epre) = compileExpr ctx inner
+            // Convert source to array via Array.from (handles iterables)
             let srcTmp = fresh ctx "src"
+            let srcArr = fresh ctx "srcarr"
             let srcLen = fresh ctx "srclen"
             let srcVal = fresh ctx "srcval"
             let srcIdx = fresh ctx "srcidx"
             let one = HL.Const((1L <<< 3) ||| 1L)
-            let (lenExpr, lenPre) = emitPropGet ctx (HL.Var srcTmp) "length"
-            let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var srcTmp) (HL.Var srcIdx)
+            let (arrayFromExpr, arrayFromPre) = emitGlobalVarRead ctx "Array"
+            let arrayFromTmp = fresh ctx "arrFrom"
+            let (fromMethod, fromPre) = emitPropGet ctx (HL.Var arrayFromTmp) "from"
+            let fromTmp = fresh ctx "fromFn"
+            let (lenExpr, lenPre) = emitPropGet ctx (HL.Var srcArr) "length"
+            let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var srcArr) (HL.Var srcIdx)
             pre <- pre @ epre @ [
                 HL.Set(srcTmp, e)
+            ] @ arrayFromPre @ [
+                HL.Set(arrayFromTmp, arrayFromExpr)
+            ] @ fromPre @ [
+                HL.Set(fromTmp, fromMethod)
+                HL.Set(srcArr, HL.Call(HL.Var fromTmp, [HL.Var arrayFromTmp; HL.Var srcTmp]))
             ] @ lenPre @ [
                 HL.Set(srcLen, lenExpr)
                 HL.Set(srcIdx, HL.Const((0L <<< 3) ||| 1L))
