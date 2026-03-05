@@ -948,7 +948,10 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
     match op with
     | Neg ->
         let (e, pre) = compileExpr ctx operand
-        (HL.JsOp(JsNeg, [e]), pre)
+        // Coerce to number first (handles strings, booleans, etc.), then negate
+        let tmp = fresh ctx "neg_num"
+        let coerced = HL.Let([tmp], HL.Builtin("to_number", [e]), HL.JsOp(JsNeg, [HL.Var tmp]))
+        (coerced, pre)
     | Pos ->
         let (e, pre) = compileExpr ctx operand
         (HL.Builtin("to_number", [e]), pre)
