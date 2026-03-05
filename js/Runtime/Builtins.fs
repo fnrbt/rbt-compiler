@@ -3130,7 +3130,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 else
                                     let rawFlags = (rawSI >>> 16) &&& 0xFFL
                                     if (rawFlags &&& 0x80L) <> 0L then
-                                        int64 (mkSmi (int32 (rawFlags &&& 0x7L)))
+                                        int64 (mkSmi (int32 (rawFlags &&& 0x7FL)))
                                     else
                                         int64 (mkSmi 7)
                             else scanProps blk (bj + 1L) (j + 1L)

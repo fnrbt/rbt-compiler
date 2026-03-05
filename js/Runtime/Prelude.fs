@@ -827,8 +827,30 @@ __StringProto.repeat = function(count) {
     return result;
 };
 __StringProto.matchAll = function(regexp) {
-    // Stub: returns empty iterator (full regex global exec not yet implemented)
-    return { next: function() { return {value: undefined, done: true}; }};
+    var self = $this_arg();
+    var re;
+    if ($is_regex(regexp)) {
+        var flags = regexp.flags;
+        if (flags.indexOf("g") === -1) flags = flags + "g";
+        re = new RegExp(regexp.source, flags);
+    } else {
+        re = new RegExp(regexp, "g");
+    }
+    var matches = [];
+    var m = re.exec(self);
+    while (m !== null) {
+        matches.push(m);
+        if (m[0].length === 0) re.lastIndex = re.lastIndex + 1;
+        m = re.exec(self);
+    }
+    var idx = 0;
+    var iter = {};
+    iter.next = function() {
+        if (idx < matches.length) return {value: matches[idx++], done: false};
+        return {value: undefined, done: true};
+    };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 __StringProto.localeCompare = function(other) {
     var self = $this_arg();
@@ -1032,6 +1054,7 @@ var Object = {
             if (c) flags = flags + 4;
             if (getter !== undefined) {
                 $obj_set_prop(obj, key, getter);
+                $obj_set_prop(obj, "__get_" + key, getter);
                 flags = flags + 8;
             } else {
                 $obj_set_prop(obj, key, undefined);
@@ -1062,6 +1085,15 @@ var Object = {
     getOwnPropertyDescriptor: function(obj, key) {
         var flags = $obj_get_prop_flags(obj, key);
         if (flags === -1) return undefined;
+        if ((flags & 8) !== 0 || (flags & 16) !== 0) {
+            var desc = {
+                enumerable: (flags & 2) !== 0,
+                configurable: (flags & 4) !== 0
+            };
+            if ((flags & 8) !== 0) desc.get = $obj_get_by_name(obj, "__get_" + key);
+            if ((flags & 16) !== 0) desc.set = $obj_get_by_name(obj, "__set_" + key);
+            return desc;
+        }
         var value = $obj_get_by_name(obj, key);
         return {
             value: value,
@@ -1085,7 +1117,8 @@ var Object = {
         for (var fi2 = 0; fi2 < keys.length; fi2++) {
             var curFlags = $obj_get_prop_flags(obj, keys[fi2]);
             var enumBit = (curFlags === 7 || curFlags === -1) ? 2 : (curFlags & 2);
-            $obj_set_prop_flags(obj, keys[fi2], 0 + enumBit);
+            var accessorBits = (curFlags === 7 || curFlags === -1) ? 0 : (curFlags & 24);
+            $obj_set_prop_flags(obj, keys[fi2], 0 + enumBit + accessorBits);
         }
         $obj_prevent_extensions(obj);
         return obj;
@@ -1097,7 +1130,8 @@ var Object = {
             var curFlags2 = $obj_get_prop_flags(obj, keys[si2]);
             var writBit = (curFlags2 === 7 || curFlags2 === -1) ? 1 : (curFlags2 & 1);
             var enumBit2 = (curFlags2 === 7 || curFlags2 === -1) ? 2 : (curFlags2 & 2);
-            $obj_set_prop_flags(obj, keys[si2], writBit + enumBit2);
+            var accessorBits2 = (curFlags2 === 7 || curFlags2 === -1) ? 0 : (curFlags2 & 24);
+            $obj_set_prop_flags(obj, keys[si2], writBit + enumBit2 + accessorBits2);
         }
         $obj_prevent_extensions(obj);
         return obj;
