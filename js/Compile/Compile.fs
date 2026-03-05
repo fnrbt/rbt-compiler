@@ -3402,6 +3402,10 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
 
+    // Sync R12 (allocPtr) to context so callers see updated value
+    let allocPtrDisp2 = allocPtrOff - ctxSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp2 Reg.R12)
+
     // Return undefined (3L)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
 
@@ -3549,6 +3553,9 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
 
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+
+    // Sync R12 (allocPtr) to context so callers see updated value
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
 
     // Epilogue
     buf.Emit(X64.pop Reg.R15)
