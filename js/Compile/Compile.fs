@@ -3201,6 +3201,10 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // Restore RSP (undo all dynamic pushes)
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
 
+    // Sync R12 (allocPtr) to context so callers that reload from context see updated value
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+
     // Epilogue
     let epiloguePos = buf.Position
     buf.Emit(X64.pop Reg.R15)
@@ -3227,6 +3231,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RCX)                       // thisArg
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    // Sync R12 (allocPtr) to context
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     // Jump to epilogue
     let jmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 jmpEpilogueOffset))

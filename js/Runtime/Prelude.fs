@@ -737,6 +737,12 @@ __StringProto.matchAll = function(regexp) {
     // Stub: returns empty iterator (full regex global exec not yet implemented)
     return { next: function() { return {value: undefined, done: true}; }};
 };
+__StringProto.localeCompare = function(other) {
+    var self = $this_arg();
+    if (self < other) return -1;
+    if (self > other) return 1;
+    return 0;
+};
 __StringProto.normalize = function(form) {
     var self = $this_arg();
     if (form === undefined) form = "NFC";
@@ -948,7 +954,7 @@ var Object = {
         $obj_set_prop_flags(obj, key, flags2);
         return obj;
     },
-    getPrototypeOf: function(obj) { return $obj_get_prototype(obj); },
+    getPrototypeOf: function(obj) { return obj.__proto__; },
     setPrototypeOf: function(obj, proto) { obj.__proto__ = proto; return obj; },
     getOwnPropertyDescriptor: function(obj, key) {
         var flags = $obj_get_prop_flags(obj, key);
