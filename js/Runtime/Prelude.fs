@@ -1172,8 +1172,18 @@ var Object = {
     },
     fromEntries: function(iterable) {
         var obj = {};
-        for (var fi = 0; fi < iterable.length; fi++) {
-            obj[iterable[fi][0]] = iterable[fi][1];
+        var iterFn = iterable[Symbol.iterator];
+        if (iterFn) {
+            var iter = iterFn.call(iterable);
+            while (true) {
+                var r = iter.next();
+                if (r.done) break;
+                obj[r.value[0]] = r.value[1];
+            }
+        } else {
+            for (var fi = 0; fi < iterable.length; fi++) {
+                obj[iterable[fi][0]] = iterable[fi][1];
+            }
         }
         return obj;
     },
