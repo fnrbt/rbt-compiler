@@ -745,6 +745,10 @@ __StringProto.normalize = function(form) {
 
 var String = function(x) {
     if (x === undefined) return "undefined";
+    if (x === null) return "null";
+    if (typeof x === "object" && x !== null && typeof x.toString === "function") {
+        return x.toString();
+    }
     return $to_string(x);
 };
 String.fromCharCode = function() {
