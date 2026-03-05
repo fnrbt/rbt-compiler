@@ -1628,52 +1628,84 @@ and private parseClassDecl state =
 
     let fullBody = constructorBody'
 
+    // Rewrite super references in method bodies for child classes
+    let rewriteSuperInBody body =
+        match parentClass with
+        | Some parent ->
+            let rec rewriteSuperExpr expr =
+                match expr with
+                | ECall(EProperty(EVar "super", method), args) ->
+                    ECall(EProperty(EProperty(EProperty(EVar parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                | EProperty(EVar "super", prop) ->
+                    EProperty(EProperty(EVar parent, "prototype"), prop)
+                | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
+                | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
+                | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
+                | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
+                | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
+                | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
+                | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
+                | _ -> expr
+            let rec rewriteSuperStmt stmt =
+                match stmt with
+                | SExpr e -> SExpr(rewriteSuperExpr e)
+                | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
+                | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
+                | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
+                | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
+                | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
+                | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
+                | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
+                | _ -> stmt
+            List.map rewriteSuperStmt body
+        | None -> body
+
     // Prototype method assignments: ClassName.prototype.method = function(...) { ... }
-    // Methods go on prototype for proper inheritance (super.method(), shared proto, instanceof)
+    // Getters/setters use Object.defineProperty for proper accessor semantics
     let protoMethodStmts =
-        methods |> List.collect (fun (name, isGetter, _isSetter, parameters, body) ->
-            // Rewrite super references in method bodies for child classes
-            let body' =
-                match parentClass with
-                | Some parent ->
-                    let rec rewriteSuperExpr expr =
-                        match expr with
-                        | ECall(EProperty(EVar "super", method), args) ->
-                            ECall(EProperty(EProperty(EProperty(EVar parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
-                        | EProperty(EVar "super", prop) ->
-                            EProperty(EProperty(EVar parent, "prototype"), prop)
-                        | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
-                        | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
-                        | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
-                        | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
-                        | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
-                        | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
-                        | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
-                        | _ -> expr
-                    let rec rewriteSuperStmt stmt =
-                        match stmt with
-                        | SExpr e -> SExpr(rewriteSuperExpr e)
-                        | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
-                        | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
-                        | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
-                        | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
-                        | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
-                        | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
-                        | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
-                        | _ -> stmt
-                    List.map rewriteSuperStmt body
-                | None -> body
-            let assignStmt = SExpr(EAssign(
-                EProperty(EProperty(EVar className, "prototype"), name),
-                EFunction(None, parameters, body')
-            ))
+        let accessorMap = System.Collections.Generic.Dictionary<string, Stmt list option * (string list * Stmt list) option>()
+        let regularMethods = System.Collections.Generic.List<string * string list * Stmt list>()
+        for (name, isGetter, isSetter, parameters, body) in methods do
+            let body' = rewriteSuperInBody body
             if isGetter then
-                let flagsStmt = SExpr(EBuiltinCall("obj_set_prop_flags",
-                    [EProperty(EVar className, "prototype"); EString name; ENumber 15.0]))
-                [assignStmt; flagsStmt]
+                let prev = if accessorMap.ContainsKey(name) then accessorMap.[name] else (None, None)
+                accessorMap.[name] <- (Some body', snd prev)
+            elif isSetter then
+                let prev = if accessorMap.ContainsKey(name) then accessorMap.[name] else (None, None)
+                accessorMap.[name] <- (fst prev, Some(parameters, body'))
             else
-                [assignStmt]
-        )
+                regularMethods.Add((name, parameters, body'))
+
+        let regularStmts =
+            regularMethods |> Seq.map (fun (name, parameters, body') ->
+                SExpr(EAssign(
+                    EProperty(EProperty(EVar className, "prototype"), name),
+                    EFunction(None, parameters, body')
+                ))
+            ) |> Seq.toList
+
+        let accessorStmts =
+            accessorMap |> Seq.collect (fun kv ->
+                let name = kv.Key
+                let (getterBody, setterData) = kv.Value
+                let mutable descriptorProps = []
+                match getterBody with
+                | Some gb ->
+                    descriptorProps <- descriptorProps @ [(PropName "get", EFunction(None, [], gb))]
+                | None -> ()
+                match setterData with
+                | Some(sp, sb) ->
+                    descriptorProps <- descriptorProps @ [(PropName "set", EFunction(None, sp, sb))]
+                | None -> ()
+                descriptorProps <- descriptorProps @ [(PropName "configurable", EBool true)]
+                let defineCall = SExpr(ECall(
+                    EProperty(EVar "Object", "defineProperty"),
+                    [EProperty(EVar className, "prototype"); EString name; EObject descriptorProps]
+                ))
+                [defineCall]
+            ) |> Seq.toList
+
+        regularStmts @ accessorStmts
 
     // Static methods: emit as standalone functions ClassName$methodName
     // Register for property access rewriting
