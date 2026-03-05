@@ -771,6 +771,15 @@ String.prototype = __StringProto;
 var __ObjectProto = {
     hasOwnProperty: function(key) {
         var self = $this_arg();
+        if (Array.isArray(self)) {
+            if (key === "length") return true;
+            var idx = +key;
+            if (idx === (idx | 0) && idx >= 0 && idx < self.length) return true;
+        } else if (typeof self === "string") {
+            if (key === "length") return true;
+            var idx2 = +key;
+            if (idx2 === (idx2 | 0) && idx2 >= 0 && idx2 < self.length) return true;
+        }
         return $obj_get_prop_flags(self, key) !== -1;
     },
     toString: function() {
@@ -1488,6 +1497,25 @@ var parseFloat = function(s) {
         result = mantissa / divisor;
     } else {
         result = mantissa;
+    }
+    if (i < len && (s.charAt(i) === "e" || s.charAt(i) === "E")) {
+        i++;
+        var expNeg = false;
+        if (i < len && s.charAt(i) === "-") { expNeg = true; i++; }
+        else if (i < len && s.charAt(i) === "+") { i++; }
+        var exp = 0;
+        var expValid = false;
+        while (i < len) {
+            var ec = s.charCodeAt(i);
+            if (ec >= 48 && ec <= 57) { exp = exp * 10 + (ec - 48); expValid = true; i++; }
+            else break;
+        }
+        if (expValid) {
+            var mul = 1;
+            for (var ei = 0; ei < exp; ei++) mul = mul * 10;
+            if (expNeg) result = result / mul;
+            else result = result * mul;
+        }
     }
     if (neg) result = 0 - result;
     return result;

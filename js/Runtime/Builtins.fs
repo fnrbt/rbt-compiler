@@ -3680,6 +3680,16 @@ let createJsonWriteBuiltin () : Builtin =
                             wp <- wp + 1L
                             store16i (buf + 4L + wp * 2L) 110L |> ignore
                             wp <- wp + 1L
+                        elif ch = 9L then
+                            store16i (buf + 4L + wp * 2L) 92L |> ignore
+                            wp <- wp + 1L
+                            store16i (buf + 4L + wp * 2L) 116L |> ignore
+                            wp <- wp + 1L
+                        elif ch = 13L then
+                            store16i (buf + 4L + wp * 2L) 92L |> ignore
+                            wp <- wp + 1L
+                            store16i (buf + 4L + wp * 2L) 114L |> ignore
+                            wp <- wp + 1L
                         else
                             store16i (buf + 4L + wp * 2L) ch |> ignore
                             wp <- wp + 1L
