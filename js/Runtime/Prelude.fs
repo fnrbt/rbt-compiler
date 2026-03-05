@@ -636,7 +636,7 @@ __StringProto.replace = function(search, replacement) {
         }
         return self.substring(0, pos) + rout + self.substring(pos + search.length);
     }
-    return $method_str_replace(self, search, replacement);
+    return $method_str_replace(self, search, rep);
 };
 __StringProto.split = function(sep, limit) {
     var self = $this_arg();
