@@ -224,15 +224,23 @@ __ArrayProto.keys = function() {
 };
 __ArrayProto.values = function() {
     var self = $this_arg();
-    var r = [];
-    for (var vi = 0; vi < self.length; vi++) { r.push(self[vi]); }
-    return r;
+    var idx = 0;
+    var iter = { next: function() {
+        if (idx < self.length) { var v = self[idx]; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 __ArrayProto.entries = function() {
     var self = $this_arg();
-    var r = [];
-    for (var ei = 0; ei < self.length; ei++) { r.push([ei, self[ei]]); }
-    return r;
+    var idx = 0;
+    var iter = { next: function() {
+        if (idx < self.length) { var v = [idx, self[idx]]; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 __ArrayProto.flat = function(depth) {
     var self = $this_arg();
@@ -347,10 +355,12 @@ __ArrayProto.lastIndexOf = function(val, fromIdx) {
 __ArrayProto.keys = function() {
     var self = $this_arg();
     var idx = 0;
-    return { next: function() {
+    var iter = { next: function() {
         if (idx < self.length) { var v = idx; idx = idx + 1; return {value: v, done: false}; }
         return {value: undefined, done: true};
     }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 // Mark all __ArrayProto methods as non-enumerable — using __markNonEnum-style function
 // (the top-level loop form hangs in prelude compilation)
@@ -729,6 +739,11 @@ __StringProto.matchAll = function(regexp) {
     // Stub: returns empty iterator (full regex global exec not yet implemented)
     return { next: function() { return {value: undefined, done: true}; }};
 };
+__StringProto.normalize = function(form) {
+    var self = $this_arg();
+    if (form === undefined) form = "NFC";
+    return $bc_str_normalize(self, form);
+};
 
 var String = function(x) {
     if (x === undefined) return "undefined";
@@ -787,7 +802,7 @@ $obj_set_prop_flags(__ObjectProto, "valueOf", 5);
 
 function __forin_keys(obj) {
     if (obj === null || obj === undefined) return [];
-    var result = $obj_keys_enum(obj);
+    var result = __sortKeys($obj_keys_enum(obj));
     var cur = obj.__proto__;
     while (cur !== null && cur !== undefined) {
         var pk = $obj_keys_enum(cur);
@@ -804,17 +819,42 @@ function __forin_keys(obj) {
     return result;
 }
 
+function __sortKeys(raw) {
+    var nums = [];
+    var strs = [];
+    for (var si = 0; si < raw.length; si++) {
+        var k = raw[si];
+        var n = +k;
+        if (k !== '' && n >= 0 && n < 4294967294 && n === (n >>> 0) && ('' + n) === k) {
+            nums.push(n);
+        } else {
+            strs.push(k);
+        }
+    }
+    // Sort integer indices numerically
+    for (var a = 0; a < nums.length; a++) {
+        for (var b = a + 1; b < nums.length; b++) {
+            if (nums[b] < nums[a]) {
+                var tmp = nums[a]; nums[a] = nums[b]; nums[b] = tmp;
+            }
+        }
+    }
+    var result = [];
+    for (var ni = 0; ni < nums.length; ni++) { result.push('' + nums[ni]); }
+    for (var sj = 0; sj < strs.length; sj++) { result.push(strs[sj]); }
+    return result;
+}
 var Object = {
     __call__: function(x) { if (x === null || x === undefined) return {}; return x; },
-    keys: function(obj) { return $obj_keys_enum(obj); },
+    keys: function(obj) { return __sortKeys($obj_keys_enum(obj)); },
     values: function(obj) {
-        var ks = $obj_keys_enum(obj);
+        var ks = __sortKeys($obj_keys_enum(obj));
         var vs = [];
         for (var vi = 0; vi < ks.length; vi++) { vs.push(obj[ks[vi]]); }
         return vs;
     },
     entries: function(obj) {
-        var ks = $obj_keys_enum(obj);
+        var ks = __sortKeys($obj_keys_enum(obj));
         var es = [];
         for (var ei = 0; ei < ks.length; ei++) { es.push([ks[ei], obj[ks[ei]]]); }
         return es;
@@ -2023,7 +2063,7 @@ __ArrayProto[Symbol.iterator] = function() {
     var arr = $this_arg();
     var i = 0;
     var len = arr.length;
-    return {
+    var iter = {
         next: function() {
             if (i >= len) return { value: undefined, done: true };
             var v = arr[i];
@@ -2031,6 +2071,8 @@ __ArrayProto[Symbol.iterator] = function() {
             return { value: v, done: false };
         }
     };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 
 // Store prototypes and prebuilt objects in runtime context

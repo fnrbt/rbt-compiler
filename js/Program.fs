@@ -80,6 +80,20 @@ let ensureJitInitialized() =
             (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->
                 let ms = float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
                 Js.Compile.Compile.domFloat ms))
+        // Register String.prototype.normalize — uses .NET's built-in normalization
+        Js.Compile.Compile.registerDomBuiltin2 jit "bc_str_normalize"
+            (Js.Compile.Compile.DomBinaryDelegate(fun strBits formBits ->
+                try
+                    let s = Js.Compile.Compile.domValueToString strBits
+                    let form = Js.Compile.Compile.domValueToString formBits
+                    let normForm =
+                        match form with
+                        | "NFD" -> System.Text.NormalizationForm.FormD
+                        | "NFKC" -> System.Text.NormalizationForm.FormKC
+                        | "NFKD" -> System.Text.NormalizationForm.FormKD
+                        | _ -> System.Text.NormalizationForm.FormC // NFC is default
+                    Js.Compile.Compile.domString (s.Normalize(normForm))
+                with _ -> Js.Compile.Compile.domString ""))
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)

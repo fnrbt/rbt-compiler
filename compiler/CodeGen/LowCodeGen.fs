@@ -2613,6 +2613,7 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
 
     | LowJsOp(JsNeg), [a] ->
         // Negate: Smi fast path (2 - x) and HeapNumber float path (0.0 - x)
+        // Special case: -0 must produce HeapNumber(-0.0), not Smi(0)
         seqList [
             loadAtomTo ctx a Reg.RCX
             Instr(X64.movRegReg Reg.RDX Reg.RCX)
@@ -2620,10 +2621,31 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             LabelBlock [
                 ("smi_chk", Br(Cond.CZero(Reg.RDX), "float", "smi"))
                 ("smi", seqList [
-                    Instr(X64.movImm64 Reg.RAX 2UL)
-                    Instr(subRegReg Reg.RAX Reg.RCX)
-                    Instr(X64.truncate32 Reg.RAX)
-                    Goto "done"
+                    // Check if Smi is 0 (tagged value = 1): -0 must be HeapNumber
+                    // Subtract 1 from copy to check: (val - 1) == 0 means Smi(0)
+                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                    Instr(X64.addImm32 Reg.RAX -1) // sub 1
+                    LabelBlock [
+                        ("zero_chk", Br(Cond.CZero(Reg.RAX), "neg_zero", "smi_neg"))
+                        ("smi_neg", seqList [
+                            Instr(X64.movImm64 Reg.RAX 2UL)
+                            Instr(subRegReg Reg.RAX Reg.RCX)
+                            Instr(X64.truncate32 Reg.RAX)
+                            Goto "done_inner"
+                        ])
+                        ("neg_zero", seqList [
+                            // Allocate HeapNumber with -0.0 (sign bit set, rest zero)
+                            Instr(X64.xorRegReg Reg.RDX Reg.RDX)
+                            Instr(movMemDisp32Reg Reg.R12 0 Reg.RDX) // header: tag=0 (Number)
+                            Instr(X64.movImm64 Reg.RAX 0x8000000000000000UL) // -0.0 bits
+                            Instr(movMemDisp32Reg Reg.R12 4 Reg.RAX)
+                            Instr(X64.movRegReg Reg.RAX Reg.R12)
+                            Instr(subRegReg Reg.RAX Reg.R14)
+                            Instr(X64.addImm32 Reg.R12 16)
+                            Goto "done_inner"
+                        ])
+                        ("done_inner", Goto "done")
+                    ]
                 ])
                 ("float", seqList [
                     // HeapNumber: load float64, negate via 0.0 - x, alloc HeapNumber
