@@ -144,7 +144,9 @@ __ArrayProto.concat = function() {
 };
 __ArrayProto.forEach = function(fn) {
     var self = $this_arg();
-    for (var fi = 0; fi < self.length; fi++) { fn(self[fi], fi, self); }
+    for (var fi = 0; fi < self.length; fi++) {
+        if (fi in self) fn(self[fi], fi, self);
+    }
 };
 __ArrayProto.map = function(fn) {
     var self = $this_arg();

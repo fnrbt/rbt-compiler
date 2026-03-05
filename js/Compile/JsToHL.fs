@@ -2441,13 +2441,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 if hasCatchClause then
                     // try { BODY } catch(e) { CATCH } finally { FIN }
                     // Inner try-catch with returns transformed in both bodies
+                    // Catch variable is block-scoped — rename it to avoid conflict with outer vars
+                    let catchId = Id.gen (exnVar + "_catch")
                     let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
-                    let catchCtx = if catchLetConst.IsEmpty then ctx
-                                   else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
-                                                   FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+                    let catchCtx0 = if catchLetConst.IsEmpty then ctx
+                                    else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
+                                                    FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+                    let catchCtx = { catchCtx0 with Renames = Map.add exnVar catchId catchCtx0.Renames }
                     let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
                     HL.Try(transformReturns tryCode,
-                           [(0, [Id.src exnVar], transformReturns catchCode)], None)
+                           [(0, [catchId], transformReturns catchCode)], None)
                 else
                     // try { BODY } finally { FIN } (no catch clause)
                     transformReturns tryCode
@@ -2485,12 +2488,15 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
         | None ->
             // No finally — simple try/catch
+            // Catch variable is block-scoped — rename to avoid conflict with outer vars
+            let catchId = Id.gen (exnVar + "_catch")
             let catchLetConst = collectDirectLetConst catchBody |> Set.ofList
-            let catchCtx = if catchLetConst.IsEmpty then ctx
-                           else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
-                                           FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+            let catchCtx0 = if catchLetConst.IsEmpty then ctx
+                            else { ctx with DeclaredVars = Set.union ctx.DeclaredVars catchLetConst
+                                            FunctionScopeVars = Set.union ctx.FunctionScopeVars catchLetConst }
+            let catchCtx = { catchCtx0 with Renames = Map.add exnVar catchId catchCtx0.Renames }
             let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> wrapLetConst catchBody
-            HL.Try(tryCode, [(0, [Id.src exnVar], catchCode)], None)
+            HL.Try(tryCode, [(0, [catchId], catchCode)], None)
 
     // --- Label ---
     | SLabel(label, inner) ->
