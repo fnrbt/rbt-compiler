@@ -2196,9 +2196,14 @@ Set.prototype.clear = function() {
 };
 
 // WeakMap (non-weak, array-backed — sufficient for correctness tests)
-var WeakMap = function() {
+var WeakMap = function(entries) {
     this.__keys = [];
     this.__vals = [];
+    if (entries) {
+        for (var i = 0; i < entries.length; i++) {
+            this.set(entries[i][0], entries[i][1]);
+        }
+    }
 };
 WeakMap.prototype = {};
 WeakMap.prototype.set = function(key, value) {
@@ -2241,8 +2246,13 @@ WeakMap.prototype.delete = function(key) {
 };
 
 // WeakSet (non-weak, array-backed)
-var WeakSet = function() {
+var WeakSet = function(entries) {
     this.__items = [];
+    if (entries) {
+        for (var i = 0; i < entries.length; i++) {
+            this.add(entries[i]);
+        }
+    }
 };
 WeakSet.prototype = {};
 WeakSet.prototype.add = function(value) {
