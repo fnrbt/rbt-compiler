@@ -556,13 +556,32 @@ and private parseCall state =
             | None -> failwith "Expected property name after '.'"
         | TQuestionDot ->
             advance state |> ignore
-            match advance state with
-            | TIdent prop ->
-                let nullCheck = EBinary(StrictEq, expr, ENull)
-                let undefCheck = EBinary(StrictEq, expr, EUndefined)
-                let isNullish = EBinary(Or, nullCheck, undefCheck)
+            let nullCheck = EBinary(StrictEq, expr, ENull)
+            let undefCheck = EBinary(StrictEq, expr, EUndefined)
+            let isNullish = EBinary(Or, nullCheck, undefCheck)
+            match peek state with
+            | TIdent _ ->
+                let prop = match advance state with TIdent p -> p | _ -> ""
                 expr <- ETernary(isNullish, EUndefined, EProperty(expr, prop))
-            | _ -> failwith "Expected property name after '?.'"
+            | TLParen ->
+                // Optional call: expr?.(...args) → expr == null ? undefined : expr(args)
+                advance state |> ignore
+                let args = if check state TRParen then []
+                           else sepByUntil state TRParen TComma (fun state ->
+                               if peek state = TDotDotDot then
+                                   advance state |> ignore
+                                   ESpread(parseAssignment state)
+                               else
+                                   parseAssignment state)
+                expect state TRParen
+                expr <- ETernary(isNullish, EUndefined, ECall(expr, args))
+            | TLBracket ->
+                // Optional computed: expr?.[key] → expr == null ? undefined : expr[key]
+                advance state |> ignore
+                let index = parseExpr state
+                expect state TRBracket
+                expr <- ETernary(isNullish, EUndefined, EIndex(expr, index))
+            | _ -> failwith "Expected property name, '(' or '[' after '?.'"
         | TLBracket ->
             advance state |> ignore
             let index = parseExpr state
