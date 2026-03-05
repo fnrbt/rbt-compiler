@@ -1020,42 +1020,57 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
         expect state TRBracket
 
     | TLBrace ->
-        // Object destructuring pattern: { x, y } or { x: a, y: b } or { x = 5 } or { x: {y} }
+        // Object destructuring pattern: { x, y } or { x: a, y: b } or { x = 5 } or { x: {y} } or { x, ...rest }
         expect state TLBrace
+        let extractedKeys = ResizeArray<string>()
         while not (check state TRBrace) && not (atEnd state) do
-            match advance state with
-            | TIdent name ->
-                if matchTok state TColon then
-                    // { prop: target } where target may be nested pattern or identifier
-                    if check state TLBracket || check state TLBrace then
-                        // Nested: { prop: [a, b] } or { prop: {y} }
-                        destructTmpCounter <- destructTmpCounter + 1
-                        let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
-                        stmts.Add(makeDecl nestedTmp (EProperty(tmpExpr, name)))
-                        desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+            if check state TDotDotDot then
+                // Rest element: ...rest = Object.assign({}, tmp); delete rest.key1; delete rest.key2; ...
+                advance state |> ignore
+                match advance state with
+                | TIdent restName ->
+                    // var rest = Object.assign({}, tmp)
+                    stmts.Add(makeDecl restName (ECall(EProperty(EVar "Object", "assign"), [EObject []; tmpExpr])))
+                    // Delete already-extracted keys
+                    for key in extractedKeys do
+                        stmts.Add(SExpr(EUnary(Delete, EProperty(EVar restName, key))))
+                | _ -> failwith "Expected identifier after '...' in destructuring"
+                if not (check state TRBrace) then failwith "Rest element must be last"
+            else
+                match advance state with
+                | TIdent name ->
+                    extractedKeys.Add(name)
+                    if matchTok state TColon then
+                        // { prop: target } where target may be nested pattern or identifier
+                        if check state TLBracket || check state TLBrace then
+                            // Nested: { prop: [a, b] } or { prop: {y} }
+                            destructTmpCounter <- destructTmpCounter + 1
+                            let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
+                            stmts.Add(makeDecl nestedTmp (EProperty(tmpExpr, name)))
+                            desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                        else
+                            match advance state with
+                            | TIdent varName ->
+                                let accessExpr = EProperty(tmpExpr, name)
+                                if check state TAssign then
+                                    advance state |> ignore
+                                    let defaultExpr = parseAssignment state
+                                    for s in emitDefault makeDecl varName accessExpr defaultExpr do
+                                        stmts.Add(s)
+                                else
+                                    stmts.Add(makeDecl varName accessExpr)
+                            | _ -> failwith "Expected identifier after ':' in destructuring"
+                    elif check state TAssign then
+                        // { prop = defaultExpr } shorthand with default
+                        advance state |> ignore
+                        let defaultExpr = parseAssignment state
+                        let accessExpr = EProperty(tmpExpr, name)
+                        for s in emitDefault makeDecl name accessExpr defaultExpr do
+                            stmts.Add(s)
                     else
-                        match advance state with
-                        | TIdent varName ->
-                            let accessExpr = EProperty(tmpExpr, name)
-                            if check state TAssign then
-                                advance state |> ignore
-                                let defaultExpr = parseAssignment state
-                                for s in emitDefault makeDecl varName accessExpr defaultExpr do
-                                    stmts.Add(s)
-                            else
-                                stmts.Add(makeDecl varName accessExpr)
-                        | _ -> failwith "Expected identifier after ':' in destructuring"
-                elif check state TAssign then
-                    // { prop = defaultExpr } shorthand with default
-                    advance state |> ignore
-                    let defaultExpr = parseAssignment state
-                    let accessExpr = EProperty(tmpExpr, name)
-                    for s in emitDefault makeDecl name accessExpr defaultExpr do
-                        stmts.Add(s)
-                else
-                    // { prop } shorthand
-                    stmts.Add(makeDecl name (EProperty(tmpExpr, name)))
-            | _ -> failwith "Expected property name in destructuring pattern"
+                        // { prop } shorthand
+                        stmts.Add(makeDecl name (EProperty(tmpExpr, name)))
+                | _ -> failwith "Expected property name in destructuring pattern"
             if not (check state TRBrace) then expect state TComma
         expect state TRBrace
 
