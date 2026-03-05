@@ -561,7 +561,7 @@ and private parseCall state =
             expect state TRBracket
             expr <- EIndex(expr, index)
         | TTemplateHead _ ->
-            // Tagged template: tag`hello ${x} world` -> tag(["hello ", " world"], x)
+            // Tagged template: tag`hello ${x} world` -> tag(Object.assign(["hello"," world"],{raw:["hello"," world"]}), x)
             let headText = match advance state with TTemplateHead s -> s | _ -> ""
             let parts = ResizeArray<string>()
             let exprs = ResizeArray<Expr>()
@@ -574,12 +574,18 @@ and private parseCall state =
                 | TTemplateMiddle s -> parts.Add(s)
                 | TTemplateTail s -> parts.Add(s); finished <- true
                 | _ -> failwith "Expected template middle or tail"
-            let stringsArray = EArray(parts |> Seq.map (fun s -> EString s) |> Seq.toList)
-            expr <- ECall(expr, stringsArray :: (Seq.toList exprs))
+            let partExprs = parts |> Seq.map (fun s -> EString s) |> Seq.toList
+            let stringsArray = EArray partExprs
+            let rawProp = EObject [(PropName "raw", EArray partExprs)]
+            let stringsWithRaw = ECall(EProperty(EVar "Object", "assign"), [stringsArray; rawProp])
+            expr <- ECall(expr, stringsWithRaw :: (Seq.toList exprs))
         | TTemplateNoSub _ ->
-            // Tagged template with no substitutions: tag`hello` -> tag(["hello"])
+            // Tagged template with no substitutions: tag`hello` -> tag(Object.assign(["hello"],{raw:["hello"]}), x)
             let text = match advance state with TTemplateNoSub s -> s | _ -> ""
-            expr <- ECall(expr, [EArray [EString text]])
+            let stringsArray = EArray [EString text]
+            let rawProp = EObject [(PropName "raw", EArray [EString text])]
+            let stringsWithRaw = ECall(EProperty(EVar "Object", "assign"), [stringsArray; rawProp])
+            expr <- ECall(expr, [stringsWithRaw])
         | _ -> cont <- false
     expr
 
