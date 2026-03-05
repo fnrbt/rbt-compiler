@@ -679,12 +679,19 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         // Pre-replace EFuncAddr → EVar for outer ClosureVars so that
         // free-var analysis in convertLetRec can detect the closure variable
         // dependencies (EFuncAddr is NOT counted as a free variable).
+        // Also replace self-reference in escaping function bodies so nested
+        // closures can capture the function via the env parameter.
+        let preReplaceMap =
+            let m = ctx.ClosureVars
+            match ctx.CurrentFunc, ctx.IsEscaping with
+            | Some name, true -> Map.add name envIdent m
+            | _ -> m
         let funs, body =
-            if Map.isEmpty ctx.ClosureVars then funs, body
+            if Map.isEmpty preReplaceMap then funs, body
             else
                 let funs' = funs |> List.map (fun f ->
-                    { f with Body = preSibTerm ctx.ClosureVars f.Body })
-                let body' = preSibTerm ctx.ClosureVars body
+                    { f with Body = preSibTerm preReplaceMap f.Body })
+                let body' = preSibTerm preReplaceMap body
                 funs', body'
         if Map.isEmpty ctx.EscapingSiblingCaptures then
             convertLetRec ctx funs body
