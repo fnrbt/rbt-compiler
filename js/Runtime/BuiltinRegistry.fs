@@ -1187,12 +1187,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // Check if a value is an object type (Object/Function/Array) — used by `new` to decide
-        // whether to return constructor result or the created object
+        // whether to return constructor result or the created object.
+        // Must follow forwarding pointers (tag=7) from array push reallocation.
         define "is_ctor_result" <@ fun (value: Val) ->
             let tag = value &&& 7
             if tag = 0 then
                 if value <> 0 then
-                    let heapTag = load8i (toAbsolute value)
+                    let mutable addr = toAbsolute value
+                    let mutable heapTag = load8i addr
+                    // Follow forwarding pointers (HeapTag 7 = forwarded)
+                    while heapTag = 7L do
+                        addr <- toAbsolute (load32i (addr + 4L))
+                        heapTag <- load8i addr
                     // HeapTag 2=Object, 3=Function, 4=Array, 5=Symbol, 6=RegExp are "object" types
                     if heapTag >= 2L && heapTag <= 6L then 5 else 4  // true/false
                 else 4
