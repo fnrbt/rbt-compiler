@@ -467,7 +467,59 @@ var __NumberProto = {
         return $num_toString_radix($this_arg(), radix);
     },
     valueOf: function() { return $this_arg(); },
-    toFixed: function(n) { if (n === undefined) n = 0; return $num_toFixed($this_arg(), n); }
+    toFixed: function(n) { if (n === undefined) n = 0; return $num_toFixed($this_arg(), n); },
+    toExponential: function(fractionDigits) {
+        var x = $this_arg();
+        if (x !== x) return "NaN";
+        if (x === Infinity) return "Infinity";
+        if (x === -Infinity) return "-Infinity";
+        var neg = x < 0;
+        if (neg) x = -x;
+        if (x === 0) {
+            var z = "0";
+            if (fractionDigits !== undefined && fractionDigits > 0) {
+                z = z + ".";
+                for (var zi = 0; zi < fractionDigits; zi++) z = z + "0";
+            }
+            return (neg ? "-" : "") + z + "e+0";
+        }
+        var e = Math.floor(Math.log10(x));
+        var m = x / Math.pow(10, e);
+        if (fractionDigits === undefined) {
+            var s = "" + m;
+            return (neg ? "-" : "") + s + "e" + (e >= 0 ? "+" : "") + e;
+        }
+        var rounded = Math.round(m * Math.pow(10, fractionDigits)) / Math.pow(10, fractionDigits);
+        if (rounded >= 10) { rounded = rounded / 10; e = e + 1; }
+        var s = rounded.toFixed(fractionDigits);
+        return (neg ? "-" : "") + s + "e" + (e >= 0 ? "+" : "") + e;
+    },
+    toPrecision: function(precision) {
+        var x = $this_arg();
+        if (precision === undefined) return "" + x;
+        if (x !== x) return "NaN";
+        if (x === Infinity) return "Infinity";
+        if (x === -Infinity) return "-Infinity";
+        var neg = x < 0;
+        if (neg) x = -x;
+        if (x === 0) {
+            var z = "0";
+            if (precision > 1) {
+                z = z + ".";
+                for (var zi = 0; zi < precision - 1; zi++) z = z + "0";
+            }
+            return (neg ? "-" : "") + z;
+        }
+        var e = Math.floor(Math.log10(x));
+        var rounded = Math.round(x / Math.pow(10, e - precision + 1)) * Math.pow(10, e - precision + 1);
+        if (e >= 0 && e < precision) {
+            var fd = precision - e - 1;
+            return (neg ? "-" : "") + rounded.toFixed(fd);
+        }
+        var m = rounded / Math.pow(10, e);
+        var s = m.toFixed(precision - 1);
+        return (neg ? "-" : "") + s + "e" + (e >= 0 ? "+" : "") + e;
+    }
 };
 
 var __BooleanProto = {
