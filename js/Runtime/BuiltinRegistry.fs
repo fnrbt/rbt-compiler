@@ -3827,22 +3827,37 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 store8i (regexpAddr + assertAddr + 2L) (afterOff &&& 0xFFL) |> ignore
                         elif grpNum > 0L then
                             // Capturing group: emit SAVE for end slot
+                            // Patch GOTOs BEFORE the SAVE so alternation branches
+                            // execute the end-SAVE (needed for correct capture groups)
+                            let savePc = bpos - 16L
                             let slot = grpNum * 2L + 1L
                             store8i (regexpAddr + bpos) (3L * 4L) |> ignore  // SAVE
                             store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
                             store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
                             bpos <- bpos + 3L
-                        // Patch group-local alternation GOTOs to point to current position
-                        if fixupBaseIdxTop > 0L then
-                            fixupBaseIdxTop <- fixupBaseIdxTop - 1L
-                            let grpFixupBase = int64 (load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
-                            let mutable pi = grpFixupBase
-                            while pi < fixupTop do
-                                let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
-                                store8i (regexpAddr + gotoAddr + 1L) ((bpos - 16L) / 256L) |> ignore
-                                store8i (regexpAddr + gotoAddr + 2L) ((bpos - 16L) &&& 0xFFL) |> ignore
-                                pi <- pi + 1L
-                            fixupTop <- grpFixupBase  // remove patched entries
+                            // Patch GOTOs to SAVE position (not past it)
+                            if fixupBaseIdxTop > 0L then
+                                fixupBaseIdxTop <- fixupBaseIdxTop - 1L
+                                let grpFixupBase = int64 (load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
+                                let mutable pi = grpFixupBase
+                                while pi < fixupTop do
+                                    let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
+                                    store8i (regexpAddr + gotoAddr + 1L) (savePc / 256L) |> ignore
+                                    store8i (regexpAddr + gotoAddr + 2L) (savePc &&& 0xFFL) |> ignore
+                                    pi <- pi + 1L
+                                fixupTop <- grpFixupBase
+                        // Patch group-local alternation GOTOs for non-capturing/lookahead groups
+                        if grpNum = 0L || grpNum = 0x7F01L || grpNum = 0x7F02L then
+                            if fixupBaseIdxTop > 0L then
+                                fixupBaseIdxTop <- fixupBaseIdxTop - 1L
+                                let grpFixupBase = int64 (load32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
+                                let mutable pi = grpFixupBase
+                                while pi < fixupTop do
+                                    let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
+                                    store8i (regexpAddr + gotoAddr + 1L) ((bpos - 16L) / 256L) |> ignore
+                                    store8i (regexpAddr + gotoAddr + 2L) ((bpos - 16L) &&& 0xFFL) |> ignore
+                                    pi <- pi + 1L
+                                fixupTop <- grpFixupBase  // remove patched entries
                         // Pop group start and set atomStart so quantifiers wrap the whole group
                         if groupStartTop > 0L then
                             groupStartTop <- groupStartTop - 1L
