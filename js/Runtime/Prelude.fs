@@ -535,9 +535,15 @@ var __BooleanProto = {
 
 var __toNumber = function(x) {
     if (typeof x === "object" && x !== null) {
+        var toPrim = x[Symbol.toPrimitive];
+        if (typeof toPrim === "function") {
+            var prim = toPrim.call(x, "number");
+            if (typeof prim === "object" && prim !== null) throw new TypeError("Cannot convert object to primitive value");
+            return $to_number(prim);
+        }
         if (typeof x.valueOf === "function") {
-            var prim = x.valueOf();
-            if (typeof prim !== "object" || prim === null) return $to_number(prim);
+            var prim2 = x.valueOf();
+            if (typeof prim2 !== "object" || prim2 === null) return $to_number(prim2);
         }
         if (typeof x.toString === "function") {
             var str = x.toString();
@@ -877,8 +883,16 @@ __StringProto.normalize = function(form) {
 var String = function(x) {
     if (x === undefined) return "undefined";
     if (x === null) return "null";
-    if (typeof x === "object" && x !== null && typeof x.toString === "function") {
-        return x.toString();
+    if (typeof x === "object" && x !== null) {
+        var toPrim = x[Symbol.toPrimitive];
+        if (typeof toPrim === "function") {
+            var prim = toPrim.call(x, "string");
+            if (typeof prim === "object" && prim !== null) throw new TypeError("Cannot convert object to primitive value");
+            return $to_string(prim);
+        }
+        if (typeof x.toString === "function") {
+            return x.toString();
+        }
     }
     return $to_string(x);
 };
