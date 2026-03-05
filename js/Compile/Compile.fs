@@ -355,6 +355,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
         LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
         let gc0b = System.GC.CollectionCount(0)
         let gc1b = System.GC.CollectionCount(1)
         let gc2b = System.GC.CollectionCount(2)

@@ -213,6 +213,10 @@ type CompileCtx = {
     RestParamFunctions: System.Collections.Generic.Dictionary<string, int>
 }
 
+/// Function expression JS-visible names: maps gen ident label → original JS name
+/// E.g. "baz_42$1" → "baz" for `var f = function baz() {}`
+let private funcExprJsNames = System.Collections.Generic.Dictionary<string, string>()
+
 let private fresh (ctx: CompileCtx) (prefix: string) : Ident =
     ctx.FreshCounter.Value <- ctx.FreshCounter.Value + 1
     Id.gen (sprintf "%s_%d" prefix ctx.FreshCounter.Value)
@@ -1581,6 +1585,10 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     let funcLabel = Id.toLabel funcName
 
     ctx.FunctionParamCounts.[funcLabel] <- cleanParms.Length
+    // Record JS-visible name for function expressions (used by function.name)
+    match name with
+    | Some n -> ignore(funcExprJsNames.Remove(funcLabel)); funcExprJsNames.Add(funcLabel, n)
+    | None -> ()
     let restParamId = restParam |> Option.map Id.src
     match restParam with
     | Some _ -> ctx.RestParamFunctions.[funcLabel] <- cleanParms.Length
@@ -2825,6 +2833,12 @@ let mutable private lastFuncTableIndices: Map<string, int> = Map.empty
 
 /// Get the FuncTable indices from the last compileProgramToIR call
 let getLastFuncTableIndices () = lastFuncTableIndices
+
+/// Get JS-visible name for a function ident (used by LowerToLowIR for function.name)
+let getFuncExprJsName (label: string) : string option =
+    match funcExprJsNames.TryGetValue(label) with
+    | true, n -> Some n
+    | false, _ -> None
 
 /// Compile JS program to IR Module (functions + main)
 let compileProgramToIR (program: Program) : HL.Module =

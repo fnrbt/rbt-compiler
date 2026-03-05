@@ -66,6 +66,9 @@ let mutable private funcJsNames = System.Collections.Generic.Dictionary<Ident, s
 /// Callback to allocate a permanent string on the heap (set by js/Compile before lowering)
 let mutable allocPermanentString: (string -> int64) = fun _ -> 3L
 
+/// Callback to look up JS-visible name for function expressions (set by js/Compile)
+let mutable lookupFuncExprJsName: (string -> string option) = fun _ -> None
+
 /// Get all Linearity funcTable indices for patching after compilation
 let getLinearityFuncTableIndices() =
     linearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
@@ -809,8 +812,14 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         let hasEnv = hasThis && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0)
         funcUserParamCounts.[f.Name] <- userParams
-        // Extract JS-visible name: source names keep their name, generated names (anon) → ""
-        let jsName = match f.Name with (n, 0) -> n | _ -> ""
+        // Extract JS-visible name: source names keep their name, generated names check funcExprJsNames
+        let jsName =
+            match f.Name with
+            | (n, 0) -> n
+            | _ ->
+                match lookupFuncExprJsName (Ident.toLabel f.Name) with
+                | Some n -> n
+                | None -> ""
         funcJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
