@@ -3952,16 +3952,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             // Emit MATCH instruction
             store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
-            bpos <- bpos + 1L
 
-            // Patch alternation GOTOs to point to current position
+            // Patch alternation GOTOs to point to MATCH (before incrementing bpos past it)
             let mutable pi = 0L
             while pi < fixupTop do
                 let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
                 // Patch the GOTO target (u16 big-endian at gotoAddr+1)
-                store8i (regexpAddr + gotoAddr + 1L) (bpos >>> 8) |> ignore
-                store8i (regexpAddr + gotoAddr + 2L) (bpos &&& 0xFFL) |> ignore
+                let gotoDest = bpos - 16L  // relative PC pointing to MATCH instruction
+                store8i (regexpAddr + gotoAddr + 1L) (gotoDest / 256L) |> ignore
+                store8i (regexpAddr + gotoAddr + 2L) (gotoDest &&& 0xFFL) |> ignore
                 pi <- pi + 1L
+
+            bpos <- bpos + 1L
 
             // Fill in header
             let bcLen = bpos - 16L
