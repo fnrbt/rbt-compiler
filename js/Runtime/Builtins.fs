@@ -1275,10 +1275,12 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         store32i(rawAbsPtr + 8L + idx * 4L) (int32 value) |> ignore
                     else
                         // Extension write: guard against alloc frontier collisions.
-                        // Without this relocation step, writes can stomp later heap objects.
-                        let writePos = rawAbsPtr + 8L + idx * 4L
+                        // Check if array's current end is at the allocation frontier.
+                        // If anything was allocated after the array, we must relocate.
+                        let arrEnd = rawAbsPtr + 8L + arrLen * 4L
+                        let arrEndAligned = (arrEnd + 7L) &&& ~~~7L
                         let cur = load64i(ctxAddr + allocPtrOffset)
-                        if writePos < cur then
+                        if arrEndAligned < cur then
                             // Collision: relocate array to allocation frontier and forward old header.
                             let newLen = idx + 1L
                             let newCap = if newLen < 4L then 8L else newLen * 2L

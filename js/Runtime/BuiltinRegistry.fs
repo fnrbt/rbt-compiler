@@ -743,6 +743,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         while ci < len do
                             Arr.set newArr ci (Arr.get a ci)
                             ci <- ci + 1L
+                        // Zero gap between old length and new index (undefined sentinel = 3)
+                        while ci < i do
+                            store32i (newArr + 8L + ci * 4L) 3 |> ignore
+                            ci <- ci + 1L
                         Arr.set newArr i value
                         Arr.setLength newArr newLen
                         let newEnd = newArr + 8L + newCap * 4L
@@ -753,6 +757,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i (a + 4L) newOffset |> ignore
                     else
                         // No collision: write in place
+                        // Zero gap between old length and new index (undefined sentinel = 3)
+                        let mutable zi = len
+                        while zi < i do
+                            store32i (a + 8L + zi * 4L) 3 |> ignore
+                            zi <- zi + 1L
                         Arr.set a i value
                         Arr.setLength a (i + 1L)
                         Arr.finish a |> ignore
