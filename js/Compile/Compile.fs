@@ -354,6 +354,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
         let gc0b = System.GC.CollectionCount(0)
         let gc1b = System.GC.CollectionCount(1)
         let gc2b = System.GC.CollectionCount(2)
@@ -576,6 +577,7 @@ let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (prese
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
         LowerToLowIR.preseedIndices <- preseed
         mark "start-cps"
         let cpsProg = compileModuleToCps prog
@@ -965,6 +967,7 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.preseedIndices <- funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
         let backend = X64Backend() :> IBackend
         eprintfn "[lazy-mini] stage=cps"
         let cpsProg = compileModuleToCps prog
@@ -2249,6 +2252,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds

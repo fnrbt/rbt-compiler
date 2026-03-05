@@ -2097,6 +2097,11 @@ __markNonEnum(__StringProto);
 __markNonEnum(__NumberProto);
 __markNonEnum(__BooleanProto);
 __markNonEnum(__FunctionProto);
+Object.defineProperty(__FunctionProto, "name", { get: function() {
+    var fn = $this_arg();
+    var n = $bc_func_get_name(fn);
+    return n !== undefined ? n : "";
+}});
 __markNonEnum(__RegExpProto);
 Object.defineProperty(__RegExpProto, "source", { get: function() {
     return $regex_get_source($this_arg());

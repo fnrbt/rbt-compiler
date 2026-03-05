@@ -36,11 +36,13 @@ module ClosureLayout =
     let FuncIdxOffset = 4L
     /// Companion object pointer at offset 8 (heap-relative, or 3=undefined)
     let CompanionOffset = 8L
-    /// Captures start at offset 12
-    let CapturesOffset = 12L
+    /// Function name string offset at offset 12 (heap-relative, or 3=undefined)
+    let NameOffset = 12L
+    /// Captures start at offset 16
+    let CapturesOffset = 16L
     let captureOffset (i: int) = CapturesOffset + (int64 i * 4L)
     let size (numCaptures: int) =
-        let raw = 12L + (int64 numCaptures * 4L)
+        let raw = 16L + (int64 numCaptures * 4L)
         (raw + 7L) &&& ~~~7L  // align to 8
 
 /// FuncTable callbacks (set by js/Compile before lowering)
@@ -57,6 +59,12 @@ let mutable private linearityFuncTableIndices = System.Collections.Generic.Dicti
 
 /// Map function Ident → user-visible parameter count (for function.length)
 let mutable private funcUserParamCounts = System.Collections.Generic.Dictionary<Ident, int>()
+
+/// Map function Ident → JS name string (for function.name)
+let mutable private funcJsNames = System.Collections.Generic.Dictionary<Ident, string>()
+
+/// Callback to allocate a permanent string on the heap (set by js/Compile before lowering)
+let mutable allocPermanentString: (string -> int64) = fun _ -> 3L
 
 /// Get all Linearity funcTable indices for patching after compilation
 let getLinearityFuncTableIndices() =
@@ -408,12 +416,18 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             let allocPtrReg = fresh ctx
             let newAllocPtrReg = fresh ctx
             let smiIdx = reserveFuncTableSlot (Ident.toLabel funcName)
-            let headerVal = 3L ||| (0x42L <<< 8) ||| ((2L + int64 numCaptures) <<< 16)
+            let headerVal = 3L ||| (0x42L <<< 8) ||| ((3L + int64 numCaptures) <<< 16)
             // function.length: store user-visible param count as SMI in companion slot
             let companionVal =
                 match funcUserParamCounts.TryGetValue(funcName) with
                 | true, pc -> (int64 pc <<< 3) ||| 1L  // SMI-encoded param count
                 | false, _ -> 3L  // undefined (fallback for continuations)
+            // function.name: allocate name string on heap
+            let nameVal =
+                match funcJsNames.TryGetValue(funcName) with
+                | true, "" -> 3L  // anonymous → undefined (will show as "")
+                | true, jsName -> allocPermanentString jsName
+                | false, _ -> 3L
             // Pre-compute capture atoms
             let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
             frames.Add(fun b ->
@@ -431,7 +445,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
                                     Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
                                         Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit companionVal,
-                                            storeCaps captureAtoms b))))))))
+                                            Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal,
+                                                storeCaps captureAtoms b)))))))))
             cur <- body
 
         | LLetEnvGet(var, slot, body) ->
@@ -787,11 +802,16 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     preseedIndices <- []
     // Build function param count map for function.length support
     funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
+    // Build function name map for function.name support
+    funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     for f in prog.Functions do
         let hasThis = not (List.isEmpty f.Params) && f.Params.Head = Ident.gen "this"
         let hasEnv = hasThis && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0)
         funcUserParamCounts.[f.Name] <- userParams
+        // Extract JS-visible name: source names keep their name, generated names (anon) → ""
+        let jsName = match f.Name with (n, 0) -> n | _ -> ""
+        funcJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 

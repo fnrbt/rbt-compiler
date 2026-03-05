@@ -94,6 +94,17 @@ let ensureJitInitialized() =
                         | _ -> System.Text.NormalizationForm.FormC // NFC is default
                     Js.Compile.Compile.domString (s.Normalize(normForm))
                 with _ -> Js.Compile.Compile.domString ""))
+        // Register Function.name getter — reads name from closure heap offset 12
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_func_get_name"
+            (Js.Compile.Compile.DomUnaryDelegate(fun fnBits ->
+                let tag = fnBits &&& 7L
+                if tag <> 0L then 3L // not a heap object → undefined
+                else
+                    let heap = Js.Runtime.Heap.get()
+                    let heapBase = heap.FromSpaceBase()
+                    let absPtr = heapBase + nativeint (int32 fnBits)
+                    let nameVal = System.Runtime.InteropServices.Marshal.ReadInt32(absPtr + 12n)
+                    int64 nameVal))
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and load prelude (defines Array, Math, Promise)
