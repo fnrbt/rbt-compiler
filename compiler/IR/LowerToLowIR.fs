@@ -113,6 +113,9 @@ type LowerCtx = {
     /// When true, current function has env param (closure-converted).
     /// js_arg_count/js_args_base must adjust to exclude the env slot.
     mutable HasEnvParam: bool
+    /// Number of lambda-lifted capture params appended after regular params.
+    /// js_arg_count/js_args_base must adjust to exclude these.
+    mutable CaptureParamCount: int
     /// VRegs allocated as fallback for undefined variables (need initialization)
     UninitVRegs: ResizeArray<Low.VReg>
     /// Continuation names that are catch handlers (force to MultiLabel)
@@ -321,20 +324,25 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
         | LLetPrim(var, LBuiltin "js_arg_count", [], body) ->
             let vreg = bindVar ctx var
-            if ctx.HasEnvParam then
-                // Closure-converted function: argCount includes __env slot, subtract 1
+            let envAdj = if ctx.HasEnvParam then 1 else 0
+            let totalAdj = envAdj + ctx.CaptureParamCount
+            if totalAdj > 0 then
+                // Closure-converted/lambda-lifted function: argCount includes env + capture slots, subtract them
                 let rawReg = fresh ctx
-                frames.Add(fun b -> Low.LetJsArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit 1L], b)))
+                frames.Add(fun b -> Low.LetJsArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit (int64 totalAdj)], b)))
             else
                 frames.Add(fun b -> Low.LetJsArgCount(vreg, b))
             cur <- body
 
         | LLetPrim(var, LBuiltin "js_args_base", [], body) ->
             let vreg = bindVar ctx var
-            if ctx.HasEnvParam then
-                // Closure-converted function: skip __env slot (8 bytes)
+            let envAdj = if ctx.HasEnvParam then 8 else 0
+            let captureAdj = ctx.CaptureParamCount * 8
+            let totalBaseAdj = envAdj + captureAdj
+            if totalBaseAdj > 0 then
+                // Skip env slot and/or lambda-lifted capture params
                 let rawReg = fresh ctx
-                frames.Add(fun b -> Low.LetJsArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit 8L], b)))
+                frames.Add(fun b -> Low.LetJsArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit (int64 totalBaseAdj)], b)))
             else
                 frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
             cur <- body
@@ -653,6 +661,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()  // Fresh for nested
                 JsCallConvention = ctx.JsCallConvention
                 HasEnvParam = false
+                CaptureParamCount = 0
                 UninitVRegs = ResizeArray<Low.VReg>()
                 CatchHandlerConts = System.Collections.Generic.HashSet<string>()
                 ForceOneShotLabels = ctx.ForceOneShotLabels
@@ -810,7 +819,9 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     for f in prog.Functions do
         let hasThis = not (List.isEmpty f.Params) && Ident.isGen f.Params.Head
         let hasEnv = hasThis && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
-        let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0)
+        let fLabel = Ident.toLabel f.Name
+        let captureCount = match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0
+        let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
         funcUserParamCounts.[f.Name] <- userParams
         // Extract JS-visible name: source names keep their name, generated names check funcExprJsNames
         let jsName =
@@ -837,6 +848,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
             JsCallConvention = jsCallConvention
             HasEnvParam = false
+            CaptureParamCount = 0
             UninitVRegs = ResizeArray<Low.VReg>()
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
@@ -847,6 +859,11 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         let hasThisParam = jsCallConvention && not (List.isEmpty f.Params)
         let hasEnvParam = hasThisParam && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
         ctx.HasEnvParam <- hasEnvParam
+        let captureCount =
+            match CoreToCFG.captureParamCounts.TryGetValue(fNameLabel) with
+            | true, c -> c
+            | false, _ -> 0
+        ctx.CaptureParamCount <- captureCount
         if hasThisParam then
             // First param (this/arrowThis) gets vreg 0 (loaded from [RBP+16] by codegen prologue)
             ctx.Vars.[f.Params.Head] <- 0
@@ -874,6 +891,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
         JsCallConvention = jsCallConvention
         HasEnvParam = false
+        CaptureParamCount = 0
         UninitVRegs = ResizeArray<Low.VReg>()
         CatchHandlerConts = scanCatchHandlers prog.Main
         ForceOneShotLabels = forceOneShotLabels

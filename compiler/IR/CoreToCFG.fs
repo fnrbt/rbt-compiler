@@ -8,6 +8,10 @@ open Js.IR.Types
 open Js.IR.CfgIR
 open Js.IR.Ident
 
+/// Maps function label → number of lambda-lifted capture params.
+/// Set during CoreToCFG conversion, read by LowerToLowIR to adjust js_arg_count/js_args_base.
+let mutable captureParamCounts: System.Collections.Generic.Dictionary<string, int> = System.Collections.Generic.Dictionary()
+
 module C = Js.IR.Core
 
 // ============================================================================
@@ -609,11 +613,17 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         | None ->
             let resolvedFunc = resolveFunc ctx func
             let argAtoms = args |> List.map (exprToAtom ctx)
-            // Lambda-lifted functions get their captures appended as extra args
+            // Lambda-lifted functions get their captures inserted right after thisArg.
+            // This matches the param order: [this, capture0, capture1, ..., userArgs...]
+            // so that captures bind to the correct vregs.
             match Map.tryFind func ctx.LambdaLifted with
             | Some captures ->
                 let captureAtoms = captures |> List.map (fun c -> AVar c)
-                bb.Emit(SCall(r, resolvedFunc, argAtoms @ captureAtoms))
+                match argAtoms with
+                | thisAtom :: userArgs ->
+                    bb.Emit(SCall(r, resolvedFunc, thisAtom :: captureAtoms @ userArgs))
+                | [] ->
+                    bb.Emit(SCall(r, resolvedFunc, captureAtoms))
             | None ->
                 bb.Emit(SCall(r, resolvedFunc, argAtoms))
     | C.ECall(addr, args) ->
@@ -866,6 +876,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Params = f.Params
                 Blocks = innerBb.GetBlocks()
                 Entry = entryId
+                CaptureCount = 0
             })
 
         // Determine which capturable functions can be inlined as dispatch blocks.
@@ -969,7 +980,10 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Params = f.Params @ captures
                 Blocks = innerBb.GetBlocks()
                 Entry = entryId
+                CaptureCount = captures.Length
             })
+            if captures.Length > 0 then
+                captureParamCounts.[Ident.toLabel uniqueName] <- captures.Length
 
         let capExtRenames =
             capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
@@ -1001,6 +1015,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 Params = f.Params
                 Blocks = innerBb.GetBlocks()
                 Entry = entryId
+                CaptureCount = 0
             })
 
         // Handle remaining capturable functions with inline dispatch
@@ -1170,9 +1185,11 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     { Name = f.Name
       Params = f.Params
       Blocks = bb.GetBlocks()
-      Entry = entryId }
+      Entry = entryId
+      CaptureCount = 0 }
 
 let convert (m: C.Module) : CoreModule =
+    captureParamCounts <- System.Collections.Generic.Dictionary()
     let gen = FreshGen()
     let extras = ResizeArray<CoreFunDef>()
     let bb = BlockBuilder(gen)

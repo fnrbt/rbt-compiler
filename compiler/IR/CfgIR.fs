@@ -101,6 +101,9 @@ type CoreFunDef = {
     Params: Var list
     Blocks: CoreBlock list
     Entry: BlockId
+    /// Number of trailing params that are lambda-lifted captures (not user args).
+    /// js_arg_count/js_args_base must skip these.
+    CaptureCount: int
 }
 
 type CoreModule = {
