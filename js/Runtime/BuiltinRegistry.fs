@@ -1187,6 +1187,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else 4
         @>
 
+        // Check if a value is an object type (Object/Function/Array) — used by `new` to decide
+        // whether to return constructor result or the created object
+        define "is_ctor_result" <@ fun (value: Val) ->
+            let tag = value &&& 7
+            if tag = 0 then
+                if value <> 0 then
+                    let heapTag = load8i (toAbsolute value)
+                    // HeapTag 2=Object, 3=Function, 4=Array are "object" types
+                    if heapTag >= 2L && heapTag <= 4L then 5 else 4  // true/false
+                else 4
+            else 4
+        @>
+
         // Check if a RegExp has the global flag (flag bit 0)
         define "regex_is_global" <@ fun (value: Val) ->
             let tag = value &&& 7

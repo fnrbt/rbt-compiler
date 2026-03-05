@@ -1435,13 +1435,11 @@ and private compileNew (ctx: CompileCtx) (ctor: Expr) (args: Expr list) : HL.Exp
         HL.Set(protoTmp, protoExpr)
         HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
         HL.Set(ctorResultTmp, HL.Call(HL.Var ctorTmp, [HL.Var newObjTmp] @ argExprs))
-        // If constructor returned a heap object (tag=000, non-zero), use it; otherwise use newObj
-        // Use HL.If as expression (not HL.Set inside branches) to avoid free-var issues in closure convert
+        // If constructor returned a non-primitive object (Object/Function/Array), use it;
+        // otherwise use newObj. Primitives (strings, numbers) are ignored per JS spec.
         HL.Set(resultTmp,
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var ctorResultTmp; HL.Const 7L]); HL.Const 0L]),
-                HL.If(HL.Op(ICmp(W64, Ne), [HL.Var ctorResultTmp; HL.Const 0L]),
-                    HL.Var ctorResultTmp,
-                    HL.Var newObjTmp),
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
+                HL.Var ctorResultTmp,
                 HL.Var newObjTmp))
     ])
 
