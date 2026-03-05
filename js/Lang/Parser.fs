@@ -1783,8 +1783,9 @@ and private parseClassBody state className =
         let methodNames = staticMethods |> List.map (fun (n, _, _, _, _) -> n) |> Set.ofList
         state.StaticMethods <- Map.add className methodNames state.StaticMethods
     let staticStmts =
-        staticMethods |> List.map (fun (name, _, _, parameters, body) ->
-            SFunction(className + "$" + name, parameters, body)
+        staticMethods |> List.collect (fun (name, _, _, parameters, body) ->
+            [SFunction(className + "$" + name, parameters, body)
+             SExpr(EAssign(EProperty(EVar className, name), EVar(className + "$" + name)))]
         )
 
     // Set up prototype chain for inheritance
@@ -1793,9 +1794,18 @@ and private parseClassBody state className =
         | Some parent ->
             // B.prototype = Object.create(A.prototype)
             // This ensures: (new B()) instanceof A === true
-            [SExpr(EAssign(
-                EProperty(EVar className, "prototype"),
-                ECall(EProperty(EVar "Object", "create"), [EProperty(EVar parent, "prototype")])))]
+            let protoChain =
+                [SExpr(EAssign(
+                    EProperty(EVar className, "prototype"),
+                    ECall(EProperty(EVar "Object", "create"), [EProperty(EVar parent, "prototype")])))]
+            // Copy parent's static methods onto child class
+            let parentStaticCopies =
+                match Map.tryFind parent state.StaticMethods with
+                | Some methods ->
+                    methods |> Set.toList |> List.map (fun m ->
+                        SExpr(EAssign(EProperty(EVar className, m), EVar(parent + "$" + m))))
+                | None -> []
+            protoChain @ parentStaticCopies
         | None -> []
 
     let allStmts =
