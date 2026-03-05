@@ -2251,6 +2251,13 @@ var Reflect = {
     apply: function(target, thisArg, args) {
         return $fn_apply(target, thisArg, args);
     },
+    construct: function(target, args, newTarget) {
+        if (newTarget === undefined) newTarget = target;
+        var obj = Object.create(newTarget.prototype || Object.prototype);
+        var result = $fn_apply(target, obj, args);
+        if (typeof result === "object" && result !== null) return result;
+        return obj;
+    },
     getPrototypeOf: function(target) {
         return target.__proto__;
     },
