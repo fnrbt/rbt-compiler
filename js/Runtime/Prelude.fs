@@ -1067,7 +1067,7 @@ var RegExp = function(pattern, flags) {
 
 var JSON = {
     stringify: function(x, replacer, space) {
-        if (replacer === undefined && space === undefined) return $json_stringify(x);
+        if (replacer === undefined && space === undefined && (x === null || typeof x !== "object" || typeof x.toJSON !== "function")) return $json_stringify(x);
         var indent = "";
         if (typeof space === "number") {
             for (var si = 0; si < space; si++) indent = indent + " ";
@@ -1075,6 +1075,7 @@ var JSON = {
             indent = space;
         }
         function ser(key, val, depth) {
+            if (val !== null && typeof val === "object" && typeof val.toJSON === "function") val = val.toJSON(key);
             if (typeof replacer === "function") val = replacer(key, val);
             if (val === undefined || typeof val === "function") return undefined;
             if (val === null) return "null";
