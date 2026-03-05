@@ -376,7 +376,10 @@ __ArrayProto.keys = function() {
 function Array() {
     var n = arguments[0];
     if (arguments.length === 0) return [];
-    if (arguments.length === 1 && typeof n === 'number') return $arr_alloc(n);
+    if (arguments.length === 1 && typeof n === 'number') {
+        if (n < 0 || n !== (n >>> 0)) throw new RangeError("Invalid array length");
+        return $arr_alloc(n);
+    }
     var r = [];
     for (var i = 0; i < arguments.length; i++) { r.push(arguments[i]); }
     return r;
