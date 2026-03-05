@@ -876,6 +876,9 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let deletedSentinel = Js.Value.Tagged.Tag.Reserved2
         let isDeleted = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var valTmp; HL.Const 0xFFFFFFFFL]); HL.Const deletedSentinel])
         let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
+        // Fallback: IC-based get handles array indices and proto chain.
+        // Note: undefined values in arrays (from holes or explicit) are treated as "not found"
+        // by this fallback — an acceptable trade-off since proper hole tracking isn't implemented.
         let protoResult = HL.If(isDeleted, HL.Const(SpecialValues.falseValue()),
                             HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue())))
         let normalPath = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),

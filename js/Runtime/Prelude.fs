@@ -1891,6 +1891,13 @@ URIError.prototype.constructor = URIError;
 var EvalError = function(msg) { this.name = "EvalError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
 EvalError.prototype = Object.create(Error.prototype);
 EvalError.prototype.constructor = EvalError;
+Error.prototype.toString = function() {
+    var name = this.name !== undefined ? this.name : "Error";
+    var msg = this.message !== undefined ? this.message : "";
+    if (name === "") return msg;
+    if (msg === "") return name;
+    return name + ": " + msg;
+};
 
 // Map constructor (simple array-backed implementation)
 var Map = function(entries) {
