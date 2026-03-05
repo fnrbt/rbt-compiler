@@ -765,6 +765,17 @@ String.fromCodePoint = function() {
     }
     return result;
 };
+String.raw = function(strings) {
+    var raw = strings.raw;
+    var result = "";
+    for (var i = 0; i < raw.length; i++) {
+        result = result + raw[i];
+        if (i + 1 < arguments.length) {
+            result = result + arguments[i + 1];
+        }
+    }
+    return result;
+};
 String.prototype = __StringProto;
 
 var __ObjectProto = {
