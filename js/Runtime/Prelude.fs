@@ -493,20 +493,20 @@ __StringProto.replace = function(search, replacement) {
     if ($is_regex(search)) {
         var isGlobal = $regex_is_global(search);
         var result = "";
-        var remaining = self;
-        var offset = 0;
+        var lastEnd = 0;
         for (;;) {
-            var pos = $str_search_re(remaining, search);
-            if (pos < 0) { result = result + remaining; break; }
-            var m = $regex_exec_from(search, remaining, 0);
-            if (m === null) { result = result + remaining; break; }
+            var m = $regex_exec_from(search, self, lastEnd);
+            if (m === null) { result = result + self.substring(lastEnd); break; }
             var matched = m[0];
             var mlen = matched.length;
-            result = result + remaining.substring(0, pos);
+            // Find position: indexOf from lastEnd. For zero-width matches use lastEnd.
+            var pos = mlen > 0 ? self.indexOf(matched, lastEnd) : lastEnd;
+            if (pos < lastEnd) pos = lastEnd; // safety
+            result = result + self.substring(lastEnd, pos);
             if (typeof replacement === 'function') {
                 var args = [matched];
                 for (var gi = 1; gi < m.length; gi++) args.push(m[gi]);
-                args.push(offset + pos);
+                args.push(pos);
                 args.push(self);
                 result = result + replacement.apply(undefined, args);
             } else {
@@ -518,8 +518,8 @@ __StringProto.replace = function(search, replacement) {
                     if (r.charCodeAt(ri) === 36 && ri + 1 < r.length) {
                         var nc = r.charCodeAt(ri + 1);
                         if (nc === 38) { rout = rout + matched; ri = ri + 2; }
-                        else if (nc === 96) { rout = rout + self.substring(0, offset + pos); ri = ri + 2; }
-                        else if (nc === 39) { rout = rout + remaining.substring(pos + mlen); ri = ri + 2; }
+                        else if (nc === 96) { rout = rout + self.substring(0, pos); ri = ri + 2; }
+                        else if (nc === 39) { rout = rout + self.substring(pos + mlen); ri = ri + 2; }
                         else if (nc >= 49 && nc <= 57) {
                             var gn = nc - 48;
                             if (ri + 2 < r.length && r.charCodeAt(ri + 2) >= 48 && r.charCodeAt(ri + 2) <= 57) {
@@ -540,14 +540,12 @@ __StringProto.replace = function(search, replacement) {
             }
             if (mlen === 0) {
                 // Zero-width match: include current char and advance by 1
-                if (pos < remaining.length) result = result + remaining.charAt(pos);
-                remaining = remaining.substring(pos + 1);
-                offset = offset + pos + 1;
+                if (pos < self.length) result = result + self.charAt(pos);
+                lastEnd = pos + 1;
             } else {
-                remaining = remaining.substring(pos + mlen);
-                offset = offset + pos + mlen;
+                lastEnd = pos + mlen;
             }
-            if (!isGlobal) { result = result + remaining; break; }
+            if (!isGlobal) { result = result + self.substring(lastEnd); break; }
         }
         return result;
     }
@@ -780,6 +778,7 @@ var __ObjectProto = {
             var idx2 = +key;
             if (idx2 === (idx2 | 0) && idx2 >= 0 && idx2 < self.length) return true;
         }
+        if (typeof key !== "string") key = "" + key;
         return $obj_get_prop_flags(self, key) !== -1;
     },
     toString: function() {
