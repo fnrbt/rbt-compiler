@@ -649,7 +649,30 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr ctx))
     | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (rewriteExpr ctx))
     | C.TTry(body, exnVar, handler) ->
-        C.TTry(rewriteTerm ctx body, exnVar, rewriteTerm ctx handler)
+        // Track boxing introduced by the try body (e.g., from a LetRec with
+        // mutable captured variables). The handler also needs to see this boxing,
+        // otherwise it reads stale unboxed copies of variables mutated in the body.
+        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
+        let body1 = rewriteTerm ctx body
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (savedKeys.Contains kv.Key) then
+                    yield (kv.Key, kv.Value) ]
+        if newBoxEntries.IsEmpty then
+            C.TTry(body1, exnVar, rewriteTerm ctx handler)
+        else
+            // Boxing was introduced inside the try body. Both body and handler
+            // need to share the same box variables. Pre-allocate boxes before
+            // the TTry and re-rewrite both with the updated context (so
+            // convertLetRec won't redundantly re-box, since vars are already
+            // in BoxedVars).
+            let updatedBoxed = newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
+            let updatedCtx = { ctx with BoxedVars = updatedBoxed }
+            let body2 = rewriteTerm updatedCtx body
+            let handler' = rewriteTerm updatedCtx handler
+            let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
+            C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
     | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
     | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
     | C.TLetRec(funs, body) ->
