@@ -234,9 +234,13 @@ __ArrayProto.reduceRight = function(fn, init) {
 };
 __ArrayProto.keys = function() {
     var self = $this_arg();
-    var r = [];
-    for (var ki = 0; ki < self.length; ki++) { r.push(ki); }
-    return r;
+    var idx = 0;
+    var iter = { next: function() {
+        if (idx < self.length) { var v = idx; idx = idx + 1; return {value: v, done: false}; }
+        return {value: undefined, done: true};
+    }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 __ArrayProto.values = function() {
     var self = $this_arg();
@@ -1958,7 +1962,7 @@ Map.prototype.entries = function() {
     var keys = this.__keys;
     var vals = this.__vals;
     var idx = 0;
-    return { next: function() {
+    var iter = { next: function() {
         if (idx < keys.length) {
             var pair = [keys[idx], vals[idx]];
             idx = idx + 1;
@@ -1966,23 +1970,29 @@ Map.prototype.entries = function() {
         }
         return {value: undefined, done: true};
     }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 Map.prototype[Symbol.iterator] = function() { return this.entries(); };
 Map.prototype.keys = function() {
     var keys = this.__keys;
     var idx = 0;
-    return { next: function() {
+    var iter = { next: function() {
         if (idx < keys.length) { var v = keys[idx]; idx = idx + 1; return {value: v, done: false}; }
         return {value: undefined, done: true};
     }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 Map.prototype.values = function() {
     var vals = this.__vals;
     var idx = 0;
-    return { next: function() {
+    var iter = { next: function() {
         if (idx < vals.length) { var v = vals[idx]; idx = idx + 1; return {value: v, done: false}; }
         return {value: undefined, done: true};
     }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 Map.prototype.clear = function() {
     this.__keys = [];
@@ -2044,19 +2054,23 @@ Set.prototype.forEach = function(fn) {
 Set.prototype.values = function() {
     var items = this.__items;
     var idx = 0;
-    return { next: function() {
+    var iter = { next: function() {
         if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: v, done: false}; }
         return {value: undefined, done: true};
     }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 Set.prototype.keys = function() { return this.values(); };
 Set.prototype.entries = function() {
     var items = this.__items;
     var idx = 0;
-    return { next: function() {
+    var iter = { next: function() {
         if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: [v, v], done: false}; }
         return {value: undefined, done: true};
     }};
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
 };
 Set.prototype[Symbol.iterator] = function() { return this.values(); };
 Set.prototype.clear = function() {
