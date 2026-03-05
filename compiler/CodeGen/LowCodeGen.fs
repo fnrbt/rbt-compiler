@@ -2134,7 +2134,14 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX 1)
                 ])
-                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_is_heap"))
+                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "a_smi_check_b", "a_is_heap"))
+                // a is Smi, b must be heap (tag 0). Check b's heap tag is Number (0).
+                ("a_smi_check_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                ("a_smi_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "false"))
                 // a is heap: read heap tag (byte 0 of header)
                 ("a_is_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
@@ -2150,7 +2157,20 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("a_num_chk", seqList [
                     Instr(X64.addImm32 Reg.RDX 1)
                 ])
-                ("a_is_num", Br(Cond.CZero(Reg.RDX), "float", "false"))
+                ("a_is_num", Br(Cond.CZero(Reg.RDX), "a_num_check_b", "false"))
+                // a is Number. b could be Smi (tag 1) → float, or heap → check heap tag
+                ("a_num_check_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("a_num_b_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_num_b_heap"))
+                // b is heap. Check b's heap tag is Number (0).
+                ("a_num_b_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                ("a_num_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "false"))
                 // a is string. Check if b is also a string.
                 ("str_check_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
@@ -2322,7 +2342,14 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX 1)
                 ])
-                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_is_heap"))
+                ("a_tag", Br(Cond.CNotZero(Reg.RDX), "a_smi_check_b", "a_is_heap"))
+                // a is Smi, b must be heap. Check b's heap tag is Number (0).
+                ("a_smi_check_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                ("a_smi_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "true"))
                 ("a_is_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(X64.addRegReg Reg.RDX Reg.R14)
@@ -2334,7 +2361,20 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 ("a_num_chk", seqList [
                     Instr(X64.addImm32 Reg.RDX 1)
                 ])
-                ("a_is_num", Br(Cond.CZero(Reg.RDX), "float", "true"))
+                ("a_is_num", Br(Cond.CZero(Reg.RDX), "a_num_check_b", "true"))
+                // a is Number. b could be Smi (tag 1) → float, or heap → check heap tag
+                ("a_num_check_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 1)
+                ])
+                ("a_num_b_tag", Br(Cond.CNotZero(Reg.RDX), "float", "a_num_b_heap"))
+                // b is heap. Check b's heap tag is Number (0).
+                ("a_num_b_heap", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                ])
+                ("a_num_b_numchk", Br(Cond.CZero(Reg.RDX), "float", "true"))
                 ("str_check_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX 1)
