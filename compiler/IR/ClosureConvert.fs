@@ -658,7 +658,32 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
             C.TSeq(hoistStmts, C.TIf(rewriteExpr ctx cond, thn', els'))
     | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
-    | C.TLoop body -> C.TLoop(rewriteTerm ctx body)
+    | C.TLoop body ->
+        // Track box allocations created inside the loop body.
+        // If a TLetRec inside the body boxes a variable, the AllocBox must be
+        // hoisted BEFORE the loop (not inside it) so:
+        //   1. The box is allocated once, not every iteration
+        //   2. The loop condition and all body code read/write through the box
+        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
+        let body' = rewriteTerm ctx body
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (savedKeys.Contains kv.Key) then
+                    yield (kv.Key, kv.Value) ]
+        if newBoxEntries.IsEmpty then
+            C.TLoop(body')
+        else
+            // New boxing was introduced inside the loop. We need to:
+            // 1. Hoist AllocBox before the loop
+            // 2. Re-process the body with updated BoxedVars so ALL references
+            //    (including the loop condition) go through the box
+            let updatedCtx =
+                newBoxEntries |> List.fold (fun c (origVar, boxName) ->
+                    { c with BoxedVars = Map.add origVar boxName c.BoxedVars }) ctx
+            let body'' = rewriteTerm updatedCtx body
+            let hoistStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
+            C.TSeq(hoistStmts, C.TLoop(body''))
     | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr ctx))
     | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (rewriteExpr ctx))
     | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr ctx))
