@@ -865,18 +865,24 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
             // Convert truthy/falsy result to boolean
             HL.Set(resTmp, HL.JsOp(JsNot, [HL.JsOp(JsNot, [HL.Var proxyHasResultTmp])]))
         ]
-        // Normal path: obj_get_prop_flags + prototype chain fallback
+        // Normal path: walk prototype chain checking obj_get_prop_flags at each level
         let flagsTmp = fresh ctx "inflags"
-        let flagsExpr = HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; strKey])
         let notFoundSmi = int64 ((-1 <<< 3) ||| 1) // Smi(-1) = -7
-        let isOwn = HL.Op(ICmp(W64, Ne), [HL.Var flagsTmp; HL.Const notFoundSmi])
-        let valTmp = fresh ctx "inval"
-        let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
-        let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
-        let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
-        let normalPath = HL.seqList [HL.Set(flagsTmp, flagsExpr)
-                                     HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
-                                           HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))]
+        let curObjTmp = fresh ctx "incur"
+        let (protoExpr, protoPre) = emitPropGet ctx (HL.Var curObjTmp) "__proto__"
+        let protoTmp = fresh ctx "inproto"
+        // Loop condition: curObj is a heap object (tag=0 and non-zero)
+        let isHeapObj = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var curObjTmp; HL.Const 7L]); HL.Const 0L])
+        let isNonNull = HL.Op(ICmp(W64, Ne), [HL.Var curObjTmp; HL.Const 0L])
+        let loopBody = HL.seqList [
+            HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [HL.Var curObjTmp; strKey]))
+            HL.If(HL.Op(ICmp(W64, Ne), [HL.Var flagsTmp; HL.Const notFoundSmi]),
+                HL.seqList [HL.Set(resTmp, HL.Const(SpecialValues.trueValue())); HL.Break(0, [])],
+                HL.seqList (protoPre @ [HL.Set(protoTmp, protoExpr); HL.Set(curObjTmp, HL.Var protoTmp)]))
+        ]
+        let normalPath = HL.seqList [
+            HL.Set(curObjTmp, HL.Var objTmp)
+            HL.whileLoop (HL.If(isHeapObj, isNonNull, HL.Const 0L)) loopBody]
         let isSentinel = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var proxyCheckTmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L])
         let fullCheck = HL.If(isSentinel, proxyPath, normalPath)
         (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @
