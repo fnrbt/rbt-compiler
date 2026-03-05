@@ -3903,15 +3903,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     cj <- cj + 1L
                                 ci <- ci + 1L
                             if unbounded = 1L then
-                                // {n,}: after mandatory copies, add + loop on last copy
-                                let lastBodyStart = bpos
-                                // Copy body once more for the loop iteration
-                                let mutable cj = 0L
-                                while cj < atomLen do
-                                    store8i (regexpAddr + bpos) (load8i(regexpAddr + atomStart + cj)) |> ignore
-                                    bpos <- bpos + 1L
-                                    cj <- cj + 1L
-                                // Append SPLIT (like + quantifier)
+                                // {n,}: after mandatory copies, add SPLIT that loops back
+                                // to the last body copy (which starts at bpos - atomLen)
+                                let lastBodyStart = bpos - atomLen
+                                // Append SPLIT (like + quantifier on last copy)
                                 store8i (regexpAddr + bpos) (2L * 4L) |> ignore  // SPLIT
                                 let bodyPc = lastBodyStart - 16L
                                 let afterPc = bpos + 5L - 16L
