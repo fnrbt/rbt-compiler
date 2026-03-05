@@ -2159,6 +2159,10 @@ Object.defineProperty(__RegExpProto, "ignoreCase", { get: function() {
 Object.defineProperty(__RegExpProto, "multiline", { get: function() {
     return ($regex_get_flags_bits($this_arg()) & 4) !== 0;
 }});
+Object.defineProperty(__RegExpProto, "lastIndex", {
+    get: function() { return $regex_get_last_index($this_arg()); },
+    set: function(v) { $regex_set_last_index($this_arg(), v); }
+});
 __markNonEnum(__DateProto);
 
 // String iterator for for...of

@@ -4520,6 +4520,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 allocPtrSet scratch |> ignore
                 if found = 0L then tryPos <- tryPos + 1L
 
+            if found = 0L && flags &&& 1L <> 0L then
+                store32i (re + 4L) 0 |> ignore  // reset lastIndex on failure for global regex
             if found = 1L then 5 else 4
         @>
 

@@ -1661,6 +1661,18 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 value
             else
 
+            // RegExp (tag=6): handle lastIndex directly, ignore other property sets
+            if headerTag = 6L then
+                let sr = Str.open_ (int32 nameStr)
+                let srLen = Str.length sr
+                // Check for "lastIndex" (9 chars)
+                if srLen = 9L && Str.get sr 0L = 108L && Str.get sr 1L = 97L && Str.get sr 2L = 115L && Str.get sr 3L = 116L && Str.get sr 4L = 73L && Str.get sr 5L = 110L && Str.get sr 6L = 100L && Str.get sr 7L = 101L && Str.get sr 8L = 120L then
+                    // Store lastIndex: untag SMI value and write to offset 4
+                    let idx = if value &&& 7L = 1L then value >>> 3 else 0L
+                    store32i (rawAbsPtr + 4L) (int32 idx) |> ignore
+                value
+            else
+
             // 1. Hash the string property name (FNV-1a)
             let s = Str.open_ (int32 nameStr)
             let strLen = Str.length s
