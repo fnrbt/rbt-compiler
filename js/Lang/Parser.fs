@@ -248,12 +248,19 @@ and private parseObjectLiteral state =
             if matchTok state TDotDotDot then
                 (PropSpread, parseAssignment state)
             elif peek state = TLBracket then
-                // Computed property name: { [expr]: value }
+                // Computed property name: { [expr]: value } or { [expr]() { ... } }
                 advance state |> ignore  // consume [
                 let keyExpr = parseAssignment state
                 expect state TRBracket
-                expect state TColon
-                (PropExpr keyExpr, parseAssignment state)
+                if peek state = TLParen then
+                    // Computed method shorthand: { [expr]() { ... } }
+                    let (parameters, defaultStmts) = parseParametersWithDefaults state
+                    let body = parseBlock state
+                    let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+                    (PropExpr keyExpr, EFunction(None, parameters', body'))
+                else
+                    expect state TColon
+                    (PropExpr keyExpr, parseAssignment state)
             else
                 let name =
                     match peek state with
