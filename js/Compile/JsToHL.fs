@@ -2249,33 +2249,48 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let switchTmp = fresh ctx "switch"
         let savedLoopDepth = ctx.LoopDepth
         let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
-        // Compile switch as Block + if-chain with fall-through.
-        // Each case (including default) is kept in natural order.
-        // Fall-through: once matched=true, all subsequent bodies execute.
-        let matchedFlag = fresh ctx "matched"
-        let caseParts =
-            cases |> List.collect (fun case ->
-                let caseBody = case.Body |> List.map (compileStmt ctx) |> HL.seqList
+        // Compile switch as Block with two-phase approach for correct default handling.
+        // Two-phase switch: first find which case index matches, then execute
+        // bodies from that index onward (for fall-through). This correctly handles
+        // default in the middle — all cases are checked before falling back to default.
+        let matchIdx = fresh ctx "midx"
+        let defaultIdx = cases |> List.tryFindIndex (fun c -> c.Test.IsNone)
+        let numCases = List.length cases
+        // Phase 1: find which case index to start executing from
+        let idxChecks =
+            cases |> List.mapi (fun i case ->
                 match case.Test with
                 | Some test ->
                     let (t, tpre) = compileExpr ctx test
-                    // Check: if not yet matched and test passes, set matched
-                    let check = HL.seqList(tpre @ [
-                        HL.If(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
-                            HL.Set(matchedFlag, HL.Const(SpecialValues.trueValue())),
+                    tpre @ [
+                        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchIdx; HL.Const(int64 numCases <<< 1 ||| 1L)]),
+                            HL.If(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
+                                HL.Set(matchIdx, HL.Const(int64 i <<< 1 ||| 1L)),
+                                HL.seqList []),
                             HL.seqList [])
-                    ])
-                    [check; HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.trueValue())]),
-                        caseBody, HL.seqList [])]
-                | None ->
-                    // default: if nothing matched yet, activate matched flag
-                    // Then execute body (either from fall-through or default match)
-                    [HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.falseValue())]),
-                        HL.Set(matchedFlag, HL.Const(SpecialValues.trueValue())),
-                        HL.seqList []);
-                     HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.trueValue())]),
-                        caseBody, HL.seqList [])])
-        let switchBody = HL.seqList ([HL.Set(matchedFlag, HL.Const(SpecialValues.falseValue()))] @ caseParts)
+                    ]
+                | None -> []) |> List.collect id
+        // If no case matched, fall back to default index
+        let defaultFallback =
+            match defaultIdx with
+            | Some di ->
+                [HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchIdx; HL.Const(int64 numCases <<< 1 ||| 1L)]),
+                    HL.Set(matchIdx, HL.Const(int64 di <<< 1 ||| 1L)),
+                    HL.seqList [])]
+            | None -> []
+        // Phase 2: execute bodies from matchIdx onward (fall-through)
+        let bodyExec =
+            cases |> List.mapi (fun i case ->
+                let caseBody = case.Body |> List.map (compileStmt ctx) |> HL.seqList
+                // Execute if matchIdx <= i (i.e., this case is at or after matched index)
+                // Since we use SMI encoding (val <<< 1 ||| 1), compare directly
+                let iVal = int64 i <<< 1 ||| 1L
+                [HL.If(HL.Op(ICmp(W64, Le), [HL.Var matchIdx; HL.Const(iVal)]),
+                    caseBody, HL.seqList [])]
+            ) |> List.collect id
+        // matchIdx starts at numCases (meaning "no match")
+        let initIdx = int64 numCases <<< 1 ||| 1L
+        let switchBody = HL.seqList ([HL.Set(matchIdx, HL.Const(initIdx))] @ idxChecks @ defaultFallback @ bodyExec)
 
         HL.seqList (pre @ [HL.Set(switchTmp, e); HL.Block(switchBody)])
 
