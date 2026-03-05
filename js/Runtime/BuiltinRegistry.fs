@@ -2056,7 +2056,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if isNeg then Str.set ns 0L 45L
                     strA <- ns
                     // Bump alloc ptr but don't return offset — we need abs ptr
-                    let totalA = 8L + sl
+                    let totalA = 4L + sl * 2L
                     let alignA = (totalA + 7L) &&& -8L
                     allocPtrSet (ns + alignA) |> ignore
                 elif a = 5 then strA <- Str.open_ (Str.literal "true")
@@ -2159,7 +2159,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
                     if isNeg then Str.set ns 0L 45L
                     strB <- ns
-                    let totalB = 8L + sl
+                    let totalB = 4L + sl * 2L
                     let alignB = (totalB + 7L) &&& -8L
                     allocPtrSet (ns + alignB) |> ignore
                 elif b = 5 then strB <- Str.open_ (Str.literal "true")
