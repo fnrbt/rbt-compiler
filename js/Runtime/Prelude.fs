@@ -671,6 +671,8 @@ __StringProto.toLowerCase = function() { return $method_str_toLowerCase($this_ar
 __StringProto.trim = function() { return $method_str_trim($this_arg()); };
 __StringProto.trimStart = function() { return $method_str_trimStart($this_arg()); };
 __StringProto.trimEnd = function() { return $method_str_trimEnd($this_arg()); };
+__StringProto.trimLeft = __StringProto.trimStart;
+__StringProto.trimRight = __StringProto.trimEnd;
 __StringProto.substr = function(start, length) {
     var self = $this_arg();
     if (length === undefined) length = self.length - start;
