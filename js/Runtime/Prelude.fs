@@ -1147,9 +1147,9 @@ var JSON = {
             if (c === 123) return parseObject();
             if (c === 91) return parseArray();
             if (c === 34) return parseString();
-            if (c === 116) { pos = pos + 4; return true; }
-            if (c === 102) { pos = pos + 5; return false; }
-            if (c === 110) { pos = pos + 4; return null; }
+            if (c === 116 && s.substring(pos, pos + 4) === "true") { pos = pos + 4; return true; }
+            if (c === 102 && s.substring(pos, pos + 5) === "false") { pos = pos + 5; return false; }
+            if (c === 110 && s.substring(pos, pos + 4) === "null") { pos = pos + 4; return null; }
             if (c === 45 || (c >= 48 && c <= 57)) return parseNumber();
             throw new SyntaxError("Unexpected token " + s.charAt(pos) + " in JSON");
         }
