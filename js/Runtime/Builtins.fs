@@ -2289,6 +2289,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
 
                         // Iterative own-property search
                         let mutable found = -1L
+                        let mutable isGetterOwn = 0L
                         let mutable blk = descAddr
                         let mutable bj = 0L
                         let mutable ci = 0L
@@ -2299,20 +2300,30 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             let pd = blk + shapeHeaderSize + bj * propDescSize
                             let h = load64i(pd + descNameHashOffset)
                             if h = hash then
-                                let si = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                                let rawSI = int64 (load32i(pd + descSlotIndexOffset))
+                                let si = rawSI &&& 0xFFFFL
+                                let propFlags = (rawSI >>> 16) &&& 0xFFL
                                 let sv = int64 (load32i(targetPtr + 8L + si * 4L))
                                 if sv = 7L then
                                     found <- 3L  // deleted → return undefined
                                 else
                                     found <- sv
+                                    if (propFlags &&& 8L) <> 0L then
+                                        isGetterOwn <- 1L
                             else
                                 bj <- bj + 1L
                                 ci <- ci + 1L
 
-                        if found >= 0L then found
+                        if found >= 0L then
+                            if isGetterOwn <> 0L then
+                                store64i(ctxAddr + accessorGetterFnOffset) found |> ignore
+                                store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                0x7L  // accessor sentinel
+                            else found
                         else
                             // Not found on own — walk prototype chain (N levels)
                             let mutable protoResult = 3L
+                            let mutable isGetterProto = 0L
                             let mutable curDA = descAddr
                             let mutable curAbs = targetPtr
                             let mutable walking = 1L
@@ -2343,8 +2354,12 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                                 pj <- 0L
                                             let ppd = pb + shapeHeaderSize + pj * propDescSize
                                             if load64i(ppd + descNameHashOffset) = hash then
-                                                let psi = (int64 (load32i(ppd + descSlotIndexOffset))) &&& 0xFFFFL
+                                                let rawPSI = int64 (load32i(ppd + descSlotIndexOffset))
+                                                let psi = rawPSI &&& 0xFFFFL
+                                                let pFlags = (rawPSI >>> 16) &&& 0xFFL
                                                 pf <- int64 (load32i(nextAbs + 8L + psi * 4L))
+                                                if (pFlags &&& 8L) <> 0L then
+                                                    isGetterProto <- 1L
                                             else
                                                 pj <- pj + 1L
                                                 pi <- pi + 1L
@@ -2355,7 +2370,12 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                             curAbs <- nextAbs
                                             curDA <- nextDescA
                             // If function+companion but prototype not found, auto-create
-                            if protoResult <> 3L then protoResult
+                            if protoResult <> 3L then
+                                if isGetterProto <> 0L then
+                                    store64i(ctxAddr + accessorGetterFnOffset) protoResult |> ignore
+                                    store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                    0x7L  // accessor sentinel
+                                else protoResult
                             elif heapTag <> 3L || hash <> prototypeHash3 then protoResult
                             else
                                 // Auto-create prototype on function with existing companion (with constructor)
