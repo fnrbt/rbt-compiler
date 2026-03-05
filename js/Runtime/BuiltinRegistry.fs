@@ -1193,8 +1193,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if tag = 0 then
                 if value <> 0 then
                     let heapTag = load8i (toAbsolute value)
-                    // HeapTag 2=Object, 3=Function, 4=Array are "object" types
-                    if heapTag >= 2L && heapTag <= 4L then 5 else 4  // true/false
+                    // HeapTag 2=Object, 3=Function, 4=Array, 5=Symbol, 6=RegExp are "object" types
+                    if heapTag >= 2L && heapTag <= 6L then 5 else 4  // true/false
                 else 4
             else 4
         @>
@@ -4677,6 +4677,40 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
                                         ri <- ri + 1L
                                 else running <- 0L
+                        elif inst = 9L then  // BACKREF
+                            let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                            let refStart = int64 (load32i (capsBase + grp * 2L * 4L))
+                            let refEnd = int64 (load32i (capsBase + (grp * 2L + 1L) * 4L))
+                            if refStart >= 0L && refEnd >= 0L then
+                                let refLen = refEnd - refStart
+                                let mutable k = 0L
+                                let mutable ok = 1L
+                                while k < refLen && ok = 1L do
+                                    if sp + k >= sLen then ok <- 0L
+                                    elif Str.get s (sp + k) <> Str.get s (refStart + k) then ok <- 0L
+                                    k <- k + 1L
+                                if ok = 1L then
+                                    sp <- sp + refLen; pc <- pc + 3L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
                         else pc <- pc + 1L
 
                 if matched = 1L then
@@ -4861,6 +4895,62 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             store32i (capsBase + xi * 4L) (load32i (entry + 8L + xi * 4L)) |> ignore
                                             xi <- xi + 1L
                                     else running <- 0L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 9L then  // BACKREF
+                            let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                            let refStart = int64 (load32i (capsBase + grp * 2L * 4L))
+                            let refEnd = int64 (load32i (capsBase + (grp * 2L + 1L) * 4L))
+                            if refStart >= 0L && refEnd >= 0L then
+                                let refLen = refEnd - refStart
+                                let mutable k = 0L
+                                let mutable ok = 1L
+                                while k < refLen && ok = 1L do
+                                    if sp + k >= sLen then ok <- 0L
+                                    elif Str.get s (sp + k) <> Str.get s (refStart + k) then ok <- 0L
+                                    k <- k + 1L
+                                if ok = 1L then
+                                    sp <- sp + refLen; pc <- pc + 3L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            else
+                                if stackTop > 0L then
+                                    stackTop <- stackTop - 1L
+                                    let entry = stackBase + stackTop * entrySize
+                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
+                                    let mutable ri = 0L
+                                    while ri < numSlots do
+                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                        ri <- ri + 1L
+                                else running <- 0L
+                        elif inst = 10L then  // WBOUND
+                            let mutable leftWord = 0L
+                            let mutable rightWord = 0L
+                            if sp > 0L then
+                                let lc = Str.get s (sp - 1L)
+                                if (lc >= 48L && lc <= 57L) || (lc >= 65L && lc <= 90L) || (lc >= 97L && lc <= 122L) || lc = 95L then leftWord <- 1L
+                            if sp < sLen then
+                                let rc = Str.get s sp
+                                if (rc >= 48L && rc <= 57L) || (rc >= 65L && rc <= 90L) || (rc >= 97L && rc <= 122L) || rc = 95L then rightWord <- 1L
+                            let isBound = if leftWord <> rightWord then 1L else 0L
+                            let wanted = if (op &&& 3L) &&& 1L = 0L then 1L else 0L
+                            if isBound = wanted then pc <- pc + 1L
                             else
                                 if stackTop > 0L then
                                     stackTop <- stackTop - 1L
@@ -5067,6 +5157,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if matched' = 1L then
                                         sp <- sp + 1L
                                         pc <- rangeStart + count * 2L
+                                    else
+                                        if stackTop > 0L then
+                                            stackTop <- stackTop - 1L
+                                            let entry = stackBase + stackTop * entrySize
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
+                                            let mutable ri = 0L
+                                            while ri < numSlots do
+                                                store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                                ri <- ri + 1L
+                                        else running <- 0L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            elif inst = 9L then  // BACKREF
+                                let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                                let refStart = int64 (load32i (capsBase + grp * 2L * 4L))
+                                let refEnd = int64 (load32i (capsBase + (grp * 2L + 1L) * 4L))
+                                if refStart >= 0L && refEnd >= 0L then
+                                    let refLen = refEnd - refStart
+                                    let mutable k = 0L
+                                    let mutable ok = 1L
+                                    while k < refLen && ok = 1L do
+                                        if sp + k >= sLen then ok <- 0L
+                                        elif Str.get s (sp + k) <> Str.get s (refStart + k) then ok <- 0L
+                                        k <- k + 1L
+                                    if ok = 1L then
+                                        sp <- sp + refLen; pc <- pc + 3L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L
@@ -5306,6 +5432,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if matched' = 1L then
                                         sp <- sp + 1L
                                         pc <- rangeStart + count * 2L
+                                    else
+                                        if stackTop > 0L then
+                                            stackTop <- stackTop - 1L
+                                            let entry = stackBase + stackTop * entrySize
+                                            pc <- int64 (load32i entry)
+                                            sp <- int64 (load32i (entry + 4L))
+                                            let mutable ri = 0L
+                                            while ri < numSlots do
+                                                store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                                ri <- ri + 1L
+                                        else running <- 0L
+                                else
+                                    if stackTop > 0L then
+                                        stackTop <- stackTop - 1L
+                                        let entry = stackBase + stackTop * entrySize
+                                        pc <- int64 (load32i entry)
+                                        sp <- int64 (load32i (entry + 4L))
+                                        let mutable ri = 0L
+                                        while ri < numSlots do
+                                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                                            ri <- ri + 1L
+                                    else running <- 0L
+                            elif inst = 9L then  // BACKREF
+                                let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
+                                let refStart = int64 (load32i (capsBase + grp * 2L * 4L))
+                                let refEnd = int64 (load32i (capsBase + (grp * 2L + 1L) * 4L))
+                                if refStart >= 0L && refEnd >= 0L then
+                                    let refLen = refEnd - refStart
+                                    let mutable k = 0L
+                                    let mutable ok = 1L
+                                    while k < refLen && ok = 1L do
+                                        if sp + k >= sLen then ok <- 0L
+                                        elif Str.get s (sp + k) <> Str.get s (refStart + k) then ok <- 0L
+                                        k <- k + 1L
+                                    if ok = 1L then
+                                        sp <- sp + refLen; pc <- pc + 3L
                                     else
                                         if stackTop > 0L then
                                             stackTop <- stackTop - 1L

@@ -394,7 +394,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 elif tag = 0L then
                     protoOff <- numberProtoOffset  // HeapNumber
                 elif tag = 6L then
-                    protoOff <- regexpProtoOffset  // RegExp
+                    if propHash = protoNameHash then
+                        // __proto__ on RegExp → return RegExpProto directly
+                        earlyResult <- load64i(ctxAddr + regexpProtoOffset)
+                        protoOff <- -1L
+                    else
+                        protoOff <- regexpProtoOffset  // RegExp
 
             // Phase 2: Scan prototype chain if needed (walks full chain)
             let icDataBase = load64i(ctxAddr + icDataBaseOffset)
@@ -889,7 +894,11 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 elif tag2 = 0L then
                     protoOff2 <- numberProtoOffset
                 elif tag2 = 6L then
-                    protoOff2 <- regexpProtoOffset  // RegExp
+                    if propHash = protoNameHash then
+                        earlyResult2 <- load64i(ctxAddr + regexpProtoOffset)
+                        protoOff2 <- -1L
+                    else
+                        protoOff2 <- regexpProtoOffset  // RegExp
 
             // Phase 2: Scan prototype chain if needed (walks full chain)
             if protoOff2 >= 0L then

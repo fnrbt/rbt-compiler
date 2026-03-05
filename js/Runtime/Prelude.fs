@@ -2465,6 +2465,9 @@ $context_set("regexp_proto", __RegExpProto);
 $context_set("type_error_null", __TypeErrorNullObj);
 $context_set("type_error_undefined", __TypeErrorUndefinedObj);
 
+// Wire constructor.prototype links
+RegExp.prototype = __RegExpProto;
+
 // globalThis aliases
 g.globalThis = g; g.self = g; g.global = g;
 g.undefined = undefined;
