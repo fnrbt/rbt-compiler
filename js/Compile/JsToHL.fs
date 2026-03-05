@@ -2193,41 +2193,33 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let switchTmp = fresh ctx "switch"
         let savedLoopDepth = ctx.LoopDepth
         let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
-        // Compile switch as Block + if-chain with fall-through
-        let mutable result = HL.seqList []
-        let mutable defaultBody = HL.seqList []
-        let mutable hasDefault = false
-
-        // Build if-chain: each case tests, on match jumps into body
-        // Fall-through: once matched, execute remaining cases until break
+        // Compile switch as Block + if-chain with fall-through.
+        // Each case (including default) is kept in natural order.
+        // Fall-through: once matched=true, all subsequent bodies execute.
         let matchedFlag = fresh ctx "matched"
-        let mutable bodyParts = []
-        for case in cases do
-            let caseBody = case.Body |> List.map (compileStmt ctx) |> HL.seqList
-            match case.Test with
-            | Some test ->
-                let (t, tpre) = compileExpr ctx test
-                let check = HL.seqList(tpre @ [
-                    HL.If(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
-                        HL.Set(matchedFlag, HL.Const(SpecialValues.trueValue())),
-                        HL.seqList [])
-                ])
-                bodyParts <- bodyParts @ [(check, caseBody)]
-            | None ->
-                hasDefault <- true
-                defaultBody <- caseBody
-
-        // Emit: set matched=false, for each case: check || test, if matched run body
-        let defaultPart =
-            if hasDefault then
-                [HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.falseValue())]),
-                    defaultBody, HL.seqList [])]
-            else []
         let caseParts =
-            bodyParts |> List.collect (fun (check, body) ->
-                [check; HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.trueValue())]),
-                    body, HL.seqList [])])
-        let switchBody = HL.seqList ([HL.Set(matchedFlag, HL.Const(SpecialValues.falseValue()))] @ caseParts @ defaultPart)
+            cases |> List.collect (fun case ->
+                let caseBody = case.Body |> List.map (compileStmt ctx) |> HL.seqList
+                match case.Test with
+                | Some test ->
+                    let (t, tpre) = compileExpr ctx test
+                    // Check: if not yet matched and test passes, set matched
+                    let check = HL.seqList(tpre @ [
+                        HL.If(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
+                            HL.Set(matchedFlag, HL.Const(SpecialValues.trueValue())),
+                            HL.seqList [])
+                    ])
+                    [check; HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.trueValue())]),
+                        caseBody, HL.seqList [])]
+                | None ->
+                    // default: if nothing matched yet, activate matched flag
+                    // Then execute body (either from fall-through or default match)
+                    [HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.falseValue())]),
+                        HL.Set(matchedFlag, HL.Const(SpecialValues.trueValue())),
+                        HL.seqList []);
+                     HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchedFlag; HL.Const(SpecialValues.trueValue())]),
+                        caseBody, HL.seqList [])])
+        let switchBody = HL.seqList ([HL.Set(matchedFlag, HL.Const(SpecialValues.falseValue()))] @ caseParts)
 
         HL.seqList (pre @ [HL.Set(switchTmp, e); HL.Block(switchBody)])
 
