@@ -998,8 +998,8 @@ var Object = {
             var flags = 0;
             var e = desc.enumerable;
             var c = desc.configurable;
-            if (e === undefined || e) flags = flags + 2;
-            if (c === undefined || c) flags = flags + 4;
+            if (e) flags = flags + 2;
+            if (c) flags = flags + 4;
             if (getter !== undefined) {
                 $obj_set_prop(obj, key, getter);
                 flags = flags + 8;
@@ -1021,9 +1021,9 @@ var Object = {
         var e2 = desc.enumerable;
         var c2 = desc.configurable;
         var flags2 = 0;
-        if (w === undefined || w) flags2 = flags2 + 1;
-        if (e2 === undefined || e2) flags2 = flags2 + 2;
-        if (c2 === undefined || c2) flags2 = flags2 + 4;
+        if (w) flags2 = flags2 + 1;
+        if (e2) flags2 = flags2 + 2;
+        if (c2) flags2 = flags2 + 4;
         $obj_set_prop_flags(obj, key, flags2);
         return obj;
     },

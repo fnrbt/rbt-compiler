@@ -962,24 +962,39 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
     | Delete ->
         // Use Reserved2 tag (0b111 = 7) as deleted sentinel — distinct from undefined
         let deletedSentinel = Js.Value.Tagged.Tag.Reserved2
+        // Helper: emit delete with configurable check
+        // obj_get_prop_flags returns Smi-encoded flags; bit2=configurable
+        // Smi(-1) = not found (allow delete), Smi(flags) where (flags & 4)=configurable
+        // In Smi encoding, configurable bit is at bit position 3 (4 << 1 = 8)
+        let configurableBitSmi = 8L // 4 << 1 in Smi encoding
+        let emitDelete o nameExpr pre =
+            let flagsTmp = fresh ctx "dflg"
+            let resultTmp = fresh ctx "delr"
+            let deleteTmp = fresh ctx "del"
+            let smiNegOne = -1L // Smi(-1) = (-1 << 1) | 1 = -1
+            (HL.Var resultTmp,
+             pre @ [
+                HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()));
+                HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [o; nameExpr]));
+                // Allow delete if: not found (-1) or configurable bit set
+                HL.If(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
+                    HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
+                    HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
+                        HL.seqList [
+                            HL.Set(deleteTmp, HL.Builtin("obj_set_prop", [o; nameExpr; HL.Const deletedSentinel]));
+                            HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))],
+                        HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))))
+             ])
         match operand with
         | EProperty(obj, prop) ->
             let (o, pre) = compileExpr ctx obj
             let nameOffset = getPermanentPropString prop
-            let tmp = fresh ctx "del"
-            (HL.Const(SpecialValues.trueValue()),
-             pre @ [
-                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; HL.Const nameOffset; HL.Const deletedSentinel]))
-             ])
+            emitDelete o (HL.Const nameOffset) pre
         | EIndex(obj, idx) ->
             let (o, pre1) = compileExpr ctx obj
             let (i, pre2) = compileExpr ctx idx
             let (strKey, keyPre) = emitKeyToString ctx i
-            let tmp = fresh ctx "del"
-            (HL.Const(SpecialValues.trueValue()),
-             pre1 @ pre2 @ keyPre @ [
-                HL.Set(tmp, HL.Builtin("obj_set_prop", [o; strKey; HL.Const deletedSentinel]))
-             ])
+            emitDelete o strKey (pre1 @ pre2 @ keyPre)
         | _ ->
             let (_, pre) = compileExpr ctx operand
             (HL.Const(SpecialValues.trueValue()), pre)
