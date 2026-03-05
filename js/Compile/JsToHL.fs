@@ -1527,8 +1527,10 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // All JS functions take __this as first parameter (gen "this" = compiler-generated)
     let allParams = Id.gen "this" :: (cleanParms |> List.map Id.src)
 
-    // Record param count for the function
-    let funcName = match name with Some n -> Id.src n| None -> fresh ctx "anon"
+    // Record param count for the function.
+    // Use fresh ident for named function expressions to avoid shadowing outer variables
+    // with the same name (e.g. var F = createClass(function F(...), ...))
+    let funcName = match name with Some n -> fresh ctx n | None -> fresh ctx "anon"
     let funcLabel = Id.toLabel funcName
 
     ctx.FunctionParamCounts.[funcLabel] <- cleanParms.Length
@@ -1573,9 +1575,14 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
+    // Add rename for named function expression: JS name → fresh ident (for self-reference inside body)
+    let funcExprRenames =
+        match name with
+        | Some n -> Map.add n funcName capturedRenames
+        | None -> capturedRenames
     let innerCtx = { ctx with
                         DeclaredVars = innerFuncScope
-                        Renames = capturedRenames
+                        Renames = funcExprRenames
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0

@@ -1176,7 +1176,7 @@ var RegExp = function(pattern, flags) {
 
 var JSON = {
     stringify: function(x, replacer, space) {
-        if (replacer === undefined && space === undefined && (x === null || typeof x !== "object" || typeof x.toJSON !== "function")) return $json_stringify(x);
+        if (replacer === undefined && space === undefined && (x === null || (typeof x !== "object" && typeof x !== "function"))) return $json_stringify(x);
         var indent = "";
         if (typeof space === "number") {
             for (var si = 0; si < space; si++) indent = indent + " ";
@@ -1188,6 +1188,7 @@ var JSON = {
             allowedKeys = {};
             for (var ri = 0; ri < replacer.length; ri++) allowedKeys[replacer[ri]] = true;
         }
+        var seen = [];
         function ser(key, val, depth) {
             if (val !== null && typeof val === "object" && typeof val.toJSON === "function") val = val.toJSON(key);
             if (typeof replacer === "function") val = replacer(key, val);
@@ -1197,12 +1198,15 @@ var JSON = {
             if (typeof val === "number") return "" + val;
             if (typeof val === "string") return '"' + val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';
             if (Array.isArray(val)) {
-                if (val.length === 0) return "[]";
+                for (var ci = 0; ci < seen.length; ci++) { if (seen[ci] === val) throw new TypeError("Converting circular structure to JSON"); }
+                seen.push(val);
+                if (val.length === 0) { seen.pop(); return "[]"; }
                 var parts = [];
                 for (var i = 0; i < val.length; i++) {
                     var item = ser("" + i, val[i], depth + 1);
                     parts.push(item === undefined ? "null" : item);
                 }
+                seen.pop();
                 if (indent) {
                     var pad = ""; for (var pi = 0; pi < depth + 1; pi++) pad = pad + indent;
                     var pad0 = ""; for (var pj = 0; pj < depth; pj++) pad0 = pad0 + indent;
@@ -1211,6 +1215,8 @@ var JSON = {
                 return "[" + parts.join(",") + "]";
             }
             if (typeof val === "object") {
+                for (var cj = 0; cj < seen.length; cj++) { if (seen[cj] === val) throw new TypeError("Converting circular structure to JSON"); }
+                seen.push(val);
                 var keys = allowedKeys !== null ? replacer : Object.keys(val);
                 if (keys.length === 0) return "{}";
                 var entries = [];
@@ -1221,6 +1227,7 @@ var JSON = {
                         entries.push('"' + keys[ki] + '":' + (indent ? " " : "") + v);
                     }
                 }
+                seen.pop();
                 if (entries.length === 0) return "{}";
                 if (indent) {
                     var pad2 = ""; for (var pk = 0; pk < depth + 1; pk++) pad2 = pad2 + indent;
