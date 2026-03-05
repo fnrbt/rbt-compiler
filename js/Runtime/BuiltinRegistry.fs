@@ -611,6 +611,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
                                         else 4
                                     else 4
+                            // String vs String: compare content
+                            elif htA = 1L && htB = 1L then
+                                let sA = toAbsolute a2
+                                let sB = toAbsolute b2
+                                let lenA = Str.length sA
+                                let lenB = Str.length sB
+                                if lenA <> lenB then 4
+                                else
+                                    let mutable si = 0L
+                                    let mutable eq = 1L
+                                    while si < lenA && eq = 1L do
+                                        if Str.get sA si <> Str.get sB si then eq <- 0L
+                                        si <- si + 1L
+                                    if eq = 1L then 5 else 4
                             else 4  // incompatible types (obj vs obj, etc.)
         @>
 

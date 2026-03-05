@@ -2525,14 +2525,14 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(orRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX 1)
                 ])
-                ("eq_smi_chk2", Br(Cond.CNotZero(Reg.RDX), "eq_slow", "eq_nul_a"))
+                ("eq_smi_chk2", Br(Cond.CNotZero(Reg.RDX), "eq_pre_slow", "eq_nul_a"))
                 // Check if a is null/undefined: (a & ~1) - 2 == 0
                 ("eq_nul_a", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX -2)
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
-                ("eq_nul_a2", Br(Cond.CNotZero(Reg.RDX), "eq_slow", "eq_nul_b"))
+                ("eq_nul_a2", Br(Cond.CNotZero(Reg.RDX), "eq_pre_slow", "eq_nul_b"))
                 // Check if b is null/undefined
                 ("eq_nul_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
@@ -2540,10 +2540,128 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
                 ("eq_nul_b2", Br(Cond.CNotZero(Reg.RDX), "eq_false", "eq_true"))
-                // Slow path: handles boolean coercion, string-to-number, etc.
-                ("eq_slow", seqList [
+                // Save registers before ToPrimitive conversion + loose_eq
+                ("eq_pre_slow", seqList [
                     storeContextField 0 allocPtrReg
                     yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    if toPrimStrAddr <> 0L && fnApplyAddr <> 0L then
+                        Goto "eq_conv_a"
+                    else
+                        Goto "eq_slow"
+                ])
+                // ToPrimitive conversion for operand A (RAX=a, RCX=b)
+                ("eq_conv_a", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_b", "eq_conv_a_chknull")
+                ])
+                ("eq_conv_a_chknull", Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_chkht", "eq_conv_b"))
+                ("eq_conv_a_chkht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    // heapTag & 0xFE: 0 for Number(0)/String(1), non-zero for Object/Array/etc.
+                    Instr(andImm32 Reg.RDX 0xFE)
+                ])
+                ("eq_conv_a_isobj", Br(Cond.CZero(Reg.RDX), "eq_conv_b", "eq_conv_a_chkb"))
+                // a is an object: only convert if b is a primitive
+                ("eq_conv_a_chkb", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_a_call", "eq_conv_a_chkb2")
+                ])
+                ("eq_conv_a_chkb2", seqList [
+                    // b is also tag=0 heap: check if it's a primitive (Number/String)
+                    Br(Cond.CNotZero(Reg.RCX), "eq_conv_a_chkb_ht", "eq_slow")
+                ])
+                ("eq_conv_a_chkb_ht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(andImm32 Reg.RDX 0xFE)
+                    // 0 = Number/String (primitive) → convert a; nonzero = Object/Array → both objects, skip
+                    Br(Cond.CZero(Reg.RDX), "eq_conv_a_call", "eq_slow")
+                ])
+                ("eq_conv_a_call", seqList [
+                    Instr(X64.push Reg.RCX)   // save b
+                    Instr(X64.push Reg.RAX)   // save original a for thisArg
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RAX)   // arg for to_primitive_string
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_apply", "eq_conv_a_nofn")
+                ])
+                ("eq_conv_a_nofn", seqList [
+                    Instr(X64.pop Reg.RAX)   // restore original a
+                    Instr(X64.pop Reg.RCX)   // restore b
+                    Goto "eq_conv_b"
+                ])
+                ("eq_conv_a_apply", seqList [
+                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
+                    Instr(X64.push Reg.RSI)   // argsArray = undefined
+                    Instr(X64.push Reg.RDX)   // thisArg = original a
+                    Instr(X64.push Reg.RAX)   // fn = toString closure
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    // RAX = converted a
+                    Instr(X64.pop Reg.RCX)   // restore b
+                    Goto "eq_conv_b"
+                ])
+                // ToPrimitive conversion for operand B (RAX=a, RCX=b)
+                ("eq_conv_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "eq_slow", "eq_conv_b_chknull")
+                ])
+                ("eq_conv_b_chknull", Br(Cond.CNotZero(Reg.RCX), "eq_conv_b_chkht", "eq_slow"))
+                ("eq_conv_b_chkht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(andImm32 Reg.RDX 0xFE)
+                ])
+                ("eq_conv_b_isobj", Br(Cond.CZero(Reg.RDX), "eq_slow", "eq_conv_b_call"))
+                ("eq_conv_b_call", seqList [
+                    Instr(X64.push Reg.RAX)   // save converted a
+                    Instr(X64.push Reg.RCX)   // save original b for thisArg
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RCX)   // arg for to_primitive_string
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_apply", "eq_conv_b_nofn")
+                ])
+                ("eq_conv_b_nofn", seqList [
+                    Instr(X64.pop Reg.RCX)   // restore original b
+                    Instr(X64.pop Reg.RAX)   // restore converted a
+                    Goto "eq_slow"
+                ])
+                ("eq_conv_b_apply", seqList [
+                    Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)  // b = converted result
+                    Instr(X64.pop Reg.RAX)   // restore converted a
+                    Goto "eq_slow"
+                ])
+                // Slow path: handles boolean coercion, string-to-number, etc.
+                // allocatableRegs already pushed by eq_pre_slow
+                ("eq_slow", seqList [
+                    storeContextField 0 allocPtrReg
                     Instr(X64.subImm32 Reg.RSP 8)
                     Instr(X64.push Reg.RCX)
                     Instr(X64.push Reg.RAX)
@@ -2602,22 +2720,133 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(orRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX 1)
                 ])
-                ("ne_smi_chk2", Br(Cond.CNotZero(Reg.RDX), "ne_slow", "ne_nul_a"))
+                ("ne_smi_chk2", Br(Cond.CNotZero(Reg.RDX), "ne_pre_slow", "ne_nul_a"))
                 ("ne_nul_a", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX -2)
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
-                ("ne_nul_a2", Br(Cond.CNotZero(Reg.RDX), "ne_slow", "ne_nul_b"))
+                ("ne_nul_a2", Br(Cond.CNotZero(Reg.RDX), "ne_pre_slow", "ne_nul_b"))
                 ("ne_nul_b", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RCX)
                     Instr(andImm32 Reg.RDX -2)
                     Instr(X64.subImm32 Reg.RDX 2)
                 ])
                 ("ne_nul_b2", Br(Cond.CNotZero(Reg.RDX), "ne_true", "ne_false"))
-                ("ne_slow", seqList [
+                ("ne_pre_slow", seqList [
                     storeContextField 0 allocPtrReg
                     yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+                    if toPrimStrAddr <> 0L && fnApplyAddr <> 0L then
+                        Goto "ne_conv_a"
+                    else
+                        Goto "ne_slow"
+                ])
+                // ToPrimitive conversion for operand A
+                ("ne_conv_a", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_b", "ne_conv_a_chknull")
+                ])
+                ("ne_conv_a_chknull", Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_chkht", "ne_conv_b"))
+                ("ne_conv_a_chkht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(andImm32 Reg.RDX 0xFE)
+                ])
+                ("ne_conv_a_isobj", Br(Cond.CZero(Reg.RDX), "ne_conv_b", "ne_conv_a_chkb"))
+                ("ne_conv_a_chkb", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_a_call", "ne_conv_a_chkb2")
+                ])
+                ("ne_conv_a_chkb2", seqList [
+                    Br(Cond.CNotZero(Reg.RCX), "ne_conv_a_chkb_ht", "ne_slow")
+                ])
+                ("ne_conv_a_chkb_ht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(andImm32 Reg.RDX 0xFE)
+                    Br(Cond.CZero(Reg.RDX), "ne_conv_a_call", "ne_slow")
+                ])
+                ("ne_conv_a_call", seqList [
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RAX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_apply", "ne_conv_a_nofn")
+                ])
+                ("ne_conv_a_nofn", seqList [
+                    Instr(X64.pop Reg.RAX)
+                    Instr(X64.pop Reg.RCX)
+                    Goto "ne_conv_b"
+                ])
+                ("ne_conv_a_apply", seqList [
+                    Instr(X64.pop Reg.RDX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Instr(X64.pop Reg.RCX)
+                    Goto "ne_conv_b"
+                ])
+                // ToPrimitive conversion for operand B
+                ("ne_conv_b", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(andImm32 Reg.RDX 7)
+                    Br(Cond.CNotZero(Reg.RDX), "ne_slow", "ne_conv_b_chknull")
+                ])
+                ("ne_conv_b_chknull", Br(Cond.CNotZero(Reg.RCX), "ne_conv_b_chkht", "ne_slow"))
+                ("ne_conv_b_chkht", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                    Instr(X64.addRegReg Reg.RDX Reg.R14)
+                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                    Instr(andImm32 Reg.RDX 0xFE)
+                ])
+                ("ne_conv_b_isobj", Br(Cond.CZero(Reg.RDX), "ne_slow", "ne_conv_b_call"))
+                ("ne_conv_b_call", seqList [
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.push Reg.RCX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 toPrimStrAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 8)
+                    loadContextField allocPtrReg 0
+                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_apply", "ne_conv_b_nofn")
+                ])
+                ("ne_conv_b_nofn", seqList [
+                    Instr(X64.pop Reg.RCX)
+                    Instr(X64.pop Reg.RAX)
+                    Goto "ne_slow"
+                ])
+                ("ne_conv_b_apply", seqList [
+                    Instr(X64.pop Reg.RDX)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movImm64 Reg.RSI 3UL)
+                    Instr(X64.push Reg.RSI)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.push Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+                    Instr(X64.callReg Reg.RAX)
+                    Instr(X64.addImm32 Reg.RSP 24)
+                    loadContextField allocPtrReg 0
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    Instr(X64.pop Reg.RAX)
+                    Goto "ne_slow"
+                ])
+                ("ne_slow", seqList [
+                    storeContextField 0 allocPtrReg
                     Instr(X64.subImm32 Reg.RSP 8)
                     Instr(X64.push Reg.RCX)
                     Instr(X64.push Reg.RAX)
