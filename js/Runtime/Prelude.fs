@@ -2127,6 +2127,90 @@ var Reflect = {
 };
 g.Reflect = Reflect;
 
+// URI encoding/decoding (pure JS fallback for --run mode; bridge prelude overrides with native impl)
+var __hexChars = "0123456789ABCDEF";
+function __byteToHex(b) {
+    return "%" + __hexChars.charAt((b >> 4) & 15) + __hexChars.charAt(b & 15);
+}
+function __hexVal(c) {
+    if (c >= 48 && c <= 57) return c - 48;
+    if (c >= 65 && c <= 70) return c - 55;
+    if (c >= 97 && c <= 102) return c - 87;
+    return -1;
+}
+var encodeURIComponent = function(str) {
+    str = "" + str;
+    var result = "";
+    for (var i = 0; i < str.length; i++) {
+        var c = str.charCodeAt(i);
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+            c === 45 || c === 95 || c === 46 || c === 33 || c === 126 || c === 42 || c === 39 || c === 40 || c === 41) {
+            result = result + str.charAt(i);
+        } else if (c < 128) {
+            result = result + __byteToHex(c);
+        } else if (c < 2048) {
+            result = result + __byteToHex(192 | (c >> 6)) + __byteToHex(128 | (c & 63));
+        } else {
+            result = result + __byteToHex(224 | (c >> 12)) + __byteToHex(128 | ((c >> 6) & 63)) + __byteToHex(128 | (c & 63));
+        }
+    }
+    return result;
+};
+var decodeURIComponent = function(str) {
+    str = "" + str;
+    var result = "";
+    var i = 0;
+    while (i < str.length) {
+        if (str.charAt(i) === "%" && i + 2 < str.length) {
+            var h1 = __hexVal(str.charCodeAt(i+1));
+            var h2 = __hexVal(str.charCodeAt(i+2));
+            if (h1 >= 0 && h2 >= 0) {
+                var b = h1 * 16 + h2;
+                if (b < 128) {
+                    result = result + $str_fromCharCode(b);
+                    i = i + 3;
+                } else if ((b & 224) === 192 && i + 5 < str.length) {
+                    var b2 = __hexVal(str.charCodeAt(i+4)) * 16 + __hexVal(str.charCodeAt(i+5));
+                    result = result + $str_fromCharCode(((b & 31) << 6) | (b2 & 63));
+                    i = i + 6;
+                } else if ((b & 240) === 224 && i + 8 < str.length) {
+                    var b2 = __hexVal(str.charCodeAt(i+4)) * 16 + __hexVal(str.charCodeAt(i+5));
+                    var b3 = __hexVal(str.charCodeAt(i+7)) * 16 + __hexVal(str.charCodeAt(i+8));
+                    result = result + $str_fromCharCode(((b & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63));
+                    i = i + 9;
+                } else {
+                    result = result + $str_fromCharCode(b);
+                    i = i + 3;
+                }
+            } else {
+                result = result + "%";
+                i = i + 1;
+            }
+        } else {
+            result = result + str.charAt(i);
+            i = i + 1;
+        }
+    }
+    return result;
+};
+var __uriReserved = ";/?:@&=+$,#";
+var encodeURI = function(str) {
+    str = "" + str;
+    var result = "";
+    for (var i = 0; i < str.length; i++) {
+        var ch = str.charAt(i);
+        if (__uriReserved.indexOf(ch) >= 0) {
+            result = result + ch;
+        } else {
+            result = result + encodeURIComponent(ch);
+        }
+    }
+    return result;
+};
+var decodeURI = decodeURIComponent;
+g.encodeURIComponent = encodeURIComponent; g.decodeURIComponent = decodeURIComponent;
+g.encodeURI = encodeURI; g.decodeURI = decodeURI;
+
 // Prototype internals on globalThis (needed by bridge prelude)
 g.__ArrayProto = __ArrayProto; g.__StringProto = __StringProto;
 g.__NumberProto = __NumberProto; g.__BooleanProto = __BooleanProto;
