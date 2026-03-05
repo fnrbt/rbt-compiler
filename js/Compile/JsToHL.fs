@@ -2522,15 +2522,37 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) names code
         let tryLetConst = collectDirectLetConst tryBody |> Set.ofList
 
+        // In generator bodies, use inline finally (no letrec function) to avoid
+        // boxing bugs where closure conversion of the fin function + generator CPS
+        // continuations interact badly. Outside generators, use letrec for efficiency.
+        let useInlineFinally = ctx.GeneratorStateVar.IsSome
+
         // For try/finally, allocate the finally function name BEFORE compiling the try body
         // so that break/continue inside try can call it via PendingFinallyCalls
-        let finFuncName = match finallyBody with Some _ -> Some (fresh ctx "fin") | None -> None
+        let finFuncName = match finallyBody with
+                          | Some _ when not useInlineFinally -> Some (fresh ctx "fin")
+                          | _ -> None
         let finCallExpr = match finFuncName with Some fn -> Some (HL.Call(HL.Var fn, [jsUndefined])) | None -> None
+
+        // For inline finally in generators, compile the finally stmts now so we can use
+        // the compiled code as the PendingFinallyCalls expression
+        let inlineFinallyCode =
+            match finallyBody with
+            | Some finallyStmts when useInlineFinally ->
+                let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
+                let finCtx = if finLetConst.IsEmpty then ctx
+                             else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
+                                             FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
+                Some (finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts)
+            | _ -> None
 
         let tryCtx0 = if tryLetConst.IsEmpty then ctx
                       else { ctx with DeclaredVars = Set.union ctx.DeclaredVars tryLetConst
                                       FunctionScopeVars = Set.union ctx.FunctionScopeVars tryLetConst }
-        let tryCtx = match finCallExpr with
+        let pendingExpr = match finCallExpr with
+                          | Some fc -> Some fc
+                          | None -> match inlineFinallyCode with Some fc -> Some fc | None -> None
+        let tryCtx = match pendingExpr with
                      | Some fc -> { tryCtx0 with PendingFinallyCalls = (fc, ctx.LoopDepth) :: tryCtx0.PendingFinallyCalls }
                      | None -> tryCtx0
         let tryCode = tryBody |> List.map (compileStmt tryCtx) |> HL.seqList |> wrapLetConst tryBody
@@ -2539,15 +2561,6 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | Some finallyStmts ->
             // === Finally desugaring ===
             // JS finally must run on normal completion, return, and throw.
-            // Compile the finally body as a letrec function called from:
-            //   1. Before each return in the try/catch bodies
-            //   2. The exception handler (before rethrowing)
-            //   3. The normal completion path
-            //   4. Before break/continue that exit the try body
-            let finFuncName = finFuncName.Value
-            // Keep JS function calling convention consistent: helper functions
-            // must use gen "this" as their first parameter.
-            let finThisParam = Id.gen "this"
             let finExnVar = fresh ctx "finEx"
 
             // Check if the finally body contains a return statement.
@@ -2571,12 +2584,16 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | _ -> false
             let finallyHasReturn = finallyStmts |> List.exists stmtContainsReturn
 
-            // Compile finally body
-            let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
-            let finCtx = if finLetConst.IsEmpty then ctx
-                         else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
-                                         FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
-            let finallyCode = finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
+            // Compile finally body (reuse inlineFinallyCode if available)
+            let finallyCode =
+                match inlineFinallyCode with
+                | Some code -> code
+                | None ->
+                    let finLetConst = collectDirectLetConst finallyStmts |> Set.ofList
+                    let finCtx = if finLetConst.IsEmpty then ctx
+                                 else { ctx with DeclaredVars = Set.union ctx.DeclaredVars finLetConst
+                                                 FunctionScopeVars = Set.union ctx.FunctionScopeVars finLetConst }
+                    finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
 
             // When finally has its own return, use flag vars to communicate the override.
             // finDidReturn: 0 = no, 1 = yes (using SMI for cheap comparison)
@@ -2584,8 +2601,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let finDidReturn = if finallyHasReturn then Some (fresh ctx "finDid") else None
             let finRetVal = if finallyHasReturn then Some (fresh ctx "finVal") else None
 
-            // Transform HL.Return inside the finally function body:
-            // Instead of returning, set the flag + value.
+            // Transform HL.Return inside the finally code (for inline mode):
+            // Instead of returning from the function, set the flag + value.
             let rec transformFinallyReturns (e: HL.Expr) : HL.Expr =
                 match e with
                 | HL.Return values ->
@@ -2613,10 +2630,12 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 if finallyHasReturn then transformFinallyReturns finallyCode
                 else finallyCode
 
-            // Call to the finally function
-            let finCall = HL.Call(HL.Var finFuncName, [jsUndefined])
+            // Build finCall: either a function call (letrec mode) or inline code (generator mode)
+            let finCall =
+                if useInlineFinally then finallyCode
+                else HL.Call(HL.Var finFuncName.Value, [jsUndefined])
 
-            // After calling fin(): check if finally did its own return
+            // After running finally: check if finally did its own return
             let finCallThenCheckReturn retExpr =
                 if finallyHasReturn then
                     HL.Seq(finCall,
@@ -2626,7 +2645,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 else
                     HL.Seq(finCall, retExpr)
 
-            // Transform HL.Return → call __fin() then return (unless fin overrides)
+            // Transform HL.Return → run finally then return (unless fin overrides)
             // Does NOT recurse into LetRec/Lambda bodies (inner function returns)
             let rec transformReturns (e: HL.Expr) : HL.Expr =
                 match e with
@@ -2682,9 +2701,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     HL.Seq(finCall, HL.Throw(0, [HL.Var finExnVar]))
             let outerTry = HL.Try(innerCode, [(0, [finExnVar], outerHandler)], None)
 
-            // letrec fin(this) = FIN; undefined in
-            //   try { inner } catch(e) { fin(); throw e }
-            //   fin()  // normal completion
+            // Normal completion path
             let normalCompletion =
                 if finallyHasReturn then
                     HL.Seq(finCall,
@@ -2693,14 +2710,24 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                             jsUndefined))
                 else finCall
 
-            // Initialize flag vars if needed, then the letrec
-            let body = HL.LetRec(
-                            [(finFuncName, [finThisParam], None, HL.Seq(finallyCodeForFin, jsUndefined))],
-                            HL.Seq(outerTry, normalCompletion))
-            if finallyHasReturn then
-                HL.Let([finDidReturn.Value], HL.Const 0L,
-                    HL.Let([finRetVal.Value], jsUndefined, body))
-            else body
+            if useInlineFinally then
+                // Generator mode: inline finally code, no letrec function
+                let body = HL.Seq(outerTry, normalCompletion)
+                if finallyHasReturn then
+                    HL.Let([finDidReturn.Value], HL.Const 0L,
+                        HL.Let([finRetVal.Value], jsUndefined, body))
+                else body
+            else
+                // Non-generator mode: letrec fin function
+                let finFuncName = finFuncName.Value
+                let finThisParam = Id.gen "this"
+                let body = HL.LetRec(
+                                [(finFuncName, [finThisParam], None, HL.Seq(finallyCodeForFin, jsUndefined))],
+                                HL.Seq(outerTry, normalCompletion))
+                if finallyHasReturn then
+                    HL.Let([finDidReturn.Value], HL.Const 0L,
+                        HL.Let([finRetVal.Value], jsUndefined, body))
+                else body
 
         | None ->
             // No finally — simple try/catch
