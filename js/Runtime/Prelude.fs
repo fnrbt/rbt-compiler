@@ -1064,8 +1064,58 @@ var RegExp = function(pattern, flags) {
 };
 
 var JSON = {
-    stringify: function(x) { return $json_stringify(x); },
-    parse: function(s) {
+    stringify: function(x, replacer, space) {
+        if (replacer === undefined && space === undefined) return $json_stringify(x);
+        var indent = "";
+        if (typeof space === "number") {
+            for (var si = 0; si < space; si++) indent = indent + " ";
+        } else if (typeof space === "string") {
+            indent = space;
+        }
+        function ser(key, val, depth) {
+            if (typeof replacer === "function") val = replacer(key, val);
+            if (val === undefined || typeof val === "function") return undefined;
+            if (val === null) return "null";
+            if (typeof val === "boolean") return val ? "true" : "false";
+            if (typeof val === "number") return "" + val;
+            if (typeof val === "string") return '"' + val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';
+            if (Array.isArray(val)) {
+                if (val.length === 0) return "[]";
+                var parts = [];
+                for (var i = 0; i < val.length; i++) {
+                    var item = ser("" + i, val[i], depth + 1);
+                    parts.push(item === undefined ? "null" : item);
+                }
+                if (indent) {
+                    var pad = ""; for (var pi = 0; pi < depth + 1; pi++) pad = pad + indent;
+                    var pad0 = ""; for (var pj = 0; pj < depth; pj++) pad0 = pad0 + indent;
+                    return "[\n" + pad + parts.join(",\n" + pad) + "\n" + pad0 + "]";
+                }
+                return "[" + parts.join(",") + "]";
+            }
+            if (typeof val === "object") {
+                var keys = Object.keys(val);
+                if (keys.length === 0) return "{}";
+                var entries = [];
+                for (var ki = 0; ki < keys.length; ki++) {
+                    var v = ser(keys[ki], val[keys[ki]], depth + 1);
+                    if (v !== undefined) {
+                        entries.push('"' + keys[ki] + '":' + (indent ? " " : "") + v);
+                    }
+                }
+                if (entries.length === 0) return "{}";
+                if (indent) {
+                    var pad2 = ""; for (var pk = 0; pk < depth + 1; pk++) pad2 = pad2 + indent;
+                    var pad3 = ""; for (var pl = 0; pl < depth; pl++) pad3 = pad3 + indent;
+                    return "{\n" + pad2 + entries.join(",\n" + pad2) + "\n" + pad3 + "}";
+                }
+                return "{" + entries.join(",") + "}";
+            }
+            return undefined;
+        }
+        return ser("", x, 0);
+    },
+    parse: function(s, reviver) {
         var pos = 0;
         var len = s.length;
 
@@ -1185,7 +1235,32 @@ var JSON = {
             return obj;
         }
 
-        return parseValue();
+        var result = parseValue();
+        if (typeof reviver === "function") {
+            function walk(holder, key) {
+                var val = holder[key];
+                if (val !== null && typeof val === "object") {
+                    if (Array.isArray(val)) {
+                        for (var wi = 0; wi < val.length; wi++) {
+                            var newVal = walk(val, "" + wi);
+                            if (newVal === undefined) { delete val[wi]; }
+                            else { val[wi] = newVal; }
+                        }
+                    } else {
+                        var wks = Object.keys(val);
+                        for (var wj = 0; wj < wks.length; wj++) {
+                            var nv = walk(val, wks[wj]);
+                            if (nv === undefined) { delete val[wks[wj]]; }
+                            else { val[wks[wj]] = nv; }
+                        }
+                    }
+                }
+                return reviver(key, val);
+            }
+            var wrapper = {"": result};
+            result = walk(wrapper, "");
+        }
+        return result;
     }
 };
 
