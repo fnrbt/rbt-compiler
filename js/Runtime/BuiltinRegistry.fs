@@ -1903,18 +1903,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         allocPtrSet (s + aligned) |> ignore
                         s
                 elif exp = 0L && man = 0L then
-                    // "0" or "-0"
-                    if sign = 1L then
-                        let s = Str.create 2L
-                        Str.set s 0L 45L  // '-'
-                        Str.set s 1L 48L  // '0'
-                        allocPtrSet (s + 8L) |> ignore  // 4+4 = 8 aligned
-                        s
-                    else
-                        let s = Str.create 1L
-                        Str.set s 0L 48L  // '0'
-                        allocPtrSet (s + 8L) |> ignore  // 4+2 = 6, aligned to 8
-                        s
+                    // Both +0 and -0 stringify to "0" per spec
+                    let s = Str.create 1L
+                    Str.set s 0L 48L  // '0'
+                    allocPtrSet (s + 8L) |> ignore  // 4+2 = 6, aligned to 8
+                    s
                 else
                     let e = exp - 1023L
                     let fullMan = (1L <<< 52) ||| man
@@ -2802,14 +2795,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             Str.set ns 6L 116L; Str.set ns 7L 121L
                             Str.finish ns
                     elif exp = 0L && man = 0L then
-                        if sign = 1L then
-                            let ns = Str.create 2L
-                            Str.set ns 0L 45L; Str.set ns 1L 48L
-                            Str.finish ns
-                        else
-                            let ns = Str.create 1L
-                            Str.set ns 0L 48L
-                            Str.finish ns
+                        // Both +0 and -0 stringify to "0" per spec
+                        let ns = Str.create 1L
+                        Str.set ns 0L 48L
+                        Str.finish ns
                     else
                         let e = exp - 1023L
                         let fullMan = (1L <<< 52) ||| man
