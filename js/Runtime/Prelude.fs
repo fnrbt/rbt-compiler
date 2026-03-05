@@ -674,6 +674,10 @@ __StringProto.valueOf = function() { return $this_arg(); };
 __StringProto.codePointAt = function(idx) { return $method_str_charCodeAt($this_arg(), idx); };
 __StringProto.replaceAll = function(search, replacement) {
     var self = $this_arg();
+    if ($is_regex(search)) {
+        if (!$regex_is_global(search)) throw new TypeError("String.prototype.replaceAll called with a non-global RegExp");
+        return self.replace(search, replacement);
+    }
     if (typeof replacement === 'function') {
         var result = "";
         var slen = search.length;
