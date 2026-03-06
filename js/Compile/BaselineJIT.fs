@@ -1148,17 +1148,128 @@ and compileJsRelational (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr
     joinBlock
 
 // ============================================================================
+// JsAdd with ToPrimitive conversion for objects
+// ============================================================================
+
+/// Emit ToPrimitive conversion for one operand stored in slot.
+/// If the operand is a heap object, looks up toString via to_primitive_string
+/// and calls it via fnApply. Stores the converted value back to the slot.
+/// Returns the continuation block.
+and emitToPrimitiveForSlot (ctx: BaselineCtx) (block: int) (slot: int) (toPrimStrAddr: int64) (fnApplyAddr: int64) : int =
+    // Load operand and check tag
+    emitLoadSlot ctx block Reg.RAX slot
+    emitMovRR ctx block Reg.RDX Reg.RAX
+    emit ctx block (andImm32 Reg.RDX 7)
+    let isHeapBlock = jitNewBlock ctx.Cfg
+    let convDone = jitNewBlock ctx.Cfg
+    // tag != 0 means not heap → skip conversion
+    jitTerm ctx.Cfg block (CJcc(Cond.CNotZero(Reg.RDX), convDone, isHeapBlock))
+
+    // tag == 0: check non-null
+    let callToPrimBlock = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx isHeapBlock Reg.RAX slot
+    jitTerm ctx.Cfg isHeapBlock (CJcc(Cond.CNotZero(Reg.RAX), callToPrimBlock, convDone))
+
+    // Call to_primitive_string(obj) → returns toString closure or 0
+    emitLoadSlot ctx callToPrimBlock Reg.RAX slot
+    emitPush ctx callToPrimBlock Reg.RAX
+    emitStoreCtx ctx callToPrimBlock allocPtrOffset Reg.R12
+    emitMovImm64 ctx callToPrimBlock Reg.RAX (uint64 toPrimStrAddr)
+    emit ctx callToPrimBlock (X64.callReg Reg.RAX)
+    emit ctx callToPrimBlock (X64.addImm32 Reg.RSP 8)
+    emitLoadCtx ctx callToPrimBlock Reg.R12 allocPtrOffset
+    let hasToStrBlock = jitNewBlock ctx.Cfg
+    jitTerm ctx.Cfg callToPrimBlock (CJcc(Cond.CNotZero(Reg.RAX), hasToStrBlock, convDone))
+
+    // Call fnApply(toStringClosure, originalObj, undefined)
+    emitStoreCtx ctx hasToStrBlock allocPtrOffset Reg.R12
+    emitMovImm64 ctx hasToStrBlock Reg.RDX tagUndefined
+    emitPush ctx hasToStrBlock Reg.RDX          // argsArray = undefined
+    emitLoadSlot ctx hasToStrBlock Reg.RDX slot
+    emitPush ctx hasToStrBlock Reg.RDX          // thisArg = original object
+    emitPush ctx hasToStrBlock Reg.RAX          // fn = toString closure
+    emitMovImm64 ctx hasToStrBlock Reg.RAX (uint64 fnApplyAddr)
+    emit ctx hasToStrBlock (X64.callReg Reg.RAX)
+    emit ctx hasToStrBlock (X64.addImm32 Reg.RSP 24)
+    emitSignExtendResult ctx hasToStrBlock
+    emitLoadCtx ctx hasToStrBlock Reg.R12 allocPtrOffset
+    // Store converted value back to slot
+    emitStoreSlot ctx hasToStrBlock slot Reg.RAX
+    jitTerm ctx.Cfg hasToStrBlock (CJmp convDone)
+
+    convDone
+
+/// JsAdd with inline Smi fast path and ToPrimitive conversion in slow path.
+and compileJsAdd (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr) : int =
+    let b1 = compileExpr ctx block a
+    let aSlot = allocSlot ctx
+    emitStoreSlot ctx b1 aSlot Reg.RAX
+    let b2 = compileExpr ctx b1 b
+    let bSlot = allocSlot ctx
+    emitStoreSlot ctx b2 bSlot Reg.RAX
+
+    let slowBlock = jitNewBlock ctx.Cfg
+    let checkBBlock = jitNewBlock ctx.Cfg
+    let smiBlock = jitNewBlock ctx.Cfg
+    let joinBlock = jitNewBlock ctx.Cfg
+
+    // Check a is Smi: (a & 7) == 1
+    emitLoadSlot ctx b2 Reg.RAX aSlot
+    emitMovRR ctx b2 Reg.RDX Reg.RAX
+    emit ctx b2 (andImm32 Reg.RDX 7)
+    emit ctx b2 (X64.subImm32 Reg.RDX 1)
+    jitTerm ctx.Cfg b2 (CJcc(Cond.CZero(Reg.RDX), checkBBlock, slowBlock))
+
+    // Check b is Smi: (b & 7) == 1
+    emitLoadSlot ctx checkBBlock Reg.RCX bSlot
+    emitMovRR ctx checkBBlock Reg.RDX Reg.RCX
+    emit ctx checkBBlock (andImm32 Reg.RDX 7)
+    emit ctx checkBBlock (X64.subImm32 Reg.RDX 1)
+    jitTerm ctx.Cfg checkBBlock (CJcc(Cond.CZero(Reg.RDX), smiBlock, slowBlock))
+
+    // Smi fast path: RAX=a, RCX=b, result = a + b - 1
+    emitLoadSlot ctx smiBlock Reg.RAX aSlot
+    emitLoadSlot ctx smiBlock Reg.RCX bSlot
+    emit ctx smiBlock (X64.addRegReg Reg.RAX Reg.RCX)
+    emit ctx smiBlock (X64.subImm32 Reg.RAX 1)
+    jitTerm ctx.Cfg smiBlock (CJmp joinBlock)
+
+    // Slow path: ToPrimitive conversion then js_add_slow
+    let toPrimStrAddr = Js.IR.LowCodeGen.getToPrimStr()
+    let fnApplyAddr = Js.IR.LowCodeGen.getFnApply()
+    let mutable curBlock = slowBlock
+    if toPrimStrAddr <> 0L && fnApplyAddr <> 0L then
+        curBlock <- emitToPrimitiveForSlot ctx curBlock aSlot toPrimStrAddr fnApplyAddr
+        curBlock <- emitToPrimitiveForSlot ctx curBlock bSlot toPrimStrAddr fnApplyAddr
+
+    // Call js_add_slow with (possibly converted) operands
+    emitStoreCtx ctx curBlock allocPtrOffset Reg.R12
+    emitLoadSlot ctx curBlock Reg.RCX bSlot
+    emitPush ctx curBlock Reg.RCX  // arg2
+    emitLoadSlot ctx curBlock Reg.RAX aSlot
+    emitPush ctx curBlock Reg.RAX  // arg1
+    match ctx.Builtins.TryGetAddress "js_add_slow" with
+    | Some addr ->
+        emitMovImm64 ctx curBlock Reg.RAX (uint64 addr)
+        emit ctx curBlock (X64.callReg Reg.RAX)
+        emit ctx curBlock (X64.addImm32 Reg.RSP 16)
+        emitSignExtendResult ctx curBlock
+    | None ->
+        emit ctx curBlock (X64.addImm32 Reg.RSP 16)
+        emitMovImm64 ctx curBlock Reg.RAX tagUndefined
+    emitLoadCtx ctx curBlock Reg.R12 allocPtrOffset
+    jitTerm ctx.Cfg curBlock (CJmp joinBlock)
+
+    joinBlock
+
+// ============================================================================
 // JS operation compilation
 // ============================================================================
 
 and compileJsOp (ctx: BaselineCtx) (block: int) (op: JsOp) (args: HL.Expr list) : int =
     match op, args with
     | JsAdd, [a; b] ->
-        compileBinarySmiOp ctx block a b "js_add_slow" (fun ctx blk ->
-            // smi add: result = a + b - 1 (combines tags: 001+001-001=001)
-            emit ctx blk (X64.addRegReg Reg.RAX Reg.RCX)
-            emit ctx blk (X64.subImm32 Reg.RAX 1)
-        )
+        compileJsAdd ctx block a b
 
     | JsSub, [a; b] ->
         compileBinarySmiOp ctx block a b "js_sub_slow" (fun ctx blk ->

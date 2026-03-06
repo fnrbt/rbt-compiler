@@ -225,10 +225,12 @@ let getFnApply () = fnApplyAddr
 /// to_primitive_string builtin address (for toString lookup in JsAdd slow path)
 let mutable private toPrimStrAddr : int64 = 0L
 let setToPrimStr (addr: int64) = toPrimStrAddr <- addr
+let getToPrimStr () = toPrimStrAddr
 
 /// to_primitive_number builtin address (for valueOf lookup in JsAdd slow path)
 let mutable private toPrimNumAddr : int64 = 0L
 let setToPrimNum (addr: int64) = toPrimNumAddr <- addr
+let getToPrimNum () = toPrimNumAddr
 
 /// Whether to use polymorphic IC (default: true)
 /// DISABLED for debugging Math.min crash
