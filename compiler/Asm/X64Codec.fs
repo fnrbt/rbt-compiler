@@ -181,6 +181,18 @@ let movMemDisp8Reg32 (dst: Reg) (disp: int8) (src: Reg) =
         if r <> 0uy then [| r; 0x89uy; modrm 0b01 (lo src) (lo dst); byte disp |]
         else [| 0x89uy; modrm 0b01 (lo src) (lo dst); byte disp |]
 
+/// MOV [r64+disp32], r32  (store dword with signed 32-bit displacement)
+let movMemDisp32Reg32 (dst: Reg) (disp: int32) (src: Reg) =
+    let r = optRex src (enum 0) dst
+    if lo dst = 4 then  // RSP/R12 needs SIB byte
+        let prefix = if r <> 0uy then [| r; 0x89uy; modrm 0b10 (lo src) 4; 0x24uy |]
+                     else [| 0x89uy; modrm 0b10 (lo src) 4; 0x24uy |]
+        Array.append prefix (System.BitConverter.GetBytes(disp))
+    else
+        let prefix = if r <> 0uy then [| r; 0x89uy; modrm 0b10 (lo src) (lo dst) |]
+                     else [| 0x89uy; modrm 0b10 (lo src) (lo dst) |]
+        Array.append prefix (System.BitConverter.GetBytes(disp))
+
 /// MOVZX r64, byte [r64]
 let movzxRegMemByte (dst: Reg) (src: Reg) =
     let rexByte = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)

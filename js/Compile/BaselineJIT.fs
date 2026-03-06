@@ -549,12 +549,9 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
             emit ctx block (X64.movImm64 Reg.RDX (uint64 -8L))
             emit ctx block (x64And Reg.RCX Reg.RDX)
             emit ctx block (X64.addRegReg Reg.RCX Reg.R14)
-            // Load capture (box ptr) at offset 8 + captIdx * 8
-            let captOff = 8 + captIdx * 8
-            if captOff <= 127 then
-                emit ctx block (movRegMemDisp8 Reg.RAX Reg.RCX (int8 captOff))
-            else
-                emit ctx block (movRegMemDisp32 Reg.RAX Reg.RCX captOff)
+            // Load capture (box ptr) at offset 16 + captIdx * 4 (32-bit compressed pointer)
+            let captOff = 16 + captIdx * 4
+            emit ctx block (mov32RegMemDisp32 Reg.RAX Reg.RCX captOff)
             // Captures are always box pointers — deref to get the value
             emitBoxDeref ctx block
             block
@@ -608,16 +605,13 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
         | true, captIdx ->
             // Store through capture's box ptr
             emitPush ctx b1 Reg.RAX  // save value
-            // Load capture (box ptr) from closure env
+            // Load capture (box ptr) from closure env (32-bit compressed pointer)
             emitLoadSlot ctx b1 Reg.RCX 32
             emit ctx b1 (X64.movImm64 Reg.RDX (uint64 -8L))
             emit ctx b1 (x64And Reg.RCX Reg.RDX)
             emit ctx b1 (X64.addRegReg Reg.RCX Reg.R14)
-            let captOff = 8 + captIdx * 8
-            if captOff <= 127 then
-                emit ctx b1 (movRegMemDisp8 Reg.RCX Reg.RCX (int8 captOff))
-            else
-                emit ctx b1 (movRegMemDisp32 Reg.RCX Reg.RCX captOff)
+            let captOff = 16 + captIdx * 4
+            emit ctx b1 (mov32RegMemDisp32 Reg.RCX Reg.RCX captOff)
             // RCX = box ptr; deref to get absolute box address
             emit ctx b1 (X64.movImm64 Reg.RDX (uint64 -8L))
             emit ctx b1 (x64And Reg.RCX Reg.RDX)
@@ -823,6 +817,8 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
             let exnSlot = ctx.InitialStackOffset
             emitLoadSlot ctx curBlock Reg.RDX exnSlot
             emitStoreCtx ctx curBlock exnChainOffset Reg.RDX
+            // Save R12 (alloc ptr) to context so caller sees our allocations
+            emitStoreCtx ctx curBlock allocPtrOffset Reg.R12
             emitMovRR ctx curBlock Reg.RSP Reg.RBP
             emitPop ctx curBlock Reg.RBP
             jitTerm ctx.Cfg curBlock CRet
@@ -2148,26 +2144,43 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
                         ctx.BoxedVars.Add(capName) |> ignore
                 | false, _ -> ()
 
-        // Allocate closure on heap: [packed_header:4 | funcIdx:4 | captures...]
+        // Allocate closure on heap matching ClosureLayout:
+        // [header:4 | funcIdx:4 | companion:4 | name:4 | captures:4*N]
         // HeapTag.Function = 3, magic = 0x42
-        let closureSize = (8 + captCount * 8 + 7) &&& ~~~7  // header(4) + funcIdx(4) + captures
-        let closureSize = max closureSize 8
+        let slotCount = 3 + captCount  // funcIdx + companion + name + captures
+        let closureSize = (16 + captCount * 4 + 7) &&& ~~~7
+        let closureSize = max closureSize 16
+
+        // Compute companion value: Smi-encoded parameter count
+        let paramCount = List.length parms
+        let companionSmi = int32 ((paramCount <<< 3) ||| 1)
+        // Compute name value: allocate permanent string
+        let rawFuncName = identName name
+        let nameVal =
+            if rawFuncName.StartsWith("baseline_lambda_") || rawFuncName = "" then 3  // undefined for anonymous
+            else int32 (Js.Runtime.Heap.get().AllocPermanentStringValue(rawFuncName).Bits)
 
         // Save alloc ptr as closure base
         emitMovRR ctx curBlock Reg.RCX Reg.R12
-        // Write header: [tag=3:8 | magic=0x42:8 | pad:16] (32-bit store to avoid overflow)
-        let header = 0x03L ||| (0x42L <<< 8)
+        // Write header: [tag=3:8 | magic=0x42:8 | slotCount:16]
+        let header = 0x03L ||| (0x42L <<< 8) ||| (int64 slotCount <<< 16)
         emit ctx curBlock (X64.movImm32 Reg.RAX (uint32 header))
         emit ctx curBlock (movMemReg32 Reg.R12 Reg.RAX)
-        // Write funcIdx at offset 4 (as Smi: (ftIdx << 3) | 1, 32-bit store to avoid overflow)
+        // Write funcIdx at offset 4 (as Smi: (ftIdx << 3) | 1)
         let funcIdxSmi = int32 ((ftIdx <<< 3) ||| 1)
         emit ctx curBlock (X64.movImm32 Reg.RAX (uint32 funcIdxSmi))
         emit ctx curBlock (movMemDisp8Reg32 Reg.R12 4y Reg.RAX)
+        // Write companion at offset 8 (Smi-encoded param count)
+        emit ctx curBlock (X64.movImm32 Reg.RAX (uint32 companionSmi))
+        emit ctx curBlock (movMemDisp8Reg32 Reg.R12 8y Reg.RAX)
+        // Write name at offset 12
+        emit ctx curBlock (X64.movImm32 Reg.RAX (uint32 nameVal))
+        emit ctx curBlock (movMemDisp8Reg32 Reg.R12 12y Reg.RAX)
 
-        // Write captures at offset 8+ (all are box pointers)
+        // Write captures at offset 16+ (4 bytes each, all are box pointers)
         for i in 0..captCount-1 do
             let capName = captureNames.[i]
-            let off = 8 + i * 8
+            let off = 16 + i * 4
             // Load box pointer for this captured variable
             match ctx.CaptureIndices.TryGetValue(capName) with
             | true, captIdx ->
@@ -2177,11 +2190,8 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
                 emit ctx curBlock (X64.movImm64 Reg.RAX (uint64 -8L))
                 emit ctx curBlock (x64And Reg.RDX Reg.RAX)
                 emit ctx curBlock (X64.addRegReg Reg.RDX Reg.R14)
-                let coff = 8 + captIdx * 8
-                if coff <= 127 then
-                    emit ctx curBlock (movRegMemDisp8 Reg.RAX Reg.RDX (int8 coff))
-                else
-                    emit ctx curBlock (movRegMemDisp32 Reg.RAX Reg.RDX coff)
+                let coff = 16 + captIdx * 4
+                emit ctx curBlock (mov32RegMemDisp32 Reg.RAX Reg.RDX coff)
                 emitPop ctx curBlock Reg.RCX
             | false, _ ->
                 match ctx.Locals.TryGetValue(capName) with
@@ -2190,11 +2200,11 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
                     emitLoadSlot ctx curBlock Reg.RAX localOff
                 | false, _ ->
                     emitMovImm64 ctx curBlock Reg.RAX tagUndefined
-            // Store box ptr to closure capture slot
+            // Store box ptr to closure capture slot (32-bit compressed pointer)
             if off <= 127 then
-                emit ctx curBlock (movMemDisp8Reg Reg.R12 (int8 off) Reg.RAX)
+                emit ctx curBlock (movMemDisp8Reg32 Reg.R12 (int8 off) Reg.RAX)
             else
-                emit ctx curBlock (movMemDisp32Reg Reg.R12 off Reg.RAX)
+                emit ctx curBlock (movMemDisp32Reg32 Reg.R12 off Reg.RAX)
 
         // Bump alloc ptr
         emit ctx curBlock (X64.addImm32 Reg.R12 closureSize)
@@ -2228,7 +2238,12 @@ and compileLambda (ctx: BaselineCtx) (block: int) (parms: Ident list) (rest: Ide
 
     let ftIdx = Js.Runtime.FuncTable.allocSlot()
     let captCount = captureNames.Length
-    let closureSize = max ((8 + captCount * 8 + 7) &&& ~~~7) 8
+    let slotCount = 3 + captCount  // funcIdx + companion + name + captures
+    let closureSize = max ((16 + captCount * 4 + 7) &&& ~~~7) 16
+
+    // Compute companion: Smi-encoded parameter count
+    let paramCount = List.length parms
+    let companionSmi = int32 ((paramCount <<< 3) ||| 1)
 
     // Box any locals that are captured (before closure allocation)
     for capName in captureNames do
@@ -2242,19 +2257,25 @@ and compileLambda (ctx: BaselineCtx) (block: int) (parms: Ident list) (rest: Ide
                     ctx.BoxedVars.Add(capName) |> ignore
             | false, _ -> ()
 
-    // Now allocate closure
+    // Now allocate closure matching ClosureLayout
     emitMovRR ctx block Reg.RCX Reg.R12
-    let header = 0x03L ||| (0x42L <<< 8)
+    let header = 0x03L ||| (0x42L <<< 8) ||| (int64 slotCount <<< 16)
     emit ctx block (X64.movImm32 Reg.RAX (uint32 header))
     emit ctx block (movMemReg32 Reg.R12 Reg.RAX)
     let funcIdxSmi = int32 ((ftIdx <<< 3) ||| 1)
     emit ctx block (X64.movImm32 Reg.RAX (uint32 funcIdxSmi))
     emit ctx block (movMemDisp8Reg32 Reg.R12 4y Reg.RAX)
+    // Companion at offset 8
+    emit ctx block (X64.movImm32 Reg.RAX (uint32 companionSmi))
+    emit ctx block (movMemDisp8Reg32 Reg.R12 8y Reg.RAX)
+    // Name at offset 12 (undefined for lambdas)
+    emit ctx block (X64.movImm32 Reg.RAX 3u)  // tagUndefined
+    emit ctx block (movMemDisp8Reg32 Reg.R12 12y Reg.RAX)
 
-    // Write captures (all are box pointers)
+    // Write captures at offset 16+ (4 bytes each, all are box pointers)
     for i in 0..captCount-1 do
         let capName = captureNames.[i]
-        let off = 8 + i * 8
+        let off = 16 + i * 4
         match ctx.CaptureIndices.TryGetValue(capName) with
         | true, captIdx ->
             emitPush ctx block Reg.RCX
@@ -2262,20 +2283,17 @@ and compileLambda (ctx: BaselineCtx) (block: int) (parms: Ident list) (rest: Ide
             emit ctx block (X64.movImm64 Reg.RAX (uint64 -8L))
             emit ctx block (x64And Reg.RDX Reg.RAX)
             emit ctx block (X64.addRegReg Reg.RDX Reg.R14)
-            let coff = 8 + captIdx * 8
-            if coff <= 127 then
-                emit ctx block (movRegMemDisp8 Reg.RAX Reg.RDX (int8 coff))
-            else
-                emit ctx block (movRegMemDisp32 Reg.RAX Reg.RDX coff)
+            let coff = 16 + captIdx * 4
+            emit ctx block (mov32RegMemDisp32 Reg.RAX Reg.RDX coff)
             emitPop ctx block Reg.RCX
         | false, _ ->
             match ctx.Locals.TryGetValue(capName) with
             | true, localOff -> emitLoadSlot ctx block Reg.RAX localOff  // box ptr
             | false, _ -> emitMovImm64 ctx block Reg.RAX tagUndefined
         if off <= 127 then
-            emit ctx block (movMemDisp8Reg Reg.R12 (int8 off) Reg.RAX)
+            emit ctx block (movMemDisp8Reg32 Reg.R12 (int8 off) Reg.RAX)
         else
-            emit ctx block (movMemDisp32Reg Reg.R12 off Reg.RAX)
+            emit ctx block (movMemDisp32Reg32 Reg.R12 off Reg.RAX)
 
     emit ctx block (X64.addImm32 Reg.R12 closureSize)
     emit ctx block (X64.movRegReg Reg.RAX Reg.RCX)
@@ -2491,6 +2509,8 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
         // Restore exn chain and return
         emitLoadSlot ctx bodyEnd Reg.RDX exnSlot
         emitStoreCtx ctx bodyEnd exnChainOffset Reg.RDX
+        // Save R12 (alloc ptr) to context so caller sees our allocations
+        emitStoreCtx ctx bodyEnd allocPtrOffset Reg.R12
         emitMovRR ctx bodyEnd Reg.RSP Reg.RBP
         emitPop ctx bodyEnd Reg.RBP
         jitTerm ctx.Cfg bodyEnd CRet
