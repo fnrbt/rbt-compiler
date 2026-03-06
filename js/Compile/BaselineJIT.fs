@@ -131,6 +131,13 @@ let private tagSmiBit = 0x1UL
 // Emit helpers
 // ============================================================================
 
+/// Sign-extend RAX from 32→64 bits (movsxd rax, eax).
+/// Values returned by optimizing-compiler builtins use 32-bit slots; the baseline JIT
+/// uses 64-bit slots. Without sign-extension, negative Smis lose their upper bits
+/// (e.g. Smi(-1) = 0xFFFFFFF9 becomes 0x00000000FFFFFFF9 in 64-bit RAX).
+let private emitSignExtendResult (ctx: BaselineCtx) (block: int) =
+    jitEmit ctx.Cfg block (CRaw [| 0x48uy; 0x63uy; 0xC0uy |])  // movsxd rax, eax
+
 /// Emit raw bytes to a block
 let private emit (ctx: BaselineCtx) (block: int) (bytes: byte[]) =
     jitEmit ctx.Cfg block (CRaw bytes)
@@ -587,6 +594,7 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
                     emitMovImm64 ctx block Reg.RAX (uint64 addr)
                     emit ctx block (X64.callReg Reg.RAX)
                     emit ctx block (X64.addImm32 Reg.RSP 24) // 3 args
+                    emitSignExtendResult ctx block
                 emitLoadCtx ctx block Reg.R12 allocPtrOffset
                 block
 
@@ -978,6 +986,13 @@ and compileJsStrictEq (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr) 
     let b2 = compileExpr ctx b1 b
     // RAX = b, aSlot = a
     emitLoadSlot ctx b2 Reg.RCX aSlot
+    // Sign-extend both values from 32→64 bits to normalize values that passed through
+    // the 32-bit property system (obj_set_prop / IC get). Without this, negative Smis
+    // stored as global properties get zero-extended to 64 bits (e.g. 0x00000000FFFFFFF9)
+    // while inline-computed values remain full 64-bit (0xFFFFFFFFFFFFFFF9), causing
+    // the 64-bit CMP to fail even though the 32-bit values are identical.
+    emit ctx b2 [| 0x48uy; 0x63uy; 0xC9uy |]  // movsxd rcx, ecx
+    emit ctx b2 [| 0x48uy; 0x63uy; 0xC0uy |]  // movsxd rax, eax
     // Fast path 1: same bit pattern → tagTrue
     let equalBlock = jitNewBlock ctx.Cfg
     let checkSmiBlock = jitNewBlock ctx.Cfg
@@ -1017,6 +1032,7 @@ and compileJsStrictEq (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr) 
     | None ->
         emitMovImm64 ctx slowBlock Reg.RAX tagFalse
     emit ctx slowBlock (X64.addImm32 Reg.RSP 16)
+    emitSignExtendResult ctx slowBlock
     emitLoadCtx ctx slowBlock Reg.R12 allocPtrOffset
     jitTerm ctx.Cfg slowBlock (CJmp doneBlock)
     doneBlock
@@ -1217,6 +1233,7 @@ and compileJsOp (ctx: BaselineCtx) (block: int) (op: JsOp) (args: HL.Expr list) 
         | None ->
             emitMovImm64 ctx slowBlock Reg.RAX tagUndefined
         emit ctx slowBlock (X64.addImm32 Reg.RSP 16)
+        emitSignExtendResult ctx slowBlock
         emitLoadCtx ctx slowBlock Reg.R12 allocPtrOffset
         jitTerm ctx.Cfg slowBlock (CJmp joinBlock)
 
@@ -1369,6 +1386,7 @@ and compileBinaryBuiltin (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Exp
         emitMovImm64 ctx b2 Reg.RAX (uint64 addr)
         emit ctx b2 (X64.callReg Reg.RAX)
         emit ctx b2 (X64.addImm32 Reg.RSP 16)
+        emitSignExtendResult ctx b2
     | None ->
         // Unknown builtin, pop args, return undefined
         if blTrace then eprintfn "[bl-binary] MISSING builtin '%s'" builtinName
@@ -1427,6 +1445,7 @@ and compileBinarySmiOp (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr)
         emitMovImm64 ctx slowBlock Reg.RAX (uint64 addr)
         emit ctx slowBlock (X64.callReg Reg.RAX)
         emit ctx slowBlock (X64.addImm32 Reg.RSP 16)
+        emitSignExtendResult ctx slowBlock
     | None ->
         emit ctx slowBlock (X64.addImm32 Reg.RSP 16)
         emitMovImm64 ctx slowBlock Reg.RAX tagUndefined
@@ -1445,6 +1464,7 @@ and compileUnaryBuiltin (ctx: BaselineCtx) (block: int) (a: HL.Expr) (builtinNam
         emitMovImm64 ctx b1 Reg.RAX (uint64 addr)
         emit ctx b1 (X64.callReg Reg.RAX)
         emit ctx b1 (X64.addImm32 Reg.RSP 8) // 1 arg
+        emitSignExtendResult ctx b1
     | None ->
         emit ctx b1 (X64.addImm32 Reg.RSP 8)
         emitMovImm64 ctx b1 Reg.RAX tagUndefined
@@ -1619,6 +1639,7 @@ and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64
         emitMovImm64 ctx b1 Reg.RAX (uint64 addr)
         emit ctx b1 (X64.callReg Reg.RAX)
         emit ctx b1 (X64.addImm32 Reg.RSP 24) // 3 args
+        emitSignExtendResult ctx b1
 
     // Reload R12 from context (IC slow path may allocate)
     emitLoadCtx ctx b1 Reg.R12 allocPtrOffset
@@ -1644,6 +1665,7 @@ and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64
         emitMovImm64 ctx accessorBlock Reg.RAX (uint64 fnApplyAddr)
         emit ctx accessorBlock (X64.callReg Reg.RAX)
         emit ctx accessorBlock (X64.addImm32 Reg.RSP 24)
+        emitSignExtendResult ctx accessorBlock
         emitLoadCtx ctx accessorBlock Reg.R12 allocPtrOffset
     else
         emitMovImm64 ctx accessorBlock Reg.RAX tagUndefined
@@ -2035,6 +2057,7 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
         if cleanup > 0 then
             emit ctx curBlock (X64.addImm32 Reg.RSP cleanup)
 
+        emitSignExtendResult ctx curBlock
         // Reload R12 from context (builtin may have allocated)
         emitLoadCtx ctx curBlock Reg.R12 allocPtrOffset
         curBlock
