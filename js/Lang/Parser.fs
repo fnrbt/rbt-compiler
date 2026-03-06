@@ -1370,14 +1370,13 @@ and private parseFor state =
             let arrayLoop =
                 SBlock [
                     SVar(arrTmp, Some (EVar srcTmp))
-                    SVar(idxTmp, Some (ENumber 0.0))
-                    SWhile(EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length")),
+                    SFor(
+                        Some (SVar(idxTmp, Some (ENumber 0.0))),
+                        Some (EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length"))),
+                        Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
                         SBlock ([
                             SVar(valueTmp, Some (EIndex(EVar arrTmp, EVar idxTmp)))
-                        ] @ List.ofSeq stmts @ [
-                            body
-                            SExpr(EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0)))
-                        ]))
+                        ] @ List.ofSeq stmts @ [body]))
                 ]
             // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
             let iterLoop =
