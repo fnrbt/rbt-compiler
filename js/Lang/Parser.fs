@@ -358,6 +358,16 @@ and private parseFunctionExpr state =
 
 and private parseAsyncFunctionExpr state =
     expect state TAsync
+    // Check for async arrow: async () => ... or async x => ...
+    if peek state <> TFunction then
+        // Try parsing as async arrow function
+        match tryParseArrowFunction state with
+        | Some(EArrowFunction(parms, body)) ->
+            // Wrap as async function (reuse EAsyncFunction with no name)
+            EAsyncFunction(None, parms, body)
+        | _ ->
+            failwith "Expected function or arrow after async"
+    else
     expect state TFunction
     let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
     let (parameters, defaultStmts) = parseParametersWithDefaults state
