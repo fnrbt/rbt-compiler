@@ -434,6 +434,16 @@ let rec private collectClosureCaptures (expr: HL.Expr) : Set<string> =
         for (_, _, catchBody) in catches do
             caps <- Set.union caps (collectClosureCaptures catchBody)
         match catchAll with Some e -> Set.union caps (collectClosureCaptures e) | None -> caps
+    | HL.Call(func, args) ->
+        let mutable caps = collectClosureCaptures func
+        for arg in args do
+            caps <- Set.union caps (collectClosureCaptures arg)
+        caps
+    | HL.Op(_, args) ->
+        let mutable caps = Set.empty
+        for arg in args do
+            caps <- Set.union caps (collectClosureCaptures arg)
+        caps
     | _ -> Set.empty
 
 // ============================================================================
@@ -684,7 +694,10 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
         if not names.IsEmpty then
             let name = identName names.[0]
             let off = getOrAllocLocal ctx name
-            emitStoreSlot ctx b1 off Reg.RAX
+            if ctx.BoxedVars.Contains(name) then
+                emitBoxWrite ctx b1 off
+            else
+                emitStoreSlot ctx b1 off Reg.RAX
         compileExpr ctx b1 body
 
     // ----------------------------------------------------------------
