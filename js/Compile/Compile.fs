@@ -414,9 +414,9 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
 // Baseline JIT Compilation
 // ============================================================================
 
-/// Tier-up delegate type (same signature as lazy compile callback)
+/// Tier-up delegate type: returns optimized code address (0 on failure)
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type TierUpDelegate = delegate of int32 -> unit
+type TierUpDelegate = delegate of int32 -> int64
 
 /// Prevent GC from collecting the tier-up delegate
 let mutable private tierUpCallbackDelegate: TierUpDelegate = null
@@ -428,13 +428,16 @@ let mutable private tierUpJit: JitCompiler option = None
 let mutable private tierUpCompileMiniModule: (JitCompiler -> HL.Module -> nativeint * Map<string, int> * int) option = None
 
 /// Tier-up callback: recompile a baseline function through the optimizing pipeline
-let private tierUpFunction (ftIdx: int32) =
+/// Returns the optimized code address (for OSR tail-jump), or 0 on failure
+let private tierUpFunction (ftIdx: int32) : int64 =
     let idx = int ftIdx
-    if Js.Compile.BaselineJIT.isAlreadyTieredUp idx then () // already compiled
+    if Js.Compile.BaselineJIT.isAlreadyTieredUp idx then
+        Js.Runtime.FuncTable.lookup idx  // already compiled, return existing address
     else
     match Js.Compile.BaselineJIT.getBodyForTierUp idx with
     | None ->
         eprintfn "[tier-up] WARNING: no HL body for ftIdx=%d" idx
+        0L
     | Some (name, parms, rest, body, _captures) ->
         Js.Compile.BaselineJIT.markTieredUp idx
         match tierUpJit, tierUpCompileMiniModule with
@@ -446,11 +449,15 @@ let private tierUpFunction (ftIdx: int32) =
                 let miniProg : HL.Module = { Main = HL.LetRec([binding], HL.Lit(HL.LUndefined)) }
                 let (_codeBase, _labelOffsets, codeSize) = compile jit miniProg
                 let t = sw.ElapsedMilliseconds
-                eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes" name idx t codeSize
+                let addr = Js.Runtime.FuncTable.lookup idx
+                eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → OSR 0x%X" name idx t codeSize addr
+                addr
             with ex ->
                 eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" name idx ex.Message
+                0L
         | _ ->
             eprintfn "[tier-up] WARNING: tier-up not fully initialized for ftIdx=%d" idx
+            0L
 
 /// Initialize tier-up: set up callback and wire address into BaselineJIT
 let private initTierUp (jit: JitCompiler) =

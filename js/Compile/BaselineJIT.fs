@@ -102,6 +102,8 @@ type BaselineCtx = {
     mutable IsInsideClosure: bool
     /// Variables that have been boxed (heap-allocated cell) for capture by closures
     BoxedVars: HashSet<string>
+    /// FuncTable index for the current function (-1 for main)
+    FtIdx: int
 }
 
 // ============================================================================
@@ -812,14 +814,68 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
         let loopHead = jitNewBlock ctx.Cfg
         let breakBlock = jitNewBlock ctx.Cfg
         let resultSlot = allocSlot ctx
+
+        // Back-edge counter block: Continue targets this instead of loopHead
+        // so we decrement the counter on every back-edge (Continue or fall-through)
+        let continueTarget =
+            if ctx.FtIdx >= 0 && tierUpCallbackAddr <> 0n then
+                let counterBlock = jitNewBlock ctx.Cfg
+                let counterAddr = counterAddress ctx.FtIdx
+                emitMovImm64 ctx counterBlock Reg.RCX (uint64 counterAddr)
+                emit ctx counterBlock (movRegMem Reg.RAX Reg.RCX)           // rax = counter
+                emit ctx counterBlock [| 0x48uy; 0xFFuy; 0xC8uy |]          // dec rax
+                emit ctx counterBlock (movMemReg Reg.RCX Reg.RAX)           // store back
+                let skipBlock = jitNewBlock ctx.Cfg
+                let tierUpBlock = jitNewBlock ctx.Cfg
+                jitTerm ctx.Cfg counterBlock (CJcc(Cond.CNotZero(Reg.RAX), skipBlock, tierUpBlock))
+                // Tier-up block: call callback, then OSR tail-jump to optimized code
+                emitStoreCtx ctx tierUpBlock allocPtrOffset Reg.R12
+                emit ctx tierUpBlock (X64.push Reg.RBX)
+                emit ctx tierUpBlock (X64.push Reg.R12)
+                emit ctx tierUpBlock (X64.push Reg.R14)
+                emitMovRR ctx tierUpBlock Reg.RBX Reg.RSP
+                emit ctx tierUpBlock (andImm32 Reg.RSP -16)
+                emit ctx tierUpBlock (X64.movImm32 Reg.RDI (uint32 ctx.FtIdx))
+                emitMovImm64 ctx tierUpBlock Reg.RAX (uint64 tierUpCallbackAddr)
+                emit ctx tierUpBlock (X64.callReg Reg.RAX)
+                // RAX = optimized code address (0 on failure)
+                emitMovRR ctx tierUpBlock Reg.RSP Reg.RBX
+                emit ctx tierUpBlock (X64.pop Reg.R14)
+                emit ctx tierUpBlock (X64.pop Reg.R12)
+                emit ctx tierUpBlock (X64.pop Reg.RBX)
+                emitLoadCtx ctx tierUpBlock Reg.R12 allocPtrOffset
+                // Check if OSR address is valid
+                let osrBlock = jitNewBlock ctx.Cfg
+                let noOsrBlock = jitNewBlock ctx.Cfg
+                jitTerm ctx.Cfg tierUpBlock (CJcc(Cond.CNotZero(Reg.RAX), osrBlock, noOsrBlock))
+                // OSR: tail-jump to optimized code
+                // Restore exception chain, save alloc ptr, tear down frame
+                let exnSlot = ctx.InitialStackOffset
+                emitLoadSlot ctx osrBlock Reg.RDX exnSlot
+                emitStoreCtx ctx osrBlock exnChainOffset Reg.RDX
+                emitStoreCtx ctx osrBlock allocPtrOffset Reg.R12
+                // Save optimized addr, tear down baseline frame, tail-jump
+                emitMovRR ctx osrBlock Reg.RCX Reg.RAX       // save addr in RCX
+                emitMovRR ctx osrBlock Reg.RSP Reg.RBP       // restore RSP
+                emitPop ctx osrBlock Reg.RBP                 // restore caller's RBP
+                emit ctx osrBlock (jmpReg Reg.RCX)            // tail-jump to optimized
+                jitTerm ctx.Cfg osrBlock CRet                // unreachable, satisfy CFG
+                // No OSR: continue loop normally
+                jitTerm ctx.Cfg noOsrBlock (CJmp loopHead)
+                // Skip block continues the loop normally
+                jitTerm ctx.Cfg skipBlock (CJmp loopHead)
+                counterBlock
+            else
+                loopHead
+
         emitMovImm64 ctx preBoxBlock Reg.RAX tagUndefined
         emitStoreSlot ctx preBoxBlock resultSlot Reg.RAX
         jitTerm ctx.Cfg preBoxBlock (CJmp loopHead)
-        ctx.LoopStack.Push((loopHead, breakBlock))
+        ctx.LoopStack.Push((continueTarget, breakBlock))
         ctx.BlockStack.Push(breakBlock)  // Break from loop also targets breakBlock
         let bodyEnd = compileExpr ctx loopHead body
-        // After body, continue looping
-        jitTerm ctx.Cfg bodyEnd (CJmp loopHead)
+        // Fall-through back-edge (if body doesn't end with Continue/Break)
+        jitTerm ctx.Cfg bodyEnd (CJmp continueTarget)
         ctx.BlockStack.Pop() |> ignore
         ctx.LoopStack.Pop() |> ignore
         emitLoadSlot ctx breakBlock Reg.RAX resultSlot
@@ -2963,6 +3019,7 @@ let private createCtx (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcName: str
         Builtins = builtins
         IsInsideClosure = not isMain  // all JsCall functions get env as arg[0]
         BoxedVars = HashSet()
+        FtIdx = -1
     }
 
 /// Compile a single function body for baseline JIT
@@ -2973,6 +3030,7 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
         captures.[captureNames.[i]] <- i
 
     let ctx = createCtx cfg builtins funcName false initialStackOffset captures (parms |> List.map identName) (rest |> Option.map identName)
+    let ctx = { ctx with FtIdx = ftIdx }
 
     // Pre-allocate parameter locals
     let paramNames = parms |> List.map identName
@@ -3077,29 +3135,35 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
         // If counter != 0, skip tier-up
         jitTerm ctx.Cfg curPrologueBlock (CJcc(Cond.CNotZero(Reg.RAX), skipBlock, tierUpBlock))
 
-        // Tier-up block: save state, call managed callback, restore
-        // Save R12 (AllocPtr) to context
+        // Tier-up block: call managed callback, then OSR tail-jump
         emitStoreCtx ctx tierUpBlock allocPtrOffset Reg.R12
-        // Save callee-saved regs we'll clobber
         emit ctx tierUpBlock (X64.push Reg.RBX)
         emit ctx tierUpBlock (X64.push Reg.R12)
         emit ctx tierUpBlock (X64.push Reg.R14)
-        // Align stack for managed call
         emitMovRR ctx tierUpBlock Reg.RBX Reg.RSP
         emit ctx tierUpBlock (andImm32 Reg.RSP -16)
-        // Pass ftIdx in EDI (first arg, SysV/managed)
         emit ctx tierUpBlock (X64.movImm32 Reg.RDI (uint32 ftIdx))
-        // Call tier-up callback
         emitMovImm64 ctx tierUpBlock Reg.RAX (uint64 tierUpCallbackAddr)
         emit ctx tierUpBlock (X64.callReg Reg.RAX)
-        // Restore
+        // RAX = optimized code address (0 on failure)
         emitMovRR ctx tierUpBlock Reg.RSP Reg.RBX
         emit ctx tierUpBlock (X64.pop Reg.R14)
         emit ctx tierUpBlock (X64.pop Reg.R12)
         emit ctx tierUpBlock (X64.pop Reg.RBX)
-        // Reload R12 from context (compilation may have allocated)
         emitLoadCtx ctx tierUpBlock Reg.R12 allocPtrOffset
-        jitTerm ctx.Cfg tierUpBlock (CJmp skipBlock)
+        // OSR: if callback returned valid address, tail-jump to optimized code
+        let prologueOsrBlock = jitNewBlock cfg
+        jitTerm ctx.Cfg tierUpBlock (CJcc(Cond.CNotZero(Reg.RAX), prologueOsrBlock, skipBlock))
+        // OSR tail-jump: restore exception chain, tear down frame, jump
+        let exnSlot = initialStackOffset
+        emitLoadSlot ctx prologueOsrBlock Reg.RDX exnSlot
+        emitStoreCtx ctx prologueOsrBlock exnChainOffset Reg.RDX
+        emitStoreCtx ctx prologueOsrBlock allocPtrOffset Reg.R12
+        emitMovRR ctx prologueOsrBlock Reg.RCX Reg.RAX
+        emitMovRR ctx prologueOsrBlock Reg.RSP Reg.RBP
+        emitPop ctx prologueOsrBlock Reg.RBP
+        emit ctx prologueOsrBlock (jmpReg Reg.RCX)
+        jitTerm ctx.Cfg prologueOsrBlock CRet  // unreachable
 
         // Skip block → body
         jitTerm ctx.Cfg skipBlock (CJmp bodyStartBlock)
