@@ -1113,6 +1113,22 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                     else
                         // { prop } shorthand
                         stmts.Add(makeDecl name (EProperty(tmpExpr, name)))
+                | TLBracket ->
+                    // Computed key: { [expr]: varName }
+                    let keyExpr = parseAssignment state
+                    expect state TRBracket
+                    expect state TColon
+                    match advance state with
+                    | TIdent varName ->
+                        let accessExpr = EIndex(tmpExpr, keyExpr)
+                        if check state TAssign then
+                            advance state |> ignore
+                            let defaultExpr = parseAssignment state
+                            for s in emitDefault makeDecl varName accessExpr defaultExpr do
+                                stmts.Add(s)
+                        else
+                            stmts.Add(makeDecl varName accessExpr)
+                    | _ -> failwith "Expected identifier after ':' in computed destructuring"
                 | _ -> failwith "Expected property name in destructuring pattern"
             if not (check state TRBrace) then expect state TComma
         expect state TRBrace
