@@ -2351,7 +2351,8 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     // ...
     // We copy args from the stack into local slots
     let bodyStartBlock = jitNewBlock cfg
-    let funcEntryBlock = jitLabel cfg funcName
+    let uniqueFuncLabel = sprintf "%s@ft%d" funcName ftIdx
+    let funcEntryBlock = jitLabel cfg uniqueFuncLabel
 
     // Build body first so we know locals
     // Pre-allocate param slots
@@ -2556,8 +2557,9 @@ let compileProgram (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<
 /// After code is written to JIT memory, patch FuncTable entries
 let patchFuncTable (codeBase: int64) (labelOffsets: Map<string, int>) =
     for (name, ftIdx, _, _, _, _) in pendingFunctions do
-        match Map.tryFind name labelOffsets with
+        let uniqueLabel = sprintf "%s@ft%d" name ftIdx
+        match Map.tryFind uniqueLabel labelOffsets with
         | Some offset ->
             Js.Runtime.FuncTable.patch ftIdx (codeBase + int64 offset)
         | None ->
-            eprintfn "[baseline-jit] WARNING: function '%s' not found in label offsets" name
+            eprintfn "[baseline-jit] WARNING: function '%s' (label '%s') not found in label offsets" name uniqueLabel
