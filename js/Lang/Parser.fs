@@ -1445,16 +1445,18 @@ and private parseFor state =
                     | ForConst nm -> SConst(nm, expr)
                     | ForExisting nm -> SExpr(EAssign(EVar nm, expr))
                 // Array fast path: copy to separate var to avoid codegen conflicts
+                // Use SFor so that `continue` still executes the increment
                 let isArrayCheck = ECall(EProperty(EVar "Array", "isArray"), [EVar srcTmp])
                 let arrayLoop =
                     SBlock [
                         SVar(arrTmp, Some (EVar srcTmp))
-                        SVar(idxTmp, Some (ENumber 0.0))
-                        SWhile(EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length")),
+                        SFor(
+                            Some (SVar(idxTmp, Some (ENumber 0.0))),
+                            Some (EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length"))),
+                            Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
                             SBlock [
                                 declToSVar varDeclOf (EIndex(EVar arrTmp, EVar idxTmp))
                                 body
-                                SExpr(EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0)))
                             ])
                     ]
                 // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
