@@ -1327,10 +1327,12 @@ and compileJsRelational (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr
 // ============================================================================
 
 /// Emit ToPrimitive conversion for one operand stored in slot.
-/// If the operand is a heap object, looks up toString via to_primitive_string
-/// and calls it via fnApply. Stores the converted value back to the slot.
+/// Follows the spec: try valueOf first, if it returns a primitive use it;
+/// otherwise fall back to toString. Stores the converted value back to the slot.
 /// Returns the continuation block.
 and emitToPrimitiveForSlot (ctx: BaselineCtx) (block: int) (slot: int) (toPrimStrAddr: int64) (fnApplyAddr: int64) : int =
+    let toPrimNumAddr = Js.IR.LowCodeGen.getToPrimNum()
+
     // Load operand and check tag
     emitLoadSlot ctx block Reg.RAX slot
     emitMovRR ctx block Reg.RDX Reg.RAX
@@ -1345,32 +1347,97 @@ and emitToPrimitiveForSlot (ctx: BaselineCtx) (block: int) (slot: int) (toPrimSt
     emitLoadSlot ctx isHeapBlock Reg.RAX slot
     jitTerm ctx.Cfg isHeapBlock (CJcc(Cond.CNotZero(Reg.RAX), callToPrimBlock, convDone))
 
-    // Call to_primitive_string(obj) → returns toString closure or 0
-    emitLoadSlot ctx callToPrimBlock Reg.RAX slot
-    emitPush ctx callToPrimBlock Reg.RAX
-    emitStoreCtx ctx callToPrimBlock allocPtrOffset Reg.R12
-    emitMovImm64 ctx callToPrimBlock Reg.RAX (uint64 toPrimStrAddr)
-    emit ctx callToPrimBlock (X64.callReg Reg.RAX)
-    emit ctx callToPrimBlock (X64.addImm32 Reg.RSP 8)
-    emitLoadCtx ctx callToPrimBlock Reg.R12 allocPtrOffset
-    let hasToStrBlock = jitNewBlock ctx.Cfg
-    jitTerm ctx.Cfg callToPrimBlock (CJcc(Cond.CNotZero(Reg.RAX), hasToStrBlock, convDone))
+    // Try valueOf first (to_primitive_number)
+    if toPrimNumAddr <> 0L then
+        // Call to_primitive_number(obj) → returns valueOf closure or 0
+        emitLoadSlot ctx callToPrimBlock Reg.RAX slot
+        emitPush ctx callToPrimBlock Reg.RAX
+        emitStoreCtx ctx callToPrimBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx callToPrimBlock Reg.RAX (uint64 toPrimNumAddr)
+        emit ctx callToPrimBlock (X64.callReg Reg.RAX)
+        emit ctx callToPrimBlock (X64.addImm32 Reg.RSP 8)
+        emitLoadCtx ctx callToPrimBlock Reg.R12 allocPtrOffset
+        let hasValueOfBlock = jitNewBlock ctx.Cfg
+        let noValueOfBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg callToPrimBlock (CJcc(Cond.CNotZero(Reg.RAX), hasValueOfBlock, noValueOfBlock))
 
-    // Call fnApply(toStringClosure, originalObj, undefined)
-    emitStoreCtx ctx hasToStrBlock allocPtrOffset Reg.R12
-    emitMovImm64 ctx hasToStrBlock Reg.RDX tagUndefined
-    emitPush ctx hasToStrBlock Reg.RDX          // argsArray = undefined
-    emitLoadSlot ctx hasToStrBlock Reg.RDX slot
-    emitPush ctx hasToStrBlock Reg.RDX          // thisArg = original object
-    emitPush ctx hasToStrBlock Reg.RAX          // fn = toString closure
-    emitMovImm64 ctx hasToStrBlock Reg.RAX (uint64 fnApplyAddr)
-    emit ctx hasToStrBlock (X64.callReg Reg.RAX)
-    emit ctx hasToStrBlock (X64.addImm32 Reg.RSP 24)
-    emitSignExtendResult ctx hasToStrBlock
-    emitLoadCtx ctx hasToStrBlock Reg.R12 allocPtrOffset
-    // Store converted value back to slot
-    emitStoreSlot ctx hasToStrBlock slot Reg.RAX
-    jitTerm ctx.Cfg hasToStrBlock (CJmp convDone)
+        // Call fnApply(valueOfClosure, originalObj, undefined)
+        emitStoreCtx ctx hasValueOfBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx hasValueOfBlock Reg.RDX tagUndefined
+        emitPush ctx hasValueOfBlock Reg.RDX          // argsArray = undefined
+        emitLoadSlot ctx hasValueOfBlock Reg.RDX slot
+        emitPush ctx hasValueOfBlock Reg.RDX          // thisArg = original object
+        emitPush ctx hasValueOfBlock Reg.RAX          // fn = valueOf closure
+        emitMovImm64 ctx hasValueOfBlock Reg.RAX (uint64 fnApplyAddr)
+        emit ctx hasValueOfBlock (X64.callReg Reg.RAX)
+        emit ctx hasValueOfBlock (X64.addImm32 Reg.RSP 24)
+        emitSignExtendResult ctx hasValueOfBlock
+        emitLoadCtx ctx hasValueOfBlock Reg.R12 allocPtrOffset
+        // Check if valueOf returned a primitive (tag != 0, or null/0)
+        emitMovRR ctx hasValueOfBlock Reg.RDX Reg.RAX
+        emit ctx hasValueOfBlock (andImm32 Reg.RDX 7)
+        let valofIsPrimBlock = jitNewBlock ctx.Cfg
+        let valofCheckObjBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg hasValueOfBlock (CJcc(Cond.CNotZero(Reg.RDX), valofIsPrimBlock, valofCheckObjBlock))
+
+        // valueOf returned tag!=0 → primitive, use it
+        emitStoreSlot ctx valofIsPrimBlock slot Reg.RAX
+        jitTerm ctx.Cfg valofIsPrimBlock (CJmp convDone)
+
+        // valueOf returned tag==0 → could be heap obj (non-primitive) or null (primitive)
+        jitTerm ctx.Cfg valofCheckObjBlock (CJcc(Cond.CNotZero(Reg.RAX), noValueOfBlock, valofIsPrimBlock))
+
+        // No valueOf (or valueOf returned object): try toString
+        // Call to_primitive_string(obj) → returns toString closure or 0
+        emitLoadSlot ctx noValueOfBlock Reg.RAX slot
+        emitPush ctx noValueOfBlock Reg.RAX
+        emitStoreCtx ctx noValueOfBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx noValueOfBlock Reg.RAX (uint64 toPrimStrAddr)
+        emit ctx noValueOfBlock (X64.callReg Reg.RAX)
+        emit ctx noValueOfBlock (X64.addImm32 Reg.RSP 8)
+        emitLoadCtx ctx noValueOfBlock Reg.R12 allocPtrOffset
+        let hasToStrBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg noValueOfBlock (CJcc(Cond.CNotZero(Reg.RAX), hasToStrBlock, convDone))
+
+        // Call fnApply(toStringClosure, originalObj, undefined)
+        emitStoreCtx ctx hasToStrBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx hasToStrBlock Reg.RDX tagUndefined
+        emitPush ctx hasToStrBlock Reg.RDX          // argsArray = undefined
+        emitLoadSlot ctx hasToStrBlock Reg.RDX slot
+        emitPush ctx hasToStrBlock Reg.RDX          // thisArg = original object
+        emitPush ctx hasToStrBlock Reg.RAX          // fn = toString closure
+        emitMovImm64 ctx hasToStrBlock Reg.RAX (uint64 fnApplyAddr)
+        emit ctx hasToStrBlock (X64.callReg Reg.RAX)
+        emit ctx hasToStrBlock (X64.addImm32 Reg.RSP 24)
+        emitSignExtendResult ctx hasToStrBlock
+        emitLoadCtx ctx hasToStrBlock Reg.R12 allocPtrOffset
+        emitStoreSlot ctx hasToStrBlock slot Reg.RAX
+        jitTerm ctx.Cfg hasToStrBlock (CJmp convDone)
+    else
+        // No valueOf builtin available, try toString only
+        emitLoadSlot ctx callToPrimBlock Reg.RAX slot
+        emitPush ctx callToPrimBlock Reg.RAX
+        emitStoreCtx ctx callToPrimBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx callToPrimBlock Reg.RAX (uint64 toPrimStrAddr)
+        emit ctx callToPrimBlock (X64.callReg Reg.RAX)
+        emit ctx callToPrimBlock (X64.addImm32 Reg.RSP 8)
+        emitLoadCtx ctx callToPrimBlock Reg.R12 allocPtrOffset
+        let hasToStrBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg callToPrimBlock (CJcc(Cond.CNotZero(Reg.RAX), hasToStrBlock, convDone))
+
+        emitStoreCtx ctx hasToStrBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx hasToStrBlock Reg.RDX tagUndefined
+        emitPush ctx hasToStrBlock Reg.RDX
+        emitLoadSlot ctx hasToStrBlock Reg.RDX slot
+        emitPush ctx hasToStrBlock Reg.RDX
+        emitPush ctx hasToStrBlock Reg.RAX
+        emitMovImm64 ctx hasToStrBlock Reg.RAX (uint64 fnApplyAddr)
+        emit ctx hasToStrBlock (X64.callReg Reg.RAX)
+        emit ctx hasToStrBlock (X64.addImm32 Reg.RSP 24)
+        emitSignExtendResult ctx hasToStrBlock
+        emitLoadCtx ctx hasToStrBlock Reg.R12 allocPtrOffset
+        emitStoreSlot ctx hasToStrBlock slot Reg.RAX
+        jitTerm ctx.Cfg hasToStrBlock (CJmp convDone)
 
     convDone
 
