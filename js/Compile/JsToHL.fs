@@ -691,9 +691,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     // --- Await ---
     | EAwait inner ->
+        // Desugar to call __awaitSync(value) which extracts resolved promise values
         let (e, pre) = compileExpr ctx inner
-        let asyncPromise = match ctx.AsyncPromiseVar with Some ap -> ap | None -> Id.gen "asyncPromise"
-        (HL.Await(e, asyncPromise), pre)
+        let (awaitFn, awaitPre) = emitGlobalVarRead ctx "__awaitSync"
+        let globalThisObj =
+            if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
+            else HL.Var (Id.gen "globalThis")
+        let result = fresh ctx "awaited"
+        let callExpr = HL.Call(awaitFn, [globalThisObj; e])
+        (HL.Var result, pre @ awaitPre @ [HL.Set(result, callExpr)])
 
     // --- Yield ---
     | EYield inner ->

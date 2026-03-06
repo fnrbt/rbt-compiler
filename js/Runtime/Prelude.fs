@@ -1976,6 +1976,19 @@ Promise.any = function(promises) {
 };
 Promise.prototype = _PromProto;
 
+// Synchronous await helper: extracts resolved value from a promise,
+// or returns the value directly if not a promise.
+// True async suspension requires CPS-based continuation; this handles
+// the common case of awaiting already-resolved promises.
+var __awaitSync = function(v) {
+    if (v !== null && v !== undefined && typeof v === 'object' && v.__state !== undefined) {
+        if (v.__state === 0) return v.__value;
+        if (v.__state === 2) throw v.__value;
+        return undefined;
+    }
+    return v;
+};
+
 var Function = function(a, b, c, d) {
     // Conservative fallback while dynamic compilation is unstable.
     // Preserve lodash/bootstrap pattern: Function("return this")() -> global object.
@@ -2313,6 +2326,7 @@ g.__compiledCount = __compiledCount;
 g._PromProto = _PromProto; g._promRes = _promRes; g._promRej = _promRej;
 g._pendingPromise = _pendingPromise; g._promResolveCb = _promResolveCb;
 g._promRejectCb = _promRejectCb;
+g.__awaitSync = __awaitSync;
 
 // ============================
 // Proxy
@@ -2605,7 +2619,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
          "ReferenceError"; "URIError"; "EvalError";
          "isNaN"; "isFinite"; "parseInt"; "parseFloat";
          "queueMicrotask"; "__compiledCount";
-         "_PromProto"; "_promRes"; "_promRej";
+         "_PromProto"; "_promRes"; "_promRej"; "__awaitSync";
          "_pendingPromise"; "_promResolveCb"; "_promRejectCb";
          "__ArrayProto"; "__StringProto"; "__NumberProto"; "__BooleanProto";
          "__ObjectProto"; "__FunctionProto"; "__RegExpProto";
