@@ -1609,14 +1609,25 @@ and private parseClassBody state className =
 
     let mutable staticFields: (string * Expr) list = []
     let mutable instanceFields: (string * Expr) list = []
+    let mutable computedMethods: (Expr * string list * Stmt list) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
         // Skip semicolons (empty statements in class body)
         if matchTok state TSemi then () else
         let isStatic = matchTok state TStatic
+        // Handle computed method names: [expr]() { ... }
+        if peek state = TLBracket then
+            advance state |> ignore  // consume [
+            let keyExpr = parseAssignment state
+            expect state TRBracket
+            let (parameters, defaultStmts) = parseParametersWithDefaults state
+            let body = parseBlock state
+            computedMethods <- computedMethods @ [(keyExpr, parameters, defaultStmts @ body)]
+        else
         let methodName =
             match advance state with
             | TIdent name -> name
+            | TString name -> name
             | _ -> failwith "Expected method name in class body"
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
         let (actualName, isGetter, isSetter) =
@@ -1819,7 +1830,16 @@ and private parseClassBody state className =
                 [defineCall]
             ) |> Seq.toList
 
-        regularStmts @ accessorStmts
+        let computedStmts =
+            computedMethods |> List.map (fun (keyExpr, parameters, body) ->
+                let body' = rewriteSuperInBody body
+                SExpr(EAssign(
+                    EIndex(EProperty(EVar className, "prototype"), keyExpr),
+                    EFunction(None, parameters, body')
+                ))
+            )
+
+        regularStmts @ accessorStmts @ computedStmts
 
     // Static methods: emit as standalone functions ClassName$methodName
     // Register for property access rewriting
