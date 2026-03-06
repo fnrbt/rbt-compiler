@@ -2460,7 +2460,8 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
         let closureSize = max closureSize 16
 
         // Compute companion value: Smi-encoded parameter count
-        let paramCount = List.length parms
+        // parms includes 'this' as first element; user-visible length excludes it
+        let paramCount = max 0 (List.length parms - 1)
         let companionSmi = int32 ((paramCount <<< 3) ||| 1)
         // Compute name value: allocate permanent string
         let rawFuncName = identName name
@@ -2554,7 +2555,8 @@ and compileLambda (ctx: BaselineCtx) (block: int) (parms: Ident list) (rest: Ide
     let closureSize = max ((16 + captCount * 4 + 7) &&& ~~~7) 16
 
     // Compute companion: Smi-encoded parameter count
-    let paramCount = List.length parms
+    // parms includes 'this' as first element; user-visible length excludes it
+    let paramCount = max 0 (List.length parms - 1)
     let companionSmi = int32 ((paramCount <<< 3) ||| 1)
 
     // Box any locals that are captured (before closure allocation)
