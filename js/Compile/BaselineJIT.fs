@@ -2537,21 +2537,38 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     // paramNames[0] = "this" (at [RBP+16])
     // paramNames[1..] = actual params (at args area)
     // Env is always at [RBP+32] (pushed by caller as arg[0]); user args start at [RBP+40]
+    // argCount at [RBP+24] includes env, so user arg count = argCount - 1
     let argOffset = 40
+    let mutable curPrologueBlock = funcEntryBlock
     for i in 0..paramNames.Length-1 do
         let pName = paramNames.[i]
         let slot = ctx.Locals.[pName]
         if i = 0 then
             // 'this' parameter comes from [RBP+16]
-            emitLoadSlot ctx funcEntryBlock Reg.RAX 16
+            emitLoadSlot ctx curPrologueBlock Reg.RAX 16
+            emitStoreSlot ctx curPrologueBlock slot Reg.RAX
         else
-            // Actual args from [RBP+argOffset + (i-1)*8]
+            // Check if this arg was actually passed: (i-1) < (argCount - 1) → i < argCount
+            let hasArgBlock = jitNewBlock cfg
+            let noArgBlock = jitNewBlock cfg
+            let argJoinBlock = jitNewBlock cfg
+            emitLoadSlot ctx curPrologueBlock Reg.RCX 24  // argCount (includes env)
+            emitMovImm64 ctx curPrologueBlock Reg.RDX (uint64 i)
+            // if i < argCount, arg was passed (unsigned below)
+            jitTerm cfg curPrologueBlock (CJcc(Cond.CBelow(Reg.RDX, Reg.RCX), hasArgBlock, noArgBlock))
+            // Has arg: load from stack
             let srcOff = argOffset + (i - 1) * 8
             if srcOff <= 127 then
-                emitLoadSlot ctx funcEntryBlock Reg.RAX srcOff
+                emitLoadSlot ctx hasArgBlock Reg.RAX srcOff
             else
-                emit ctx funcEntryBlock (movRegMemDisp32 Reg.RAX Reg.RBP srcOff)
-        emitStoreSlot ctx funcEntryBlock slot Reg.RAX
+                emit ctx hasArgBlock (movRegMemDisp32 Reg.RAX Reg.RBP srcOff)
+            jitTerm cfg hasArgBlock (CJmp argJoinBlock)
+            // No arg: use undefined
+            emitMovImm64 ctx noArgBlock Reg.RAX tagUndefined
+            jitTerm cfg noArgBlock (CJmp argJoinBlock)
+            // Join: store to local
+            emitStoreSlot ctx argJoinBlock slot Reg.RAX
+            curPrologueBlock <- argJoinBlock
 
     // Tier-up counter check (if callback is set up)
     if tierUpCallbackAddr <> 0n then
@@ -2560,12 +2577,12 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
         let tierUpBlock = jitNewBlock cfg
 
         // Decrement counter: mov rcx, counterAddr; mov rax, [rcx]; dec rax; mov [rcx], rax
-        emitMovImm64 ctx funcEntryBlock Reg.RCX (uint64 counterAddr)
-        emit ctx funcEntryBlock (movRegMem Reg.RAX Reg.RCX)           // rax = counter value
-        emit ctx funcEntryBlock (X64.subImm32 Reg.RAX 1)              // dec rax
-        emit ctx funcEntryBlock (movMemReg Reg.RCX Reg.RAX)           // store back
+        emitMovImm64 ctx curPrologueBlock Reg.RCX (uint64 counterAddr)
+        emit ctx curPrologueBlock (movRegMem Reg.RAX Reg.RCX)           // rax = counter value
+        emit ctx curPrologueBlock (X64.subImm32 Reg.RAX 1)              // dec rax
+        emit ctx curPrologueBlock (movMemReg Reg.RCX Reg.RAX)           // store back
         // If counter != 0, skip tier-up
-        jitTerm ctx.Cfg funcEntryBlock (CJcc(Cond.CNotZero(Reg.RAX), skipBlock, tierUpBlock))
+        jitTerm ctx.Cfg curPrologueBlock (CJcc(Cond.CNotZero(Reg.RAX), skipBlock, tierUpBlock))
 
         // Tier-up block: save state, call managed callback, restore
         // Save R12 (AllocPtr) to context
@@ -2595,7 +2612,7 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
         jitTerm ctx.Cfg skipBlock (CJmp bodyStartBlock)
     else
         // No tier-up callback set up, connect directly to body
-        jitTerm ctx.Cfg funcEntryBlock (CJmp bodyStartBlock)
+        jitTerm ctx.Cfg curPrologueBlock (CJmp bodyStartBlock)
 
 /// Compile a baseline program: main body + all functions
 let compileProgram (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<string, int> =
