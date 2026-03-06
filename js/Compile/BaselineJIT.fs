@@ -1273,52 +1273,57 @@ and compileJsRelational (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr
     emit ctx strLenCmp (X64.addImm32 Reg.RAX 4)
     jitTerm ctx.Cfg strLenCmp (CJmp joinBlock)
 
-    // Numeric path: handle Smi+HeapNumber and HeapNumber+HeapNumber
-    emitLoadSlot ctx numericBlock Reg.RAX aSlot
+    // Mixed type / numeric path: call js_relcmp which handles string-to-number conversion
+    emitStoreCtx ctx numericBlock allocPtrOffset Reg.R12
     emitLoadSlot ctx numericBlock Reg.RCX bSlot
-    emitMovRR ctx numericBlock Reg.RDX Reg.RAX
-    emit ctx numericBlock (andImm32 Reg.RDX 1)
-    let aIsSmi = jitNewBlock ctx.Cfg
-    let aIsHeap = jitNewBlock ctx.Cfg
-    let aConverted = jitNewBlock ctx.Cfg
-    jitTerm ctx.Cfg numericBlock (CJcc(Cond.CNotZero(Reg.RDX), aIsSmi, aIsHeap))
-    // a is Smi: untag and convert
-    emit ctx aIsSmi [| 0x48uy; 0xC1uy; 0xF8uy; 0x03uy |]  // sar rax, 3
-    emit ctx aIsSmi [| 0xF2uy; 0x48uy; 0x0Fuy; 0x2Auy; 0xC0uy |]  // cvtsi2sd xmm0, rax
-    jitTerm ctx.Cfg aIsSmi (CJmp aConverted)
-    // a is heap: load float from [rax + r14 + 4]
-    emit ctx aIsHeap (X64.addRegReg Reg.RAX Reg.R14)
-    emit ctx aIsHeap [| 0xF2uy; 0x0Fuy; 0x10uy; 0x40uy; 0x04uy |]  // movsd xmm0, [rax+4]
-    jitTerm ctx.Cfg aIsHeap (CJmp aConverted)
-
-    // Convert b to float in xmm1
-    emitLoadSlot ctx aConverted Reg.RCX bSlot
-    emitMovRR ctx aConverted Reg.RDX Reg.RCX
-    emit ctx aConverted (andImm32 Reg.RDX 1)
-    let bIsSmi = jitNewBlock ctx.Cfg
-    let bIsHeap = jitNewBlock ctx.Cfg
-    let bConverted = jitNewBlock ctx.Cfg
-    jitTerm ctx.Cfg aConverted (CJcc(Cond.CNotZero(Reg.RDX), bIsSmi, bIsHeap))
-    emitMovRR ctx bIsSmi Reg.RAX Reg.RCX
-    emit ctx bIsSmi [| 0x48uy; 0xC1uy; 0xF8uy; 0x03uy |]  // sar rax, 3
-    emit ctx bIsSmi [| 0xF2uy; 0x48uy; 0x0Fuy; 0x2Auy; 0xC8uy |]  // cvtsi2sd xmm1, rax
-    jitTerm ctx.Cfg bIsSmi (CJmp bConverted)
-    emit ctx bIsHeap (X64.addRegReg Reg.RCX Reg.R14)
-    emit ctx bIsHeap [| 0xF2uy; 0x0Fuy; 0x10uy; 0x49uy; 0x04uy |]  // movsd xmm1, [rcx+4]
-    jitTerm ctx.Cfg bIsHeap (CJmp bConverted)
-
-    // Float comparison
-    emit ctx bConverted [| 0x66uy; 0x0Fuy; 0x2Euy; 0xC1uy |]  // ucomisd xmm0, xmm1
-    let floatSetcc = match setccByte with
-                     | 0x9Cuy -> 0x92uy  // setl → setb (below)
-                     | 0x9Euy -> 0x96uy  // setle → setbe (below-or-equal)
-                     | 0x9Fuy -> 0x97uy  // setg → seta (above)
-                     | 0x9Duy -> 0x93uy  // setge → setae (above-or-equal)
-                     | _ -> setccByte
-    emit ctx bConverted [| 0x0Fuy; floatSetcc; modrm 0b11 0 0 |]  // setcc al
-    emit ctx bConverted [| 0x48uy; 0x0Fuy; 0xB6uy; 0xC0uy |]     // movzx rax, al
-    emit ctx bConverted (X64.addImm32 Reg.RAX 4)  // 0→4(false), 1→5(true)
-    jitTerm ctx.Cfg bConverted (CJmp joinBlock)
+    emitPush ctx numericBlock Reg.RCX  // arg2 = b
+    emitLoadSlot ctx numericBlock Reg.RAX aSlot
+    emitPush ctx numericBlock Reg.RAX  // arg1 = a
+    match ctx.Builtins.TryGetAddress "js_relcmp" with
+    | Some relcmpAddr ->
+        emitMovImm64 ctx numericBlock Reg.RAX (uint64 relcmpAddr)
+        emit ctx numericBlock (X64.callReg Reg.RAX)
+        emit ctx numericBlock (X64.addImm32 Reg.RSP 16)  // pop 2 args
+        emitSignExtendResult ctx numericBlock
+        emitLoadCtx ctx numericBlock Reg.R12 allocPtrOffset
+        // Result is Num.create(fa-fb) → HeapNumber with the difference
+        // Convert to float, compare against 0.0
+        emitMovRR ctx numericBlock Reg.RDX Reg.RAX
+        emit ctx numericBlock (andImm32 Reg.RDX 7)
+        let relSmiBlock = jitNewBlock ctx.Cfg
+        let relHeapBlock = jitNewBlock ctx.Cfg
+        let relCmpBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg numericBlock (CJcc(Cond.CNotZero(Reg.RDX), relSmiBlock, relHeapBlock))
+        // Result is Smi: untag and convert to float
+        emit ctx relSmiBlock [| 0x48uy; 0xC1uy; 0xF8uy; 0x03uy |]  // sar rax, 3
+        emit ctx relSmiBlock [| 0xF2uy; 0x48uy; 0x0Fuy; 0x2Auy; 0xC0uy |]  // cvtsi2sd xmm0, rax
+        jitTerm ctx.Cfg relSmiBlock (CJmp relCmpBlock)
+        // Result is HeapNumber: load float
+        emit ctx relHeapBlock (X64.addRegReg Reg.RAX Reg.R14)
+        emit ctx relHeapBlock [| 0xF2uy; 0x0Fuy; 0x10uy; 0x40uy; 0x04uy |]  // movsd xmm0, [rax+4]
+        jitTerm ctx.Cfg relHeapBlock (CJmp relCmpBlock)
+        // Compare difference against 0.0
+        emit ctx relCmpBlock (X64.xorRegReg Reg.RCX Reg.RCX)
+        emit ctx relCmpBlock [| 0xF2uy; 0x48uy; 0x0Fuy; 0x2Auy; 0xC9uy |]  // cvtsi2sd xmm1, rcx (=0.0)
+        emit ctx relCmpBlock [| 0x66uy; 0x0Fuy; 0x2Euy; 0xC1uy |]  // ucomisd xmm0, xmm1
+        let floatSetcc = match setccByte with
+                         | 0x9Cuy -> 0x92uy  // setl → setb (below)
+                         | 0x9Euy -> 0x96uy  // setle → setbe (below-or-equal)
+                         | 0x9Fuy -> 0x97uy  // setg → seta (above)
+                         | 0x9Duy -> 0x93uy  // setge → setae (above-or-equal)
+                         | _ -> setccByte
+        emit ctx relCmpBlock [| 0x0Fuy; floatSetcc; modrm 0b11 0 0 |]  // setcc al
+        // Handle NaN: if either operand was NaN, diff is NaN, PF=1 → result should be false
+        emit ctx relCmpBlock [| 0x0Fuy; 0x9Buy; modrm 0b11 0 2 |]  // setnp dl
+        emit ctx relCmpBlock [| 0x20uy; 0xD0uy |]  // and al, dl
+        emit ctx relCmpBlock [| 0x48uy; 0x0Fuy; 0xB6uy; 0xC0uy |]     // movzx rax, al
+        emit ctx relCmpBlock (X64.addImm32 Reg.RAX 4)  // 0→4(false), 1→5(true)
+        jitTerm ctx.Cfg relCmpBlock (CJmp joinBlock)
+    | None ->
+        emit ctx numericBlock (X64.addImm32 Reg.RSP 16)
+        emitLoadCtx ctx numericBlock Reg.R12 allocPtrOffset
+        emitMovImm64 ctx numericBlock Reg.RAX tagFalse
+        jitTerm ctx.Cfg numericBlock (CJmp joinBlock)
 
     joinBlock
 
