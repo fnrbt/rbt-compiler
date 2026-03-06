@@ -1162,7 +1162,65 @@ and compileJsOp (ctx: BaselineCtx) (block: int) (op: JsOp) (args: HL.Expr list) 
         compileBinaryBuiltin ctx block a b "js_mod_slow"
 
     | JsNeg, [a] ->
-        compileUnaryBuiltin ctx block a "js_neg"
+        // Negate: Smi fast path (2 - x), slow path via js_sub_slow(0, x)
+        let b1 = compileExpr ctx block a
+        let aSlot = allocSlot ctx
+        emitStoreSlot ctx b1 aSlot Reg.RAX
+
+        let slowBlock = jitNewBlock ctx.Cfg
+        let smiBlock = jitNewBlock ctx.Cfg
+        let zeroChkBlock = jitNewBlock ctx.Cfg
+        let negZeroBlock = jitNewBlock ctx.Cfg
+        let joinBlock = jitNewBlock ctx.Cfg
+
+        // Check Smi: (a & 1) == 1
+        emitMovRR ctx b1 Reg.RDX Reg.RAX
+        emit ctx b1 (andImm32 Reg.RDX 1)
+        jitTerm ctx.Cfg b1 (CJcc(Cond.CNotZero(Reg.RDX), smiBlock, slowBlock))
+
+        // Smi path: check for zero first (-0 must be HeapNumber)
+        emitLoadSlot ctx smiBlock Reg.RCX aSlot
+        emitMovRR ctx smiBlock Reg.RAX Reg.RCX
+        emit ctx smiBlock (X64.subImm32 Reg.RAX 1) // if Smi(0)=1, result=0
+        jitTerm ctx.Cfg smiBlock (CJcc(Cond.CZero(Reg.RAX), negZeroBlock, zeroChkBlock))
+
+        // Non-zero Smi: result = 2 - x
+        emitMovImm64 ctx zeroChkBlock Reg.RAX 2UL
+        emitLoadSlot ctx zeroChkBlock Reg.RCX aSlot
+        emit ctx zeroChkBlock (subRegReg Reg.RAX Reg.RCX)
+        jitTerm ctx.Cfg zeroChkBlock (CJmp joinBlock)
+
+        // -0: allocate HeapNumber with -0.0
+        let negZeroBits = 0x8000000000000000UL
+        emit ctx negZeroBlock (X64.xorRegReg Reg.RDX Reg.RDX)
+        emit ctx negZeroBlock (movMemReg32 Reg.R12 Reg.RDX) // header: tag=0 (Number), magic=0
+        // Actually, use proper packed header
+        emit ctx negZeroBlock (X64.movImm32 Reg.RDX (uint32 (0x00L ||| (0x42L <<< 8))))
+        emit ctx negZeroBlock (movMemReg32 Reg.R12 Reg.RDX)
+        emitMovImm64 ctx negZeroBlock Reg.RDX negZeroBits
+        emit ctx negZeroBlock (movMemDisp8Reg Reg.R12 4y Reg.RDX) // float at +4
+        emitMovRR ctx negZeroBlock Reg.RAX Reg.R12
+        emit ctx negZeroBlock (x64Sub Reg.RAX Reg.R14) // heap offset
+        emit ctx negZeroBlock (X64.addImm32 Reg.R12 16) // bump alloc ptr (16 bytes: 4 header + 8 float + 4 pad)
+        jitTerm ctx.Cfg negZeroBlock (CJmp joinBlock)
+
+        // Slow path: call js_sub_slow(Smi(0), x) = js_sub_slow(1, x)
+        emitStoreCtx ctx slowBlock allocPtrOffset Reg.R12
+        emitLoadSlot ctx slowBlock Reg.RAX aSlot
+        emitPush ctx slowBlock Reg.RAX  // arg2 = x
+        emitMovImm64 ctx slowBlock Reg.RAX 1UL // Smi(0) = 1
+        emitPush ctx slowBlock Reg.RAX  // arg1 = 0
+        match ctx.Builtins.TryGetAddress "js_sub_slow" with
+        | Some addr ->
+            emitMovImm64 ctx slowBlock Reg.RAX (uint64 addr)
+            emit ctx slowBlock (X64.callReg Reg.RAX)
+        | None ->
+            emitMovImm64 ctx slowBlock Reg.RAX tagUndefined
+        emit ctx slowBlock (X64.addImm32 Reg.RSP 16)
+        emitLoadCtx ctx slowBlock Reg.R12 allocPtrOffset
+        jitTerm ctx.Cfg slowBlock (CJmp joinBlock)
+
+        joinBlock
 
     | JsEq, [a; b] ->
         compileBinaryBuiltin ctx block a b "loose_eq"
@@ -1352,11 +1410,10 @@ and compileBinarySmiOp (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr)
     jitTerm ctx.Cfg checkBBlock (CJcc(Cond.CZero(Reg.RDX), smiBlock, slowBlock))
 
     // Smi fast path: RAX=a, RCX=b
+    // No truncation needed — 64-bit arithmetic on tagged Smis produces correct 64-bit results
     emitLoadSlot ctx smiBlock Reg.RAX aSlot
     emitLoadSlot ctx smiBlock Reg.RCX bSlot
     smiOp ctx smiBlock
-    // Truncate to 32 bits (clear upper 32 bits)
-    emit ctx smiBlock (X64.truncate32 Reg.RAX)
     jitTerm ctx.Cfg smiBlock (CJmp joinBlock)
 
     // Slow path: call builtin
