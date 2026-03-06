@@ -1045,11 +1045,20 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 // hole: skip
                 idx <- idx + 1
             elif check state TLBracket || check state TLBrace then
-                // Nested destructuring
+                // Nested destructuring, possibly with default: [[a, b] = [1, 2]]
                 destructTmpCounter <- destructTmpCounter + 1
                 let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
-                stmts.Add(makeDecl nestedTmp (EIndex(tmpExpr, ENumber(float idx))))
+                let accessExpr = EIndex(tmpExpr, ENumber(float idx))
+                let insertIdx = stmts.Count
                 desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                let initExpr =
+                    if check state TAssign then
+                        advance state |> ignore
+                        let defaultExpr = parseAssignment state
+                        ETernary(EBinary(StrictNe, accessExpr, EUndefined), accessExpr, defaultExpr)
+                    else
+                        accessExpr
+                stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
                 idx <- idx + 1
             else
                 match advance state with
@@ -1092,11 +1101,21 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                     if matchTok state TColon then
                         // { prop: target } where target may be nested pattern or identifier
                         if check state TLBracket || check state TLBrace then
-                            // Nested: { prop: [a, b] } or { prop: {y} }
+                            // Nested: { prop: [a, b] } or { prop: {y} } or { prop: {y} = default }
                             destructTmpCounter <- destructTmpCounter + 1
                             let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
-                            stmts.Add(makeDecl nestedTmp (EProperty(tmpExpr, name)))
+                            let accessExpr = EProperty(tmpExpr, name)
+                            let insertIdx = stmts.Count  // position before nested stmts
                             desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                            // Check for default value: { prop: {y} = defaultExpr }
+                            let initExpr =
+                                if check state TAssign then
+                                    advance state |> ignore
+                                    let defaultExpr = parseAssignment state
+                                    ETernary(EBinary(StrictNe, accessExpr, EUndefined), accessExpr, defaultExpr)
+                                else
+                                    accessExpr
+                            stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
                         else
                             match advance state with
                             | TIdent varName ->
