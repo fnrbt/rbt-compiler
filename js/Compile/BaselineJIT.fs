@@ -989,17 +989,38 @@ and compileJsStrictEq (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr) 
     // the 64-bit CMP to fail even though the 32-bit values are identical.
     emit ctx b2 [| 0x48uy; 0x63uy; 0xC9uy |]  // movsxd rcx, ecx
     emit ctx b2 [| 0x48uy; 0x63uy; 0xC0uy |]  // movsxd rax, eax
-    // Fast path 1: same bit pattern → tagTrue
+    // Fast path 1: same bit pattern
     let equalBlock = jitNewBlock ctx.Cfg
+    let equalNonHeapBlock = jitNewBlock ctx.Cfg
     let checkSmiBlock = jitNewBlock ctx.Cfg
     let bothSmiBlock = jitNewBlock ctx.Cfg
     let slowBlock = jitNewBlock ctx.Cfg
     let doneBlock = jitNewBlock ctx.Cfg
     // Compare a and b (CJcc generates the cmp instruction)
     jitTerm ctx.Cfg b2 (CJcc(Cond.CEqual(Reg.RCX, Reg.RAX), equalBlock, checkSmiBlock))
-    // Same bits → true
-    emitMovImm64 ctx equalBlock Reg.RAX tagTrue
-    jitTerm ctx.Cfg equalBlock (CJmp doneBlock)
+    // Same bits: if tag == 0 (heap object), check if it's a Number (NaN !== NaN)
+    emitMovRR ctx equalBlock Reg.RDX Reg.RAX
+    emit ctx equalBlock (andImm32 Reg.RDX 7)
+    let equalHeapBlock = jitNewBlock ctx.Cfg
+    jitTerm ctx.Cfg equalBlock (CJcc(Cond.CZero(Reg.RDX), equalHeapBlock, equalNonHeapBlock))
+    // Same bits, non-heap (Smi, bool, null, undefined) → true
+    emitMovImm64 ctx equalNonHeapBlock Reg.RAX tagTrue
+    jitTerm ctx.Cfg equalNonHeapBlock (CJmp doneBlock)
+    // Same heap pointer: check heap tag. HeapTag.Number = 0 → NaN possible → slow path
+    // Otherwise same reference → true
+    // Deref: abs = (RAX & ~7) + R14, load tag byte at [abs+0]
+    emitMovRR ctx equalHeapBlock Reg.RDX Reg.RAX
+    emit ctx equalHeapBlock (X64.movImm64 Reg.RCX (uint64 -8L))
+    emit ctx equalHeapBlock (x64And Reg.RDX Reg.RCX)
+    emit ctx equalHeapBlock (X64.addRegReg Reg.RDX Reg.R14)
+    // Load heap tag byte at offset 0
+    emit ctx equalHeapBlock (movzxRegMemByte Reg.RDX Reg.RDX)
+    // If heapTag == 0 (Number), go to slow path (NaN check)
+    let equalSameRef = jitNewBlock ctx.Cfg
+    jitTerm ctx.Cfg equalHeapBlock (CJcc(Cond.CZero(Reg.RDX), slowBlock, equalSameRef))
+    // Same reference, not a Number → true
+    emitMovImm64 ctx equalSameRef Reg.RAX tagTrue
+    jitTerm ctx.Cfg equalSameRef (CJmp doneBlock)
     // Fast path 2: both Smi but different → tagFalse
     // Check each operand individually: (a & 7) == 1 AND (b & 7) == 1
     let checkBSmiBlock = jitNewBlock ctx.Cfg
