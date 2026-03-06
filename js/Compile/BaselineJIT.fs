@@ -2256,8 +2256,12 @@ and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr l
     // Clean up
     if cleanup > 0 then
         emit ctx callBlock (X64.addImm32 Reg.RSP cleanup)
-    // Reload R12 from context (callee may have allocated)
-    emitLoadCtx ctx callBlock Reg.R12 allocPtrOffset
+    // R12 is already correct — the callee (compiled by the optimizing pipeline)
+    // uses R12 as a pinned register and leaves it advanced past its allocations.
+    // It does NOT save R12 back to context (only the main entry point does).
+    // We must NOT reload R12 from context here, as context has the stale pre-call value.
+    // Instead, save the callee's updated R12 to context for subsequent builtin calls.
+    emitStoreCtx ctx callBlock allocPtrOffset Reg.R12
     jitTerm ctx.Cfg callBlock (CJmp joinBlock)
 
     // Join: result in RAX
