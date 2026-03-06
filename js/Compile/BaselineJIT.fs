@@ -116,6 +116,8 @@ let private allocEndOffset = 8
 let private heapBaseOffset = 48
 let private exnValueOffset = 192
 let private globalThisOffset = 136
+let private accessorGetterFnCtxOffset = 256
+let private accessorThisObjCtxOffset = 264
 
 // NaN-boxing tags
 let private tagUndefined = 0x3UL
@@ -1563,7 +1565,34 @@ and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64
 
     // Reload R12 from context (IC slow path may allocate)
     emitLoadCtx ctx b1 Reg.R12 allocPtrOffset
-    b1
+
+    // Check for accessor sentinel (value & 7 == 7)
+    let doneBlock = jitNewBlock ctx.Cfg
+    let accessorBlock = jitNewBlock ctx.Cfg
+    emit ctx b1 (X64.movRegReg Reg.RDX Reg.RAX)
+    emit ctx b1 (andImm32 Reg.RDX 7)
+    emit ctx b1 (X64.subImm32 Reg.RDX 7)
+    jitTerm ctx.Cfg b1 (CJcc(Cond.CZero Reg.RDX, accessorBlock, doneBlock))
+
+    // Accessor block: call fn_apply(getterFn, thisObj, undefined)
+    let fnApplyAddr = Js.IR.LowCodeGen.getFnApply()
+    if fnApplyAddr <> 0L then
+        emitMovImm64 ctx accessorBlock Reg.RAX tagUndefined
+        emitPush ctx accessorBlock Reg.RAX  // argsArray = undefined
+        emitLoadCtx ctx accessorBlock Reg.RAX accessorThisObjCtxOffset
+        emitPush ctx accessorBlock Reg.RAX  // thisArg
+        emitLoadCtx ctx accessorBlock Reg.RAX accessorGetterFnCtxOffset
+        emitPush ctx accessorBlock Reg.RAX  // fn
+        emitStoreCtx ctx accessorBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx accessorBlock Reg.RAX (uint64 fnApplyAddr)
+        emit ctx accessorBlock (X64.callReg Reg.RAX)
+        emit ctx accessorBlock (X64.addImm32 Reg.RSP 24)
+        emitLoadCtx ctx accessorBlock Reg.R12 allocPtrOffset
+    else
+        emitMovImm64 ctx accessorBlock Reg.RAX tagUndefined
+    jitTerm ctx.Cfg accessorBlock (CJmp doneBlock)
+
+    doneBlock
 
 // ============================================================================
 // Property set
@@ -1900,9 +1929,22 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
         emit ctx block (X64.subImm32 Reg.RAX contextSize)
         block
     | "invoke_accessor_getter" ->
-        // Load getter result from context AccessorGetterFn field and call fn_apply
-        // For simplicity, return undefined in baseline
-        emitMovImm64 ctx block Reg.RAX tagUndefined
+        // Load getter fn from context and call via fn_apply
+        let fnApplyAddr2 = Js.IR.LowCodeGen.getFnApply()
+        if fnApplyAddr2 <> 0L then
+            emitMovImm64 ctx block Reg.RAX tagUndefined
+            emitPush ctx block Reg.RAX  // argsArray = undefined
+            emitLoadCtx ctx block Reg.RAX accessorThisObjCtxOffset
+            emitPush ctx block Reg.RAX  // thisArg
+            emitLoadCtx ctx block Reg.RAX accessorGetterFnCtxOffset
+            emitPush ctx block Reg.RAX  // fn
+            emitStoreCtx ctx block allocPtrOffset Reg.R12
+            emitMovImm64 ctx block Reg.RAX (uint64 fnApplyAddr2)
+            emit ctx block (X64.callReg Reg.RAX)
+            emit ctx block (X64.addImm32 Reg.RSP 24)
+            emitLoadCtx ctx block Reg.R12 allocPtrOffset
+        else
+            emitMovImm64 ctx block Reg.RAX tagUndefined
         block
     | _ ->
         // Generic builtin call via BuiltinRegistry
