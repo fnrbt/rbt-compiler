@@ -2431,23 +2431,65 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
         emit ctx block (X64.subImm32 Reg.RAX contextSize)
         block
     | "invoke_accessor_getter" ->
-        // Load getter fn from context and call via fn_apply
+        // Check ProxyTarget — if non-zero, this is a proxy dispatch (get/has trap)
         let fnApplyAddr2 = Js.IR.LowCodeGen.getFnApply()
         if fnApplyAddr2 <> 0L then
-            emitMovImm64 ctx block Reg.RAX tagUndefined
-            emitPush ctx block Reg.RAX  // argsArray = undefined
-            emitLoadCtx ctx block Reg.RAX accessorThisObjCtxOffset
-            emitPush ctx block Reg.RAX  // thisArg
-            emitLoadCtx ctx block Reg.RAX accessorGetterFnCtxOffset
-            emitPush ctx block Reg.RAX  // fn
-            emitStoreCtx ctx block allocPtrOffset Reg.R12
-            emitMovImm64 ctx block Reg.RAX (uint64 fnApplyAddr2)
-            emit ctx block (X64.callReg Reg.RAX)
-            emit ctx block (X64.addImm32 Reg.RSP 24)
-            emitLoadCtx ctx block Reg.R12 allocPtrOffset
+            let proxyBlock2 = jitNewBlock ctx.Cfg
+            let normalBlock2 = jitNewBlock ctx.Cfg
+            let doneBlock2 = jitNewBlock ctx.Cfg
+            emitLoadCtx ctx block Reg.RDX proxyTargetCtxOffset
+            emit ctx block (X64.testRegReg Reg.RDX Reg.RDX)
+            jitTerm ctx.Cfg block (CJcc(Cond.CNotZero Reg.RDX, proxyBlock2, normalBlock2))
+
+            // Proxy path: build args array [target, propKey, receiver] and call trap
+            emitMovRR ctx proxyBlock2 Reg.RAX Reg.R12
+            let arrHeader2 = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
+            emit ctx proxyBlock2 (X64.movImm32 Reg.RCX (uint32 arrHeader2))
+            emit ctx proxyBlock2 (movMemReg32 Reg.RAX Reg.RCX)
+            emit ctx proxyBlock2 (X64.movImm32 Reg.RCX 0u)
+            emit ctx proxyBlock2 (movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)
+            emitLoadCtx ctx proxyBlock2 Reg.RCX proxyTargetCtxOffset
+            emit ctx proxyBlock2 (movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
+            emitLoadCtx ctx proxyBlock2 Reg.RCX proxyPropKeyCtxOffset
+            emit ctx proxyBlock2 (movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+            emitLoadCtx ctx proxyBlock2 Reg.RCX proxyReceiverCtxOffset
+            emit ctx proxyBlock2 (movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
+            emit ctx proxyBlock2 (subRegReg Reg.RAX Reg.R14)
+            emitMovRR ctx proxyBlock2 Reg.RDX Reg.RAX
+            emit ctx proxyBlock2 (X64.addImm32 Reg.R12 24)
+            emitStoreCtx ctx proxyBlock2 allocPtrOffset Reg.R12
+            emitMovImm64 ctx proxyBlock2 Reg.RCX 0UL
+            emitStoreCtx ctx proxyBlock2 proxyTargetCtxOffset Reg.RCX
+            emitPush ctx proxyBlock2 Reg.RDX
+            emitLoadCtx ctx proxyBlock2 Reg.RAX accessorThisObjCtxOffset
+            emitPush ctx proxyBlock2 Reg.RAX
+            emitLoadCtx ctx proxyBlock2 Reg.RAX accessorGetterFnCtxOffset
+            emitPush ctx proxyBlock2 Reg.RAX
+            emitMovImm64 ctx proxyBlock2 Reg.RAX (uint64 fnApplyAddr2)
+            emit ctx proxyBlock2 (X64.callReg Reg.RAX)
+            emit ctx proxyBlock2 (X64.addImm32 Reg.RSP 24)
+            emitSignExtendResult ctx proxyBlock2
+            emitLoadCtx ctx proxyBlock2 Reg.R12 allocPtrOffset
+            jitTerm ctx.Cfg proxyBlock2 (CJmp doneBlock2)
+
+            // Normal accessor path: call fn_apply(getterFn, thisObj, undefined)
+            emitMovImm64 ctx normalBlock2 Reg.RAX tagUndefined
+            emitPush ctx normalBlock2 Reg.RAX
+            emitLoadCtx ctx normalBlock2 Reg.RAX accessorThisObjCtxOffset
+            emitPush ctx normalBlock2 Reg.RAX
+            emitLoadCtx ctx normalBlock2 Reg.RAX accessorGetterFnCtxOffset
+            emitPush ctx normalBlock2 Reg.RAX
+            emitStoreCtx ctx normalBlock2 allocPtrOffset Reg.R12
+            emitMovImm64 ctx normalBlock2 Reg.RAX (uint64 fnApplyAddr2)
+            emit ctx normalBlock2 (X64.callReg Reg.RAX)
+            emit ctx normalBlock2 (X64.addImm32 Reg.RSP 24)
+            emitLoadCtx ctx normalBlock2 Reg.R12 allocPtrOffset
+            jitTerm ctx.Cfg normalBlock2 (CJmp doneBlock2)
+
+            doneBlock2
         else
             emitMovImm64 ctx block Reg.RAX tagUndefined
-        block
+            block
     | _ ->
         // Generic builtin call via BuiltinRegistry
         let mutable curBlock = block
