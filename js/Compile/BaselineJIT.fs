@@ -118,6 +118,9 @@ let private exnValueOffset = 192
 let private globalThisOffset = 136
 let private accessorGetterFnCtxOffset = 256
 let private accessorThisObjCtxOffset = 264
+let private proxyTargetCtxOffset = 304
+let private proxyPropKeyCtxOffset = 312
+let private proxyReceiverCtxOffset = 320
 
 // NaN-boxing tags
 let private tagUndefined = 0x3UL
@@ -1952,24 +1955,73 @@ and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64
     emit ctx b1 (X64.subImm32 Reg.RDX 7)
     jitTerm ctx.Cfg b1 (CJcc(Cond.CZero Reg.RDX, accessorBlock, doneBlock))
 
-    // Accessor block: call fn_apply(getterFn, thisObj, undefined)
+    // Accessor block: check if this is a Proxy get or normal accessor
     let fnApplyAddr = Js.IR.LowCodeGen.getFnApply()
+    let proxyGetBlock = jitNewBlock ctx.Cfg
+    let normalAccessorBlock = jitNewBlock ctx.Cfg
+    // Check ProxyTarget — if non-zero, this is a proxy get dispatch
+    emitLoadCtx ctx accessorBlock Reg.RDX proxyTargetCtxOffset
+    emit ctx accessorBlock (X64.testRegReg Reg.RDX Reg.RDX)
+    jitTerm ctx.Cfg accessorBlock (CJcc(Cond.CNotZero Reg.RDX, proxyGetBlock, normalAccessorBlock))
+
+    // Proxy get block: call getTrap(target, propKey, receiver) via fn_apply
     if fnApplyAddr <> 0L then
-        emitMovImm64 ctx accessorBlock Reg.RAX tagUndefined
-        emitPush ctx accessorBlock Reg.RAX  // argsArray = undefined
-        emitLoadCtx ctx accessorBlock Reg.RAX accessorThisObjCtxOffset
-        emitPush ctx accessorBlock Reg.RAX  // thisArg
-        emitLoadCtx ctx accessorBlock Reg.RAX accessorGetterFnCtxOffset
-        emitPush ctx accessorBlock Reg.RAX  // fn
-        emitStoreCtx ctx accessorBlock allocPtrOffset Reg.R12
-        emitMovImm64 ctx accessorBlock Reg.RAX (uint64 fnApplyAddr)
-        emit ctx accessorBlock (X64.callReg Reg.RAX)
-        emit ctx accessorBlock (X64.addImm32 Reg.RSP 24)
-        emitSignExtendResult ctx accessorBlock
-        emitLoadCtx ctx accessorBlock Reg.R12 allocPtrOffset
+        // Build args array [target, propKey, receiver] at current alloc ptr
+        emitMovRR ctx proxyGetBlock Reg.RAX Reg.R12  // RAX = allocPtr
+        // Array header: heapTag=4(Array), magic=0x42, length=3
+        let arrHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
+        emit ctx proxyGetBlock (X64.movImm32 Reg.RCX (uint32 arrHeader))
+        emit ctx proxyGetBlock (movMemReg32 Reg.RAX Reg.RCX)              // [RAX+0] = header
+        emit ctx proxyGetBlock (X64.movImm32 Reg.RCX 0u)
+        emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)     // [RAX+4] = companion(0)
+        // Elements: target at +8, propKey at +12, receiver at +16
+        emitLoadCtx ctx proxyGetBlock Reg.RCX proxyTargetCtxOffset
+        emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)     // target
+        emitLoadCtx ctx proxyGetBlock Reg.RCX proxyPropKeyCtxOffset
+        emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)    // propKey
+        emitLoadCtx ctx proxyGetBlock Reg.RCX proxyReceiverCtxOffset
+        emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)    // receiver
+        // Convert allocPtr to heap offset for args array value
+        emit ctx proxyGetBlock (subRegReg Reg.RAX Reg.R14)               // RAX = heap offset
+        emitMovRR ctx proxyGetBlock Reg.RDX Reg.RAX                      // RDX = argsArray
+        // Bump R12 past the array (24 bytes, aligned)
+        emit ctx proxyGetBlock (X64.addImm32 Reg.R12 24)
+        emitStoreCtx ctx proxyGetBlock allocPtrOffset Reg.R12
+        // Clear ProxyTarget to prevent re-triggering
+        emitMovImm64 ctx proxyGetBlock Reg.RCX 0UL
+        emitStoreCtx ctx proxyGetBlock proxyTargetCtxOffset Reg.RCX
+        // Call fn_apply(fn=getTrap, thisArg=handler, argsArray)
+        emitPush ctx proxyGetBlock Reg.RDX                               // argsArray
+        emitLoadCtx ctx proxyGetBlock Reg.RAX accessorThisObjCtxOffset
+        emitPush ctx proxyGetBlock Reg.RAX                               // thisArg (handler)
+        emitLoadCtx ctx proxyGetBlock Reg.RAX accessorGetterFnCtxOffset
+        emitPush ctx proxyGetBlock Reg.RAX                               // fn (getTrap)
+        emitMovImm64 ctx proxyGetBlock Reg.RAX (uint64 fnApplyAddr)
+        emit ctx proxyGetBlock (X64.callReg Reg.RAX)
+        emit ctx proxyGetBlock (X64.addImm32 Reg.RSP 24)
+        emitSignExtendResult ctx proxyGetBlock
+        emitLoadCtx ctx proxyGetBlock Reg.R12 allocPtrOffset
     else
-        emitMovImm64 ctx accessorBlock Reg.RAX tagUndefined
-    jitTerm ctx.Cfg accessorBlock (CJmp doneBlock)
+        emitMovImm64 ctx proxyGetBlock Reg.RAX tagUndefined
+    jitTerm ctx.Cfg proxyGetBlock (CJmp doneBlock)
+
+    // Normal accessor block: call fn_apply(getterFn, thisObj, undefined)
+    if fnApplyAddr <> 0L then
+        emitMovImm64 ctx normalAccessorBlock Reg.RAX tagUndefined
+        emitPush ctx normalAccessorBlock Reg.RAX  // argsArray = undefined
+        emitLoadCtx ctx normalAccessorBlock Reg.RAX accessorThisObjCtxOffset
+        emitPush ctx normalAccessorBlock Reg.RAX  // thisArg
+        emitLoadCtx ctx normalAccessorBlock Reg.RAX accessorGetterFnCtxOffset
+        emitPush ctx normalAccessorBlock Reg.RAX  // fn
+        emitStoreCtx ctx normalAccessorBlock allocPtrOffset Reg.R12
+        emitMovImm64 ctx normalAccessorBlock Reg.RAX (uint64 fnApplyAddr)
+        emit ctx normalAccessorBlock (X64.callReg Reg.RAX)
+        emit ctx normalAccessorBlock (X64.addImm32 Reg.RSP 24)
+        emitSignExtendResult ctx normalAccessorBlock
+        emitLoadCtx ctx normalAccessorBlock Reg.R12 allocPtrOffset
+    else
+        emitMovImm64 ctx normalAccessorBlock Reg.RAX tagUndefined
+    jitTerm ctx.Cfg normalAccessorBlock (CJmp doneBlock)
 
     doneBlock
 
