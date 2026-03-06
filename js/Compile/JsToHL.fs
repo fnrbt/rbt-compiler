@@ -2248,9 +2248,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let iterTmp = fresh ctx "iter"
         let lenTmp = fresh ctx "len"
         let idxTmp = fresh ctx "idx"
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
-        let bodyCode = compileStmt ctx body
         let one = HL.Const((1L <<< 3) ||| 1L)
+        let incrExpr = HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = Some incrExpr }
+        let bodyCode = compileStmt ctx body
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var iterTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var iterTmp) (HL.Var idxTmp)
         // Write the iteration variable. For ForExisting or ForVar that lives on
