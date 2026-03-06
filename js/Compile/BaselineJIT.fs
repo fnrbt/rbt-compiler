@@ -391,6 +391,49 @@ let private emitDebugPrint (ctx: BaselineCtx) (block: int) (label: string) =
         emitLoadCtx ctx block Reg.R12 allocPtrOffset
 
 // ============================================================================
+// Closure capture analysis — collect variables that closures in an expression
+// would need to capture, so they can be boxed before a loop starts.
+// ============================================================================
+
+/// Recursively scan an HL expression tree and collect all variable names that
+/// would be captured by any LetRec or Lambda binding within it. This is used
+/// to pre-box variables before a loop body, preventing the bug where a variable
+/// is read unboxed in the loop condition but boxed later by a closure allocation.
+let rec private collectClosureCaptures (expr: HL.Expr) : Set<string> =
+    match expr with
+    | HL.LetRec(bindings, body) ->
+        let mutable caps = collectClosureCaptures body
+        for (_name, parms, rest, funcBody) in bindings do
+            let paramSet = parms |> List.map identName |> Set.ofList
+            let restSet = match rest with Some r -> Set.singleton (identName r) | None -> Set.empty
+            let boundInBody = Set.union paramSet restSet
+            let freeInBody = HL.freeVars funcBody |> Set.map identName
+            let funcCaps = Set.difference freeInBody boundInBody
+            caps <- Set.union caps funcCaps
+        caps
+    | HL.Lambda(parms, rest, lambdaBody) ->
+        let paramSet = parms |> List.map identName |> Set.ofList
+        let restSet = match rest with Some r -> Set.singleton (identName r) | None -> Set.empty
+        let boundInBody = Set.union paramSet restSet
+        let freeInBody = HL.freeVars lambdaBody |> Set.map identName
+        Set.difference freeInBody boundInBody
+    | HL.Seq(a, b) ->
+        Set.union (collectClosureCaptures a) (collectClosureCaptures b)
+    | HL.If(cond, thenE, elseE) ->
+        Set.unionMany [collectClosureCaptures cond; collectClosureCaptures thenE; collectClosureCaptures elseE]
+    | HL.Let(_, value, body) ->
+        Set.union (collectClosureCaptures value) (collectClosureCaptures body)
+    | HL.Set(_, value) -> collectClosureCaptures value
+    | HL.Block(body) -> collectClosureCaptures body
+    | HL.Loop(body) -> collectClosureCaptures body
+    | HL.Try(body, catches, catchAll) ->
+        let mutable caps = collectClosureCaptures body
+        for (_, _, catchBody) in catches do
+            caps <- Set.union caps (collectClosureCaptures catchBody)
+        match catchAll with Some e -> Set.union caps (collectClosureCaptures e) | None -> caps
+    | _ -> Set.empty
+
+// ============================================================================
 // Variable boxing helpers — for captured variables shared between scopes
 // ============================================================================
 
@@ -737,12 +780,25 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
     // Loop
     // ----------------------------------------------------------------
     | HL.Loop(body) ->
+        // Pre-box any locals that closures inside the loop body will capture.
+        // This prevents the bug where a variable is read unboxed in the loop
+        // condition (compiled first) but boxed later by a LetRec/Lambda.
+        let closureCaps = collectClosureCaptures body
+        let mutable preBoxBlock = block
+        for capName in closureCaps do
+            match ctx.Locals.TryGetValue(capName) with
+            | true, localOff ->
+                if not (ctx.BoxedVars.Contains(capName)) then
+                    emitBoxVar ctx preBoxBlock localOff
+                    ctx.BoxedVars.Add(capName) |> ignore
+            | false, _ -> ()
+
         let loopHead = jitNewBlock ctx.Cfg
         let breakBlock = jitNewBlock ctx.Cfg
         let resultSlot = allocSlot ctx
-        emitMovImm64 ctx block Reg.RAX tagUndefined
-        emitStoreSlot ctx block resultSlot Reg.RAX
-        jitTerm ctx.Cfg block (CJmp loopHead)
+        emitMovImm64 ctx preBoxBlock Reg.RAX tagUndefined
+        emitStoreSlot ctx preBoxBlock resultSlot Reg.RAX
+        jitTerm ctx.Cfg preBoxBlock (CJmp loopHead)
         ctx.LoopStack.Push((loopHead, breakBlock))
         ctx.BlockStack.Push(breakBlock)  // Break from loop also targets breakBlock
         let bodyEnd = compileExpr ctx loopHead body
