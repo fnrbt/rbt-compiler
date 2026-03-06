@@ -2252,6 +2252,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             strA <- result
                             let alignR = (8L + totalLen * 2L + 7L) &&& -8L
                             allocPtrSet (result + alignR) |> ignore
+                    elif htA2 = 3L then
+                        strA <- Str.open_ (Str.literal "function() { [native code] }")
                     else
                         strA <- Str.open_ (Str.literal "[object Object]")
                 else
@@ -2354,6 +2356,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             strB <- result
                             let alignR = (8L + totalLen * 2L + 7L) &&& -8L
                             allocPtrSet (result + alignR) |> ignore
+                    elif htB2 = 3L then
+                        strB <- Str.open_ (Str.literal "function() { [native code] }")
                     else
                         strB <- Str.open_ (Str.literal "[object Object]")
                 else
