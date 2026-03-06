@@ -21,6 +21,7 @@ let createWithInput (tokens: TokenInfo list) (input: string) =
 
 let mutable private destructTmpCounter = 0
 let mutable private forOfTmpCounter = 0
+let mutable private optionalChainCounter = 0
 
 let private atEnd state =
     state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
@@ -566,15 +567,20 @@ and private parseCall state =
             | None -> failwith "Expected property name after '.'"
         | TQuestionDot ->
             advance state |> ignore
-            let nullCheck = EBinary(StrictEq, expr, ENull)
-            let undefCheck = EBinary(StrictEq, expr, EUndefined)
-            let isNullish = EBinary(Or, nullCheck, undefCheck)
+            // Use temp var to avoid exponential expression duplication in chains:
+            // __oc_N = expr; __oc_N == null ? undefined : __oc_N.prop
+            optionalChainCounter <- optionalChainCounter + 1
+            let tmpName = sprintf "__oc_%d" optionalChainCounter
+            let tmpVar = EVar tmpName
+            // Use == (loose eq) so null==undefined catches both
+            let isNullish = EBinary(Eq, tmpVar, ENull)
             match peek state with
             | TIdent _ ->
                 let prop = match advance state with TIdent p -> p | _ -> ""
-                expr <- ETernary(isNullish, EUndefined, EProperty(expr, prop))
+                // (function(__oc_N) { return __oc_N == null ? undefined : __oc_N.prop })(expr)
+                expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EProperty(tmpVar, prop))))]), [expr])
             | TLParen ->
-                // Optional call: expr?.(...args) → expr == null ? undefined : expr(args)
+                // Optional call: expr?.(...args)
                 advance state |> ignore
                 let args = if check state TRParen then []
                            else sepByUntil state TRParen TComma (fun state ->
@@ -584,13 +590,13 @@ and private parseCall state =
                                else
                                    parseAssignment state)
                 expect state TRParen
-                expr <- ETernary(isNullish, EUndefined, ECall(expr, args))
+                expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, ECall(tmpVar, args))))]), [expr])
             | TLBracket ->
-                // Optional computed: expr?.[key] → expr == null ? undefined : expr[key]
+                // Optional computed: expr?.[key]
                 advance state |> ignore
                 let index = parseExpr state
                 expect state TRBracket
-                expr <- ETernary(isNullish, EUndefined, EIndex(expr, index))
+                expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, index))))]), [expr])
             | _ -> failwith "Expected property name, '(' or '[' after '?.'"
         | TLBracket ->
             advance state |> ignore
