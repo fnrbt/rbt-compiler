@@ -427,6 +427,82 @@ let mutable private tierUpJit: JitCompiler option = None
 /// Mutable reference to compileMiniModule (set later to break forward dependency)
 let mutable private tierUpCompileMiniModule: (JitCompiler -> HL.Module -> nativeint * Map<string, int> * int) option = None
 
+/// Saved baseline code addresses for deoptimization (ftIdx → baseline addr)
+let private baselineAddresses = System.Collections.Generic.Dictionary<int, int64>()
+
+/// Extra preseed entries for tier-up compilations (consumed by compileMiniModule)
+let mutable private tierUpPreseed: (string * int) list = []
+
+/// Deopt callback: called when a guard fails in optimized code
+/// Patches FuncTable back to baseline and returns the baseline address
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DeoptDelegate = delegate of int32 -> int64
+
+let mutable private deoptDelegate: DeoptDelegate = null
+let mutable private deoptCallbackAddr: nativeint = 0n
+
+let private deoptFunction (ftIdx: int32) : int64 =
+    let idx = int ftIdx
+    match baselineAddresses.TryGetValue(idx) with
+    | true, baselineAddr ->
+        Js.Runtime.FuncTable.patch idx baselineAddr
+        Js.Compile.BaselineJIT.markTieredUp idx |> ignore  // prevent re-tier-up
+        eprintfn "[deopt] ftIdx=%d: guard failed, falling back to baseline 0x%X" idx baselineAddr
+        baselineAddr
+    | false, _ ->
+        eprintfn "[deopt] WARNING: no baseline address for ftIdx=%d" idx
+        0L
+
+/// Emit a Smi type-guard trampoline that wraps optimized code
+/// If first arg is a Smi, tail-jump to optimized code
+/// Otherwise, call deopt callback (patches FuncTable to baseline) and tail-jump to baseline
+let private emitGuardTrampoline (jit: JitCompiler) (ftIdx: int) (optimizedAddr: int64) (deoptAddr: nativeint) : nativeint =
+    let code = ResizeArray<byte>()
+    let funcTableSlotAddr = int64 (Js.Runtime.FuncTable.baseAddress()) + int64 (ftIdx * 8)
+    // At entry: [rsp]=retaddr, [rsp+8]=this, [rsp+16]=argCount, [rsp+24]=env, [rsp+32]=arg0
+    // Check argCount >= 2 (has at least one user arg besides env)
+    code.AddRange([| 0x48uy; 0x8Buy; 0x44uy; 0x24uy; 0x10uy |])  // mov rax, [rsp+16]
+    code.AddRange([| 0x48uy; 0x83uy; 0xF8uy; 0x02uy |])          // cmp rax, 2
+    code.Add(0x72uy)  // jb pass (short jump)
+    let jbPatchPos = code.Count
+    code.Add(0x00uy)  // placeholder offset
+    // Has args: check first user arg is Smi (tag bit 0 == 1)
+    code.AddRange([| 0x48uy; 0x8Buy; 0x4Cuy; 0x24uy; 0x20uy |])  // mov rcx, [rsp+32]
+    code.AddRange([| 0xF6uy; 0xC1uy; 0x01uy |])                   // test cl, 1
+    code.Add(0x74uy)  // jz deopt (short jump)
+    let jzPatchPos = code.Count
+    code.Add(0x00uy)  // placeholder offset
+    // Pass: tail-jump to optimized code
+    let passOffset = code.Count
+    code.[jbPatchPos] <- byte (passOffset - jbPatchPos - 1)
+    code.AddRange([| 0x48uy; 0xB8uy |])  // movabs rax, <optimizedAddr>
+    code.AddRange(System.BitConverter.GetBytes(optimizedAddr))
+    code.AddRange([| 0xFFuy; 0xE0uy |])  // jmp rax
+    // Deopt: call deopt callback, then tail-jump to returned baseline addr
+    let deoptOffset = code.Count
+    code.[jzPatchPos] <- byte (deoptOffset - jzPatchPos - 1)
+    // Save callee state for managed call
+    code.AddRange([| 0x53uy |])  // push rbx
+    code.AddRange([| 0x41uy; 0x54uy |])  // push r12
+    code.AddRange([| 0x41uy; 0x56uy |])  // push r14
+    code.AddRange([| 0x48uy; 0x89uy; 0xE3uy |])  // mov rbx, rsp
+    code.AddRange([| 0x48uy; 0x83uy; 0xE4uy; 0xF0uy |])  // and rsp, -16
+    // Pass ftIdx in EDI
+    code.AddRange([| 0xBFuy |])  // mov edi, <ftIdx>
+    code.AddRange(System.BitConverter.GetBytes(int32 ftIdx))
+    // Call deopt callback
+    code.AddRange([| 0x48uy; 0xB8uy |])  // movabs rax, <deoptAddr>
+    code.AddRange(System.BitConverter.GetBytes(int64 deoptAddr))
+    code.AddRange([| 0xFFuy; 0xD0uy |])  // call rax
+    // RAX = baseline address
+    code.AddRange([| 0x48uy; 0x89uy; 0xDCuy |])  // mov rsp, rbx
+    code.AddRange([| 0x41uy; 0x5Euy |])  // pop r14
+    code.AddRange([| 0x41uy; 0x5Cuy |])  // pop r12
+    code.AddRange([| 0x5Buy |])  // pop rbx
+    // Tail-jump to baseline
+    code.AddRange([| 0xFFuy; 0xE0uy |])  // jmp rax
+    jit.WriteCode(code.ToArray())
+
 /// Tier-up callback: recompile a baseline function through the optimizing pipeline
 /// Returns the optimized code address (for OSR tail-jump), or 0 on failure
 let private tierUpFunction (ftIdx: int32) : int64 =
@@ -439,19 +515,54 @@ let private tierUpFunction (ftIdx: int32) : int64 =
         eprintfn "[tier-up] WARNING: no HL body for ftIdx=%d" idx
         0L
     | Some (name, parms, rest, body, _captures) ->
+        // Save baseline address before tier-up for deopt fallback
+        let baselineAddr = Js.Runtime.FuncTable.lookup idx
+        baselineAddresses.[idx] <- baselineAddr
         Js.Compile.BaselineJIT.markTieredUp idx
         match tierUpJit, tierUpCompileMiniModule with
         | Some jit, Some compile ->
             try
                 let sw = System.Diagnostics.Stopwatch.StartNew()
-                // Build a mini HL.Module with just this function as a LetRec binding
                 let binding = (Js.IR.Ident.gen name, parms, rest, body)
-                let miniProg : HL.Module = { Main = HL.LetRec([binding], HL.Lit(HL.LUndefined)) }
-                let (_codeBase, _labelOffsets, codeSize) = compile jit miniProg
+                // Use Var(genName) as continuation so the function "escapes" in closure
+                // conversion. This ensures env param is added (matching JsCall convention
+                // where [RBP+32]=env, [RBP+40]=first user arg).
+                let genIdent = Js.IR.Ident.gen name
+                let miniProg : HL.Module = { Main = HL.LetRec([binding], HL.Var genIdent) }
+                // Ensure preseed maps the gen-label to our ftIdx so optimized code reuses it
+                let genLabel = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
+                tierUpPreseed <- [(genLabel, idx)]
+                let (codeBase, labelOffsets, codeSize) = compile jit miniProg
                 let t = sw.ElapsedMilliseconds
-                let addr = Js.Runtime.FuncTable.lookup idx
-                eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → OSR 0x%X" name idx t codeSize addr
-                addr
+                // Find the optimized function's address from the ftIdx assigned by lowerer
+                let linearityIndices = Js.IR.LowerToLowIR.getLinearityFuncTableIndices()
+                let optimizedAddr =
+                    match linearityIndices.TryGetValue(genLabel) with
+                    | true, optFtIdx ->
+                        let addr = Js.Runtime.FuncTable.lookup optFtIdx
+                        if addr <> 0L then addr
+                        else
+                            match Map.tryFind genLabel labelOffsets with
+                            | Some offset -> int64 codeBase + int64 offset
+                            | None -> 0L
+                    | false, _ ->
+                        match Map.tryFind genLabel labelOffsets with
+                        | Some offset -> int64 codeBase + int64 offset
+                        | None ->
+                            eprintfn "[tier-up] WARNING: no entry found for %s" genLabel
+                            0L
+                // Patch our ftIdx to the optimized code
+                if optimizedAddr <> 0L then
+                    Js.Runtime.FuncTable.patch idx optimizedAddr
+                // Wrap with Smi guard trampoline if function has parameters
+                if parms.Length > 1 && deoptCallbackAddr <> 0n then
+                    let guardAddr = emitGuardTrampoline jit idx optimizedAddr deoptCallbackAddr
+                    Js.Runtime.FuncTable.patch idx (int64 guardAddr)
+                    eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → guard+OSR 0x%X (opt=0x%X, base=0x%X)" name idx t codeSize guardAddr optimizedAddr baselineAddr
+                    int64 guardAddr
+                else
+                    eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → OSR 0x%X" name idx t codeSize optimizedAddr
+                    optimizedAddr
             with ex ->
                 eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" name idx ex.Message
                 0L
@@ -465,6 +576,9 @@ let private initTierUp (jit: JitCompiler) =
     tierUpCallbackDelegate <- TierUpDelegate(tierUpFunction)
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(tierUpCallbackDelegate)
     Js.Compile.BaselineJIT.tierUpCallbackAddr <- callbackPtr
+    // Initialize deopt callback
+    deoptDelegate <- DeoptDelegate(deoptFunction)
+    deoptCallbackAddr <- Marshal.GetFunctionPointerForDelegate(deoptDelegate)
 
 /// Compile using baseline JIT (single-pass, no optimization)
 let compileBaselineToMachineCode (jit: JitCompiler) (prog: HL.Module) : nativeint =
@@ -968,25 +1082,22 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
             let t = sw.ElapsedMilliseconds
             sw.Restart()
             t
-        eprintfn "[lazy-mini] stage=setup"
         configureIndirectCallSafety jit
         LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-        LowerToLowIR.preseedIndices <- funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+        let extraPreseed = tierUpPreseed
+        tierUpPreseed <- []
+        LowerToLowIR.preseedIndices <- (funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList) @ extraPreseed
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
         LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
         let backend = X64Backend() :> IBackend
-        eprintfn "[lazy-mini] stage=cps"
         let cpsProg = compileModuleToCps prog
         let tCps = mark()
-        eprintfn "[lazy-mini] stage=lin"
         let linearProg = Linearity.linearizeProgram cpsProg
         let tLin = mark()
-        eprintfn "[lazy-mini] stage=low"
         let lowProg = LowerToLowIR.lowerProgram linearProg true false
         let tLow = mark()
-        eprintfn "[lazy-mini] stage=codegen"
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let tCode = mark()
         let codeBase = jit.WriteCode(code)
