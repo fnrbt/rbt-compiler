@@ -2236,7 +2236,11 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
 
         // Store closure to local variable
         let localOff = getOrAllocLocal ctx funcName
-        emitStoreSlot ctx curBlock localOff Reg.RAX
+        if ctx.BoxedVars.Contains(funcName) then
+            // Function name was boxed (self-referencing LetRec) — write through box
+            emitBoxWrite ctx curBlock localOff
+        else
+            emitStoreSlot ctx curBlock localOff Reg.RAX
 
         // Register this function for compilation (store its body info)
         // The actual code will be compiled separately and FuncTable patched
