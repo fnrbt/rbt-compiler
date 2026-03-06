@@ -2171,12 +2171,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | None ->
             // No let/const init — normal for loop (var or no init)
             let initCode = match init with Some s -> compileStmt ctx s | None -> HL.seqList []
-            let incrExpr = match incr with
-                           | Some e ->
-                               let (v, pre) = compileExpr ctx e
-                               Some (HL.seqList (pre @ [v]))
-                           | None -> None
-            let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = incrExpr }
+            // Compile increment TWICE: once for ForLoopIncr (used by continue),
+            // once for end-of-loop (avoids sharing HL subtree with same variable names)
+            let incrExprForContinue = match incr with
+                                      | Some e ->
+                                          let (v, pre) = compileExpr ctx e
+                                          Some (HL.seqList (pre @ [v]))
+                                      | None -> None
+            let incrExprForEnd = match incr with
+                                 | Some e ->
+                                     let (v, pre) = compileExpr ctx e
+                                     Some (HL.seqList (pre @ [v]))
+                                 | None -> None
+            let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = incrExprForContinue }
             let bodyCode = compileStmt ctx body
             let condCheck =
                 match cond with
@@ -2185,8 +2192,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     let condE = ensureBoolCond c cv
                     HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
                 | None -> HL.seqList []
-            let incrCode = match incrExpr with Some e -> e | None -> HL.seqList []
-            HL.Seq(initCode, HL.Loop(HL.seqList [condCheck; bodyCode; incrCode; HL.Continue 0]))
+            let incrCode = match incrExprForEnd with Some e -> e | None -> HL.seqList []
+            let result = HL.Seq(initCode, HL.Loop(HL.seqList [condCheck; bodyCode; incrCode; HL.Continue 0]))
+            result
         | Some jsName ->
             // for (let/const i = ...) — per-iteration scoping for closures
             // Two variables: loopName (bridge across iterations) and iterName (per-iteration copy)
@@ -2316,9 +2324,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let arrTmp = fresh ctx "arr"
         let lenTmp = fresh ctx "len"
         let idxTmp = fresh ctx "idx"
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
-        let bodyCode = compileStmt ctx body
         let one = HL.Const((1L <<< 3) ||| 1L)
+        let incrExpr = HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = Some incrExpr }
+        let bodyCode = compileStmt ctx body
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var arrTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
         // For..of iterates array-like — just index from 0 to length
