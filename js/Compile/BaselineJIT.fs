@@ -1091,18 +1091,138 @@ and compileJsRelational (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr
     emit ctx smiBlock (X64.addImm32 Reg.RAX 4)  // 0→4(false), 1→5(true)
     jitTerm ctx.Cfg smiBlock (CJmp joinBlock)
 
-    // Slow path: handle heap numbers
-    // Load a and b, convert both to float64 in xmm0 and xmm1
-    // a: if smi → cvtsi2sd; if heap num (tag=0) → load float from [abs+4]
+    // Slow path: check for both-strings first, then fall back to numeric
+    let numericBlock = jitNewBlock ctx.Cfg
+
+    // Check if A is a heap string: tag == 0, heapTag == 1
     emitLoadSlot ctx slowBlock Reg.RAX aSlot
-    emitLoadSlot ctx slowBlock Reg.RCX bSlot
-    // Convert a to float in xmm0
     emitMovRR ctx slowBlock Reg.RDX Reg.RAX
-    emit ctx slowBlock (andImm32 Reg.RDX 1)
+    emit ctx slowBlock (andImm32 Reg.RDX 7)
+    let aIsHeapForStr = jitNewBlock ctx.Cfg
+    jitTerm ctx.Cfg slowBlock (CJcc(Cond.CZero(Reg.RDX), aIsHeapForStr, numericBlock))
+
+    let aIsString = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx aIsHeapForStr Reg.RAX aSlot
+    emit ctx aIsHeapForStr (X64.addRegReg Reg.RAX Reg.R14)
+    emit ctx aIsHeapForStr (movzxRegMemByte Reg.RDX Reg.RAX)
+    emit ctx aIsHeapForStr (X64.subImm32 Reg.RDX 1)  // HeapTag.String = 1
+    jitTerm ctx.Cfg aIsHeapForStr (CJcc(Cond.CZero(Reg.RDX), aIsString, numericBlock))
+
+    // Check if B is a heap string
+    let bIsHeapForStr = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx aIsString Reg.RCX bSlot
+    emitMovRR ctx aIsString Reg.RDX Reg.RCX
+    emit ctx aIsString (andImm32 Reg.RDX 7)
+    jitTerm ctx.Cfg aIsString (CJcc(Cond.CZero(Reg.RDX), bIsHeapForStr, numericBlock))
+
+    let bothStrings = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx bIsHeapForStr Reg.RCX bSlot
+    emit ctx bIsHeapForStr (X64.addRegReg Reg.RCX Reg.R14)
+    emit ctx bIsHeapForStr (movzxRegMemByte Reg.RDX Reg.RCX)
+    emit ctx bIsHeapForStr (X64.subImm32 Reg.RDX 1)
+    jitTerm ctx.Cfg bIsHeapForStr (CJcc(Cond.CZero(Reg.RDX), bothStrings, numericBlock))
+
+    // Both strings: lexicographic comparison
+    let lenASlot = allocSlot ctx
+    let lenBSlot = allocSlot ctx
+    let minLenSlot = allocSlot ctx
+    let charPtrASlot = allocSlot ctx
+    let charPtrBSlot = allocSlot ctx
+
+    // Compute abs(a)+4 → charPtrA, abs(b)+4 → charPtrB, lengths
+    emitLoadSlot ctx bothStrings Reg.RAX aSlot
+    emit ctx bothStrings (X64.addRegReg Reg.RAX Reg.R14)   // abs(a)
+    emit ctx bothStrings (movRegMem Reg.RDX Reg.RAX)       // header(a)
+    emit ctx bothStrings (X64.shrImm Reg.RDX 16)
+    emit ctx bothStrings (andImm32 Reg.RDX 0xFFFF)
+    emitStoreSlot ctx bothStrings lenASlot Reg.RDX
+    emit ctx bothStrings (X64.addImm32 Reg.RAX 4)          // point to chars
+    emitStoreSlot ctx bothStrings charPtrASlot Reg.RAX
+
+    emitLoadSlot ctx bothStrings Reg.RCX bSlot
+    emit ctx bothStrings (X64.addRegReg Reg.RCX Reg.R14)   // abs(b)
+    emit ctx bothStrings (movRegMem Reg.RDX Reg.RCX)       // header(b)
+    emit ctx bothStrings (X64.shrImm Reg.RDX 16)
+    emit ctx bothStrings (andImm32 Reg.RDX 0xFFFF)
+    emitStoreSlot ctx bothStrings lenBSlot Reg.RDX
+    emit ctx bothStrings (X64.addImm32 Reg.RCX 4)
+    emitStoreSlot ctx bothStrings charPtrBSlot Reg.RCX
+
+    // min_len = min(lenA, lenB)
+    emitLoadSlot ctx bothStrings Reg.RAX lenASlot
+    emitStoreSlot ctx bothStrings minLenSlot Reg.RAX        // assume min = lenA
+    let strMinChk = jitNewBlock ctx.Cfg
+    let strLoopTest = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx bothStrings Reg.RDX lenBSlot
+    // CBelow(RAX, RDX) → jb if lenA < lenB → lenA is min, go to loop
+    jitTerm ctx.Cfg bothStrings (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), strLoopTest, strMinChk))
+    // lenA >= lenB → min = lenB
+    emitLoadSlot ctx strMinChk Reg.RDX lenBSlot
+    emitStoreSlot ctx strMinChk minLenSlot Reg.RDX
+    jitTerm ctx.Cfg strMinChk (CJmp strLoopTest)
+
+    // Loop test: while min_len > 0
+    let strLoopBody = jitNewBlock ctx.Cfg
+    let strLenCmp = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx strLoopTest Reg.RDX minLenSlot
+    jitTerm ctx.Cfg strLoopTest (CJcc(Cond.CZero(Reg.RDX), strLenCmp, strLoopBody))
+
+    // Loop body: load chars, compare
+    let strCharDiff = jitNewBlock ctx.Cfg
+    let strNext = jitNewBlock ctx.Cfg
+    emitLoadSlot ctx strLoopBody Reg.RAX charPtrASlot
+    emit ctx strLoopBody [| 0x0Fuy; 0xB7uy; 0x00uy |]    // movzx eax, word [rax]
+    emitLoadSlot ctx strLoopBody Reg.RCX charPtrBSlot
+    emit ctx strLoopBody [| 0x0Fuy; 0xB7uy; 0x09uy |]    // movzx ecx, word [rcx]
+    jitTerm ctx.Cfg strLoopBody (CJcc(Cond.CEqual(Reg.RAX, Reg.RCX), strNext, strCharDiff))
+
+    // Chars differ: compare (RAX=char_a, RCX=char_b still valid)
+    let charSetcc = match setccByte with
+                    | 0x9Cuy | 0x9Euy -> 0x92uy  // setl/setle → setb (unsigned less)
+                    | 0x9Fuy | 0x9Duy -> 0x97uy  // setg/setge → seta (unsigned greater)
+                    | _ -> setccByte
+    emit ctx strCharDiff (X64.cmpRegReg Reg.RAX Reg.RCX)
+    emit ctx strCharDiff [| 0x0Fuy; charSetcc; modrm 0b11 0 0 |]  // setcc al
+    emit ctx strCharDiff [| 0x48uy; 0x0Fuy; 0xB6uy; 0xC0uy |]     // movzx rax, al
+    emit ctx strCharDiff (X64.addImm32 Reg.RAX 4)  // 0→4(false), 1→5(true)
+    jitTerm ctx.Cfg strCharDiff (CJmp joinBlock)
+
+    // Advance pointers, decrement counter
+    emitLoadSlot ctx strNext Reg.RAX charPtrASlot
+    emit ctx strNext (X64.addImm32 Reg.RAX 2)
+    emitStoreSlot ctx strNext charPtrASlot Reg.RAX
+    emitLoadSlot ctx strNext Reg.RCX charPtrBSlot
+    emit ctx strNext (X64.addImm32 Reg.RCX 2)
+    emitStoreSlot ctx strNext charPtrBSlot Reg.RCX
+    emitLoadSlot ctx strNext Reg.RDX minLenSlot
+    emit ctx strNext (X64.subImm32 Reg.RDX 1)
+    emitStoreSlot ctx strNext minLenSlot Reg.RDX
+    jitTerm ctx.Cfg strNext (CJmp strLoopTest)
+
+    // All shared chars equal: compare lengths
+    let lenSetcc = match setccByte with
+                   | 0x9Cuy -> 0x92uy  // setl → setb
+                   | 0x9Euy -> 0x96uy  // setle → setbe
+                   | 0x9Fuy -> 0x97uy  // setg → seta
+                   | 0x9Duy -> 0x93uy  // setge → setae
+                   | _ -> setccByte
+    emitLoadSlot ctx strLenCmp Reg.RAX lenASlot
+    emitLoadSlot ctx strLenCmp Reg.RCX lenBSlot
+    emit ctx strLenCmp (X64.cmpRegReg Reg.RAX Reg.RCX)
+    emit ctx strLenCmp [| 0x0Fuy; lenSetcc; modrm 0b11 0 0 |]  // setcc al
+    emit ctx strLenCmp [| 0x48uy; 0x0Fuy; 0xB6uy; 0xC0uy |]     // movzx rax, al
+    emit ctx strLenCmp (X64.addImm32 Reg.RAX 4)
+    jitTerm ctx.Cfg strLenCmp (CJmp joinBlock)
+
+    // Numeric path: handle Smi+HeapNumber and HeapNumber+HeapNumber
+    emitLoadSlot ctx numericBlock Reg.RAX aSlot
+    emitLoadSlot ctx numericBlock Reg.RCX bSlot
+    emitMovRR ctx numericBlock Reg.RDX Reg.RAX
+    emit ctx numericBlock (andImm32 Reg.RDX 1)
     let aIsSmi = jitNewBlock ctx.Cfg
     let aIsHeap = jitNewBlock ctx.Cfg
     let aConverted = jitNewBlock ctx.Cfg
-    jitTerm ctx.Cfg slowBlock (CJcc(Cond.CNotZero(Reg.RDX), aIsSmi, aIsHeap))
+    jitTerm ctx.Cfg numericBlock (CJcc(Cond.CNotZero(Reg.RDX), aIsSmi, aIsHeap))
     // a is Smi: untag and convert
     emit ctx aIsSmi [| 0x48uy; 0xC1uy; 0xF8uy; 0x03uy |]  // sar rax, 3
     emit ctx aIsSmi [| 0xF2uy; 0x48uy; 0x0Fuy; 0x2Auy; 0xC0uy |]  // cvtsi2sd xmm0, rax
@@ -1112,7 +1232,7 @@ and compileJsRelational (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr
     emit ctx aIsHeap [| 0xF2uy; 0x0Fuy; 0x10uy; 0x40uy; 0x04uy |]  // movsd xmm0, [rax+4]
     jitTerm ctx.Cfg aIsHeap (CJmp aConverted)
 
-    // Now convert b to float in xmm1
+    // Convert b to float in xmm1
     emitLoadSlot ctx aConverted Reg.RCX bSlot
     emitMovRR ctx aConverted Reg.RDX Reg.RCX
     emit ctx aConverted (andImm32 Reg.RDX 1)
@@ -1120,20 +1240,16 @@ and compileJsRelational (ctx: BaselineCtx) (block: int) (a: HL.Expr) (b: HL.Expr
     let bIsHeap = jitNewBlock ctx.Cfg
     let bConverted = jitNewBlock ctx.Cfg
     jitTerm ctx.Cfg aConverted (CJcc(Cond.CNotZero(Reg.RDX), bIsSmi, bIsHeap))
-    // b is Smi: untag and convert
     emitMovRR ctx bIsSmi Reg.RAX Reg.RCX
     emit ctx bIsSmi [| 0x48uy; 0xC1uy; 0xF8uy; 0x03uy |]  // sar rax, 3
     emit ctx bIsSmi [| 0xF2uy; 0x48uy; 0x0Fuy; 0x2Auy; 0xC8uy |]  // cvtsi2sd xmm1, rax
     jitTerm ctx.Cfg bIsSmi (CJmp bConverted)
-    // b is heap: load float from [rcx + r14 + 4]
     emit ctx bIsHeap (X64.addRegReg Reg.RCX Reg.R14)
     emit ctx bIsHeap [| 0xF2uy; 0x0Fuy; 0x10uy; 0x49uy; 0x04uy |]  // movsd xmm1, [rcx+4]
     jitTerm ctx.Cfg bIsHeap (CJmp bConverted)
 
-    // Compare xmm0 and xmm1 using ucomisd, apply same setcc
+    // Float comparison
     emit ctx bConverted [| 0x66uy; 0x0Fuy; 0x2Euy; 0xC1uy |]  // ucomisd xmm0, xmm1
-    // For ucomisd: need to use unsigned setcc (setb/setbe/seta/setae) for float ordering
-    // Map signed setcc → unsigned setcc for float comparison
     let floatSetcc = match setccByte with
                      | 0x9Cuy -> 0x92uy  // setl → setb (below)
                      | 0x9Euy -> 0x96uy  // setle → setbe (below-or-equal)
@@ -1425,7 +1541,7 @@ and compileJsOp (ctx: BaselineCtx) (block: int) (op: JsOp) (args: HL.Expr list) 
         joinBlock
 
     | JsTypeOf, [a] ->
-        compileUnaryBuiltin ctx block a "typeof"
+        compileUnaryBuiltin ctx block a "typeof_to_str"
 
     | JsAnd, [a; b] ->
         let b1 = compileExpr ctx block a
