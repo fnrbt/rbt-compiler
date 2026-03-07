@@ -1681,7 +1681,11 @@ and private parseClassBody state className =
             match advance state with
             | TIdent name -> name
             | TString name -> name
-            | TAsync -> "async"  // async can also be used as a method name
+            // Keywords that can be used as method names in class bodies
+            | TAsync -> "async" | TOf -> "of" | TIn -> "in"
+            | TNew -> "new" | TDelete -> "delete" | TTypeof -> "typeof"
+            | TReturn -> "return" | TThis -> "this" | TInstanceOf -> "instanceof"
+            | TLet -> "let" | TConst -> "const"
             | _ -> failwith "Expected method name in class body"
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
         let (actualName, isGetter, isSetter) =
