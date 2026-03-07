@@ -2461,6 +2461,19 @@ and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr l
     emit ctx callBlock (X64.movImm64 Reg.RDX (uint64 -8L))
     emit ctx callBlock (x64And Reg.RCX Reg.RDX)
     emit ctx callBlock (X64.addRegReg Reg.RCX Reg.R14)
+    // Guard: check HeapTag at byte [RCX+0] == 3 (Function)
+    // Non-function heap objects (Object, Array, etc.) don't have funcIdx at +4
+    let funcOkBlock = jitNewBlock ctx.Cfg
+    emit ctx callBlock (movzxRegMemByte Reg.RDX Reg.RCX)  // RDX = HeapTag byte
+    emit ctx callBlock (X64.subImm32 Reg.RDX 3)     // HeapTag.Function = 3
+    jitTerm ctx.Cfg callBlock (CJcc(Cond.CNotZero(Reg.RDX), skipBlock, funcOkBlock))
+    let callBlock = funcOkBlock
+    // Re-derive heap address (RCX was clobbered by the check above)
+    emitLoadSlot ctx callBlock Reg.RAX funcSlot
+    emitMovRR ctx callBlock Reg.RCX Reg.RAX
+    emit ctx callBlock (X64.movImm64 Reg.RDX (uint64 -8L))
+    emit ctx callBlock (x64And Reg.RCX Reg.RDX)
+    emit ctx callBlock (X64.addRegReg Reg.RCX Reg.R14)
     // Read funcIdx at offset 4: mov eax, [rcx+4] (32-bit load)
     emit ctx callBlock (mov32RegMemDisp32 Reg.RAX Reg.RCX 4)
     // funcIdx is Smi: idx*8 = funcIdx & ~7
