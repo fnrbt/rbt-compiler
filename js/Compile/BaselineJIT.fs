@@ -2719,6 +2719,7 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
 
         // Box any locals that are captured (if not already boxed)
         // Must do this BEFORE allocating the closure since boxing advances R12
+        // Variables in NeedsBoxing were already eagerly boxed at definition — skip them
         let captCount = captureNames.Length
         for capName in captureNames do
             match ctx.CaptureIndices.TryGetValue(capName) with
@@ -2726,7 +2727,7 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
             | false, _ ->
                 match ctx.Locals.TryGetValue(capName) with
                 | true, localOff ->
-                    if not (ctx.BoxedVars.Contains(capName)) then
+                    if not (ctx.BoxedVars.Contains(capName)) && not (ctx.NeedsBoxing.Contains(capName)) then
                         emitBoxVar ctx curBlock localOff
                         ctx.BoxedVars.Add(capName) |> ignore
                 | false, _ -> ()
@@ -2845,7 +2846,7 @@ and compileLambda (ctx: BaselineCtx) (block: int) (parms: Ident list) (rest: Ide
         | false, _ ->
             match ctx.Locals.TryGetValue(capName) with
             | true, localOff ->
-                if not (ctx.BoxedVars.Contains(capName)) then
+                if not (ctx.BoxedVars.Contains(capName)) && not (ctx.NeedsBoxing.Contains(capName)) then
                     emitBoxVar ctx block localOff
                     ctx.BoxedVars.Add(capName) |> ignore
             | false, _ -> ()
@@ -3100,8 +3101,14 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     // This prevents the bug where a closure in a dead branch marks a variable as
     // boxed but the boxing code never executes.
     let allCaptures = collectClosureCaptures body
+    let paramSet = paramNames |> Set.ofList
     for capName in allCaptures do
         ctx.NeedsBoxing.Add(capName) |> ignore
+        // Pre-add PARAMETERS to BoxedVars so body reads them through boxes.
+        // Parameters are boxed in the prologue (built after body, runs before body).
+        // Locals are NOT pre-added — they get boxed inline at their Let binding.
+        if paramSet.Contains(capName) then
+            ctx.BoxedVars.Add(capName) |> ignore
 
     // Exn chain slot is at InitialStackOffset
     let exnSlot = initialStackOffset
@@ -3174,13 +3181,14 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
             emitStoreSlot ctx argJoinBlock slot Reg.RAX
             curPrologueBlock <- argJoinBlock
 
-    // Eagerly box any parameters that will be captured by closures
+    // Eagerly box any parameters that will be captured by closures.
+    // BoxedVars was pre-populated for these params so the body reads through boxes,
+    // but we must still emit the actual boxing code here in the prologue.
     for i in 0..paramNames.Length-1 do
         let pName = paramNames.[i]
-        if ctx.NeedsBoxing.Contains(pName) && not (ctx.BoxedVars.Contains(pName)) then
+        if ctx.NeedsBoxing.Contains(pName) then
             let slot = ctx.Locals.[pName]
             emitBoxVar ctx curPrologueBlock slot
-            ctx.BoxedVars.Add(pName) |> ignore
 
     // Tier-up counter check (if callback is set up)
     if tierUpCallbackAddr <> 0n then
