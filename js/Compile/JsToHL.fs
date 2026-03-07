@@ -1071,20 +1071,23 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
 and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool) (isInc: bool) : HL.Expr * HL.Expr list =
     let one = HL.Const((1L <<< 3) ||| 1L) // Smi 1
     let jsOp = if isInc then JsAdd else JsSub
+    // Helper: convert value to number and apply ++/-- arithmetic
+    // JS spec requires ToNumeric() before increment/decrement, so we call to_number
+    // to avoid JsAdd doing string concatenation on string operands
+    let emitIncDec oldVal newVal =
+        let numVal = fresh ctx "num"
+        [HL.Set(numVal, HL.Builtin("to_number", [HL.Var oldVal]))
+         HL.Set(newVal, HL.JsOp(jsOp, [HL.Var numVal; one]))]
     match operand with
     | EVar name ->
-        // Keep ++/-- semantics consistent with reads/writes:
-        // block-renamed locals -> local slot, declared locals -> local slot,
-        // undeclared/free or global vars -> globalThis property.
         match Map.tryFind name ctx.Renames with
         | Some freshName ->
             let oldVal = fresh ctx "old"
             let newVal = fresh ctx "new"
-            let pre = [
-                HL.Set(oldVal, HL.Var freshName)
-                HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
-                HL.Set(freshName, HL.Var newVal)
-            ]
+            let pre =
+                [HL.Set(oldVal, HL.Var freshName)]
+                @ emitIncDec oldVal newVal
+                @ [HL.Set(freshName, HL.Var newVal)]
             if isPre then (HL.Var newVal, pre)
             else (HL.Var oldVal, pre)
         | None ->
@@ -1096,18 +1099,17 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
                 let (readExpr, readPre) = emitGlobalVarRead ctx name
                 let writePre = emitGlobalVarWrite ctx name (HL.Var newVal)
                 let pre =
-                    readPre @ [HL.Set(oldVal, readExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))] @ writePre
+                    readPre @ [HL.Set(oldVal, readExpr)] @ emitIncDec oldVal newVal @ writePre
                 if isPre then (HL.Var newVal, pre)
                 else (HL.Var oldVal, pre)
             else
                 let oldVal = fresh ctx "old"
                 let newVal = fresh ctx "new"
                 let srcName = Id.src name
-                let pre = [
-                    HL.Set(oldVal, HL.Var srcName)
-                    HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))
-                    HL.Set(srcName, HL.Var newVal)
-                ]
+                let pre =
+                    [HL.Set(oldVal, HL.Var srcName)]
+                    @ emitIncDec oldVal newVal
+                    @ [HL.Set(srcName, HL.Var newVal)]
                 if isPre then (HL.Var newVal, pre)
                 else (HL.Var oldVal, pre)
     | EProperty(obj, prop) ->
@@ -1121,7 +1123,8 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
             opre
             @ [HL.Set(objTmp, o)]
             @ getPre
-            @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))]
+            @ [HL.Set(oldVal, getExpr)]
+            @ emitIncDec oldVal newVal
             @ setPre
         if isPre then (HL.Var newVal, pre)
         else (HL.Var oldVal, pre)
@@ -1138,7 +1141,8 @@ and private compilePrePostIncDec (ctx: CompileCtx) (operand: Expr) (isPre: bool)
             apre @ ipre
             @ [HL.Set(arrTmp, a); HL.Set(idxTmp, i)]
             @ getPre
-            @ [HL.Set(oldVal, getExpr); HL.Set(newVal, HL.JsOp(jsOp, [HL.Var oldVal; one]))]
+            @ [HL.Set(oldVal, getExpr)]
+            @ emitIncDec oldVal newVal
             @ setPre
         if isPre then (HL.Var newVal, pre)
         else (HL.Var oldVal, pre)
