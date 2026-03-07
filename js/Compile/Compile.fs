@@ -2971,6 +2971,22 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
         let addr = compileProgramToMachineCode backend jit prog
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
+/// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
+/// Like compileWithBuiltinAccess but skips rewriteBuiltins.
+let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+    let ast = parse source
+    let prog = compileProgramToIR ast
+    if useBaselineJIT then
+        let addr = compileBaselineToMachineCode jit prog
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    else
+        let backend = X64Backend() :> IBackend
+        syncShapeTable()
+        let addr = compileProgramToMachineCode backend jit prog
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
     // Sync managed shape counter with JIT runtime to prevent ID collisions.

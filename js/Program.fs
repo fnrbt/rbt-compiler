@@ -170,6 +170,15 @@ let runWithBuiltinAccess (code: string) : JsValue =
     let result = runWithHeap func
     JsValue.FromBits(int32 result)
 
+/// Run a page script (no $builtin rewriting, safe for user code with $ variables).
+let runPageScript (code: string) : JsValue =
+    let jit = ensureJitInitialized()
+    let func = compilePageScript jit code
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    let result = runWithHeap func
+    JsValue.FromBits(int32 result)
+
 /// Run the bridge prelude (compiled once, cached, re-executed on each navigation).
 /// Must call resetForNavigation() before this to reset heap state.
 /// Accepts a list of JS sections that are compiled independently for speed.

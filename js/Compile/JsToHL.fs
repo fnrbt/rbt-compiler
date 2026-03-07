@@ -1637,7 +1637,17 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     // All JS functions take __this as first parameter (calling convention).
     // Arrow functions get a throwaway name so `this` in body captures enclosing scope's this.
     let thisParam = if isArrow then fresh ctx "arrowThis" else Id.gen "this"
-    let allParams = thisParam :: (cleanParms |> List.map Id.src)
+    // Parameters that shadow outer variables must get fresh HL idents to avoid
+    // ClosureConvert confusing them with the outer variable of the same name.
+    let paramRenames = ResizeArray<string * Ident>()
+    let mkParam (p: string) =
+        if Set.contains p ctx.DeclaredVars || Set.contains p ctx.FunctionScopeVars || Map.containsKey p ctx.Renames then
+            let freshId = fresh ctx p
+            paramRenames.Add(p, freshId)
+            freshId
+        else
+            Id.src p
+    let allParams = thisParam :: (cleanParms |> List.map mkParam)
 
     // Record param count for the function.
     // Use fresh ident for named function expressions to avoid shadowing outer variables
@@ -1650,7 +1660,13 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     match name with
     | Some n -> ignore(funcExprJsNames.Remove(funcLabel)); funcExprJsNames.Add(funcLabel, n)
     | None -> ()
-    let restParamId = restParam |> Option.map Id.src
+    let restParamId =
+        restParam |> Option.map (fun r ->
+            if Set.contains r ctx.DeclaredVars || Set.contains r ctx.FunctionScopeVars || Map.containsKey r ctx.Renames then
+                let freshId = fresh ctx r
+                paramRenames.Add(r, freshId)
+                freshId
+            else Id.src r)
     match restParam with
     | Some _ -> ctx.RestParamFunctions.[funcLabel] <- cleanParms.Length
     | None -> ()
@@ -1691,14 +1707,36 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
-    // Add rename for named function expression: JS name → fresh ident (for self-reference inside body)
-    let funcExprRenames =
-        match name with
-        | Some n -> Map.add n funcName capturedRenames
-        | None -> capturedRenames
+    // Add renames for parameters and body vars that shadow outer variables
+    let mutable innerRenames = capturedRenames
+    for (jsName, freshId) in paramRenames do
+        innerRenames <- Map.add jsName freshId innerRenames
+    match name with
+    | Some n -> innerRenames <- Map.add n funcName innerRenames
+    | None -> ()
+    // Body var/let/const declarations that shadow outer scope also need fresh idents
+    let varHoistNames = collectVarHoistNames body
+    let bodyLetConstNames = collectDirectLetConst body
+    let bodyVarRenames = ResizeArray<string * Ident>()
+    for vn in varHoistNames do
+        if Set.contains vn ctx.DeclaredVars || Set.contains vn ctx.FunctionScopeVars || Map.containsKey vn ctx.Renames then
+            if not (Map.containsKey vn innerRenames) then // not already renamed by param
+                let freshId = fresh ctx vn
+                bodyVarRenames.Add(vn, freshId)
+                innerRenames <- Map.add vn freshId innerRenames
+    for vn in bodyLetConstNames do
+        if Set.contains vn ctx.DeclaredVars || Set.contains vn ctx.FunctionScopeVars || Map.containsKey vn ctx.Renames then
+            if not (Map.containsKey vn innerRenames) then
+                let freshId = fresh ctx vn
+                bodyVarRenames.Add(vn, freshId)
+                innerRenames <- Map.add vn freshId innerRenames
+    // Add fresh HL names to scope so inner functions see them as declared
+    let freshParamHlNames = paramRenames |> Seq.map (snd >> Id.toLabel) |> Set.ofSeq
+    let freshVarHlNames = bodyVarRenames |> Seq.map (snd >> Id.toLabel) |> Set.ofSeq
+    let innerFuncScope = Set.union innerFuncScope (Set.union freshParamHlNames freshVarHlNames)
     let innerCtx = { ctx with
                         DeclaredVars = innerFuncScope
-                        Renames = funcExprRenames
+                        Renames = innerRenames
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
@@ -1714,16 +1752,23 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
 
     // Hoist var declarations and body-level let/const to the top of the function body.
     // Use HL.Let so these are properly bound — HL.Set must always target bound variables.
+    // Use fresh idents for vars that shadow outer scope.
     let innerFuncs = List.ofSeq innerCtx.Functions
-    let varHoistNames = collectVarHoistNames body
-    let bodyLetConstNames = collectDirectLetConst body
+    let bodyVarRenameMap = bodyVarRenames |> Seq.map (fun (k,v) -> (k, v)) |> Map.ofSeq
+    let resolveVarName (name: string) =
+        match Map.tryFind name bodyVarRenameMap with
+        | Some freshId -> freshId
+        | None ->
+            match Map.tryFind name innerRenames with
+            | Some freshId -> freshId
+            | None -> Id.src name
     let innerBody =
         if List.isEmpty innerFuncs then bodyExpr
         else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
     let withLetConst =
-        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) bodyLetConstNames innerBody
+        List.foldBack (fun name acc -> HL.Let([resolveVarName name], jsUndefined, acc)) bodyLetConstNames innerBody
     let fullBody =
-        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) varHoistNames withLetConst
+        List.foldBack (fun name acc -> HL.Let([resolveVarName name], jsUndefined, acc)) varHoistNames withLetConst
 
     // Emit inline LetRec at the use site (NOT hoisted to enclosing function).
     // This ensures ClosureConvert places EMakeClosure where captured vars are in scope.
@@ -2094,12 +2139,13 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             | None ->
                 HL.seqList (emitGlobalVarWrite ctx name jsUndefined)
         else
+            let hlName = resolveName ctx name
             match init with
             | Some expr ->
                 let (v, pre) = compileExpr ctx expr
-                HL.seqList (pre @ [HL.Set(Id.src name, v)])
+                HL.seqList (pre @ [HL.Set(hlName, v)])
             | None ->
-                HL.Set(Id.src name, jsUndefined)
+                HL.Set(hlName, jsUndefined)
 
     | SLet(name, init) ->
         let hlName = resolveName ctx name
@@ -2830,11 +2876,26 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
             else
                 (parms, None)
 
-    let allParams = Id.gen "this" :: (cleanParms |> List.map Id.src)
+    // Parameters that shadow outer variables must get fresh HL idents
+    let paramRenames = ResizeArray<string * Ident>()
+    let mkParamDecl (p: string) =
+        if Set.contains p ctx.DeclaredVars || Set.contains p ctx.FunctionScopeVars || Map.containsKey p ctx.Renames then
+            let freshId = fresh ctx p
+            paramRenames.Add(p, freshId)
+            freshId
+        else
+            Id.src p
+    let allParams = Id.gen "this" :: (cleanParms |> List.map mkParamDecl)
     let funcNameId = Id.src name
 
     ctx.FunctionParamCounts.[name] <- cleanParms.Length
-    let restParamId = restParam |> Option.map Id.src
+    let restParamId =
+        restParam |> Option.map (fun r ->
+            if Set.contains r ctx.DeclaredVars || Set.contains r ctx.FunctionScopeVars || Map.containsKey r ctx.Renames then
+                let freshId = fresh ctx r
+                paramRenames.Add(r, freshId)
+                freshId
+            else Id.src r)
     match restParam with
     | Some _ -> ctx.RestParamFunctions.[name] <- cleanParms.Length
     | None -> ()
@@ -2860,9 +2921,32 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
     let capturedHlNames = capturedRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
     let ownVars = Set.union ownVarJsNames capturedHlNames
     let innerFuncScope = Set.union ctx.FunctionScopeVars ownVars
+    // Add renames for parameters and body vars that shadow outer variables
+    let mutable innerRenames = capturedRenames
+    for (jsName, freshId) in paramRenames do
+        innerRenames <- Map.add jsName freshId innerRenames
+    // Body var/let/const that shadow outer scope also need fresh idents
+    let varHoistNames = collectVarHoistNames body
+    let bodyLetConstNames = collectDirectLetConst body
+    let bodyVarRenames = ResizeArray<string * Ident>()
+    for vn in varHoistNames do
+        if Set.contains vn ctx.DeclaredVars || Set.contains vn ctx.FunctionScopeVars || Map.containsKey vn ctx.Renames then
+            if not (Map.containsKey vn innerRenames) then
+                let freshId = fresh ctx vn
+                bodyVarRenames.Add(vn, freshId)
+                innerRenames <- Map.add vn freshId innerRenames
+    for vn in bodyLetConstNames do
+        if Set.contains vn ctx.DeclaredVars || Set.contains vn ctx.FunctionScopeVars || Map.containsKey vn ctx.Renames then
+            if not (Map.containsKey vn innerRenames) then
+                let freshId = fresh ctx vn
+                bodyVarRenames.Add(vn, freshId)
+                innerRenames <- Map.add vn freshId innerRenames
+    let freshParamHlNames = paramRenames |> Seq.map (snd >> Id.toLabel) |> Set.ofSeq
+    let freshVarHlNames = bodyVarRenames |> Seq.map (snd >> Id.toLabel) |> Set.ofSeq
+    let innerFuncScope = Set.union innerFuncScope (Set.union freshParamHlNames freshVarHlNames)
     let innerCtx = { ctx with
                         DeclaredVars = innerFuncScope
-                        Renames = capturedRenames
+                        Renames = innerRenames
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
@@ -2878,15 +2962,21 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
 
     // Hoist var declarations and body-level let/const to the top of the function body.
     let innerFuncs = List.ofSeq innerCtx.Functions
-    let varHoistNames = collectVarHoistNames body
-    let bodyLetConstNames = collectDirectLetConst body
+    let bodyVarRenameMap = bodyVarRenames |> Seq.map (fun (k,v) -> (k, v)) |> Map.ofSeq
+    let resolveVarNameDecl (vname: string) =
+        match Map.tryFind vname bodyVarRenameMap with
+        | Some freshId -> freshId
+        | None ->
+            match Map.tryFind vname innerRenames with
+            | Some freshId -> freshId
+            | None -> Id.src vname
     let innerBody =
         if List.isEmpty innerFuncs then bodyExpr
         else HL.LetRec(innerFuncs |> List.rev, bodyExpr)
     let withLetConst =
-        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) bodyLetConstNames innerBody
+        List.foldBack (fun vname acc -> HL.Let([resolveVarNameDecl vname], jsUndefined, acc)) bodyLetConstNames innerBody
     let fullBody =
-        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) varHoistNames withLetConst
+        List.foldBack (fun vname acc -> HL.Let([resolveVarNameDecl vname], jsUndefined, acc)) varHoistNames withLetConst
 
     // Add to parent's Functions list
     ctx.Functions.Add((funcNameId, allParams, restParamId, fullBody))
