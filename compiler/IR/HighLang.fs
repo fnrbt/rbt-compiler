@@ -308,7 +308,8 @@ let freeVars (expr: Expr) : Set<Ident> =
             work.Push(body, Set.union bound (Set.ofList names))
             work.Push(value, bound)
         | Set(name, value) ->
-            free <- Set.add name free
+            if not (Set.contains name bound) then
+                free <- Set.add name free
             work.Push(value, bound)
         | LetRec(bindings, body) ->
             let funcNames = bindings |> List.map (fun (n, _, _, _) -> n) |> Set.ofList

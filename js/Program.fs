@@ -3697,6 +3697,11 @@ let private mainInner (args: string[]) =
     printfn "JavaScript Engine with Shape Caching"
     printfn "====================================\n"
 
+    // Check for --baseline flag (can be combined with any mode)
+    if args |> Array.exists (fun a -> a = "--baseline") then
+        Js.Compile.Compile.useBaselineJIT <- true
+    let args = args |> Array.filter (fun a -> a <> "--baseline")
+
     // Check for REPL mode early - skip demos to avoid state issues
     if args.Length > 0 && args.[0] = "--repl" then
         replLoop()

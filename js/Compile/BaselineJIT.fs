@@ -2669,7 +2669,6 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
                        |> Set.filter (fun v -> ctx.Locals.ContainsKey(v) || ctx.CaptureIndices.ContainsKey(v))
                        |> Set.toList
         let captureNames = captures
-
         // Register a FuncTable slot for this function
         let ftIdx = Js.Runtime.FuncTable.allocSlot()
 

@@ -514,7 +514,10 @@ let private tierUpFunction (ftIdx: int32) : int64 =
     | None ->
         eprintfn "[tier-up] WARNING: no HL body for ftIdx=%d" idx
         0L
-    | Some (name, parms, rest, body, _captures) ->
+    | Some (name, parms, rest, body, captures) ->
+        // Closures can't OSR because baseline and optimizing compilers use different
+        // closure layouts. Still compile optimized code and patch FuncTable for future calls.
+        let hasClosure = not (List.isEmpty captures)
         // Save baseline address before tier-up for deopt fallback
         let baselineAddr = Js.Runtime.FuncTable.lookup idx
         baselineAddresses.[idx] <- baselineAddr
@@ -558,11 +561,19 @@ let private tierUpFunction (ftIdx: int32) : int64 =
                 if parms.Length > 1 && deoptCallbackAddr <> 0n then
                     let guardAddr = emitGuardTrampoline jit idx optimizedAddr deoptCallbackAddr
                     Js.Runtime.FuncTable.patch idx (int64 guardAddr)
-                    eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → guard+OSR 0x%X (opt=0x%X, base=0x%X)" name idx t codeSize guardAddr optimizedAddr baselineAddr
-                    int64 guardAddr
+                    if hasClosure then
+                        eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → patched (closure, no OSR) (opt=0x%X, base=0x%X)" name idx t codeSize optimizedAddr baselineAddr
+                        0L  // No OSR for closures — layout mismatch
+                    else
+                        eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → guard+OSR 0x%X (opt=0x%X, base=0x%X)" name idx t codeSize guardAddr optimizedAddr baselineAddr
+                        int64 guardAddr
                 else
-                    eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → OSR 0x%X" name idx t codeSize optimizedAddr
-                    optimizedAddr
+                    if hasClosure then
+                        eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → patched (closure, no OSR) 0x%X" name idx t codeSize optimizedAddr
+                        0L  // No OSR for closures
+                    else
+                        eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → OSR 0x%X" name idx t codeSize optimizedAddr
+                        optimizedAddr
             with ex ->
                 eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" name idx ex.Message
                 0L
