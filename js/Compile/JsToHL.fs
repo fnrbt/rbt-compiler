@@ -1304,33 +1304,12 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
     | BinOp.Ne -> (HL.JsOp(JsNe, [l; r]), [])
     | BinOp.StrictEq -> (HL.JsOp(JsStrictEq, [l; r]), [])
     | BinOp.StrictNe -> (HL.JsOp(JsStrictNe, [l; r]), [])
-    | BinOp.BitAnd ->
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Op(IAnd W64, [untagL; untagR]); HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
-    | BinOp.BitOr ->
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Op(IOr W64, [untagL; untagR]); HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
-    | BinOp.BitXor ->
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Op(IXor W64, [untagL; untagR]); HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
-    | BinOp.Shl ->
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let shifted = HL.Op(IShl W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
-    | BinOp.Shr ->
-        let untagL = HL.Op(IShr W64, [l; HL.Const 3L])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
-    | BinOp.UShr ->
-        let untagL = HL.Op(IAnd W64, [HL.Op(IShr W64, [l; HL.Const 3L]); HL.Const 0xFFFFFFFFL])
-        let untagR = HL.Op(IShr W64, [r; HL.Const 3L])
-        let shifted = HL.Op(IShr W64, [untagL; HL.Op(IAnd W64, [untagR; HL.Const 31L])])
-        (HL.Op(IOr W64, [HL.Op(IShl W64, [shifted; HL.Const 3L]); HL.Const Js.Value.Tagged.Tag.Smi]), [])
+    | BinOp.BitAnd -> (HL.Builtin("js_bitand", [l; r]), [])
+    | BinOp.BitOr -> (HL.Builtin("js_bitor", [l; r]), [])
+    | BinOp.BitXor -> (HL.Builtin("js_bitxor", [l; r]), [])
+    | BinOp.Shl -> (HL.Builtin("js_shl", [l; r]), [])
+    | BinOp.Shr -> (HL.Builtin("js_shr", [l; r]), [])
+    | BinOp.UShr -> (HL.Builtin("js_ushr", [l; r]), [])
     | BinOp.And ->
         let tmp = fresh ctx "and"
         (HL.Var tmp, [HL.Set(tmp, l); HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.Set(tmp, r), HL.seqList [])])
