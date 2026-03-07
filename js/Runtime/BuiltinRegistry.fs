@@ -3455,6 +3455,23 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             i <- i + 1L
                         elif Str.get s i = 43L then  // '+'
                             i <- i + 1L
+                        // Check for "Infinity"
+                        let mutable isInf = 0L
+                        if i + 7L < len && Str.get s i = 73L && Str.get s (i+1L) = 110L && Str.get s (i+2L) = 102L
+                            && Str.get s (i+3L) = 105L && Str.get s (i+4L) = 110L && Str.get s (i+5L) = 105L
+                            && Str.get s (i+6L) = 116L && Str.get s (i+7L) = 121L then
+                            // Check remaining is only whitespace
+                            let mutable infOk = 1L
+                            let mutable ti = i + 8L
+                            while ti < len do
+                                let tc = Str.get s ti
+                                if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                else infOk <- 0L; ti <- len
+                            if infOk = 1L then isInf <- 1L
+                        if isInf = 1L then
+                            if neg = 1L then Num.create 0xFFF0000000000000L  // -Infinity
+                            else Num.create 0x7FF0000000000000L  // +Infinity
+                        else
                         // Check for hex (0x/0X), binary (0b/0B), octal (0o/0O)
                         let mutable radixMode = 0L  // 0=decimal, 16=hex, 2=binary, 8=octal
                         if i + 1L < len && Str.get s i = 48L then  // '0'
