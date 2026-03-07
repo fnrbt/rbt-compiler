@@ -1482,32 +1482,49 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
 
 and private compileNew (ctx: CompileCtx) (ctor: Expr) (args: Expr list) : HL.Expr * HL.Expr list =
     let (c, cpre) = compileExpr ctx ctor
-    let compiledArgs = args |> List.map (compileExpr ctx)
-    let argsPre = compiledArgs |> List.collect snd
-    let argExprs = compiledArgs |> List.map fst
+    let hasSpread = args |> List.exists (function ESpread _ -> true | _ -> false)
     let ctorTmp = fresh ctx "ctor"
     let newObjTmp = fresh ctx "newobj"
     let resultTmp = fresh ctx "newres"
     let ctorResultTmp = fresh ctx "cres"
-    // 1. Get prototype from constructor
     let protoTmp = fresh ctx "proto"
-    // 2. Create new object via builtin
-    // 3. Call constructor with this = newObj
-    // 4. If constructor returns an object, use that; otherwise use newObj
     let (protoExpr, protoPre) = emitPropGet ctx (HL.Var ctorTmp) "prototype"
-    (HL.Var resultTmp, cpre @ argsPre @ [
-        HL.Set(ctorTmp, c)
-    ] @ protoPre @ [
-        HL.Set(protoTmp, protoExpr)
-        HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
-        HL.Set(ctorResultTmp, HL.Call(HL.Var ctorTmp, [HL.Var newObjTmp] @ argExprs))
-        // If constructor returned a non-primitive object (Object/Function/Array), use it;
-        // otherwise use newObj. Primitives (strings, numbers) are ignored per JS spec.
-        HL.Set(resultTmp,
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
-                HL.Var ctorResultTmp,
-                HL.Var newObjTmp))
-    ])
+    if hasSpread then
+        // Build spread args array, then call constructor with apply-like semantics
+        let (argsArr, argsPre) = buildSpreadArgs ctx args
+        let argsArrTmp = fresh ctx "sarr"
+        let argsLen = fresh ctx "slen"
+        let (lenExpr, lenPre) = emitPropGet ctx (HL.Var argsArrTmp) "length"
+        (HL.Var resultTmp, cpre @ argsPre @ [
+            HL.Set(ctorTmp, c)
+            HL.Set(argsArrTmp, argsArr)
+        ] @ protoPre @ [
+            HL.Set(protoTmp, protoExpr)
+            HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
+        ] @ lenPre @ [
+            HL.Set(argsLen, lenExpr)
+            HL.Set(ctorResultTmp, HL.Builtin("fn_apply", [HL.Var ctorTmp; HL.Var newObjTmp; HL.Var argsArrTmp]))
+            HL.Set(resultTmp,
+                HL.If(HL.Op(ICmp(W64, Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
+                    HL.Var ctorResultTmp,
+                    HL.Var newObjTmp))
+        ])
+    else
+        let compiledArgs = args |> List.map (compileExpr ctx)
+        let argsPre = compiledArgs |> List.collect snd
+        let argExprs = compiledArgs |> List.map fst
+        let (protoExpr2, protoPre2) = emitPropGet ctx (HL.Var ctorTmp) "prototype"
+        (HL.Var resultTmp, cpre @ argsPre @ [
+            HL.Set(ctorTmp, c)
+        ] @ protoPre2 @ [
+            HL.Set(protoTmp, protoExpr2)
+            HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
+            HL.Set(ctorResultTmp, HL.Call(HL.Var ctorTmp, [HL.Var newObjTmp] @ argExprs))
+            HL.Set(resultTmp,
+                HL.If(HL.Op(ICmp(W64, Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
+                    HL.Var ctorResultTmp,
+                    HL.Var newObjTmp))
+        ])
 
 // ============================================================================
 // Object Literal Compilation
