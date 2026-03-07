@@ -2633,7 +2633,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> wrapLetConst finallyStmts
 
             // When finally has its own return, use flag vars to communicate the override.
-            // finDidReturn: 0 = no, 1 = yes (using SMI for cheap comparison)
+            // finDidReturn: false = no, true = yes
             // finRetVal: the value from finally's return
             let finDidReturn = if finallyHasReturn then Some (fresh ctx "finDid") else None
             let finRetVal = if finallyHasReturn then Some (fresh ctx "finVal") else None
@@ -2645,7 +2645,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | HL.Return values ->
                     let retVal = match values with [v] -> v | [] -> jsUndefined | _ -> List.head values
                     HL.seqList [
-                        HL.Set(finDidReturn.Value, HL.Const 1L)
+                        HL.Set(finDidReturn.Value, HL.Lit(HL.LBool true))
                         HL.Set(finRetVal.Value, retVal)
                     ]
                 | HL.LetRec(bindings, body) ->
@@ -2751,7 +2751,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 // Generator mode: inline finally code, no letrec function
                 let body = HL.Seq(outerTry, normalCompletion)
                 if finallyHasReturn then
-                    HL.Let([finDidReturn.Value], HL.Const 0L,
+                    HL.Let([finDidReturn.Value], HL.Lit(HL.LBool false),
                         HL.Let([finRetVal.Value], jsUndefined, body))
                 else body
             else
@@ -2762,7 +2762,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                                 [(finFuncName, [finThisParam], None, HL.Seq(finallyCodeForFin, jsUndefined))],
                                 HL.Seq(outerTry, normalCompletion))
                 if finallyHasReturn then
-                    HL.Let([finDidReturn.Value], HL.Const 0L,
+                    HL.Let([finDidReturn.Value], HL.Lit(HL.LBool false),
                         HL.Let([finRetVal.Value], jsUndefined, body))
                 else body
 
