@@ -7751,16 +7751,59 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // ToInt32: sign-extend from 32 bits (applies to all signed bitwise ops)
         // ToUint32: mask to 32-bit unsigned (for >>>)
 
+        // ToInt32 conversion for bitwise operands:
+        // SMI → decode, HeapNum → float→int, String → parse digits, bool/null/undef → 0/1
+        // Bitwise operand conversion: ToInt32 per JS spec
+        // Handles SMI, heap number, string (integer parsing), true→1, false/null/undefined→0
+        // Note: inline helper can't be used in quotations, so conversion is expanded in each builtin
+
         define "js_bitand" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
-            let tagB = b &&& 7
             let mutable ia = 0L
-            let mutable ib = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
+            let tagB = b &&& 7
+            let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
-            // ToInt32 both operands
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
+                elif htB = 1L then
+                    let lenB = Str.length absB
+                    let mutable rB = 0L
+                    let mutable iB = 0L
+                    let mutable negB = 0L
+                    while iB < lenB && (Str.get absB iB = 32L || Str.get absB iB = 9L) do iB <- iB + 1L
+                    if iB < lenB then
+                        if Str.get absB iB = 45L then negB <- 1L; iB <- iB + 1L
+                        elif Str.get absB iB = 43L then iB <- iB + 1L
+                        let mutable validB = 0L
+                        while iB < lenB do
+                            let cB = Str.get absB iB
+                            if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
+                            else iB <- lenB + 1L
+                        if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
+            elif b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let ib32 = (ib <<< 32) >>> 32
             let result = ia32 &&& ib32
@@ -7772,13 +7815,51 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "js_bitor" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
-            let tagB = b &&& 7
             let mutable ia = 0L
-            let mutable ib = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
+            let tagB = b &&& 7
+            let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
+                elif htB = 1L then
+                    let lenB = Str.length absB
+                    let mutable rB = 0L
+                    let mutable iB = 0L
+                    let mutable negB = 0L
+                    while iB < lenB && (Str.get absB iB = 32L || Str.get absB iB = 9L) do iB <- iB + 1L
+                    if iB < lenB then
+                        if Str.get absB iB = 45L then negB <- 1L; iB <- iB + 1L
+                        elif Str.get absB iB = 43L then iB <- iB + 1L
+                        let mutable validB = 0L
+                        while iB < lenB do
+                            let cB = Str.get absB iB
+                            if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
+                            else iB <- lenB + 1L
+                        if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
+            elif b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let ib32 = (ib <<< 32) >>> 32
             let result = ia32 ||| ib32
@@ -7790,13 +7871,51 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "js_bitxor" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
-            let tagB = b &&& 7
             let mutable ia = 0L
-            let mutable ib = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
+            let tagB = b &&& 7
+            let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
+                elif htB = 1L then
+                    let lenB = Str.length absB
+                    let mutable rB = 0L
+                    let mutable iB = 0L
+                    let mutable negB = 0L
+                    while iB < lenB && (Str.get absB iB = 32L || Str.get absB iB = 9L) do iB <- iB + 1L
+                    if iB < lenB then
+                        if Str.get absB iB = 45L then negB <- 1L; iB <- iB + 1L
+                        elif Str.get absB iB = 43L then iB <- iB + 1L
+                        let mutable validB = 0L
+                        while iB < lenB do
+                            let cB = Str.get absB iB
+                            if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
+                            else iB <- lenB + 1L
+                        if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
+            elif b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let ib32 = (ib <<< 32) >>> 32
             let result = ia32 ^^^ ib32
@@ -7810,8 +7929,26 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let tagA = a &&& 7
             let mutable ia = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
-            // ToInt32 then bitwise NOT
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let result = ia32 ^^^ -1L
             // Sign-extend result from 32 bits
@@ -7824,16 +7961,53 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "js_shl" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
-            let tagB = b &&& 7
             let mutable ia = 0L
-            let mutable ib = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
+            let tagB = b &&& 7
+            let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
+                elif htB = 1L then
+                    let lenB = Str.length absB
+                    let mutable rB = 0L
+                    let mutable iB = 0L
+                    let mutable negB = 0L
+                    while iB < lenB && (Str.get absB iB = 32L || Str.get absB iB = 9L) do iB <- iB + 1L
+                    if iB < lenB then
+                        if Str.get absB iB = 45L then negB <- 1L; iB <- iB + 1L
+                        elif Str.get absB iB = 43L then iB <- iB + 1L
+                        let mutable validB = 0L
+                        while iB < lenB do
+                            let cB = Str.get absB iB
+                            if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
+                            else iB <- lenB + 1L
+                        if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
+            elif b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let shifted = ia32 <<< int (ib &&& 31L)
-            // Sign-extend from 32 bits
             let result = (shifted <<< 32) >>> 32
             if result >= -268435456L && result <= 268435455L then
                 mkSmi (int32 result)
@@ -7843,14 +8017,51 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "js_shr" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
-            let tagB = b &&& 7
             let mutable ia = 0L
-            let mutable ib = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
+            let tagB = b &&& 7
+            let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
-            // ToInt32 then arithmetic right shift
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
+                elif htB = 1L then
+                    let lenB = Str.length absB
+                    let mutable rB = 0L
+                    let mutable iB = 0L
+                    let mutable negB = 0L
+                    while iB < lenB && (Str.get absB iB = 32L || Str.get absB iB = 9L) do iB <- iB + 1L
+                    if iB < lenB then
+                        if Str.get absB iB = 45L then negB <- 1L; iB <- iB + 1L
+                        elif Str.get absB iB = 43L then iB <- iB + 1L
+                        let mutable validB = 0L
+                        while iB < lenB do
+                            let cB = Str.get absB iB
+                            if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
+                            else iB <- lenB + 1L
+                        if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
+            elif b = 5 then ib <- 1L
             let ia32 = (ia <<< 32) >>> 32
             let result = ia32 >>> int (ib &&& 31L)
             if result >= -268435456L && result <= 268435455L then
@@ -7861,13 +8072,51 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "js_ushr" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
-            let tagB = b &&& 7
             let mutable ia = 0L
-            let mutable ib = 0L
             if tagA = 1 then ia <- int64 (decodeSmi a)
-            elif tagA = 0 && a <> 0 then ia <- FloatI.toInt (Num.bits (toAbsolute a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                let htA = load8i absA
+                if htA = 0L then ia <- FloatI.toInt (Num.bits absA)
+                elif htA = 1L then
+                    let lenA = Str.length absA
+                    let mutable rA = 0L
+                    let mutable iA = 0L
+                    let mutable negA = 0L
+                    while iA < lenA && (Str.get absA iA = 32L || Str.get absA iA = 9L) do iA <- iA + 1L
+                    if iA < lenA then
+                        if Str.get absA iA = 45L then negA <- 1L; iA <- iA + 1L
+                        elif Str.get absA iA = 43L then iA <- iA + 1L
+                        let mutable validA = 0L
+                        while iA < lenA do
+                            let cA = Str.get absA iA
+                            if cA >= 48L && cA <= 57L then rA <- rA * 10L + (cA - 48L); validA <- 1L; iA <- iA + 1L
+                            else iA <- lenA + 1L
+                        if validA = 1L && iA <= lenA then ia <- if negA = 1L then -rA else rA
+            elif a = 5 then ia <- 1L
+            let tagB = b &&& 7
+            let mutable ib = 0L
             if tagB = 1 then ib <- int64 (decodeSmi b)
-            elif tagB = 0 && b <> 0 then ib <- FloatI.toInt (Num.bits (toAbsolute b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                let htB = load8i absB
+                if htB = 0L then ib <- FloatI.toInt (Num.bits absB)
+                elif htB = 1L then
+                    let lenB = Str.length absB
+                    let mutable rB = 0L
+                    let mutable iB = 0L
+                    let mutable negB = 0L
+                    while iB < lenB && (Str.get absB iB = 32L || Str.get absB iB = 9L) do iB <- iB + 1L
+                    if iB < lenB then
+                        if Str.get absB iB = 45L then negB <- 1L; iB <- iB + 1L
+                        elif Str.get absB iB = 43L then iB <- iB + 1L
+                        let mutable validB = 0L
+                        while iB < lenB do
+                            let cB = Str.get absB iB
+                            if cB >= 48L && cB <= 57L then rB <- rB * 10L + (cB - 48L); validB <- 1L; iB <- iB + 1L
+                            else iB <- lenB + 1L
+                        if validB = 1L && iB <= lenB then ib <- if negB = 1L then -rB else rB
+            elif b = 5 then ib <- 1L
             // ToUint32: mask to unsigned 32-bit
             let ua = ia &&& 0xFFFFFFFFL
             let result = ua >>> int (ib &&& 31L)
