@@ -2700,13 +2700,7 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
     // capture each other (e.g., isFunction referencing baseGetTag).
     for (name, _, _, _) in bindings do
         let funcName = identName name
-        let off = getOrAllocLocal ctx funcName
-        // Eagerly box LetRec names that will be captured (e.g. self-recursive fib).
-        // NeedsBoxing was populated by upfront analysis, but LetRec names don't go
-        // through the Let handler, so we must box them here.
-        if ctx.NeedsBoxing.Contains(funcName) && not (ctx.BoxedVars.Contains(funcName)) then
-            emitBoxVar ctx curBlock off
-            ctx.BoxedVars.Add(funcName) |> ignore
+        getOrAllocLocal ctx funcName |> ignore
 
     // For each function binding, create a closure and bind it
     for (name, parms, rest, funcBody) in bindings do
@@ -2733,7 +2727,7 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
             | false, _ ->
                 match ctx.Locals.TryGetValue(capName) with
                 | true, localOff ->
-                    if not (ctx.BoxedVars.Contains(capName)) && not (ctx.NeedsBoxing.Contains(capName)) then
+                    if not (ctx.BoxedVars.Contains(capName)) then
                         emitBoxVar ctx curBlock localOff
                         ctx.BoxedVars.Add(capName) |> ignore
                 | false, _ -> ()
@@ -2852,7 +2846,7 @@ and compileLambda (ctx: BaselineCtx) (block: int) (parms: Ident list) (rest: Ide
         | false, _ ->
             match ctx.Locals.TryGetValue(capName) with
             | true, localOff ->
-                if not (ctx.BoxedVars.Contains(capName)) && not (ctx.NeedsBoxing.Contains(capName)) then
+                if not (ctx.BoxedVars.Contains(capName)) then
                     emitBoxVar ctx block localOff
                     ctx.BoxedVars.Add(capName) |> ignore
             | false, _ -> ()
