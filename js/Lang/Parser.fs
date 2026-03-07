@@ -863,11 +863,45 @@ and private parseImport state : Stmt =
         let path = expectFromPath state
         SImport(ImportNamed(List.ofSeq specs), path)
     | TIdent _ ->
-        // import foo from "..." (default import)
+        // import foo from "..."
+        // import foo, { bar } from "..."
+        // import foo, * as ns from "..."
         let name = match advance state with TIdent n -> n | _ -> failwith "unreachable"
-        // Could be: import foo, { bar } from "..." but we keep it simple for now
-        let path = expectFromPath state
-        SImport(ImportDefault name, path)
+        if matchTok state TComma then
+            match peek state with
+            | TLBrace ->
+                // import foo, { bar, baz } from "..."
+                advance state |> ignore
+                let specs = ResizeArray<string * string>()
+                specs.Add(("default", name))
+                while not (check state TRBrace) && not (atEnd state) do
+                    let imported =
+                        match peek state with
+                        | TIdent n -> advance state |> ignore; n
+                        | TDefault -> advance state |> ignore; "default"
+                        | _ -> failwith "Expected identifier in import specifier"
+                    let local =
+                        if matchTok state TAs then
+                            match advance state with TIdent n -> n | _ -> failwith "Expected local name after 'as'"
+                        else imported
+                    specs.Add((imported, local))
+                    if not (check state TRBrace) then expect state TComma
+                expect state TRBrace
+                let path = expectFromPath state
+                SImport(ImportNamed(List.ofSeq specs), path)
+            | TStar ->
+                // import foo, * as ns from "..."
+                advance state |> ignore
+                expect state TAs
+                let ns = match advance state with TIdent n -> n | _ -> failwith "Expected namespace name"
+                let path = expectFromPath state
+                // Emit both default + namespace as a named import with default binding
+                let specs = [("default", name)]
+                SBlock [SImport(ImportNamed specs, path); SImport(ImportNamespace ns, path)]
+            | _ -> failwith "Expected '{' or '*' after comma in import"
+        else
+            let path = expectFromPath state
+            SImport(ImportDefault name, path)
     | _ -> failwith "Unexpected token after 'import'"
 
 /// Parse: export function foo() { ... }

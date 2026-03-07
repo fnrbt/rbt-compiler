@@ -139,6 +139,25 @@ let run (code: string) : JsValue =
     let result = runWithHeap func
     JsValue.FromBits(int32 result)
 
+/// Run a JS module file (with import/export) and its dependency graph.
+/// Resolves relative imports from the filesystem.
+let runModule (entryPath: string) : JsValue =
+    let jit = ensureJitInitialized()
+    let func = Js.Compile.Compile.compileModuleFile jit entryPath
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    let result = runWithHeap func
+    JsValue.FromBits(int32 result)
+
+/// Run a pre-resolved module graph (for browser-side URL-based modules).
+let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
+    let jit = ensureJitInitialized()
+    let func = Js.Compile.Compile.compileModuleGraph jit modules
+    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    let result = runWithHeap func
+    JsValue.FromBits(int32 result)
+
 /// Run JS code with builtin-call rewrite enabled.
 /// Used by privileged runtime shims that intentionally call $builtins.
 let runWithBuiltinAccess (code: string) : JsValue =
@@ -3784,8 +3803,11 @@ let private mainInner (args: string[]) =
             1
         else
             let code = System.IO.File.ReadAllText(filePath)
+            let isModule = Js.Lang.Ast.classifySource (Js.Lang.Parser.parse code) = Js.Lang.Ast.Module
             try
-                let result = run code
+                let result =
+                    if isModule then runModule (System.IO.Path.GetFullPath(filePath))
+                    else run code
                 // Flush console.log output buffer to stdout
                 match Js.Runtime.Context.flushConsoleOutput() with
                 | Some output -> printf "%s" output

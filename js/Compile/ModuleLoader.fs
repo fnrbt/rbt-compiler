@@ -108,3 +108,60 @@ let resolveModules (entryPath: string) : ResolvedModule list =
 
     visit entryPath
     order |> Seq.toList |> List.map (fun p -> resolved.[p])
+
+/// Resolve a URL-relative module specifier
+let private resolveUrl (importerUrl: string) (specifier: string) : string =
+    if specifier.StartsWith("./") || specifier.StartsWith("../") then
+        let baseUri = System.Uri(importerUrl)
+        System.Uri(baseUri, specifier).AbsoluteUri
+    elif specifier.StartsWith("/") then
+        let baseUri = System.Uri(importerUrl)
+        let root = sprintf "%s://%s" baseUri.Scheme baseUri.Authority
+        root + specifier
+    elif specifier.StartsWith("http://") || specifier.StartsWith("https://") then
+        specifier
+    else
+        // Bare specifier — not supported for URL resolution
+        failwithf "Bare module specifier '%s' not supported" specifier
+
+/// Resolve module graph from a URL entry point using a fetcher function.
+/// fetchSource is called with a URL and should return the JS source text.
+let resolveModulesFromUrl (entryUrl: string) (entrySource: string) (fetchSource: string -> string) : ResolvedModule list =
+    let resolved = System.Collections.Generic.Dictionary<string, ResolvedModule>()
+    let visiting = System.Collections.Generic.HashSet<string>()
+    let order = ResizeArray<string>()
+
+    let rec visit (url: string) (source: string) =
+        if resolved.ContainsKey(url) then ()
+        elif visiting.Contains(url) then
+            eprintfn "[module] Circular dependency: %s" url
+        else
+            visiting.Add(url) |> ignore
+            let ast = Js.Lang.Parser.parse source
+            let srcType = classifySource ast
+            let imports = extractImports ast
+            let (exports, defaultExport) = extractExports ast
+
+            for (specifier, _) in imports do
+                let depUrl = resolveUrl url specifier
+                if not (resolved.ContainsKey(depUrl)) then
+                    try
+                        let depSource = fetchSource depUrl
+                        visit depUrl depSource
+                    with ex ->
+                        eprintfn "[module] Failed to fetch %s: %s" depUrl ex.Message
+
+            let m = {
+                Path = url
+                Source = srcType
+                Ast = ast
+                Imports = imports |> List.map (fun (spec, clause) -> (resolveUrl url spec, clause))
+                Exports = exports
+                DefaultExport = defaultExport
+            }
+            resolved.[url] <- m
+            visiting.Remove(url) |> ignore
+            order.Add(url)
+
+    visit entryUrl entrySource
+    order |> Seq.toList |> List.map (fun p -> resolved.[p])

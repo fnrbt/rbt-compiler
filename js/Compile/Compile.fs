@@ -2983,6 +2983,16 @@ let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithH
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
+/// Compile a pre-resolved module graph (from URL-based resolution)
+let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
+    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+    let backend = X64Backend() :> IBackend
+    let prog = Js.Compile.JsToHL.compileModuleGraph modules
+    syncShapeTable()
+    let addr = compileProgramToMachineCode backend jit prog
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 // ============================================================================
 // IC Slow Path Compilation
 // ============================================================================
