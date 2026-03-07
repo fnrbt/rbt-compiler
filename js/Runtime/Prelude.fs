@@ -1013,9 +1013,8 @@ function __sortKeys(raw) {
     for (var sj = 0; sj < strs.length; sj++) { result.push(strs[sj]); }
     return result;
 }
-var Object = {
-    __call__: function(x) { if (x === null || x === undefined) return {}; return x; },
-    keys: function(obj) {
+var Object = function(x) { if (x === null || x === undefined || arguments.length === 0) return {}; return x; };
+Object.keys = function(obj) {
         var handler = $proxy_get_handler(obj);
         if (handler !== undefined && typeof handler.ownKeys === "function") {
             return handler.ownKeys($proxy_get_target(obj));
@@ -1024,20 +1023,20 @@ var Object = {
             return __sortKeys($obj_keys_enum($proxy_get_target(obj)));
         }
         return __sortKeys($obj_keys_enum(obj));
-    },
-    values: function(obj) {
+    };
+Object.values = function(obj) {
         var ks = Object.keys(obj);
         var vs = [];
         for (var vi = 0; vi < ks.length; vi++) { vs.push(obj[ks[vi]]); }
         return vs;
-    },
-    entries: function(obj) {
+    };
+Object.entries = function(obj) {
         var ks = Object.keys(obj);
         var es = [];
         for (var ei = 0; ei < ks.length; ei++) { es.push([ks[ei], obj[ks[ei]]]); }
         return es;
-    },
-    assign: function(target) {
+    };
+Object.assign = function(target) {
         var ai = 1;
         while (ai < arguments.length) {
             var source = arguments[ai];
@@ -1050,8 +1049,8 @@ var Object = {
             ai = ai + 1;
         }
         return target;
-    },
-    defineProperty: function(obj, key, desc) {
+    };
+Object.defineProperty = function(obj, key, desc) {
         // Check if property exists and is non-configurable
         var existingFlags = $obj_get_prop_flags(obj, key);
         if (existingFlags !== -1 && (existingFlags & 4) === 0) {
@@ -1110,10 +1109,10 @@ var Object = {
         if (c2) flags2 = flags2 + 4;
         $obj_set_prop_flags(obj, key, flags2);
         return obj;
-    },
-    getPrototypeOf: function(obj) { return obj.__proto__; },
-    setPrototypeOf: function(obj, proto) { obj.__proto__ = proto; return obj; },
-    getOwnPropertyDescriptor: function(obj, key) {
+    };
+Object.getPrototypeOf = function(obj) { return obj.__proto__; };
+Object.setPrototypeOf = function(obj, proto) { obj.__proto__ = proto; return obj; };
+Object.getOwnPropertyDescriptor = function(obj, key) {
         var flags = $obj_get_prop_flags(obj, key);
         if (flags === -1) return undefined;
         if ((flags & 8) !== 0 || (flags & 16) !== 0) {
@@ -1132,17 +1131,17 @@ var Object = {
             enumerable: (flags & 2) !== 0,
             configurable: (flags & 4) !== 0
         };
-    },
-    getOwnPropertyNames: function(obj) { return $obj_keys(obj); },
-    create: function(proto, props) {
+    };
+Object.getOwnPropertyNames = function(obj) { return $obj_keys(obj); };
+Object.create = function(proto, props) {
         var obj = {};
         obj.__proto__ = proto;
         if (props !== undefined) {
             Object.defineProperties(obj, props);
         }
         return obj;
-    },
-    freeze: function(obj) {
+    };
+Object.freeze = function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return obj;
         var keys = $obj_keys_enum(obj);
         for (var fi2 = 0; fi2 < keys.length; fi2++) {
@@ -1153,8 +1152,8 @@ var Object = {
         }
         $obj_prevent_extensions(obj);
         return obj;
-    },
-    seal: function(obj) {
+    };
+Object.seal = function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return obj;
         var keys = $obj_keys_enum(obj);
         for (var si2 = 0; si2 < keys.length; si2++) {
@@ -1166,8 +1165,8 @@ var Object = {
         }
         $obj_prevent_extensions(obj);
         return obj;
-    },
-    isFrozen: function(obj) {
+    };
+Object.isFrozen = function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return true;
         var keys = $obj_keys_enum(obj);
         for (var fi3 = 0; fi3 < keys.length; fi3++) {
@@ -1176,8 +1175,8 @@ var Object = {
             if ((f & 1) !== 0 || (f & 4) !== 0) return false;
         }
         return !Object.isExtensible(obj);
-    },
-    isSealed: function(obj) {
+    };
+Object.isSealed = function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return true;
         var keys = $obj_keys_enum(obj);
         for (var si3 = 0; si3 < keys.length; si3++) {
@@ -1186,8 +1185,8 @@ var Object = {
             if ((f2 & 4) !== 0) return false;
         }
         return !Object.isExtensible(obj);
-    },
-    fromEntries: function(iterable) {
+    };
+Object.fromEntries = function(iterable) {
         var obj = {};
         var iterFn = iterable[Symbol.iterator];
         if (iterFn) {
@@ -1203,8 +1202,8 @@ var Object = {
             }
         }
         return obj;
-    },
-    is: function(a, b) {
+    };
+Object.is = function(a, b) {
         // Use isNaN because engine has NaN===NaN bug
         if (typeof a === "number" && typeof b === "number") {
             if (isNaN(a) && isNaN(b)) return true;
@@ -1212,28 +1211,27 @@ var Object = {
             if (a === 0 && b === 0) return 1/a === 1/b;
         }
         return a === b;
-    },
-    preventExtensions: function(obj) {
+    };
+Object.preventExtensions = function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return obj;
         $obj_prevent_extensions(obj);
         return obj;
-    },
-    isExtensible: function(obj) {
+    };
+Object.isExtensible = function(obj) {
         if (obj === null || obj === undefined || typeof obj !== "object") return false;
         return $obj_is_extensible(obj) === 1;
-    },
-    hasOwn: function(obj, key) {
+    };
+Object.hasOwn = function(obj, key) {
         return $obj_get_prop_flags(obj, key) !== -1;
-    },
-    defineProperties: function(obj, props) {
+    };
+Object.defineProperties = function(obj, props) {
         var keys = $obj_keys(props);
         for (var di = 0; di < keys.length; di++) {
             Object.defineProperty(obj, keys[di], props[keys[di]]);
         }
         return obj;
-    },
-    prototype: __ObjectProto
-};
+    };
+Object.prototype = __ObjectProto;
 
 var __FunctionProto = {
     call: function(thisArg, ...callArgs) {
