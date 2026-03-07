@@ -159,7 +159,10 @@ let rec private parsePrimary state =
         | TRegex(pattern, flags) ->
             advance state |> ignore
             ERegex(pattern, flags)
-        | _ -> failwithf "Unexpected token %A" (peek state)
+        | _ ->
+            let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
+            let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
+            failwithf "Unexpected token %A at line %d col %d" (peek state) pos col
 
 and private parseRegexLiteral state =
     // We've peeked TSlash or TSlashAssign in expression-start position.
@@ -300,7 +303,16 @@ and private parseObjectLiteral state =
                     | TLet -> advance state |> ignore; "let"
                     | TFunction -> advance state |> ignore; "function"
                     | TThis -> advance state |> ignore; "this"
-                    | _ -> failwith "Expected property name"
+                    | TAsync -> advance state |> ignore; "async"
+                    | TAwait -> advance state |> ignore; "await"
+                    | TYield -> advance state |> ignore; "yield"
+                    | TSuper -> advance state |> ignore; "super"
+                    | TStatic -> advance state |> ignore; "static"
+                    | TExtends -> advance state |> ignore; "extends"
+                    | tok ->
+                        let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
+                        let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
+                        failwithf "Expected property name, got %A at line %d col %d" tok pos col
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
                 if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
                     let propName = match advance state with TIdent n -> n | _ -> ""
@@ -1619,7 +1631,7 @@ and private parseFor state =
 and private parseReturn state =
     expect state TReturn
     let value =
-        if check state TSemi || atEnd state then None
+        if check state TSemi || check state TRBrace || atEnd state then None
         else Some (parseExpr state)
     matchTok state TSemi |> ignore
     SReturn value

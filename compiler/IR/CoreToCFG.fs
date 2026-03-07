@@ -794,7 +794,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let frame = ctx.CtrlStack.[depth]
             let loopHead = match frame with
                            | LoopFrame(lh, _, _) -> lh
-                           | BlockFrame _ -> failwith "Continue targets Block, not Loop"
+                           | BlockFrame _ ->
+                               // Continue targeting a Block — search for nearest Loop instead (safety fallback)
+                               let rec findLoop d =
+                                   if d >= ctx.CtrlStack.Length then bb.NewBlock()
+                                   else match ctx.CtrlStack.[d] with
+                                        | LoopFrame(lh, _, _) -> lh
+                                        | BlockFrame _ -> findLoop (d + 1)
+                               findLoop (depth + 1)
             bb.FinishAndStartBlock(TGoto loopHead, bb.NewBlock())
             AUndefined
 

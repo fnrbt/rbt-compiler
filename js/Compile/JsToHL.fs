@@ -189,6 +189,9 @@ type CompileCtx = {
     FunctionScopeVars: Set<string>
     /// Current loop nesting depth (for break/continue depth)
     LoopDepth: int
+    /// Number of HL.Block frames (switch, non-loop labels) between here and nearest loop.
+    /// Unlabeled continue must skip past these to reach the loop.
+    BlockNestingInLoop: int
     /// Label -> (loop depth, optional for-loop increment expr)
     Labels: Map<string, int * HL.Expr option>
     /// For-loop increment expression for unlabeled continue
@@ -245,6 +248,7 @@ let private makeCtx () =
       Renames = Map.empty
       FunctionScopeVars = Set.empty
       LoopDepth = 0
+      BlockNestingInLoop = 0
       Labels = Map.empty
       ForLoopIncr = None
       Functions = ResizeArray()
@@ -1698,6 +1702,7 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
+                        BlockNestingInLoop = 0
                         Labels = Map.empty
                         ForLoopIncr = None
                         Functions = ResizeArray()
@@ -1763,6 +1768,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allPar
                       FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
                       GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
                       LoopDepth = 0
+                      BlockNestingInLoop = 0
                       Labels = Map.empty
                       ForLoopIncr = None
                       Functions = ResizeArray()
@@ -2149,7 +2155,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SWhile(cond, body) ->
         let savedLoopDepth = ctx.LoopDepth
         let savedForLoopIncr = ctx.ForLoopIncr
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = 0; ForLoopIncr = None }
         let (c, cpre) = compileExpr ctx cond
         let condE = ensureBoolCond cond c
         let bodyCode = compileStmt ctx body
@@ -2160,7 +2166,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
 
     // --- Do-While ---
     | SDoWhile(body, cond) ->
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = None }
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = 0; ForLoopIncr = None }
         let bodyCode = compileStmt ctx body
         let (c, cpre) = compileExpr ctx cond
         let condE = ensureBoolCond cond c
@@ -2189,7 +2195,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                                      let (v, pre) = compileExpr ctx e
                                      Some (HL.seqList (pre @ [v]))
                                  | None -> None
-            let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = incrExprForContinue }
+            let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = 0; ForLoopIncr = incrExprForContinue }
             let bodyCode = compileStmt ctx body
             let condCheck =
                 match cond with
@@ -2228,7 +2234,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 match rawIncrExpr with
                 | Some incr -> Some (HL.seqList [copyBack; incr])
                 | None -> Some copyBack
-            let loopCtx = { iterCtx with LoopDepth = iterCtx.LoopDepth + 1; ForLoopIncr = forLoopIncr }
+            let loopCtx = { iterCtx with LoopDepth = iterCtx.LoopDepth + 1; BlockNestingInLoop = 0; ForLoopIncr = forLoopIncr }
             let bodyCode = compileStmt loopCtx body
             let condCheck =
                 match cond with
@@ -2264,7 +2270,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let idxTmp = fresh ctx "idx"
         let one = HL.Const((1L <<< 3) ||| 1L)
         let incrExpr = HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = Some incrExpr }
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = 0; ForLoopIncr = Some incrExpr }
         let bodyCode = compileStmt ctx body
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var iterTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var iterTmp) (HL.Var idxTmp)
@@ -2332,7 +2338,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let idxTmp = fresh ctx "idx"
         let one = HL.Const((1L <<< 3) ||| 1L)
         let incrExpr = HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; ForLoopIncr = Some incrExpr }
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = 0; ForLoopIncr = Some incrExpr }
         let bodyCode = compileStmt ctx body
         let (lenExpr, lenPre) = emitPropGet ctx (HL.Var arrTmp) "length"
         let (valExpr, valPre) = emitPropGetDyn ctx (HL.Var arrTmp) (HL.Var idxTmp)
@@ -2377,7 +2383,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (e, pre) = compileExpr ctx expr
         let switchTmp = fresh ctx "switch"
         let savedLoopDepth = ctx.LoopDepth
-        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1 }
+        let ctx = { ctx with LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = ctx.BlockNestingInLoop + 1 }
         // Compile switch as Block with two-phase approach for correct default handling.
         // Two-phase switch: first find which case index matches, then execute
         // bodies from that index onward (for fall-through). This correctly handles
@@ -2520,8 +2526,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             | Some label ->
                 match Map.tryFind label ctx.Labels with
                 | Some (labelDepth, _) -> ctx.LoopDepth - labelDepth - 1
-                | None -> 0
-            | None -> 0
+                | None -> ctx.BlockNestingInLoop
+            | None -> ctx.BlockNestingInLoop
         let incrExpr =
             match labelOpt with
             | Some label ->
@@ -2795,7 +2801,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | _ ->
             // Non-loop label: use Block
             let savedLabels = ctx.Labels
-            let ctx = { ctx with Labels = Map.add label (ctx.LoopDepth, None) ctx.Labels; LoopDepth = ctx.LoopDepth + 1 }
+            let ctx = { ctx with Labels = Map.add label (ctx.LoopDepth, None) ctx.Labels; LoopDepth = ctx.LoopDepth + 1; BlockNestingInLoop = ctx.BlockNestingInLoop + 1 }
             let result = compileStmt ctx inner
             HL.Block(result)
 
@@ -2860,6 +2866,7 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
                         LoopDepth = 0
+                        BlockNestingInLoop = 0
                         Labels = Map.empty
                         ForLoopIncr = None
                         Functions = ResizeArray()
