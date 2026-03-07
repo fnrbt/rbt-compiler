@@ -2700,7 +2700,13 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
     // capture each other (e.g., isFunction referencing baseGetTag).
     for (name, _, _, _) in bindings do
         let funcName = identName name
-        getOrAllocLocal ctx funcName |> ignore
+        let off = getOrAllocLocal ctx funcName
+        // Eagerly box LetRec names that will be captured (e.g. self-recursive fib).
+        // NeedsBoxing was populated by upfront analysis, but LetRec names don't go
+        // through the Let handler, so we must box them here.
+        if ctx.NeedsBoxing.Contains(funcName) && not (ctx.BoxedVars.Contains(funcName)) then
+            emitBoxVar ctx curBlock off
+            ctx.BoxedVars.Add(funcName) |> ignore
 
     // For each function binding, create a closure and bind it
     for (name, parms, rest, funcBody) in bindings do
