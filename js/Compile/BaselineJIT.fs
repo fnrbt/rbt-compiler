@@ -3177,11 +3177,11 @@ let compileProgram (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<
     clearPendingFunctions()
 
     let cfg : BLJitCfg = { Blocks = ResizeArray<CBlock>(); Labels = Dictionary<string, int>() }
-    let _ = jitLabel cfg "main"
+    let _ = jitLabel cfg "<main>"
 
     // Compile main body
     let mainInitialStackOffset = -40  // 4 callee-saved pushes
-    let mainCtx = createCtx cfg builtins "main" true mainInitialStackOffset (Dictionary()) [] None
+    let mainCtx = createCtx cfg builtins "<main>" true mainInitialStackOffset (Dictionary()) [] None
 
     let mainBodyStartBlock = jitNewBlock cfg
     let mainBodyEnd = compileExpr mainCtx mainBodyStartBlock prog.Main
@@ -3204,7 +3204,7 @@ let compileProgram (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<
 
     // Build main prologue
     let mainFrameSize = computeFrameSize mainCtx
-    let mainEntryBlock = cfg.Labels.["main"]
+    let mainEntryBlock = cfg.Labels.["<main>"]
     let argReg = Reg.RDI  // context passed in RDI
 
     emit mainCtx mainEntryBlock (X64.push Reg.RBP)

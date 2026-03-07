@@ -716,4 +716,4 @@ let compileToBytes (backend: IBackend) (expr: Expr) : byte[] =
         body
     ]
 
-    Js.Asm.StructuredAsm.compile backend "main" full
+    Js.Asm.StructuredAsm.compile backend "<main>" full

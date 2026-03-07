@@ -115,7 +115,7 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         body
     ]
 
-    Js.Asm.StructuredAsm.compile backend "main" full
+    Js.Asm.StructuredAsm.compile backend "<main>" full
 
 /// Compile a quotation (lambda) to machine code bytes
 let compileQuotation (backend: IBackend) (bodyExpr: Expr) : byte[] =

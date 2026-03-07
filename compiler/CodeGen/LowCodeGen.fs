@@ -4468,7 +4468,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         body
     ]
 
-    Js.Asm.StructuredAsm.compile backend "main" full
+    Js.Asm.StructuredAsm.compile backend "<main>" full
 
 /// Compile to executable bytes with patches for direct calls
 /// Generated function signature: nativeint (contextPtr) -> int64
@@ -4506,7 +4506,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         body
     ]
 
-    Js.Asm.StructuredAsm.compileWithPatches backend "main" full
+    Js.Asm.StructuredAsm.compileWithPatches backend "<main>" full
 
 /// Compile a standalone function with internal calling convention
 /// Used for builtins - no main wrapper, just the function itself
@@ -4855,10 +4855,10 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
     // Assemble everything: main first, then functions
     let full = LabelBlock (
-        ("main", seqList [mainPrologue; mainBody]) :: deduped
+        ("<main>", seqList [mainPrologue; mainBody]) :: deduped
     )
 
-    let result = Js.Asm.StructuredAsm.compile backend "main" full
+    let result = Js.Asm.StructuredAsm.compile backend "<main>" full
     result
 
 // ============================================================================
@@ -5901,7 +5901,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let cfg = { Blocks = ResizeArray<CBlock>(); Labels = System.Collections.Generic.Dictionary<string, int>() }
 
     // Pre-allocate entry blocks for main + all functions
-    let _ = jitLabel cfg "main"
+    let _ = jitLabel cfg "<main>"
 
     // Deduplicate functions (keep last definition)
     let dedupedFuncs =
@@ -6030,7 +6030,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         genZeroInit mainCtx mainInitialStackOffset
         saveEntryExnChain mainCtx
     ]
-    let mainEntryBlock = cfg.Labels.["main"]
+    let mainEntryBlock = cfg.Labels.["<main>"]
     let afterMainPrologue = jitFlattenS cfg mainEntryBlock mainPrologue
     if cfg.Blocks.[afterMainPrologue].Term.IsNone then
         jitTerm cfg afterMainPrologue (CJmp mainBodyStartBlock)
