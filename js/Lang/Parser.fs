@@ -1656,8 +1656,8 @@ and private parseClassBody state className =
     expect state TLBrace
     let mutable constructorParams = []
     let mutable constructorBody = []
-    let mutable methods: (string * bool * bool * string list * Stmt list) list = []
-    let mutable staticMethods: (string * bool * bool * string list * Stmt list) list = []
+    let mutable methods: (string * bool * bool * bool * string list * Stmt list) list = []
+    let mutable staticMethods: (string * bool * bool * bool * string list * Stmt list) list = []
 
     let mutable staticFields: (string * Expr) list = []
     let mutable instanceFields: (string * Expr) list = []
@@ -1667,6 +1667,7 @@ and private parseClassBody state className =
         // Skip semicolons (empty statements in class body)
         if matchTok state TSemi then () else
         let isStatic = matchTok state TStatic
+        let isAsync = matchTok state TAsync
         // Handle computed method names: [expr]() { ... }
         if peek state = TLBracket then
             advance state |> ignore  // consume [
@@ -1680,6 +1681,7 @@ and private parseClassBody state className =
             match advance state with
             | TIdent name -> name
             | TString name -> name
+            | TAsync -> "async"  // async can also be used as a method name
             | _ -> failwith "Expected method name in class body"
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
         let (actualName, isGetter, isSetter) =
@@ -1712,9 +1714,9 @@ and private parseClassBody state className =
                 constructorParams <- parameters
                 constructorBody <- defaultStmts @ body
             elif isStatic then
-                staticMethods <- staticMethods @ [(actualName, false, false, parameters, defaultStmts @ body)]
+                staticMethods <- staticMethods @ [(actualName, false, false, isAsync, parameters, defaultStmts @ body)]
             else
-                methods <- methods @ [(actualName, isGetter, isSetter, parameters, defaultStmts @ body)]
+                methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters, defaultStmts @ body)]
 
     expect state TRBrace
 
@@ -1841,8 +1843,8 @@ and private parseClassBody state className =
     // Getters/setters use Object.defineProperty for proper accessor semantics
     let protoMethodStmts =
         let accessorMap = System.Collections.Generic.Dictionary<string, Stmt list option * (string list * Stmt list) option>()
-        let regularMethods = System.Collections.Generic.List<string * string list * Stmt list>()
-        for (name, isGetter, isSetter, parameters, body) in methods do
+        let regularMethods = System.Collections.Generic.List<string * bool * string list * Stmt list>()
+        for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in methods do
             let body' = rewriteSuperInBody body
             if isGetter then
                 let prev = if accessorMap.ContainsKey(name) then accessorMap.[name] else (None, None)
@@ -1851,13 +1853,14 @@ and private parseClassBody state className =
                 let prev = if accessorMap.ContainsKey(name) then accessorMap.[name] else (None, None)
                 accessorMap.[name] <- (fst prev, Some(parameters, body'))
             else
-                regularMethods.Add((name, parameters, body'))
+                regularMethods.Add((name, isAsyncMethod, parameters, body'))
 
         let regularStmts =
-            regularMethods |> Seq.map (fun (name, parameters, body') ->
+            regularMethods |> Seq.map (fun (name, isAsyncMethod, parameters, body') ->
+                let funcExpr = if isAsyncMethod then EAsyncFunction(None, parameters, body') else EFunction(None, parameters, body')
                 SExpr(EAssign(
                     EProperty(EProperty(EVar className, "prototype"), name),
-                    EFunction(None, parameters, body')
+                    funcExpr
                 ))
             ) |> Seq.toList
 
@@ -1896,11 +1899,12 @@ and private parseClassBody state className =
     // Static methods: emit as standalone functions ClassName$methodName
     // Register for property access rewriting
     if not staticMethods.IsEmpty then
-        let methodNames = staticMethods |> List.map (fun (n, _, _, _, _) -> n) |> Set.ofList
+        let methodNames = staticMethods |> List.map (fun (n, _, _, _, _, _) -> n) |> Set.ofList
         state.StaticMethods <- Map.add className methodNames state.StaticMethods
     let staticStmts =
-        staticMethods |> List.collect (fun (name, _, _, parameters, body) ->
-            [SFunction(className + "$" + name, parameters, body)
+        staticMethods |> List.collect (fun (name, _, _, isAsyncMethod, parameters, body) ->
+            let declStmt = if isAsyncMethod then SAsyncFunction(className + "$" + name, parameters, body) else SFunction(className + "$" + name, parameters, body)
+            [declStmt
              SExpr(EAssign(EProperty(EVar className, name), EVar(className + "$" + name)))]
         )
 
