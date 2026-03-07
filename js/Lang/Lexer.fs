@@ -41,10 +41,10 @@ type Token =
     // Template literals: `hello ${expr} world`
     // Head = "hello " (before first ${), Tail = " world" (after last }), Middle = between
     // NoSub = no interpolation at all (e.g., `hello`)
-    | TTemplateHead of string    // `hello ${  -> "hello "
-    | TTemplateMiddle of string  // } middle ${ -> " middle "
-    | TTemplateTail of string    // } world`  -> " world"
-    | TTemplateNoSub of string   // `hello`   -> "hello"
+    | TTemplateHead of string * string    // `hello ${  -> cooked "hello ", raw "hello "
+    | TTemplateMiddle of string * string  // } middle ${ -> cooked, raw
+    | TTemplateTail of string * string    // } world`  -> cooked, raw
+    | TTemplateNoSub of string * string   // `hello`   -> cooked, raw
     // Regex literal
     | TRegex of string * string  // /pattern/flags
     // End of file
@@ -278,7 +278,8 @@ let private readString state (quote: char) =
 /// Read a template literal segment (after ` or after })
 /// Returns either TTemplateNoSub, TTemplateHead, TTemplateMiddle, or TTemplateTail
 let private readTemplateSegment state (isHead: bool) =
-    let sb = StringBuilder()
+    let sb = StringBuilder()      // cooked (escape-processed)
+    let rawSb = StringBuilder()   // raw (original source text)
     let mutable foundInterp = false
     while not (atEnd state) && peek state <> '`' && not foundInterp do
         let c = peek state
@@ -288,23 +289,31 @@ let private readTemplateSegment state (isHead: bool) =
             foundInterp <- true
         elif c = '\\' then
             advance state |> ignore  // backslash
+            rawSb.Append('\\') |> ignore
             if not (atEnd state) then
+                let posBeforeEscape = state.Pos
                 let escaped = advance state
                 processEscape state sb escaped
+                // Capture all consumed chars (escape char + any digits) for raw string
+                let rawEscaped = state.Input.[posBeforeEscape .. state.Pos - 1]
+                rawSb.Append(rawEscaped) |> ignore
         else
-            sb.Append(advance state) |> ignore
+            let ch = advance state
+            sb.Append(ch) |> ignore
+            rawSb.Append(ch) |> ignore
     let text = sb.ToString()
+    let rawText = rawSb.ToString()
     if foundInterp then
         // Push brace depth tracking for this template interpolation
         state.TemplateBraceDepth.Push(0)
-        if isHead then TTemplateHead text
-        else TTemplateMiddle text
+        if isHead then TTemplateHead(text, rawText)
+        else TTemplateMiddle(text, rawText)
     else
         // Must end with backtick
         if atEnd state then failwith "Unterminated template literal"
         advance state |> ignore  // consume closing `
-        if isHead then TTemplateNoSub text
-        else TTemplateTail text
+        if isHead then TTemplateNoSub(text, rawText)
+        else TTemplateTail(text, rawText)
 
 /// Read an identifier or keyword
 let private readIdent state =

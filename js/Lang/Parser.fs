@@ -144,7 +144,7 @@ let rec private parsePrimary state =
         | TAs -> advance state |> ignore; EVar "as"
         | TOf -> advance state |> ignore; EVar "of"
         | TStatic -> advance state |> ignore; EVar "static"
-        | TTemplateNoSub s -> advance state |> ignore; EString s
+        | TTemplateNoSub(s, _) -> advance state |> ignore; EString s
         | TTemplateHead _ -> parseTemplateLiteral state
         | TLParen -> bracketed state TLParen TRParen parseExpr
         | TLBrace -> parseObjectLiteral state
@@ -223,7 +223,7 @@ and private parseRegexLiteral state =
 
 and private parseTemplateLiteral state =
     // TTemplateHead has already been peeked, consume it
-    let headText = match advance state with TTemplateHead s -> s | _ -> failwith "Expected template head"
+    let headText = match advance state with TTemplateHead(s, _) -> s | _ -> failwith "Expected template head"
     let parts = ResizeArray<string>()
     let exprs = ResizeArray<Expr>()
     parts.Add(headText)
@@ -233,10 +233,10 @@ and private parseTemplateLiteral state =
         let expr = parseExpr state
         exprs.Add(expr)
         match peek state with
-        | TTemplateMiddle s ->
+        | TTemplateMiddle(s, _) ->
             advance state |> ignore
             parts.Add(s)
-        | TTemplateTail s ->
+        | TTemplateTail(s, _) ->
             advance state |> ignore
             parts.Add(s)
             cont <- false
@@ -604,29 +604,32 @@ and private parseCall state =
             expect state TRBracket
             expr <- EIndex(expr, index)
         | TTemplateHead _ ->
-            // Tagged template: tag`hello ${x} world` -> tag(Object.assign(["hello"," world"],{raw:["hello"," world"]}), x)
-            let headText = match advance state with TTemplateHead s -> s | _ -> ""
-            let parts = ResizeArray<string>()
+            // Tagged template: tag`hello ${x} world` -> tag(Object.assign(["hello"," world"],{raw:["hello\n"," world"]}), x)
+            let headCooked, headRaw = match advance state with TTemplateHead(c, r) -> c, r | _ -> "", ""
+            let cooked = ResizeArray<string>()
+            let raws = ResizeArray<string>()
             let exprs = ResizeArray<Expr>()
-            parts.Add(headText)
+            cooked.Add(headCooked)
+            raws.Add(headRaw)
             let mutable finished = false
             while not finished do
                 let e = parseExpr state
                 exprs.Add(e)
                 match advance state with
-                | TTemplateMiddle s -> parts.Add(s)
-                | TTemplateTail s -> parts.Add(s); finished <- true
+                | TTemplateMiddle(c, r) -> cooked.Add(c); raws.Add(r)
+                | TTemplateTail(c, r) -> cooked.Add(c); raws.Add(r); finished <- true
                 | _ -> failwith "Expected template middle or tail"
-            let partExprs = parts |> Seq.map (fun s -> EString s) |> Seq.toList
-            let stringsArray = EArray partExprs
-            let rawProp = EObject [(PropName "raw", EArray partExprs)]
+            let cookedExprs = cooked |> Seq.map (fun s -> EString s) |> Seq.toList
+            let rawExprs = raws |> Seq.map (fun s -> EString s) |> Seq.toList
+            let stringsArray = EArray cookedExprs
+            let rawProp = EObject [(PropName "raw", EArray rawExprs)]
             let stringsWithRaw = ECall(EProperty(EVar "Object", "assign"), [stringsArray; rawProp])
             expr <- ECall(expr, stringsWithRaw :: (Seq.toList exprs))
         | TTemplateNoSub _ ->
-            // Tagged template with no substitutions: tag`hello` -> tag(Object.assign(["hello"],{raw:["hello"]}), x)
-            let text = match advance state with TTemplateNoSub s -> s | _ -> ""
+            // Tagged template with no substitutions: tag`hello` -> tag(Object.assign(["hello"],{raw:["hello"]}))
+            let text, rawText = match advance state with TTemplateNoSub(c, r) -> c, r | _ -> "", ""
             let stringsArray = EArray [EString text]
-            let rawProp = EObject [(PropName "raw", EArray [EString text])]
+            let rawProp = EObject [(PropName "raw", EArray [EString rawText])]
             let stringsWithRaw = ECall(EProperty(EVar "Object", "assign"), [stringsArray; rawProp])
             expr <- ECall(expr, [stringsWithRaw])
         | _ -> cont <- false
