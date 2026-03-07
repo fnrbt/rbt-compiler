@@ -102,6 +102,8 @@ type BaselineCtx = {
     mutable IsInsideClosure: bool
     /// Variables that have been boxed (heap-allocated cell) for capture by closures
     BoxedVars: HashSet<string>
+    /// Variables that will need boxing (from upfront closure capture analysis)
+    NeedsBoxing: HashSet<string>
     /// FuncTable index for the current function (-1 for main)
     FtIdx: int
 }
@@ -700,6 +702,10 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
                 emitBoxWrite ctx b1 off
             else
                 emitStoreSlot ctx b1 off Reg.RAX
+                // Eagerly box if this variable will be captured by any closure
+                if ctx.NeedsBoxing.Contains(name) && not (ctx.BoxedVars.Contains(name)) then
+                    emitBoxVar ctx b1 off
+                    ctx.BoxedVars.Add(name) |> ignore
         compileExpr ctx b1 body
 
     // ----------------------------------------------------------------
@@ -3057,6 +3063,7 @@ let private createCtx (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcName: str
         Builtins = builtins
         IsInsideClosure = not isMain  // all JsCall functions get env as arg[0]
         BoxedVars = HashSet()
+        NeedsBoxing = HashSet()
         FtIdx = -1
     }
 
@@ -3087,6 +3094,14 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     // Pre-allocate param slots
     for pName in paramNames do
         getOrAllocLocal ctx pName |> ignore
+
+    // Upfront closure capture analysis: find all variables that any closure in the
+    // body will capture, so we can box them at definition time instead of lazily.
+    // This prevents the bug where a closure in a dead branch marks a variable as
+    // boxed but the boxing code never executes.
+    let allCaptures = collectClosureCaptures body
+    for capName in allCaptures do
+        ctx.NeedsBoxing.Add(capName) |> ignore
 
     // Exn chain slot is at InitialStackOffset
     let exnSlot = initialStackOffset
@@ -3159,6 +3174,14 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
             emitStoreSlot ctx argJoinBlock slot Reg.RAX
             curPrologueBlock <- argJoinBlock
 
+    // Eagerly box any parameters that will be captured by closures
+    for i in 0..paramNames.Length-1 do
+        let pName = paramNames.[i]
+        if ctx.NeedsBoxing.Contains(pName) && not (ctx.BoxedVars.Contains(pName)) then
+            let slot = ctx.Locals.[pName]
+            emitBoxVar ctx curPrologueBlock slot
+            ctx.BoxedVars.Add(pName) |> ignore
+
     // Tier-up counter check (if callback is set up)
     if tierUpCallbackAddr <> 0n then
         let counterAddr = counterAddress ftIdx
@@ -3220,6 +3243,11 @@ let compileProgram (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<
     // Compile main body
     let mainInitialStackOffset = -40  // 4 callee-saved pushes
     let mainCtx = createCtx cfg builtins "<main>" true mainInitialStackOffset (Dictionary()) [] None
+
+    // Upfront closure capture analysis for main body
+    let mainCaptures = collectClosureCaptures prog.Main
+    for capName in mainCaptures do
+        mainCtx.NeedsBoxing.Add(capName) |> ignore
 
     let mainBodyStartBlock = jitNewBlock cfg
     let mainBodyEnd = compileExpr mainCtx mainBodyStartBlock prog.Main
