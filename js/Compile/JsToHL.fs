@@ -3126,82 +3126,99 @@ let compileToModule (program: Program) : HL.Module =
 // ============================================================================
 
 /// Mangle variable names in a statement for module scoping
-let rec private mangleStmtNames (idx: int) (stmt: Stmt) : Stmt =
-    match stmt with
-    | SFunction(name, ps, body) -> SFunction(sprintf "__m%d_%s" idx name, ps, body)
-    | SAsyncFunction(name, ps, body) -> SAsyncFunction(sprintf "__m%d_%s" idx name, ps, body)
-    | SGeneratorFunction(name, ps, body) -> SGeneratorFunction(sprintf "__m%d_%s" idx name, ps, body)
-    | SVar(name, init) -> SVar(sprintf "__m%d_%s" idx name, init)
-    | SLet(name, init) -> SLet(sprintf "__m%d_%s" idx name, init)
-    | SConst(name, init) -> SConst(sprintf "__m%d_%s" idx name, init)
-    | SSeq stmts -> SSeq(stmts |> List.map (mangleStmtNames idx))
-    | other -> other
+/// Collect exported names from a declaration statement
+let private exportedDeclNames (decl: Stmt) : string list =
+    match decl with
+    | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> [name]
+    | SVar(name, _) | SLet(name, _) | SConst(name, _) -> [name]
+    | SBlock stmts ->
+        stmts |> List.collect (fun s ->
+            match s with
+            | SVar(n, _) | SLet(n, _) | SConst(n, _) | SFunction(n, _, _) -> [n]
+            | _ -> [])
+    | _ -> []
 
-/// Compile a module graph (from ModuleLoader) to a single HL.Module
+/// Compile a module graph (from ModuleLoader) to a single HL.Module.
+/// Each non-entry module is wrapped in an IIFE for proper scope isolation.
+/// Exports are returned as an object; imports destructure from that object.
 let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : HL.Module =
     let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList
 
-    let mangle (modIdx: int) (name: string) =
-        if modIdx = modules.Length - 1 then name
-        else sprintf "__m%d_%s" modIdx name
-
-    let exportMap =
-        modules |> List.collect (fun m ->
-            let idx = moduleIndex.[m.Path]
-            m.Exports |> Map.toList |> List.map (fun (exported, internalName) ->
-                ((m.Path, exported), mangle idx internalName)))
-        |> Map.ofList
+    // Variable name for each module's exports object: __mod0, __mod1, etc.
+    let modVar (idx: int) = sprintf "__mod%d" idx
 
     let allStmts =
         modules |> List.collect (fun m ->
             let idx = moduleIndex.[m.Path]
             let isEntry = idx = modules.Length - 1
 
-            let importBindings =
-                m.Imports |> List.collect (fun (depPath, clause) ->
-                    match clause with
-                    | ImportNamed specs ->
-                        specs |> List.map (fun (imported, local) ->
-                            let resolvedName =
-                                match Map.tryFind (depPath, imported) exportMap with
-                                | Some n -> n
-                                | None -> failwithf "Module '%s' does not export '%s'" depPath imported
-                            let localName = if isEntry then local else mangle idx local
-                            SVar(localName, Some (EVar resolvedName)))
-                    | ImportDefault local ->
-                        let resolvedName =
-                            match Map.tryFind (depPath, "default") exportMap with
-                            | Some n -> n
-                            | None -> failwithf "Module '%s' has no default export" depPath
-                        let localName = if isEntry then local else mangle idx local
-                        [SVar(localName, Some (EVar resolvedName))]
-                    | ImportNamespace local ->
-                        let depMod = modules |> List.find (fun dm -> dm.Path = depPath)
-                        let props =
-                            depMod.Exports |> Map.toList |> List.map (fun (exported, _) ->
-                                let resolvedName = Map.find (depPath, exported) exportMap
-                                (PropName exported, EVar resolvedName))
-                        let localName = if isEntry then local else mangle idx local
-                        [SVar(localName, Some (EObject props))]
-                    | ImportSideEffect -> [])
+            if isEntry then
+                // Entry module: emit import bindings then body statements directly
+                let importBindings =
+                    m.Imports |> List.collect (fun (depPath, clause) ->
+                        let depIdx = moduleIndex.[depPath]
+                        let depVar = modVar depIdx
+                        match clause with
+                        | ImportNamed specs ->
+                            specs |> List.map (fun (imported, local) ->
+                                SVar(local, Some (EProperty(EVar depVar, imported))))
+                        | ImportDefault local ->
+                            [SVar(local, Some (EProperty(EVar depVar, "default")))]
+                        | ImportNamespace local ->
+                            [SVar(local, Some (EVar depVar))]
+                        | ImportSideEffect -> [])
 
-            let bodyStmts =
-                m.Ast |> List.choose (fun stmt ->
-                    match stmt with
-                    | SImport _ -> None
-                    | SExport(ExportDecl decl) ->
-                        if isEntry then Some decl
-                        else Some (mangleStmtNames idx decl)
-                    | SExport(ExportNames _) -> None
-                    | SExport(ExportFrom _) -> None
-                    | SExport(ExportAllFrom _) -> None
-                    | SExportDefault expr ->
-                        let name = mangle idx "default"
-                        Some (SVar(name, Some expr))
-                    | other ->
-                        if isEntry then Some other
-                        else Some (mangleStmtNames idx other))
+                let bodyStmts =
+                    m.Ast |> List.choose (fun stmt ->
+                        match stmt with
+                        | SImport _ -> None
+                        | SExport(ExportDecl decl) -> Some decl
+                        | SExport(ExportNames _) -> None
+                        | SExport(ExportFrom _) -> None
+                        | SExport(ExportAllFrom _) -> None
+                        | SExportDefault expr -> Some (SExpr expr)
+                        | other -> Some other)
 
-            importBindings @ bodyStmts)
+                importBindings @ bodyStmts
+            else
+                // Non-entry module: wrap in IIFE, return exports object
+                // var __modN = (function() { <body>; return { export1: export1, ... }; })();
+                let bodyStmts =
+                    m.Ast |> List.choose (fun stmt ->
+                        match stmt with
+                        | SImport _ -> None
+                        | SExport(ExportDecl decl) -> Some decl
+                        | SExport(ExportNames _) -> None
+                        | SExport(ExportFrom _) -> None
+                        | SExport(ExportAllFrom _) -> None
+                        | SExportDefault expr ->
+                            Some (SVar("__default", Some expr))
+                        | other -> Some other)
+
+                // Collect import bindings (inside the IIFE, referencing outer __modN vars)
+                let importBindings =
+                    m.Imports |> List.collect (fun (depPath, clause) ->
+                        let depIdx = moduleIndex.[depPath]
+                        let depVar = modVar depIdx
+                        match clause with
+                        | ImportNamed specs ->
+                            specs |> List.map (fun (imported, local) ->
+                                SVar(local, Some (EProperty(EVar depVar, imported))))
+                        | ImportDefault local ->
+                            [SVar(local, Some (EProperty(EVar depVar, "default")))]
+                        | ImportNamespace local ->
+                            [SVar(local, Some (EVar depVar))]
+                        | ImportSideEffect -> [])
+
+                // Build the return object with all exports
+                let exportProps =
+                    m.Exports |> Map.toList |> List.map (fun (exported, internalName) ->
+                        let varName = if exported = "default" then "__default" else internalName
+                        (PropName exported, EVar varName))
+                let returnStmt = SReturn(Some (EObject exportProps))
+
+                let iifeBody = importBindings @ bodyStmts @ [returnStmt]
+                let iife = ECall(EFunction(None, [], iifeBody), [])
+                [SVar(modVar idx, Some iife)])
 
     compileProgramToIR allStmts
