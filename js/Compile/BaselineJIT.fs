@@ -2044,8 +2044,33 @@ and compileOp (ctx: BaselineCtx) (block: int) (op: Op) (args: HL.Expr list) : in
 // IC Get (property access)
 // ============================================================================
 
+/// Emit null/undefined check on RAX. If null/undefined, throws TypeError.
+/// Returns the continuation block (may be new if check was emitted).
+and emitNullUndefinedCheck (ctx: BaselineCtx) (block: int) : int =
+    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    if teAddr <> 0L then
+        let okBlock = jitNewBlock ctx.Cfg
+        let throwBlock = jitNewBlock ctx.Cfg
+        // (val & ~1) == 2 → null(2) or undefined(3)
+        emit ctx block (X64.movRegReg Reg.RCX Reg.RAX)
+        emit ctx block (andImm32 Reg.RCX -2)   // clear bit 0
+        emit ctx block (X64.subImm32 Reg.RCX 2) // == 2 → zero
+        jitTerm ctx.Cfg block (CJcc(Cond.CZero Reg.RCX, throwBlock, okBlock))
+        // Throw block: push original value, call typeErrorThrow (never returns)
+        emitStoreCtx ctx throwBlock allocPtrOffset Reg.R12
+        emitPush ctx throwBlock Reg.RAX
+        emitMovImm64 ctx throwBlock Reg.RAX (uint64 teAddr)
+        emit ctx throwBlock (X64.callReg Reg.RAX)
+        emit ctx throwBlock (X64.addImm32 Reg.RSP 8) // unreachable cleanup
+        emitLoadCtx ctx throwBlock Reg.R12 allocPtrOffset
+        emitMovImm64 ctx throwBlock Reg.RAX tagUndefined
+        jitTerm ctx.Cfg throwBlock (CJmp okBlock) // unreachable but satisfy CFG
+        okBlock
+    else block
+
 and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64) (icDataAddr: int64) : int =
     let b1 = compileExpr ctx block obj
+    let b1 = emitNullUndefinedCheck ctx b1
     // Call ic_slow_get(obj, propHash, icDataAddr) — always use slow path in baseline
     // This is simpler and still uses IC caching
     emitPush ctx b1 Reg.RAX  // save obj for potential sentinel check
@@ -2215,6 +2240,7 @@ and compilePropSet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (prop: string)
 and compileDynPropGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (key: HL.Expr) : int =
     // Call obj_get_by_val(obj, key) builtin
     let b1 = compileExpr ctx block obj
+    let b1 = emitNullUndefinedCheck ctx b1
     let objSlot = allocSlot ctx
     emitStoreSlot ctx b1 objSlot Reg.RAX
     let b2 = compileExpr ctx b1 key
