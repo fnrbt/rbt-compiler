@@ -2700,7 +2700,15 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
     // capture each other (e.g., isFunction referencing baseGetTag).
     for (name, _, _, _) in bindings do
         let funcName = identName name
-        getOrAllocLocal ctx funcName |> ignore
+        let off = getOrAllocLocal ctx funcName
+        // Box LetRec names at definition site if they'll be captured.
+        // LetRec bypasses the Let handler which does this for Let-bound vars.
+        // Without this, a closure in a dead branch marks BoxedVars at compile
+        // time but the boxing code never runs → live-path reads through a
+        // non-existent box pointer → undefined.
+        if ctx.NeedsBoxing.Contains(funcName) && not (ctx.BoxedVars.Contains(funcName)) then
+            emitBoxVar ctx curBlock off
+            ctx.BoxedVars.Add(funcName) |> ignore
 
     // For each function binding, create a closure and bind it
     for (name, parms, rest, funcBody) in bindings do
@@ -2719,7 +2727,6 @@ and compileLetRec (ctx: BaselineCtx) (block: int) (bindings: (Ident * Ident list
 
         // Box any locals that are captured (if not already boxed)
         // Must do this BEFORE allocating the closure since boxing advances R12
-        // Variables in NeedsBoxing were already eagerly boxed at definition — skip them
         let captCount = captureNames.Length
         for capName in captureNames do
             match ctx.CaptureIndices.TryGetValue(capName) with
