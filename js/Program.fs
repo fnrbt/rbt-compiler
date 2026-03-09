@@ -67,6 +67,11 @@ let ensureJitInitialized() =
 
         // Initialize IC slow path (needed for dynamic property access)
         Js.Compile.Compile.initializeIC jit
+        // Initialize float-to-string managed trampoline (uses .NET Double.ToString)
+        Js.Compile.Compile.initNumToStrTrampoline jit
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
+        let readBack = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr)
+        eprintfn "  numToStr trampoline addr=0x%X, ctx readback=0x%X, match=%b" Js.Compile.Compile.numToStrTrampolineAddr readBack (readBack = Js.Compile.Compile.numToStrTrampolineAddr)
         // Initialize lazy compilation (stubs + __compiledCount builtin)
         Js.Compile.Compile.initLazyCompilation jit
         // Initialize dynamic compilation (new Function("...") support)
@@ -136,6 +141,8 @@ let run (code: string) : JsValue =
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    let numToStrAddr = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr)
+    eprintfn "[run] about to execute, numToStrAddr=0x%X" numToStrAddr
     let result = runWithHeap func
     JsValue.FromBits(int32 result)
 
@@ -214,7 +221,6 @@ let runBridgePrelude (sections: string list) : JsValue =
 
 let private safeTopLevelDisplay (v: JsValue) : string option =
     let bits = v.Bits
-    eprintfn "[display] bits=%d (0x%08X) tag=%d isSmi=%b isUndef=%b" bits bits (bits &&& 7) (isSmi bits) (isUndefined bits)
     if isUndefined bits then None
     elif isNull bits then Some "null"
     elif isBool bits then Some(if toBool bits then "true" else "false")
@@ -3789,8 +3795,11 @@ let private mainInner (args: string[]) =
             1
         else
             let code = System.IO.File.ReadAllText(filePath)
+            let isModule = Js.Lang.Ast.classifySource (Js.Lang.Parser.parse code) = Js.Lang.Ast.Module
             try
-                let result = run code
+                let result =
+                    if isModule then runModule (System.IO.Path.GetFullPath(filePath))
+                    else run code
                 match Js.Runtime.Context.flushConsoleOutput() with
                 | Some output -> printf "%s" output
                 | None -> ()

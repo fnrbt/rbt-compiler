@@ -16,6 +16,7 @@ open Js.IR.CpsConvert
 
 type private CpsGen() =
     let mutable counter = 0
+    member _.Counter = counter
     member _.Fresh(prefix: string) : Ident =
         counter <- counter + 1
         Ident.gen (prefix + "_" + string counter)
@@ -65,8 +66,10 @@ let private yieldGen = CpsGen()
 // ============================================================================
 
 let private callGen = CpsGen()
+let getCpsCounter () = callGen.Counter
 
 let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
+    let preCount = callGen.Counter
     match s with
     | SLet(vars, expr) ->
         let v = if vars.IsEmpty then Ident.gen "_unused" else List.head vars
@@ -105,6 +108,9 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             CpsLetCont(k, [v], OneShot, contBody, CpsLetFuncAddr(v, name, CpsAppCont(k, [CpsVar v])))
         | EICGet(obj, h, ic) ->
             let k = callGen.Fresh("K_stmt")
+            let n = callGen.Counter
+            if n >= 241935 && n <= 241960 then
+                eprintfn "[CPS-DIAG] K_stmt_%d: EICGet obj=%A propHash=0x%X var=%s" n obj h (Ident.toLabel v)
             CpsLetCont(k, [v], OneShot, contBody, CpsLetICGet(v, atomToValue obj, h, ic, CpsAppCont(k, [CpsVar v])))
         | EAllocBox a ->
             let k = callGen.Fresh("K_stmt")

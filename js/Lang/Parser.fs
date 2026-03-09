@@ -61,8 +61,7 @@ let private tryConsumeIdent state =
     // Contextual keywords usable as identifiers
     | TAsync -> advance state |> ignore; Some "async"
     | TAwait -> advance state |> ignore; Some "await"
-    | TGet -> advance state |> ignore; Some "get"
-    | TSet -> advance state |> ignore; Some "set"
+    // NOTE: "get" and "set" are not keywords, they lex as TIdent "get"/"set", covered above
     | TLet -> advance state |> ignore; Some "let"
     | TYield -> advance state |> ignore; Some "yield"
     | _ -> None
@@ -403,44 +402,29 @@ and private tryParseArrowFunction state =
             state.Pos <- startPos
             None
     | TLParen ->
-        // Try (params) => body, with optional default values
+        // Lookahead: scan past balanced parens to check for =>
+        let scanPos = state.Pos
         advance state |> ignore  // consume (
-        let mutable params = []
-        let mutable defaults: (string * Expr) list = []
-        let mutable valid = true
-        while valid && peek state <> TRParen do
-            match peek state with
-            | TIdent name ->
-                advance state |> ignore
-                params <- params @ [name]
-                // Check for default value: = expr
-                if peek state = TAssign then
-                    advance state |> ignore
-                    let defaultVal = parseAssignment state
-                    defaults <- defaults @ [(name, defaultVal)]
-                if peek state = TComma then
-                    advance state |> ignore
-                elif peek state <> TRParen then
-                    valid <- false
-            | TRParen -> ()  // empty params or end
-            | _ -> valid <- false
-        if valid && peek state = TRParen then
-            advance state |> ignore  // consume )
+        let mutable depth = 1
+        let mutable scanOk = true
+        while depth > 0 && scanOk && state.Pos < state.Tokens.Length do
+            match advance state with
+            | TLParen -> depth <- depth + 1
+            | TRParen -> depth <- depth - 1
+            | TEof -> scanOk <- false
+            | _ -> ()
+        let isArrow = scanOk && depth = 0 && peek state = TArrow
+        state.Pos <- startPos  // restore for actual parsing
+        if isArrow then
+            let (paramNames, defaultStmts) = parseParametersWithDefaults state
             if peek state = TArrow then
                 advance state |> ignore
-                let defaultStmts =
-                    defaults |> List.map (fun (name, defaultVal) ->
-                        SIf(EBinary(StrictEq, EVar name, EUndefined),
-                            SExpr(EAssign(EVar name, defaultVal)),
-                            None))
                 let body = parseArrowBody state
-                Some (EArrowFunction(params, defaultStmts @ body))
+                Some (EArrowFunction(paramNames, defaultStmts @ body))
             else
-                // Not arrow, restore and return None
                 state.Pos <- startPos
                 None
         else
-            state.Pos <- startPos
             None
     | _ -> None
 
@@ -564,8 +548,7 @@ and private parseCall state =
                 | TAs -> Some "as"
                 | TImport -> Some "import"
                 | TExport -> Some "export"
-                | TGet -> Some "get"
-                | TSet -> Some "set"
+                // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
                 | _ -> None
             match propOpt with
             | Some prop ->
@@ -803,6 +786,13 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                     let stmts = ResizeArray<Stmt>()
                     desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
                     for s in stmts do defaults.Add(s)
+                    // Check for default value: function f({x, y} = {})
+                    if matchTok state TAssign then
+                        let defaultExpr = parseAssignment state
+                        defaults.Insert(0, SIf(
+                            EBinary(StrictEq, EVar syntheticName, EUndefined),
+                            SExpr(EAssign(EVar syntheticName, defaultExpr)),
+                            None))
                     syntheticName
                 else
                     match tryConsumeIdent state with
@@ -1051,6 +1041,13 @@ and private parseStmt state : Stmt =
         SContinue label
     | TLBrace -> SBlock (parseBlock state)
     | TSemi -> advance state |> ignore; SEmpty
+    | TIdent "with" when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLParen ->
+        advance state |> ignore  // consume 'with'
+        expect state TLParen
+        let expr = parseExpr state
+        expect state TRParen
+        let body = parseBlock state
+        SWith(expr, body)
     | TIdent _ when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TColon ->
         // Labeled statement: label: stmt
         let label = match advance state with TIdent n -> n | _ -> failwith "unreachable"
@@ -1144,8 +1141,53 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 | _ -> failwith "Expected identifier after '...' in destructuring"
                 if not (check state TRBrace) then failwith "Rest element must be last"
             else
-                match advance state with
-                | TIdent name ->
+                // Try to get a property name (identifiers + all keywords valid as property names)
+                // NOTE: "get" and "set" lex as TIdent, not separate token types, so TIdent n handles them
+                let nameOpt =
+                    match peek state with
+                    | TIdent n | TString n -> advance state |> ignore; Some n
+                    | TNumber n -> advance state |> ignore; Some (string n)
+                    | TFrom -> advance state |> ignore; Some "from"
+                    | TAs -> advance state |> ignore; Some "as"
+                    | TImport -> advance state |> ignore; Some "import"
+                    | TExport -> advance state |> ignore; Some "export"
+                    | TOf -> advance state |> ignore; Some "of"
+                    | TCatch -> advance state |> ignore; Some "catch"
+                    | TDelete -> advance state |> ignore; Some "delete"
+                    | TNew -> advance state |> ignore; Some "new"
+                    | TReturn -> advance state |> ignore; Some "return"
+                    | TThrow -> advance state |> ignore; Some "throw"
+                    | TBreak -> advance state |> ignore; Some "break"
+                    | TContinue -> advance state |> ignore; Some "continue"
+                    | TClass -> advance state |> ignore; Some "class"
+                    | TIf -> advance state |> ignore; Some "if"
+                    | TElse -> advance state |> ignore; Some "else"
+                    | TFor -> advance state |> ignore; Some "for"
+                    | TWhile -> advance state |> ignore; Some "while"
+                    | TDo -> advance state |> ignore; Some "do"
+                    | TSwitch -> advance state |> ignore; Some "switch"
+                    | TCase -> advance state |> ignore; Some "case"
+                    | TDefault -> advance state |> ignore; Some "default"
+                    | TTry -> advance state |> ignore; Some "try"
+                    | TFinally -> advance state |> ignore; Some "finally"
+                    | TTypeOf -> advance state |> ignore; Some "typeof"
+                    | TInstanceOf -> advance state |> ignore; Some "instanceof"
+                    | TVoid -> advance state |> ignore; Some "void"
+                    | TIn -> advance state |> ignore; Some "in"
+                    | TVar -> advance state |> ignore; Some "var"
+                    | TConst -> advance state |> ignore; Some "const"
+                    | TLet -> advance state |> ignore; Some "let"
+                    | TFunction -> advance state |> ignore; Some "function"
+                    | TThis -> advance state |> ignore; Some "this"
+                    | TAsync -> advance state |> ignore; Some "async"
+                    | TAwait -> advance state |> ignore; Some "await"
+                    | TYield -> advance state |> ignore; Some "yield"
+                    | TSuper -> advance state |> ignore; Some "super"
+                    | TStatic -> advance state |> ignore; Some "static"
+                    | TExtends -> advance state |> ignore; Some "extends"
+                    | _ -> None
+                match nameOpt with
+                | Some name ->
                     extractedKeys.Add(name)
                     if matchTok state TColon then
                         // { prop: target } where target may be nested pattern or identifier
@@ -1166,8 +1208,8 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                                     accessExpr
                             stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
                         else
-                            match advance state with
-                            | TIdent varName ->
+                            match tryConsumeIdent state with
+                            | Some varName ->
                                 let accessExpr = EProperty(tmpExpr, name)
                                 if check state TAssign then
                                     advance state |> ignore
@@ -1176,7 +1218,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                                         stmts.Add(s)
                                 else
                                     stmts.Add(makeDecl varName accessExpr)
-                            | _ -> failwith "Expected identifier after ':' in destructuring"
+                            | None -> failwithf "Expected identifier after ':' in destructuring, got %A" (peek state)
                     elif check state TAssign then
                         // { prop = defaultExpr } shorthand with default
                         advance state |> ignore
@@ -1187,8 +1229,9 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                     else
                         // { prop } shorthand
                         stmts.Add(makeDecl name (EProperty(tmpExpr, name)))
-                | TLBracket ->
+                | None when peek state = TLBracket ->
                     // Computed key: { [expr]: varName }
+                    advance state |> ignore  // consume [
                     let keyExpr = parseAssignment state
                     expect state TRBracket
                     expect state TColon
@@ -1203,7 +1246,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                         else
                             stmts.Add(makeDecl varName accessExpr)
                     | _ -> failwith "Expected identifier after ':' in computed destructuring"
-                | _ -> failwith "Expected property name in destructuring pattern"
+                | None -> failwithf "Expected property name in destructuring pattern, got %A" (peek state)
             if not (check state TRBrace) then expect state TComma
         expect state TRBrace
 
@@ -1219,88 +1262,73 @@ and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt
     let patternStart = peek state
     desugarDestructRecursive state makeDecl (EVar tmpName) stmts
     expect state TAssign
-    let initExpr = parseExpr state
-    matchTok state TSemi |> ignore
+    let initExpr = parseAssignment state
     let tmpDecl = makeDecl tmpName initExpr
     SSeq(tmpDecl :: List.ofSeq stmts)
 
 and private parseVarDecl state =
     expect state TVar
-    match peek state with
-    | TLBracket | TLBrace ->
-        desugarDestructuring state (fun name expr -> SVar(name, Some expr))
-    | _ ->
-        match tryConsumeIdent state with
-        | Some name ->
-            let init = optional state TAssign (fun () -> parseAssignment state)
-            // Check for multi-var: var a = 1, b = 2
-            if peek state = TComma then
-                let decls = ResizeArray<Stmt>()
+    let decls = ResizeArray<Stmt>()
+    let parseOneVarDeclarator () =
+        if peek state = TLBracket || peek state = TLBrace then
+            let destruct = desugarDestructuring state (fun name expr -> SVar(name, Some expr))
+            decls.Add(destruct)
+        else
+            match tryConsumeIdent state with
+            | Some name ->
+                let init = optional state TAssign (fun () -> parseAssignment state)
                 decls.Add(SVar(name, init))
-                while matchTok state TComma do
-                    match tryConsumeIdent state with
-                    | Some n2 ->
-                        let init2 = optional state TAssign (fun () -> parseAssignment state)
-                        decls.Add(SVar(n2, init2))
-                    | None -> failwith "Expected variable name"
-                matchTok state TSemi |> ignore
-                SBlock(List.ofSeq decls)
-            else
-                matchTok state TSemi |> ignore
-                SVar(name, init)
-        | None -> failwith "Expected variable name"
+            | None -> failwith "Expected variable name"
+    parseOneVarDeclarator ()
+    while matchTok state TComma do
+        parseOneVarDeclarator ()
+    matchTok state TSemi |> ignore
+    match List.ofSeq decls with
+    | [single] -> single
+    | many -> SBlock(many)
 
 and private parseLetDecl state =
     expect state TLet
-    match peek state with
-    | TLBracket | TLBrace ->
-        desugarDestructuring state (fun name expr -> SLet(name, Some expr))
-    | _ ->
-        match tryConsumeIdent state with
-        | Some name ->
-            let init = optional state TAssign (fun () -> parseAssignment state)
-            if peek state = TComma then
-                let decls = ResizeArray<Stmt>()
+    let decls = ResizeArray<Stmt>()
+    let parseOneLetDeclarator () =
+        if peek state = TLBracket || peek state = TLBrace then
+            let destruct = desugarDestructuring state (fun name expr -> SLet(name, Some expr))
+            decls.Add(destruct)
+        else
+            match tryConsumeIdent state with
+            | Some name ->
+                let init = optional state TAssign (fun () -> parseAssignment state)
                 decls.Add(SLet(name, init))
-                while matchTok state TComma do
-                    match tryConsumeIdent state with
-                    | Some n2 ->
-                        let init2 = optional state TAssign (fun () -> parseAssignment state)
-                        decls.Add(SLet(n2, init2))
-                    | None -> failwith "Expected variable name"
-                matchTok state TSemi |> ignore
-                SSeq(List.ofSeq decls)
-            else
-                matchTok state TSemi |> ignore
-                SLet(name, init)
-        | None -> failwith "Expected variable name"
+            | None -> failwith "Expected variable name"
+    parseOneLetDeclarator ()
+    while matchTok state TComma do
+        parseOneLetDeclarator ()
+    matchTok state TSemi |> ignore
+    match List.ofSeq decls with
+    | [single] -> single
+    | many -> SSeq(many)
 
 and private parseConstDecl state =
     expect state TConst
-    match peek state with
-    | TLBracket | TLBrace ->
-        desugarDestructuring state (fun name expr -> SConst(name, expr))
-    | _ ->
-        match tryConsumeIdent state with
-        | Some name ->
-            expect state TAssign  // const must have initializer
-            let init = parseAssignment state
-            if peek state = TComma then
-                let decls = ResizeArray<Stmt>()
+    let decls = ResizeArray<Stmt>()
+    let parseOneConstDeclarator () =
+        if peek state = TLBracket || peek state = TLBrace then
+            let destruct = desugarDestructuring state (fun name expr -> SConst(name, expr))
+            decls.Add(destruct)
+        else
+            match tryConsumeIdent state with
+            | Some name ->
+                expect state TAssign  // const must have initializer
+                let init = parseAssignment state
                 decls.Add(SConst(name, init))
-                while matchTok state TComma do
-                    match tryConsumeIdent state with
-                    | Some n2 ->
-                        expect state TAssign
-                        let init2 = parseAssignment state
-                        decls.Add(SConst(n2, init2))
-                    | _ -> failwith "Expected variable name"
-                matchTok state TSemi |> ignore
-                SSeq(List.ofSeq decls)
-            else
-                matchTok state TSemi |> ignore
-                SConst(name, init)
-        | _ -> failwith "Expected variable name"
+            | _ -> failwith "Expected variable name"
+    parseOneConstDeclarator ()
+    while matchTok state TComma do
+        parseOneConstDeclarator ()
+    matchTok state TSemi |> ignore
+    match List.ofSeq decls with
+    | [single] -> single
+    | many -> SSeq(many)
 
 /// Rewrite function when `arguments` is used: replace named params with rest param,
 /// alias named params from the rest array. Returns (newParams, newBody).
@@ -1732,9 +1760,19 @@ and private parseClassBody state className =
             | TString name -> name
             // Keywords that can be used as method names in class bodies
             | TAsync -> "async" | TOf -> "of" | TIn -> "in"
-            | TNew -> "new" | TDelete -> "delete" | TTypeof -> "typeof"
+            | TNew -> "new" | TDelete -> "delete" | TTypeOf -> "typeof"
             | TReturn -> "return" | TThis -> "this" | TInstanceOf -> "instanceof"
             | TLet -> "let" | TConst -> "const"
+            | TFrom -> "from" | TAs -> "as" | TImport -> "import" | TExport -> "export"
+            | TSuper -> "super" | TExtends -> "extends" | TStatic -> "static"
+            | TFunction -> "function" | TVar -> "var"
+            | TFor -> "for" | TWhile -> "while" | TDo -> "do"
+            | TIf -> "if" | TElse -> "else" | TSwitch -> "switch"
+            | TCase -> "case" | TDefault -> "default"
+            | TTry -> "try" | TCatch -> "catch" | TFinally -> "finally"
+            | TBreak -> "break" | TContinue -> "continue"
+            | TThrow -> "throw" | TVoid -> "void"
+            | TYield -> "yield" | TAwait -> "await"
             | _ -> failwith "Expected method name in class body"
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
         let (actualName, isGetter, isSetter) =
@@ -1763,13 +1801,14 @@ and private parseClassBody state className =
         else
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
+            let (parameters', body') = injectArguments parameters (defaultStmts @ body)
             if actualName = "constructor" then
-                constructorParams <- parameters
-                constructorBody <- defaultStmts @ body
+                constructorParams <- parameters'
+                constructorBody <- body'
             elif isStatic then
-                staticMethods <- staticMethods @ [(actualName, false, false, isAsync, parameters, defaultStmts @ body)]
+                staticMethods <- staticMethods @ [(actualName, false, false, isAsync, parameters', body')]
             else
-                methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters, defaultStmts @ body)]
+                methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
 
     expect state TRBrace
 

@@ -266,12 +266,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when mi.Name = "memBarrier" ->
         (HL.Intrinsic(MemBarrier, []), TInt64, env)
 
-    // callIndirect1/2/3 - indirect function calls
-    | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
-        let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
-        let (arg1Imp, _, env'') = compileExpr env' arg1Expr
-        (HL.Call(funcPtrImp, [arg1Imp]), TInt64, env'')
+    // numToStr - convert heap number to heap string via managed trampoline
+    | Call(None, mi, [absPtrExpr]) when mi.Name = "numToStr" ->
+        let (absPtrImp, _, env') = compileExpr env absPtrExpr
+        (HL.Builtin("num_to_str", [absPtrImp]), TInt64, env')
 
+    // callIndirect2/3 - indirect function calls (used by Intrinsics and Builtins)
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr

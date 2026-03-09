@@ -148,10 +148,16 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
         // Function names are bound in the body and in each other's bodies
         let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
         let b = Set.union bound funNames
+        // Variables defined in the body continuation are accessible to functions
+        // because CC hoists closure allocations before the body. Subtract body-defined
+        // vars from function free vars to avoid false positives in capture analysis.
+        let bodyDefined = definedVarsTerm body
+        let bodyBound = Set.union b bodyDefined
         let funFree =
             funs |> List.fold (fun acc f ->
-                let paramBound = Set.union b (Set.ofList f.Params)
-                let fFree = freeVarsTerm f.Body paramBound
+                let paramBound = Set.union bodyBound (Set.ofList f.Params)
+                let restBound = match f.Rest with Some r -> Set.add r paramBound | None -> paramBound
+                let fFree = freeVarsTerm f.Body restBound
                 Set.union acc fFree) Set.empty
         Set.union funFree (freeVarsTerm body b)
     | C.TTry(body, exnVar, handler) ->
@@ -166,39 +172,96 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
         let eFree = freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
         Set.union eFree (freeVarsTerm cont (Set.add rv bound))
 
-/// Compute free variables of a Core.FunDef (vars used in body but not in params)
-let private funDefFreeVars (funs: C.FunDef list) : Map<Ident, Set<Ident>> =
-    // Only SLet introduces a local binding. SSet mutates an existing binding
-    // and must not be treated as a local definition when computing captures.
-    let rec letDefinedVarsTerm (t: C.Term) : Set<Ident> =
-        match t with
-        | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TThrow _ | C.TReturn _ -> Set.empty
-        | C.TSeq(stmts, term) ->
-            let defs =
-                stmts |> List.fold (fun a s ->
-                    match s with
-                    | C.SLet(v, _) -> Set.add v a
-                    | _ -> a) Set.empty
-            Set.union defs (letDefinedVarsTerm term)
-        | C.TSeqTerm(t1, t2) -> Set.union (letDefinedVarsTerm t1) (letDefinedVarsTerm t2)
-        | C.TIf(_, thn, els) -> Set.union (letDefinedVarsTerm thn) (letDefinedVarsTerm els)
-        | C.TBlock body | C.TLoop body -> letDefinedVarsTerm body
-        | C.TLetRec(_, body) -> letDefinedVarsTerm body
-        | C.TTry(body, _, handler) -> Set.union (letDefinedVarsTerm body) (letDefinedVarsTerm handler)
-        | C.TAwait(_, _, rv, cont) | C.TYield(_, _, rv, cont) ->
-            Set.add rv (letDefinedVarsTerm cont)
+/// Collect all EFuncAddr name references in a Core.Expr
+let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
+    match e with
+    | C.EFuncAddr name -> Set.add name acc
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) (collectFuncAddrsExpr f acc)
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectFuncAddrsExpr obj acc
+    | C.EJsPropGetDyn(obj, key) -> collectFuncAddrsExpr key (collectFuncAddrsExpr obj acc)
+    | C.EJsArrayGet(arr, idx) -> collectFuncAddrsExpr idx (collectFuncAddrsExpr arr acc)
+    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectFuncAddrsExpr v a) acc
+    | C.EMakeClosure(name, caps) -> caps |> List.fold (fun a e -> collectFuncAddrsExpr e a) (Set.add name acc)
+    | _ -> acc
 
+/// Collect all EFuncAddr name references in a Core.Stmt
+let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectFuncAddrsExpr e acc
+    | C.SStore(_, p, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr p acc)
+    | C.SJsPropSet(o, _, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr o acc)
+    | C.SJsPropSetDyn(o, k, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr k (collectFuncAddrsExpr o acc))
+    | C.SJsArraySet(arr, i, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr i (collectFuncAddrsExpr arr acc))
+    | C.SStoreBox(b, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr b acc)
+
+/// Collect all EFuncAddr name references in a Core.Term
+let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
+    match t with
+    | C.THalt e -> collectFuncAddrsExpr e acc
+    | C.TSeq(stmts, term) ->
+        let acc' = stmts |> List.fold (fun a s -> collectFuncAddrsStmt s a) acc
+        collectFuncAddrsTerm term acc'
+    | C.TSeqTerm(t1, t2) -> collectFuncAddrsTerm t2 (collectFuncAddrsTerm t1 acc)
+    | C.TIf(c, t, e) -> collectFuncAddrsTerm e (collectFuncAddrsTerm t (collectFuncAddrsExpr c acc))
+    | C.TBlock b | C.TLoop b -> collectFuncAddrsTerm b acc
+    | C.TLetRec(fs, b) ->
+        let acc' = fs |> List.fold (fun a f -> collectFuncAddrsTerm f.Body a) acc
+        collectFuncAddrsTerm b acc'
+    | C.TTry(b, _, h) -> collectFuncAddrsTerm h (collectFuncAddrsTerm b acc)
+    | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
+        vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
+    | C.TAwait(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
+    | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
+
+/// Compute free variables of a Core.FunDef (vars used in body but not in params).
+let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, Ident list>) : Map<Ident, Set<Ident>> =
     let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-    funs |> List.map (fun f ->
-        let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
-        let bound = Set.union funNames (Set.union (Set.ofList f.Params) restBound)
-        let fv = freeVarsTerm f.Body bound
-        // Remove only lexical let-bindings from free vars; do not remove SSet
-        // targets, since those are often captured outer variables.
-        let bodyDefined = letDefinedVarsTerm f.Body
-        let fv = Set.difference fv bodyDefined
-        (f.Name, fv))
-    |> Map.ofList
+    let directFreeVars =
+        funs |> List.map (fun f ->
+            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+            let bound = Set.union funNames (Set.union (Set.ofList f.Params) restBound)
+            let fv = freeVarsTerm f.Body bound
+            (f.Name, fv))
+        |> Map.ofList
+    // Transitive capture propagation: if function A calls function B (via EFuncAddr)
+    // and B has free vars, A will need those vars at B's call site (lambda-lifting
+    // appends captures as extra arguments). Propagate transitively to fixpoint.
+    // Also propagate captures from outer lambda-lifted functions — when A calls
+    // an outer lambda-lifted function C, A needs C's captures available at the call site.
+    let funcAddrsMap =
+        funs |> List.map (fun f -> (f.Name, collectFuncAddrsTerm f.Body Set.empty)) |> Map.ofList
+    let mutable fvMap = directFreeVars
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for f in funs do
+            let callees = Map.find f.Name funcAddrsMap
+            let mutable extra = Set.empty
+            for callee in callees do
+                // Check sibling (same TLetRec) captures
+                match Map.tryFind callee fvMap with
+                | Some calleeFv when not (Set.isEmpty calleeFv) ->
+                    extra <- Set.union extra calleeFv
+                | _ ->
+                // Check outer lambda-lifted captures
+                match Map.tryFind callee outerLambdaLifted with
+                | Some caps -> extra <- caps |> List.fold (fun s c -> Set.add c s) extra
+                | None -> ()
+            if not (Set.isEmpty extra) then
+                let bound = Set.union funNames (Set.union (Set.ofList f.Params) (match f.Rest with Some r -> Set.singleton r | None -> Set.empty))
+                let extra = Set.difference extra bound
+                let cur = Map.find f.Name fvMap
+                let newFv = Set.union cur extra
+                if Set.count newFv > Set.count cur then
+                    fvMap <- Map.add f.Name newFv fvMap
+                    changed <- true
+    fvMap
 
 // ============================================================================
 // Variable renaming for inline dispatch bodies
@@ -218,10 +281,14 @@ let rec private collectSLetVarsTerm (t: C.Term) : Set<Ident> =
     | C.TSeqTerm(t1, t2) -> Set.union (collectSLetVarsTerm t1) (collectSLetVarsTerm t2)
     | C.TIf(_, thn, els) -> Set.union (collectSLetVarsTerm thn) (collectSLetVarsTerm els)
     | C.TBlock body | C.TLoop body -> collectSLetVarsTerm body
-    | C.TLetRec(funs, body) ->
-        let funDefs = funs |> List.fold (fun a f -> Set.union a (collectSLetVarsTerm f.Body)) Set.empty
-        Set.union funDefs (collectSLetVarsTerm body)
-    | C.TTry(body, _, handler) -> Set.union (collectSLetVarsTerm body) (collectSLetVarsTerm handler)
+    | C.TLetRec(_, body) ->
+        // Only recurse into the body continuation, NOT into function bodies.
+        // Variables SLet-defined inside nested function bodies are locals of THOSE
+        // functions, not of the current scope. Renaming them via prefixLocalVars
+        // would break free variable references in the outer scope.
+        collectSLetVarsTerm body
+    | C.TTry(body, exnVar, handler) ->
+        Set.add exnVar (Set.union (collectSLetVarsTerm body) (collectSLetVarsTerm handler))
     | C.TAwait(_, _, rv, cont) | C.TYield(_, _, rv, cont) ->
         Set.add rv (collectSLetVarsTerm cont)
 
@@ -289,59 +356,59 @@ let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
 
 /// Prefix all locally-defined variables in a function body to avoid name collisions
 /// when multiple inline dispatch bodies share the same CFG.
-let private prefixLocalVars (gen: FreshGen) (body: C.Term) : C.Term =
-    let locals = collectSLetVarsTerm body
+/// `excludeVars` are variables that must NOT be renamed (e.g., capture variables that
+/// become params — renaming them would break the param/body reference link).
+let private prefixLocalVars (gen: FreshGen) (excludeVars: Set<Ident>) (body: C.Term) : C.Term =
+    let locals = Set.difference (collectSLetVarsTerm body) excludeVars
     if Set.isEmpty locals then body
     else
         let m = locals |> Set.fold (fun acc v -> Map.add v (gen.FreshVar(Ident.name v)) acc) Map.empty
         renameTerm m body
 
-/// Collect all EFuncAddr name references in a Core.Expr
-let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
+/// Find the maximum EEnvGet slot index used in a Core.Expr (-1 if none)
+let rec private maxEnvGetExpr (e: C.Expr) : int =
     match e with
-    | C.EFuncAddr name -> Set.add name acc
+    | C.EEnvGet slot -> slot
     | C.ECall(f, args) | C.EClosureCall(f, args) ->
-        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) (collectFuncAddrsExpr f acc)
+        args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) (maxEnvGetExpr f)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
-        args |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
-    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectFuncAddrsExpr obj acc
-    | C.EJsPropGetDyn(obj, key) -> collectFuncAddrsExpr key (collectFuncAddrsExpr obj acc)
-    | C.EJsArrayGet(arr, idx) -> collectFuncAddrsExpr idx (collectFuncAddrsExpr arr acc)
-    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectFuncAddrsExpr v a) acc
-    | C.EMakeClosure(name, caps) -> caps |> List.fold (fun a e -> collectFuncAddrsExpr e a) (Set.add name acc)
-    | _ -> acc
+        args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxEnvGetExpr ptr
+    | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> maxEnvGetExpr obj
+    | C.EJsPropGetDyn(obj, key) -> max (maxEnvGetExpr obj) (maxEnvGetExpr key)
+    | C.EJsArrayGet(arr, idx) -> max (maxEnvGetExpr arr) (maxEnvGetExpr idx)
+    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> max a (maxEnvGetExpr v)) -1
+    | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
+    | _ -> -1
 
-/// Collect all EFuncAddr name references in a Core.Stmt
-let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
+let private maxEnvGetStmt (s: C.Stmt) : int =
     match s with
-    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> collectFuncAddrsExpr e acc
-    | C.SStore(_, p, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr p acc)
-    | C.SJsPropSet(o, _, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr o acc)
-    | C.SJsPropSetDyn(o, k, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr k (collectFuncAddrsExpr o acc))
-    | C.SJsArraySet(arr, i, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr i (collectFuncAddrsExpr arr acc))
-    | C.SStoreBox(b, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr b acc)
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> maxEnvGetExpr e
+    | C.SStore(_, p, v) -> max (maxEnvGetExpr p) (maxEnvGetExpr v)
+    | C.SJsPropSet(o, _, v) -> max (maxEnvGetExpr o) (maxEnvGetExpr v)
+    | C.SJsPropSetDyn(o, k, v) -> max (maxEnvGetExpr o) (max (maxEnvGetExpr k) (maxEnvGetExpr v))
+    | C.SJsArraySet(a, i, v) -> max (maxEnvGetExpr a) (max (maxEnvGetExpr i) (maxEnvGetExpr v))
+    | C.SStoreBox(b, v) -> max (maxEnvGetExpr b) (maxEnvGetExpr v)
 
-/// Collect all EFuncAddr name references in a Core.Term
-let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
+let rec private maxEnvGetTerm (t: C.Term) : int =
     match t with
-    | C.THalt e -> collectFuncAddrsExpr e acc
+    | C.THalt e -> maxEnvGetExpr e
     | C.TSeq(stmts, term) ->
-        let acc' = stmts |> List.fold (fun a s -> collectFuncAddrsStmt s a) acc
-        collectFuncAddrsTerm term acc'
-    | C.TSeqTerm(t1, t2) -> collectFuncAddrsTerm t2 (collectFuncAddrsTerm t1 acc)
-    | C.TIf(c, t, e) -> collectFuncAddrsTerm e (collectFuncAddrsTerm t (collectFuncAddrsExpr c acc))
-    | C.TBlock b | C.TLoop b -> collectFuncAddrsTerm b acc
+        let sMax = stmts |> List.fold (fun a s -> max a (maxEnvGetStmt s)) -1
+        max sMax (maxEnvGetTerm term)
+    | C.TSeqTerm(t1, t2) -> max (maxEnvGetTerm t1) (maxEnvGetTerm t2)
+    | C.TIf(c, t, e) -> max (maxEnvGetExpr c) (max (maxEnvGetTerm t) (maxEnvGetTerm e))
+    | C.TBlock b | C.TLoop b -> maxEnvGetTerm b
     | C.TLetRec(fs, b) ->
-        let acc' = fs |> List.fold (fun a f -> collectFuncAddrsTerm f.Body a) acc
-        collectFuncAddrsTerm b acc'
-    | C.TTry(b, _, h) -> collectFuncAddrsTerm h (collectFuncAddrsTerm b acc)
+        let fMax = fs |> List.fold (fun a f -> max a (maxEnvGetTerm f.Body)) -1
+        max fMax (maxEnvGetTerm b)
+    | C.TTry(b, _, h) -> max (maxEnvGetTerm b) (maxEnvGetTerm h)
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
-        vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
+        vs |> List.fold (fun a e -> max a (maxEnvGetExpr e)) -1
+    | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> max a (maxEnvGetExpr e)) -1
+    | C.TAwait(e, _, _, k) -> max (maxEnvGetExpr e) (maxEnvGetTerm k)
+    | C.TYield(e, _, _, k) -> max (maxEnvGetExpr e) (maxEnvGetTerm k)
 
 /// Collect all EMakeClosure target names in a Core.Expr
 let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
@@ -509,6 +576,9 @@ type ConvertCtx = {
     LetRecBindings: Map<Ident, LetRecBinding>
     /// Lambda-lifted functions: name → list of extra capture params to pass at call sites
     LambdaLifted: Map<Ident, Ident list>
+    /// Extra captures to append to EMakeClosure for closure-only functions
+    /// that call lambda-lifted siblings. Maps function name → captures list.
+    ClosureExtraCaptures: Map<Ident, Ident list>
     /// When set, we're inside a LetRec function body — Return redirects here
     LetRecReturn: LetRecReturnInfo option
     /// Renamed extracted functions: original name → unique name (prevents label collisions
@@ -613,17 +683,13 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         | None ->
             let resolvedFunc = resolveFunc ctx func
             let argAtoms = args |> List.map (exprToAtom ctx)
-            // Lambda-lifted functions get their captures inserted right after thisArg.
-            // This matches the param order: [this, capture0, capture1, ..., userArgs...]
-            // so that captures bind to the correct vregs.
+            // Lambda-lifted functions have captures appended after user params.
+            // Definition: Params = f.Params @ captures = [this, userParams..., captures...]
+            // Call: argAtoms @ captureAtoms = [this, userArgs..., capture0, capture1, ...]
             match Map.tryFind func ctx.LambdaLifted with
             | Some captures ->
                 let captureAtoms = captures |> List.map (fun c -> AVar c)
-                match argAtoms with
-                | thisAtom :: userArgs ->
-                    bb.Emit(SCall(r, resolvedFunc, thisAtom :: captureAtoms @ userArgs))
-                | [] ->
-                    bb.Emit(SCall(r, resolvedFunc, captureAtoms))
+                bb.Emit(SCall(r, resolvedFunc, argAtoms @ captureAtoms))
             | None ->
                 bb.Emit(SCall(r, resolvedFunc, argAtoms))
     | C.ECall(addr, args) ->
@@ -642,7 +708,13 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         bb.Emit(SIntrinsic(r, intr, argAtoms))
     | C.EMakeClosure(f, caps) ->
         let capAtoms = caps |> List.map (exprToAtom ctx)
-        bb.Emit(SLet([r], EMakeClosure(resolveFunc ctx f, capAtoms)))
+        // Closure-only functions that call lambda-lifted siblings need extra captures
+        // appended to the closure env (alongside ClosureConvert captures).
+        let extraCapAtoms =
+            match Map.tryFind f ctx.ClosureExtraCaptures with
+            | Some extraCaps -> extraCaps |> List.map (fun c -> AVar c)
+            | None -> []
+        bb.Emit(SLet([r], EMakeClosure(resolveFunc ctx f, capAtoms @ extraCapAtoms)))
     | C.EEnvGet slot ->
         bb.Emit(SLet([r], EEnvGet slot))
     | C.EAllocBox e ->
@@ -819,8 +891,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
 
     | C.TLetRec(funs, body) ->
-        // Compute free variables for each binding
-        let freeVarsMap = funDefFreeVars funs
+        // Compute free variables for each binding.
+        let freeVarsMap = funDefFreeVars funs ctx.LambdaLifted
         // Split: extractable (no free vars) → separate CoreFunDef
         //        capturable (has free vars) → inline dispatch
         let initialExtractable, initialCapturable =
@@ -851,41 +923,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let ext = initialExtractable |> List.filter (fun f -> not (Set.contains f.Name capNames))
                 let cap = funs |> List.filter (fun f -> Set.contains f.Name capNames)
                 ext, cap
-        // Extract functions with no free variables as separate CoreFunDef.
-        // Use unique names to prevent label collisions when multiple LetRec
-        // scopes define functions with the same name (e.g., inner "get").
-        let extractRenames =
-            extractable |> List.fold (fun acc (f: C.FunDef) ->
-                let unique = uniqueFuncLabel ctx f.Name
-                if unique = f.Name then acc  // no collision, no rename needed
-                else Map.add f.Name unique acc) Map.empty
-        let extractCtxRenames = Map.foldBack Map.add extractRenames ctx.FuncRenames
-        for f in extractable do
-            let uniqueName = match Map.tryFind f.Name extractRenames with Some n -> n | None -> f.Name
-            let innerBb = BlockBuilder(ctx.Gen)
-            let entryId = innerBb.CurrentBlockId
-            let innerCtx = {
-                Gen = ctx.Gen
-                Builder = innerBb
-                CtrlStack = []
-                TryStack = []
-                ExtraFunctions = ctx.ExtraFunctions
-                LetRecBindings = Map.empty
-                LambdaLifted = ctx.LambdaLifted
-                LetRecReturn = None
-                FuncRenames = extractCtxRenames
-                UsedFuncNames = ctx.UsedFuncNames
-            }
-            let result = convertTerm innerCtx f.Body
-            let _ = innerBb.Finish(THalt result)
-            ctx.ExtraFunctions.Add({
-                Name = uniqueName
-                Params = f.Params
-                Blocks = innerBb.GetBlocks()
-                Entry = entryId
-                CaptureCount = 0
-            })
-
         // Determine which capturable functions can be inlined as dispatch blocks.
         // Use shallow collection for the body: don't recurse into nested LetRec
         // function bodies, because those get compiled separately and can't reach
@@ -944,9 +981,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let restLifted, capturableInline =
             capturableInline |> List.partition (fun f -> f.Rest.IsSome)
 
-        // Merge all lambda-lifted functions (cyclic + separately-called + rest-param)
-        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted
+        // Lambda-lift ALL capturable functions instead of inline dispatch.
+        // Inline dispatch has variable renaming bugs that cause "used but not defined"
+        // warnings and runtime crashes with complex code (e.g., Vue 3).
+        let allInlineLifted = capturableInline
+        let capturableInline : C.FunDef list = []
 
+        // Merge all lambda-lifted functions
+        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted @ allInlineLifted
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
             lambdaLifted |> List.fold (fun acc (f: C.FunDef) ->
@@ -960,12 +1002,12 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let mergedLambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
 
         // Merge all renames so far
-        let allRenames = Map.foldBack Map.add lambdaLiftedRenames extractCtxRenames
+        let allRenames = Map.foldBack Map.add lambdaLiftedRenames ctx.FuncRenames
 
         for f in lambdaLifted do
             let uniqueName = match Map.tryFind f.Name lambdaLiftedRenames with Some n -> n | None -> f.Name
             let captures = Map.find f.Name lambdaLiftedMap
-            let renamedBody = prefixLocalVars ctx.Gen f.Body
+            let renamedBody = prefixLocalVars ctx.Gen (Set.ofList captures) f.Body
             let innerBb = BlockBuilder(ctx.Gen)
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
@@ -976,6 +1018,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 ExtraFunctions = ctx.ExtraFunctions
                 LetRecBindings = Map.empty
                 LambdaLifted = mergedLambdaLifted
+                ClosureExtraCaptures = ctx.ClosureExtraCaptures
                 LetRecReturn = None
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
@@ -992,15 +1035,19 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             if captures.Length > 0 then
                 captureParamCounts.[Ident.toLabel uniqueName] <- captures.Length
 
-        let capExtRenames =
-            capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
+        // Compile extractable functions (no captures). Done AFTER lambda-lifting
+        // so that extractable functions calling lambda-lifted siblings can see the
+        // captures via mergedLambdaLifted.
+        // Recompute extractRenames: some functions may have been promoted from
+        // extractable to lambda-lifted by transitive capture propagation.
+        let extractRenames =
+            extractable |> List.fold (fun acc (f: C.FunDef) ->
                 let unique = uniqueFuncLabel ctx f.Name
                 if unique = f.Name then acc
                 else Map.add f.Name unique acc) Map.empty
-        let allRenames = Map.foldBack Map.add capExtRenames allRenames
-
-        for f in capturableExtractable do
-            let uniqueName = match Map.tryFind f.Name capExtRenames with Some n -> n | None -> f.Name
+        let extractCtxRenames = Map.foldBack Map.add extractRenames ctx.FuncRenames
+        for f in extractable do
+            let uniqueName = match Map.tryFind f.Name extractRenames with Some n -> n | None -> f.Name
             let innerBb = BlockBuilder(ctx.Gen)
             let entryId = innerBb.CurrentBlockId
             let innerCtx = {
@@ -1011,6 +1058,66 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 ExtraFunctions = ctx.ExtraFunctions
                 LetRecBindings = Map.empty
                 LambdaLifted = mergedLambdaLifted
+                ClosureExtraCaptures = ctx.ClosureExtraCaptures
+                LetRecReturn = None
+                FuncRenames = Map.foldBack Map.add lambdaLiftedRenames extractCtxRenames
+                UsedFuncNames = ctx.UsedFuncNames
+            }
+            let result = convertTerm innerCtx f.Body
+            let _ = innerBb.Finish(THalt result)
+            ctx.ExtraFunctions.Add({
+                Name = uniqueName
+                Params = f.Params
+                Blocks = innerBb.GetBlocks()
+                Entry = entryId
+                CaptureCount = 0
+            })
+
+        // Merge extractRenames into allRenames so downstream code sees all renames
+        let allRenames = Map.foldBack Map.add extractRenames allRenames
+
+        let capExtRenames =
+            capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
+                let unique = uniqueFuncLabel ctx f.Name
+                if unique = f.Name then acc
+                else Map.add f.Name unique acc) Map.empty
+        let allRenames = Map.foldBack Map.add capExtRenames allRenames
+        // Compute extra captures for capturableExtractable functions that call
+        // lambda-lifted siblings needing captures. These vars are passed via the
+        // closure env (appended after the ClosureConvert-generated captures).
+        let capExtExtraCaps =
+            capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
+                let callees = collectFuncAddrsTerm f.Body Set.empty
+                let needed =
+                    callees |> Set.fold (fun vars callee ->
+                        match Map.tryFind callee mergedLambdaLifted with
+                        | Some caps -> caps |> List.fold (fun s c -> Set.add c s) vars
+                        | None -> vars) Set.empty
+                // Remove vars already accessible via the function's own params or env
+                let paramSet = Set.ofList f.Params
+                let needed = Set.difference needed paramSet
+                if Set.isEmpty needed then acc
+                else Map.add f.Name (Set.toList needed) acc) Map.empty
+
+        for f in capturableExtractable do
+            let uniqueName = match Map.tryFind f.Name capExtRenames with Some n -> n | None -> f.Name
+            let innerBb = BlockBuilder(ctx.Gen)
+            let entryId = innerBb.CurrentBlockId
+            // Emit EEnvGet loads for extra captures at entry
+            let extraCaps = match Map.tryFind f.Name capExtExtraCaps with Some c -> c | None -> []
+            if not extraCaps.IsEmpty then
+                let ccCapCount = (maxEnvGetTerm f.Body) + 1
+                for i, c in List.indexed extraCaps do
+                    innerBb.Emit(SLet([c], EEnvGet (ccCapCount + i)))
+            let innerCtx = {
+                Gen = ctx.Gen
+                Builder = innerBb
+                CtrlStack = []
+                TryStack = []
+                ExtraFunctions = ctx.ExtraFunctions
+                LetRecBindings = Map.empty
+                LambdaLifted = mergedLambdaLifted
+                ClosureExtraCaptures = ctx.ClosureExtraCaptures
                 LetRecReturn = None
                 FuncRenames = allRenames
                 UsedFuncNames = ctx.UsedFuncNames
@@ -1026,9 +1133,11 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             })
 
         // Handle remaining capturable functions with inline dispatch
+        let mergedClosureExtraCaps = Map.foldBack Map.add capExtExtraCaps ctx.ClosureExtraCaptures
         let ctx = { ctx with
                         LambdaLifted = if lambdaLiftedMap.IsEmpty then ctx.LambdaLifted
                                        else Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
+                        ClosureExtraCaptures = mergedClosureExtraCaps
                         FuncRenames = allRenames }
         if capturableInline.IsEmpty then
             convertTerm ctx body
@@ -1183,6 +1292,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
         ExtraFunctions = extras
         LetRecBindings = Map.empty
         LambdaLifted = Map.empty
+        ClosureExtraCaptures = Map.empty
         LetRecReturn = None
         FuncRenames = Map.empty
         UsedFuncNames = System.Collections.Generic.HashSet<Ident>()
@@ -1208,6 +1318,7 @@ let convert (m: C.Module) : CoreModule =
         ExtraFunctions = extras
         LetRecBindings = Map.empty
         LambdaLifted = Map.empty
+        ClosureExtraCaptures = Map.empty
         LetRecReturn = None
         FuncRenames = Map.empty
         UsedFuncNames = System.Collections.Generic.HashSet<Ident>()

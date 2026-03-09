@@ -1,22 +1,42 @@
 /// Global function table: maps integer indices to code addresses.
 /// Closures store an SMI index into this table instead of raw code pointers.
 /// This keeps code addresses off the heap so GC never sees stale pointers.
-/// Uses native memory (AllocHGlobal) to prevent GC from scanning the table
-/// and misinterpreting native code addresses as managed object references.
+///
+/// Uses mmap with a large virtual reservation (4GB) to make out-of-bounds reads safe.
+/// When a non-function value is called as a function, the garbage "funcIdx" can produce
+/// an arbitrary 32-bit offset into this table. With a 4GB reservation, any such read
+/// returns 0 (demand-zero pages), and the null-check in JsCallIndirect handles it.
+/// Only actual entries consume physical memory.
 module Js.Runtime.FuncTable
 
 open System.Runtime.InteropServices
 
-let mutable private capacity = 65536
-let mutable private tablePtr: nativeint = Marshal.AllocHGlobal(capacity * 8)
+// Reserve 4GB of virtual address space — only touched pages use physical memory.
+// This covers the full 32-bit offset range from garbage funcIdx values.
+let private reservationSize = 4L * 1024L * 1024L * 1024L  // 4GB
+
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private mmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
+
+[<DllImport("libc", EntryPoint = "munmap", SetLastError = true)>]
+extern int private munmap(nativeint addr, unativeint length)
+
+let private PROT_READ = 1
+let private PROT_WRITE = 2
+let private MAP_PRIVATE = 0x02
+let private MAP_ANONYMOUS = 0x20
+
+let mutable private tablePtr: nativeint =
+    let ptr = mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
+    if ptr = nativeint -1 then
+        failwithf "FuncTable mmap failed: %d" (Marshal.GetLastWin32Error())
+    ptr
+
+// Capacity is effectively unlimited (limited by virtual address space)
+let mutable private capacity = int (reservationSize / 8L)
 let mutable private count = 0
 
-// Zero-initialize
-do
-    for i in 0..capacity-1 do
-        Marshal.WriteInt64(tablePtr + nativeint (i * 8), 0L)
-
-/// Get the base address of the function table (stable native pointer)
+/// Get the base address of the function table (stable — never reallocated)
 let baseAddress () : nativeint = tablePtr
 
 /// Get current count of allocated slots
@@ -25,22 +45,9 @@ let getCount () : int = count
 /// Allocate a slot (placeholder), return its index. Address set later via patch.
 let allocSlot () : int =
     if count >= capacity then
-        eprintfn "CRITICAL: FuncTable reallocation at count=%d! Base address will change!" count
-        let oldBase = tablePtr
-        let newCapacity = capacity * 2
-        let newPtr = Marshal.AllocHGlobal(newCapacity * 8)
-        // Copy old data
-        for i in 0..capacity-1 do
-            Marshal.WriteInt64(newPtr + nativeint (i * 8), Marshal.ReadInt64(oldBase + nativeint (i * 8)))
-        // Zero-initialize new slots
-        for i in capacity..newCapacity-1 do
-            Marshal.WriteInt64(newPtr + nativeint (i * 8), 0L)
-        Marshal.FreeHGlobal(oldBase)
-        tablePtr <- newPtr
-        capacity <- newCapacity
-        eprintfn "  Old base: 0x%X  New base: 0x%X" oldBase newPtr
+        failwithf "FuncTable exhausted: %d entries (4GB limit)" count
     let idx = count
-    Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+    // Slot is already 0 (demand-zero from mmap)
     count <- count + 1
     idx
 
@@ -60,9 +67,12 @@ let lookup (idx: int) : int64 =
 
 /// Reset (for testing)
 let reset () =
-    Marshal.FreeHGlobal(tablePtr)
-    capacity <- 256
-    tablePtr <- Marshal.AllocHGlobal(capacity * 8)
-    for i in 0..capacity-1 do
-        Marshal.WriteInt64(tablePtr + nativeint (i * 8), 0L)
+    // Unmap old region
+    munmap(tablePtr, unativeint reservationSize) |> ignore
+    // Allocate new region
+    let ptr = mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
+    if ptr = nativeint -1 then
+        failwithf "FuncTable mmap failed on reset: %d" (Marshal.GetLastWin32Error())
+    tablePtr <- ptr
+    capacity <- int (reservationSize / 8L)
     count <- 0

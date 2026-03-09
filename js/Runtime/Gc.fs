@@ -227,7 +227,13 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
         addr <- addr - 8L
     gcLog "[GC] Phase1: scanned %d stack slots, forwarded %d compressed + %d absolute" stackSlotCount stackForwardCount stackAbsCount
 
-    // --- Phase 1b: Validate no stale pointers remain on stack ---
+    // --- Phase 1b: Log stale pointers on stack (diagnostic only) ---
+    // NOTE: We do NOT sanitize (overwrite) stale-looking values. Conservative stack
+    // scanning cannot distinguish real pointers from integers that happen to look like
+    // heap offsets. Overwriting them corrupts non-pointer locals (e.g. loop counters,
+    // return values) and causes incorrect program behavior. The forwarding pointers
+    // installed in Phase 1 are sufficient — any real pointer that Phase 1 missed is
+    // likely a false positive (header validation rejected it).
     let mutable staleStackCount = 0
     let mutable checkAddr = stackTop - 8L
     while checkAddr >= stackBottom do
@@ -238,20 +244,16 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
         if upper = 0L && tag = 0L && lower <> 0L then
             let absPtr = heapBase + lower
             if absPtr >= youngFromBase && absPtr < allocPtr then
-                // This value looks like a compressed pointer still in old from-space
                 let hdr = Marshal.ReadInt32(nativeint absPtr)
                 let magic = (hdr >>> 8) &&& 0xFF
                 if magic = 0x42 || hdr = ForwardingMarker then
                     staleStackCount <- staleStackCount + 1
-                    // Sanitize stale pointer-like stack data to avoid accidental use-after-flip.
-                    // Use JS undefined tagged value (0b011 = 3).
-                    Marshal.WriteInt64(nativeint checkAddr, 3L)
                     if staleStackCount <= 10 then
                         let stackOff = stackTop - checkAddr
                         gcLog "[GC] STALE STACK at offset %d (addr=0x%X): val=0x%X (hdr=0x%08X)" stackOff checkAddr lower hdr
         checkAddr <- checkAddr - 8L
     if staleStackCount > 0 then
-        gcLog "[GC] Phase1b: %d stale compressed pointers REMAIN on stack!" staleStackCount
+        gcLog "[GC] Phase1b: %d stale compressed pointers on stack (not sanitized)" staleStackCount
 
     // --- Phase 2: Scan context roots ---
     // globalThis (32-bit tagged Val at offset 136)

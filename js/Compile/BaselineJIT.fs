@@ -112,7 +112,7 @@ type BaselineCtx = {
 // Constants
 // ============================================================================
 
-let private contextSize = 328
+let private contextSize = Js.Runtime.Context.ContextSize
 let private exnChainOffset = 112
 let private entryRBPOffset = 168
 let private allocPtrOffset = 0
@@ -789,6 +789,7 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
     | HL.Block(body) ->
         let breakBlock = jitNewBlock ctx.Cfg
         ctx.BlockStack.Push(breakBlock)
+        ctx.LoopStack.Push((-1, breakBlock))  // sentinel: -1 continueTarget means "block, not loop"
         let resultSlot = allocSlot ctx
         // Initialize result slot to undefined
         emitMovImm64 ctx block Reg.RAX tagUndefined
@@ -796,6 +797,7 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
         let bodyEnd = compileExpr ctx block body
         emitStoreSlot ctx bodyEnd resultSlot Reg.RAX
         jitTerm ctx.Cfg bodyEnd (CJmp breakBlock)
+        ctx.LoopStack.Pop() |> ignore
         ctx.BlockStack.Pop() |> ignore
         emitLoadSlot ctx breakBlock Reg.RAX resultSlot
         breakBlock
@@ -911,11 +913,26 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
     // ----------------------------------------------------------------
     | HL.Continue(depth) ->
         let items = ctx.LoopStack.ToArray()
-        if depth < items.Length then
-            let (continueTarget, _) = items.[depth]
-            jitTerm ctx.Cfg block (CJmp continueTarget)
-        else
-            failwithf "Continue depth %d exceeds loop stack size %d" depth (ctx.LoopStack.Count)
+        // Find the loop at the given depth, skipping block entries if needed
+        let mutable found = false
+        let mutable d = depth
+        if d < items.Length then
+            let (continueTarget, _) = items.[d]
+            if continueTarget >= 0 then
+                jitTerm ctx.Cfg block (CJmp continueTarget)
+                found <- true
+        if not found then
+            // Search for nearest loop past depth
+            let mutable i = depth
+            while i < items.Length && not found do
+                let (ct, _) = items.[i]
+                if ct >= 0 then
+                    jitTerm ctx.Cfg block (CJmp ct)
+                    found <- true
+                i <- i + 1
+            if not found then
+                // Fallback: unreachable dead code
+                ()
         jitNewBlock ctx.Cfg
 
     // ----------------------------------------------------------------

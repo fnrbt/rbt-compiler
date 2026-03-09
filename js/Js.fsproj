@@ -67,6 +67,7 @@
   <ItemGroup>
     <ProjectReference Include="..\compiler\Compiler.fsproj"
                       SkipGetTargetFrameworkProperties="true" />
+    <ProjectReference Include="..\..\unicode\src\Unicode\Unicode.fsproj" />
   </ItemGroup>
 
 </Project>

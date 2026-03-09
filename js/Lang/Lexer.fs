@@ -516,6 +516,21 @@ let nextToken state : TokenInfo =
                 advance state |> ignore
                 if peek state = '.' && peekNext state = '.' then
                     advance state |> ignore; advance state |> ignore; TDotDotDot
+                elif not (atEnd state) && isDigit (peek state) then
+                    // .1 style numeric literal
+                    let sb = StringBuilder()
+                    sb.Append('.') |> ignore
+                    while not (atEnd state) && isDigit (peek state) do
+                        sb.Append(advance state) |> ignore
+                    if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
+                        sb.Append(advance state) |> ignore
+                        if not (atEnd state) && (peek state = '+' || peek state = '-') then
+                            sb.Append(advance state) |> ignore
+                        while not (atEnd state) && isDigit (peek state) do
+                            sb.Append(advance state) |> ignore
+                    match Double.TryParse(sb.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, n -> TNumber n
+                    | false, _ -> TNumber 0.0
                 else TDot
             | '?' ->
                 advance state |> ignore

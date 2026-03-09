@@ -21,10 +21,14 @@ type JitCompiler(regionSize: int) =
             segments.Add(new DualMappedRegion(regionSize))
             activeSegment <- segments.Count - 1
 
+    let mutable printedBase = false
     let writeBlock (code: byte[]) : DualMappedRegion * int * nativeint =
         lock syncRoot (fun () ->
             ensureCapacity code.Length
             let seg = segments.[activeSegment]
+            if not printedBase then
+                eprintfn "[jit-region] exec base = 0x%X" seg.ExecPtr
+                printedBase <- true
             let startOffset = seg.Position
             let execAddr = seg.Write(code)
             (seg, startOffset, execAddr))

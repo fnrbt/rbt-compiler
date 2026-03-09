@@ -17,20 +17,56 @@ let private preludeSource = """
 var __ArrayProto = {};
 __ArrayProto.push = function(...items) {
     var self = $this_arg();
-    for (var pi = 0; pi < items.length; pi++) {
-        $method_arr_push(self, items[pi]);
+    if ($arr_is_array(self)) {
+        for (var pi = 0; pi < items.length; pi++) {
+            $method_arr_push(self, items[pi]);
+        }
+    } else {
+        // Proxy or array-like: use generic property access (goes through Proxy set trap)
+        var len = self.length;
+        if (len === undefined) len = 0;
+        for (var pi = 0; pi < items.length; pi++) {
+            self[len + pi] = items[pi];
+        }
+        self.length = len + items.length;
     }
     return self.length;
 };
-__ArrayProto.pop = function() { return $method_arr_pop($this_arg()); };
-__ArrayProto.shift = function() { return $method_arr_shift($this_arg()); };
+__ArrayProto.pop = function() {
+    var self = $this_arg();
+    if ($arr_is_array(self)) return $method_arr_pop(self);
+    var len = self.length;
+    if (len === 0 || len === undefined) return undefined;
+    var val = self[len - 1];
+    self.length = len - 1;
+    return val;
+};
+__ArrayProto.shift = function() {
+    var self = $this_arg();
+    if ($arr_is_array(self)) return $method_arr_shift(self);
+    var len = self.length;
+    if (len === 0 || len === undefined) return undefined;
+    var val = self[0];
+    for (var i = 1; i < len; i++) self[i - 1] = self[i];
+    self.length = len - 1;
+    return val;
+};
 __ArrayProto.unshift = function(a, b, c, d, e) {
     var self = $this_arg();
-    if (e !== undefined) { $method_arr_unshift(self, e); $method_arr_unshift(self, d); $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
-    else if (d !== undefined) { $method_arr_unshift(self, d); $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
-    else if (c !== undefined) { $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
-    else if (b !== undefined) { $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
-    else if (a !== undefined) { $method_arr_unshift(self, a); }
+    if ($arr_is_array(self)) {
+        if (e !== undefined) { $method_arr_unshift(self, e); $method_arr_unshift(self, d); $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+        else if (d !== undefined) { $method_arr_unshift(self, d); $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+        else if (c !== undefined) { $method_arr_unshift(self, c); $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+        else if (b !== undefined) { $method_arr_unshift(self, b); $method_arr_unshift(self, a); }
+        else if (a !== undefined) { $method_arr_unshift(self, a); }
+    } else {
+        // Proxy or array-like: generic unshift
+        var len = self.length;
+        var argCount = arguments.length;
+        for (var i = len - 1; i >= 0; i--) self[i + argCount] = self[i];
+        for (var i = 0; i < argCount; i++) self[i] = arguments[i];
+        self.length = len + argCount;
+    }
     return self.length;
 };
 __ArrayProto.slice = function(start, end) {
@@ -67,7 +103,26 @@ __ArrayProto.splice = function(start, deleteCount) {
         items[items.length] = arguments[i];
         i = i + 1;
     }
-    var removed = $method_arr_splice(self, s, dc);
+    var removed;
+    if ($arr_is_array(self)) {
+        removed = $method_arr_splice(self, s, dc);
+    } else {
+        // Proxy or array-like: use generic property access
+        removed = [];
+        for (var ri = 0; ri < dc; ri++) removed[ri] = self[s + ri];
+        // Shift elements
+        var insertCount = items.length;
+        var delta = insertCount - dc;
+        if (delta < 0) {
+            for (i = s + dc; i < len; i++) self[i + delta] = self[i];
+            self.length = len + delta;
+        } else if (delta > 0) {
+            for (i = len - 1; i >= s + dc; i--) self[i + delta] = self[i];
+            self.length = len + delta;
+        }
+        for (i = 0; i < insertCount; i++) self[s + i] = items[i];
+        return removed;
+    }
     var insertCount = items.length;
     if (insertCount > 0) {
         var curLen = self.length;
@@ -384,7 +439,15 @@ function Array() {
     for (var i = 0; i < arguments.length; i++) { r.push(arguments[i]); }
     return r;
 }
-Array.isArray = function(x) { return $arr_is_array(x); };
+Array.isArray = function(x) {
+    if ($arr_is_array(x)) return true;
+    var t = $proxy_get_target(x);
+    while (t !== undefined) {
+        if ($arr_is_array(t)) return true;
+        t = $proxy_get_target(t);
+    }
+    return false;
+};
 Array.from = function(arr, mapFn, thisArg) {
     var result = [];
     var iterFn = arr[Symbol.iterator];
@@ -553,7 +616,7 @@ var __toNumber = function(x) {
     }
     return $to_number(x);
 };
-var Number = function(x) { if (arguments.length === 0) return 0; return __toNumber(x); };
+var Number = function Number(x) { if (arguments.length === 0) return 0; return __toNumber(x); };
 Number.isNaN = function(x) { return $number_isNaN(x); };
 Number.isFinite = function(x) { return $number_isFinite(x); };
 Number.isInteger = function(x) { return $number_isInteger(x); };
@@ -570,7 +633,7 @@ Number.MIN_VALUE = 5e-324;
 Number.isSafeInteger = function(x) { return Number.isInteger(x) && x >= -9007199254740991 && x <= 9007199254740991; };
 Number.prototype = __NumberProto;
 
-var Boolean = function(x) { if (x) return true; return false; };
+var Boolean = function Boolean(x) { if (x) return true; return false; };
 Boolean.prototype = __BooleanProto;
 
 var __StringProto = {};
@@ -880,7 +943,7 @@ __StringProto.normalize = function(form) {
     return $bc_str_normalize(self, form);
 };
 
-var String = function(x) {
+var String = function String(x) {
     if (x === undefined) return "undefined";
     if (x === null) return "null";
     if (typeof x === "object" && x !== null) {
@@ -1013,7 +1076,7 @@ function __sortKeys(raw) {
     for (var sj = 0; sj < strs.length; sj++) { result.push(strs[sj]); }
     return result;
 }
-var Object = function(x) { if (x === null || x === undefined || arguments.length === 0) return {}; return x; };
+var Object = function Object(x) { if (x === null || x === undefined || arguments.length === 0) return {}; return x; };
 Object.keys = function(obj) {
         var handler = $proxy_get_handler(obj);
         if (handler !== undefined && typeof handler.ownKeys === "function") {
@@ -1051,6 +1114,14 @@ Object.assign = function(target) {
         return target;
     };
 Object.defineProperty = function(obj, key, desc) {
+        var handler = $proxy_get_handler(obj);
+        if (handler !== undefined) {
+            if (typeof handler.defineProperty === "function") {
+                handler.defineProperty($proxy_get_target(obj), key, desc);
+                return obj;
+            }
+            obj = $proxy_get_target(obj);
+        }
         // Check if property exists and is non-configurable
         var existingFlags = $obj_get_prop_flags(obj, key);
         if (existingFlags !== -1 && (existingFlags & 4) === 0) {
@@ -1113,6 +1184,13 @@ Object.defineProperty = function(obj, key, desc) {
 Object.getPrototypeOf = function(obj) { return obj.__proto__; };
 Object.setPrototypeOf = function(obj, proto) { obj.__proto__ = proto; return obj; };
 Object.getOwnPropertyDescriptor = function(obj, key) {
+        var handler = $proxy_get_handler(obj);
+        if (handler !== undefined) {
+            if (typeof handler.getOwnPropertyDescriptor === "function") {
+                return handler.getOwnPropertyDescriptor($proxy_get_target(obj), key);
+            }
+            obj = $proxy_get_target(obj);
+        }
         var flags = $obj_get_prop_flags(obj, key);
         if (flags === -1) return undefined;
         if ((flags & 8) !== 0 || (flags & 16) !== 0) {
@@ -1132,7 +1210,16 @@ Object.getOwnPropertyDescriptor = function(obj, key) {
             configurable: (flags & 4) !== 0
         };
     };
-Object.getOwnPropertyNames = function(obj) { return $obj_keys(obj); };
+Object.getOwnPropertyNames = function(obj) {
+        var handler = $proxy_get_handler(obj);
+        if (handler !== undefined) {
+            if (typeof handler.ownKeys === "function") {
+                return handler.ownKeys($proxy_get_target(obj));
+            }
+            obj = $proxy_get_target(obj);
+        }
+        return $obj_keys(obj);
+    };
 Object.create = function(proto, props) {
         var obj = {};
         obj.__proto__ = proto;
@@ -1289,7 +1376,7 @@ __RegExpProto.exec = function(str) {
     return result;
 };
 
-var RegExp = function(pattern, flags) {
+var RegExp = function RegExp(pattern, flags) {
     if (flags === undefined) flags = "";
     return $regex_compile(pattern, flags);
 };
@@ -1619,7 +1706,7 @@ __DateProto.toISOString = function() {
 };
 __DateProto.toString = function() { return $this_arg().toISOString(); };
 __DateProto.toJSON = function() { return $this_arg().toISOString(); };
-var Date = function(a, b, c, d, e, f, g) {
+var Date = function Date(a, b, c, d, e, f, g) {
     var obj = {};
     obj.__proto__ = __DateProto;
     if (a === undefined) {
@@ -1665,7 +1752,7 @@ var __SymbolProto = {
     },
     valueOf: function() { return $this_arg(); }
 };
-var Symbol = function(description) {
+var Symbol = function Symbol(description) {
     var sym = $symbol_alloc(0);
     if (description !== undefined) sym.description = "" + description;
     else sym.description = undefined;
@@ -1760,8 +1847,9 @@ var __asyncNewPromise = function(value) {
     return p;
 };
 
-// Resolve a promise. Uses __children array (child promise objects) instead of closures.
-var _promRes = function(p, value) {
+// Resolve/reject a promise. Function declarations so JsToHL puts them in the
+// same TLetRec — they are mutually recursive (_promRes calls _promRej and vice versa).
+function _promRes(p, value) {
     if (p.__state !== 1) return;
     // Thenable check: if value is a pending promise, chain it
     if (value !== null && value !== undefined && typeof value === 'object' && value.__state !== undefined) {
@@ -1796,9 +1884,9 @@ var _promRes = function(p, value) {
             }
         }
     }
-};
+}
 
-var _promRej = function(p, reason) {
+function _promRej(p, reason) {
     if (p.__state !== 1) return;
     p.__state = 2;
     p.__value = reason;
@@ -1814,7 +1902,7 @@ var _promRej = function(p, reason) {
             }
         }
     }
-};
+}
 
 _PromProto.then = function(onFulfilled, onRejected) {
     var self = $this_arg();
@@ -1865,7 +1953,7 @@ var _pendingPromise = undefined;
 var _promResolveCb = function(v) { _promRes(_pendingPromise, v); };
 var _promRejectCb = function(r) { _promRej(_pendingPromise, r); };
 
-var Promise = function(executor) {
+var Promise = function Promise(executor) {
     var p = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
     p.__proto__ = _PromProto;
     if (typeof executor === 'function') {
@@ -1987,10 +2075,37 @@ var __awaitSync = function(v) {
     return v;
 };
 
-var Function = function(a, b, c, d) {
-    // Conservative fallback while dynamic compilation is unstable.
-    // Preserve lodash/bootstrap pattern: Function("return this")() -> global object.
-    return function() { return globalThis; };
+var Function = function Function() {
+    var args = [];
+    for (var i = 0; i < arguments.length; i++) {
+        args.push(arguments[i] !== undefined ? "" + arguments[i] : "");
+    }
+    if (args.length === 0) args.push("");
+    return $dyn_compile(args);
+};
+
+// AsyncFunction: used by Alpine.js (discovered via Object.getPrototypeOf(async function(){}).constructor)
+var __AsyncFunctionProto = Object.create(Function.prototype);
+var AsyncFunction = function() {
+    var args = [];
+    for (var i = 0; i < arguments.length; i++) {
+        args.push(arguments[i] !== undefined ? "" + arguments[i] : "");
+    }
+    if (args.length === 0) args.push("");
+    var body = args[args.length - 1];
+    var params = [];
+    for (var j = 0; j < args.length - 1; j++) params.push(args[j]);
+    var src = "(async function(" + params.join(",") + ") { " + body + " })";
+    return $dyn_compile([src]);
+};
+AsyncFunction.prototype = __AsyncFunctionProto;
+__AsyncFunctionProto.constructor = AsyncFunction;
+// Patch Object.getPrototypeOf so async function closures report AsyncFunction.prototype
+var __origGetPrototypeOf = Object.getPrototypeOf;
+Object.getPrototypeOf = function(obj) {
+    var p = __origGetPrototypeOf(obj);
+    if (p === undefined && typeof obj === "function") return __FunctionProto;
+    return p;
 };
 
 function Error(msg) { this.name = "Error"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
@@ -2021,7 +2136,7 @@ Error.prototype.toString = function() {
 };
 
 // Map constructor (simple array-backed implementation)
-var Map = function(entries) {
+var Map = function Map(entries) {
     this.__keys = [];
     this.__vals = [];
     this.size = 0;
@@ -2129,7 +2244,7 @@ Map.prototype.clear = function() {
 };
 
 // Set constructor (simple array-backed implementation)
-var Set = function(items) {
+var Set = function Set(items) {
     this.__items = [];
     this.size = 0;
     if (items !== undefined && items !== null) {
@@ -2207,7 +2322,7 @@ Set.prototype.clear = function() {
 };
 
 // WeakMap (non-weak, array-backed — sufficient for correctness tests)
-var WeakMap = function(entries) {
+var WeakMap = function WeakMap(entries) {
     this.__keys = [];
     this.__vals = [];
     if (entries) {
@@ -2257,7 +2372,7 @@ WeakMap.prototype.delete = function(key) {
 };
 
 // WeakSet (non-weak, array-backed)
-var WeakSet = function(entries) {
+var WeakSet = function WeakSet(entries) {
     this.__items = [];
     if (entries) {
         for (var i = 0; i < entries.length; i++) {
@@ -2363,7 +2478,7 @@ var Reflect = {
         return true;
     },
     ownKeys: function(target) {
-        return Object.keys(target);
+        return Object.getOwnPropertyNames(target);
     },
     apply: function(target, thisArg, args) {
         return $fn_apply(target, thisArg, args);
@@ -2494,6 +2609,27 @@ __BooleanProto.__proto__ = __ObjectProto;
 __RegExpProto.__proto__ = __ObjectProto;
 __DateProto.__proto__ = __ObjectProto;
 
+// Set constructor properties on built-in prototypes
+__ObjectProto.constructor = Object;
+__ArrayProto.constructor = Array;
+__FunctionProto.constructor = Function;
+__NumberProto.constructor = Number;
+__BooleanProto.constructor = Boolean;
+__StringProto.constructor = String;
+__RegExpProto.constructor = RegExp;
+__DateProto.constructor = Date;
+
+// Set __proto__ of built-in constructors to Function.prototype
+// (so that e.g. Object instanceof Object works via Object → Function.prototype → Object.prototype)
+Object.__proto__ = __FunctionProto;
+Array.__proto__ = __FunctionProto;
+Function.__proto__ = __FunctionProto;
+Number.__proto__ = __FunctionProto;
+Boolean.__proto__ = __FunctionProto;
+String.__proto__ = __FunctionProto;
+RegExp.__proto__ = __FunctionProto;
+Date.__proto__ = __FunctionProto;
+
 // Mark all built-in prototype methods as non-enumerable (writable+configurable = 5)
 function __markNonEnum(proto) {
     var ks = $obj_keys_enum(proto);
@@ -2501,6 +2637,7 @@ function __markNonEnum(proto) {
         $obj_set_prop_flags(proto, ks[i], 5);
     }
 }
+__markNonEnum(__ObjectProto);
 __markNonEnum(__ArrayProto);
 __markNonEnum(__StringProto);
 __markNonEnum(__NumberProto);
@@ -2583,6 +2720,8 @@ $context_set("type_error_null", __TypeErrorNullObj);
 $context_set("type_error_undefined", __TypeErrorUndefinedObj);
 
 // Wire constructor.prototype links
+Function.prototype = __FunctionProto;
+__FunctionProto.constructor = Function;
 RegExp.prototype = __RegExpProto;
 
 // globalThis aliases

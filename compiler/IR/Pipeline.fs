@@ -81,12 +81,16 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
     let sw = System.Diagnostics.Stopwatch.StartNew()
+    eprintfn "[cps] hlToCore start..."
     let core = HLToCore.convert m
     let t1 = sw.ElapsedMilliseconds
+    eprintfn "[cps] hlToCore done in %dms, closureConvert start..." t1
     let core = ClosureConvert.convert core
     let t2 = sw.ElapsedMilliseconds
+    eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1)
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
+    eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
 
     // Compile each function (may be empty when functions come through Main via LetRec)
     let functions = cfg.Functions |> List.mapi (fun i f ->

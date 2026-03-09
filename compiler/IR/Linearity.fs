@@ -692,7 +692,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
             let laddr = linearizeValue curCtx addr
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "calli"
-            let terminal = LClosureCall(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))
+            let terminal = LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))
             applyStack terminal curStack
 
         | CpsAppClosure(closure, args, cont) ->

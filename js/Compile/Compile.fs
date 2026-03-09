@@ -56,49 +56,33 @@ let getHeapStateBase () = readCtx(int ContextOffsets.HeapBase)
 /// Get allocation pointer from context (JIT's current allocPtr)
 let getHeapStateAllocPtr () = readCtx(int ContextOffsets.AllocPtr)
 
-/// Shape table for IC slow path (native memory, growable)
+/// Shape table for IC slow path (native memory, mmap-backed)
 /// Each shape entry is ShapeBlockSize bytes.
 /// Overflow blocks for shapes with >30 properties are allocated from the same table.
-let mutable private shapeCapacity = 2048
-let mutable private shapeTableBase =
-    let size = shapeCapacity * ShapeDescriptorSize
-    let p = Marshal.AllocHGlobal(size)
-    for i in 0..size-1 do Marshal.WriteByte(p + nativeint i, 0uy)
-    int64 p
+///
+/// Uses mmap with a large virtual reservation (1GB = 262144 entries) so the base address
+/// is stable and runtime shape creation never overflows. Only touched pages use physical memory.
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private shapeTableMmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
 
-/// Ensure shape table has capacity for at least `needed` entries
+[<DllImport("libc", EntryPoint = "munmap", SetLastError = true)>]
+extern int private shapeTableMunmap(nativeint addr, unativeint length)
+
+let private shapeTableReservationSize = 1024L * 1024L * 1024L  // 1GB
+let private shapeTableMaxEntries = int (shapeTableReservationSize / int64 ShapeDescriptorSize)
+
+let mutable private shapeCapacity = shapeTableMaxEntries
+let mutable private shapeTableBase =
+    let ptr = shapeTableMmap(nativeint 0, unativeint shapeTableReservationSize, 1 ||| 2, 0x02 ||| 0x20, -1, 0L) // PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS
+    if ptr = nativeint -1 then
+        failwithf "Shape table mmap failed: %d" (Marshal.GetLastWin32Error())
+    int64 ptr
+
+/// Ensure shape table has capacity for at least `needed` entries.
+/// With mmap backing, this is effectively a no-op (virtual reservation is 1GB).
 let ensureShapeCapacity (needed: int) =
     if needed > shapeCapacity then
-        let oldBase = shapeTableBase
-        let oldSize = shapeCapacity * ShapeDescriptorSize
-        let oldCap = shapeCapacity
-        while needed > shapeCapacity do
-            shapeCapacity <- shapeCapacity * 2
-        let newSize = shapeCapacity * ShapeDescriptorSize
-        let newBase = Marshal.AllocHGlobal(newSize)
-        for i in 0..newSize-1 do Marshal.WriteByte(newBase + nativeint i, 0uy)
-        // Copy old data
-        let oldBasePtr = nativeint oldBase
-        for i in 0..oldSize-1 do
-            Marshal.WriteByte(newBase + nativeint i, Marshal.ReadByte(oldBasePtr + nativeint i))
-        // Fix up overflow block pointers (absolute addresses into old table → new table)
-        // Overflow links are at offset (16 + 254*16 = 4080) in each 4096-byte block,
-        // identified by SlotIndex sentinel 0xFFFF at offset 4088.
-        let delta = int64 newBase - oldBase
-        let linkSlotOffset = Marshal.SizeOf<ShapeHeader>() + MaxPropsPerBlock * Marshal.SizeOf<PropDescriptor>()
-        let sentinelOffset = linkSlotOffset + int (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
-        for i in 0 .. oldCap - 1 do
-            let entryBase = newBase + nativeint (i * ShapeDescriptorSize)
-            let sentinel = Marshal.ReadInt32(entryBase + nativeint sentinelOffset)
-            if sentinel = 0xFFFF then
-                let linkAddr = entryBase + nativeint linkSlotOffset
-                let oldPtr = Marshal.ReadInt64(linkAddr)
-                if oldPtr >= oldBase && oldPtr < oldBase + int64 oldSize then
-                    Marshal.WriteInt64(linkAddr, oldPtr + delta)
-        Marshal.FreeHGlobal(oldBasePtr)
-        shapeTableBase <- int64 newBase
-        // Update context pointer so JIT code picks up new base
-        writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
+        failwithf "Shape table exhausted: %d entries needed (max %d)" needed shapeCapacity
 
 /// Cache of property name → heap string tagged value (avoids re-allocating)
 /// These are allocated early on the heap and treated as permanent (never collected).
@@ -269,17 +253,44 @@ let mutable private lazyDeferredBytes = 0
 let mutable private lazyDeferredModules = 0
 let mutable private lazyCompilations = 0
 let mutable private lastMainModuleCodeSize = 0
+let mutable lastCodeBase : int64 = 0L
+let mutable lastLabelOffsets : Map<string, int> = Map.empty
+let allCodeBlocks = System.Collections.Generic.List<int64 * int * Map<string,int>>()
+
+/// Find the function label that contains a given absolute address
+let findLabelForAddress (addr: int64) =
+    let mutable bestLabel = ""
+    let mutable bestBlockBase = 0L
+    let mutable bestOffset = -1
+    let mutable bestDelta = 0
+    for (codeBase, codeSize, labels) in allCodeBlocks do
+        let offset = int (addr - codeBase)
+        if offset >= 0 && offset < codeSize then
+            for KeyValue(label, labelOff) in labels do
+                if labelOff <= offset && labelOff > bestOffset then
+                    bestLabel <- label
+                    bestOffset <- labelOff
+                    bestBlockBase <- codeBase
+                    bestDelta <- offset - labelOff
+    if bestLabel <> "" then Some (bestLabel, bestBlockBase, bestOffset, bestDelta)
+    else None
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type IndirectCallValidatorDelegate = delegate of int64 -> int64
 
 let mutable private indirectCallValidatorDelegate: IndirectCallValidatorDelegate = null
+let mutable private indirectCallGCHandle: System.Runtime.InteropServices.GCHandle = Unchecked.defaultof<_>
 
+let mutable private nullTargetCount = 0
 let private indirectCallValidatorImpl (target: int64) : int64 =
     // Reject NULL (0) targets to prevent SIGSEGV from calling address 0.
-    // Callers get undefined (RAX=3) instead of crashing.
+    // The caller's badLbl now throws TypeError (matching V8 behavior).
     if target = 0L then
-        eprintfn "[validator] REJECTED null target"
+        nullTargetCount <- nullTargetCount + 1
+        if nullTargetCount <= 3 then
+            eprintfn "[validator] REJECTED null target #%d" nullTargetCount
+        elif nullTargetCount % 1000 = 0 then
+            eprintfn "[validator] null target count: %d" nullTargetCount
         0L
     else 1L
 
@@ -287,6 +298,7 @@ let private configureIndirectCallSafety (jit: JitCompiler) =
     configureIndirectCallGuard (int64 jit.ExecBase) (int64 jit.ExecBase + int64 jit.RegionSize)
     if obj.ReferenceEquals(indirectCallValidatorDelegate, null) then
         indirectCallValidatorDelegate <- IndirectCallValidatorDelegate(indirectCallValidatorImpl)
+        indirectCallGCHandle <- System.Runtime.InteropServices.GCHandle.Alloc(indirectCallValidatorDelegate)
     let validatorPtr = Marshal.GetFunctionPointerForDelegate(indirectCallValidatorDelegate)
     configureIndirectCallValidator (int64 validatorPtr)
 
@@ -360,9 +372,12 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let gc1b = System.GC.CollectionCount(1)
         let gc2b = System.GC.CollectionCount(2)
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        eprintfn "[compile-main] stage=cps"
+        let cpsCountBefore = Js.IR.CpsEmit.getCpsCounter()
+        eprintfn "[compile-main] stage=cps (counter=%d)" cpsCountBefore
         let cpsProg = compileModuleToCps prog
+        let cpsCountAfter = Js.IR.CpsEmit.getCpsCounter()
         let t1 = sw.ElapsedMilliseconds
+        eprintfn "[compile-main] cps done (counter=%d, delta=%d)" cpsCountAfter (cpsCountAfter - cpsCountBefore)
         eprintfn "[compile-main] stage=linearity"
         let linearProg = Linearity.linearizeProgram cpsProg
         let t2 = sw.ElapsedMilliseconds
@@ -388,6 +403,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
         let codeBase = jit.WriteCode(code)
+        lastCodeBase <- int64 codeBase
+        lastLabelOffsets <- labelOffsets
+        allCodeBlocks.Add(int64 codeBase, code.Length, labelOffsets)
+        eprintfn "[code-base] 0x%X (size=%d)" (int64 codeBase) code.Length
         // Patch FuncTable entries with absolute function addresses
         // JsToHL closure funcTable entries
         let funcTableIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
@@ -2242,6 +2261,145 @@ let registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryD
     registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
 
 // ============================================================================
+// Float-to-String Managed Trampoline (ECMA-262 Number::toString)
+// ============================================================================
+
+/// Format a float64 as a JS number string per ECMA-262 §7.1.12.1
+let jsDoubleToString (d: float) : string =
+    if Double.IsNaN(d) then "NaN"
+    elif Double.IsPositiveInfinity(d) then "Infinity"
+    elif Double.IsNegativeInfinity(d) then "-Infinity"
+    elif d = 0.0 then "0"
+    else
+        let isNeg = d < 0.0
+        let absVal = abs d
+        // Get shortest round-trip representation from .NET (Grisu3/Ryu on .NET 5+)
+        let repr = absVal.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+        // Parse .NET representation to extract digits and decimal position
+        let mutable digits = ""
+        let mutable n = 0 // decimal position (ECMA-262 'n')
+        let eIdx = repr.IndexOf('E')
+        if eIdx >= 0 then
+            let mantissa = repr.Substring(0, eIdx)
+            let expPart = repr.Substring(eIdx + 1)
+            let exp = Int32.Parse(expPart)
+            let dotIdx = mantissa.IndexOf('.')
+            if dotIdx >= 0 then
+                digits <- mantissa.Replace(".", "")
+                n <- dotIdx + exp
+            else
+                digits <- mantissa
+                n <- mantissa.Length + exp
+        else
+            let dotIdx = repr.IndexOf('.')
+            if dotIdx >= 0 then
+                digits <- repr.Replace(".", "")
+                n <- dotIdx
+            else
+                digits <- repr
+                n <- repr.Length
+        // Strip leading zeros (adjusting n)
+        let mutable startIdx = 0
+        while startIdx < digits.Length - 1 && digits.[startIdx] = '0' do
+            startIdx <- startIdx + 1
+        if startIdx > 0 then
+            digits <- digits.Substring(startIdx)
+            n <- n - startIdx
+        // Strip trailing zeros
+        let mutable endIdx = digits.Length
+        while endIdx > 1 && digits.[endIdx - 1] = '0' do
+            endIdx <- endIdx - 1
+        if endIdx < digits.Length then
+            digits <- digits.Substring(0, endIdx)
+        let k = digits.Length
+        // Apply ECMA-262 formatting rules
+        let result =
+            if k <= n && n <= 21 then
+                // Integer with trailing zeros
+                digits + String('0', n - k)
+            elif 0 < n && n < k then
+                // Decimal point within digits
+                digits.Substring(0, n) + "." + digits.Substring(n)
+            elif 0 < n && n <= 21 then
+                // n = k, just the digits (integer, no trailing zeros needed beyond k<=n case)
+                digits
+            elif -6 < n && n <= 0 then
+                // 0.000...digits
+                "0." + String('0', -n) + digits
+            elif k = 1 then
+                // Single digit with exponent
+                digits + "e" + (if n - 1 >= 0 then "+" else "") + string (n - 1)
+            else
+                // Multiple digits with exponent
+                string digits.[0] + "." + digits.Substring(1) + "e" + (if n - 1 >= 0 then "+" else "") + string (n - 1)
+        if isNeg then "-" + result else result
+
+/// Managed callback for float-to-string. Receives absolute pointer to a HeapNumber,
+/// returns absolute pointer to a JIT heap string allocated in the young-gen heap.
+/// The trampoline saves R12 (alloc ptr) to context before calling this, and reloads after.
+let private numToStrCallback (absFloatPtr: int64) : int64 =
+    try
+        // Read float64 bits from offset 4 (after packed header)
+        let bits = Marshal.ReadInt64(nativeint absFloatPtr + 4n)
+        let d = BitConverter.Int64BitsToDouble(bits)
+        let s = jsDoubleToString d
+        // Allocate in young-gen heap via context's AllocPtr (synced from R12 by trampoline)
+        let allocPtr = Js.Runtime.Context.readCtx (int ContextOffsets.AllocPtr)
+        let numCodeUnits = s.Length
+        let headerSize = 4  // uniform header
+        let dataSize = numCodeUnits * 2  // UTF-16
+        let totalSize = headerSize + dataSize
+        let aligned = (totalSize + 7) &&& ~~~7
+        // Write string header: [tag:8=1][magic:8=0x42][length:16=numCodeUnits]
+        let header = 1 ||| 0x4200 ||| (numCodeUnits <<< 16)
+        Marshal.WriteInt32(allocPtr, header)
+        // Write UTF-16 code units at offset 4
+        for i = 0 to numCodeUnits - 1 do
+            Marshal.WriteInt16(allocPtr + nativeint (4 + i * 2), int16 s.[i])
+        // Bump alloc ptr in context (trampoline will reload R12 from this)
+        let newAllocPtr = allocPtr + nativeint aligned
+        Js.Runtime.Context.writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
+        int64 allocPtr
+    with ex ->
+        eprintfn "[numToStr] ERROR: %s\n%s" ex.Message ex.StackTrace
+        // Fallback: return "NaN" allocated in permanent space
+        int64 (Js.Runtime.Heap.get().AllocPermanentString("NaN"))
+
+/// Keep delegate alive to prevent GC collection
+let mutable private numToStrDelegate: DomUnaryDelegate = null
+
+/// Address of the native trampoline for float-to-string
+let mutable numToStrTrampolineAddr: int64 = 0L
+
+/// Create native trampoline for float-to-string.
+/// Adapts from JIT calling convention (arg on stack) to managed (arg in rdi).
+let initNumToStrTrampoline (jit: JitCompiler) =
+    numToStrDelegate <- DomUnaryDelegate(numToStrCallback)
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(numToStrDelegate)
+    let buf = CodeBuffer()
+    // Entry: [rsp+0] = return address, [rsp+8] = arg1 (absFloatPtr)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    // Read arg from stack: [rbx+16] = arg1 (skip saved rbx + return addr)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    // Save alloc ptr (R12) to context so managed code can read/update it
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    // Align stack for managed call
+    buf.Emit(andImm32 Reg.RSP -16)
+    // Call managed delegate
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    // Reload alloc ptr from context (managed code may have bumped it)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // Restore stack and return
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    let addr = jit.WriteCode(buf.ToArray())
+    numToStrTrampolineAddr <- int64 addr
+
+// ============================================================================
 // JsCall-Convention Trampolines (for BridgeClass methods called as closures)
 // ============================================================================
 
@@ -2719,21 +2877,6 @@ let private readJsString (v: int32) : string =
 /// Reads string elements, builds "(function(p1,...){body})", compiles+runs, returns closure.
 let private dynCompileCallback (argsVal: int64) : int64 =
     try
-        eprintfn "[dyn_compile] callback args=0x%X" argsVal
-        // Safety fallback: dynamic code generation is currently unstable in large
-        // workloads (e.g. lodash bootstrap). Return a fresh no-op closure
-        // via a precompiled factory (avoid compiling from within callback).
-        match dynCompileNoopFactory with
-        | Some factory ->
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            let result = factory.Invoke(contextPtr)
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            eprintfn "[dyn_compile] returning noop closure=0x%X" result
-            result
-        | _ ->
-            eprintfn "[dyn_compile] noop factory missing; returning undefined"
-            int64 Js.Value.Tagged.jsUndefined
-        (*
         let mutable v = int32 argsVal
         let tag = v &&& 7
         if tag <> 0 || v = 0 then
@@ -2759,6 +2902,8 @@ let private dynCompileCallback (argsVal: int64) : int64 =
                 | Some jit, Some compile ->
                     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
                     let func = getOrCompileDynamic jit compile source
+                    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+                    ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 512)
                     let result = func.Invoke(contextPtr)
                     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
                     result
@@ -2766,12 +2911,12 @@ let private dynCompileCallback (argsVal: int64) : int64 =
             else
                 int64 Js.Value.Tagged.jsUndefined
         else
-        // Array: header is 4 bytes [heapTag:16|length:16], elements at offset 4
+        // Array: header is 4 bytes [heapTag:16|length:16], elements at offset 8 (skip companion)
         let header = Marshal.ReadInt32(absPtr)
         let arrLen = (header >>> 16) &&& 0xFFFF
         let strings = Array.zeroCreate arrLen
         for i = 0 to arrLen - 1 do
-            let elemVal = Marshal.ReadInt32(absPtr + nativeint (4 + i * 4))
+            let elemVal = Marshal.ReadInt32(absPtr + nativeint (8 + i * 4))
             if elemVal &&& 7 = 0 && elemVal <> 0 then
                 let elemAbs = nativeint (Js.Value.Tagged.heapAbsolute elemVal)
                 let elemTag = Marshal.ReadByte(elemAbs)
@@ -2789,11 +2934,12 @@ let private dynCompileCallback (argsVal: int64) : int64 =
         | Some jit, Some compile ->
             Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
             let func = getOrCompileDynamic jit compile source
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 512)
             let result = func.Invoke(contextPtr)
             Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
             result
         | _ -> int64 Js.Value.Tagged.jsUndefined
-        *)
     with ex ->
         eprintfn "[dyn_compile] EXCEPTION: %s" ex.Message
         int64 Js.Value.Tagged.jsUndefined
@@ -2866,6 +3012,12 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // Save callee-saved RBX, use it to remember original RSP
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+
+    // Diagnostic: save return address [RBX+8] to diagBuf
+    let diagBufAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 8y)  // RCX = return address
+    buf.Emit(X64.movImm64 Reg.RDX diagBufAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)           // *diagBuf = return address
 
     // --- Phase 1: Choose pre-built TypeError object by input tag ---
     let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
@@ -2972,20 +3124,17 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
-/// Like compileWithBuiltinAccess but skips rewriteBuiltins.
+/// Uses compileWithFunctions for lazy compilation support (needed for large libraries like react-dom).
 let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
-    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
-    let ast = parse source
-    let prog = compileProgramToIR ast
     if useBaselineJIT then
+        let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+        Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+        let ast = parse source
+        let prog = compileProgramToIR ast
         let addr = compileBaselineToMachineCode jit prog
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
-        let backend = X64Backend() :> IBackend
-        syncShapeTable()
-        let addr = compileProgramToMachineCode backend jit prog
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+        compileWithFunctions jit source
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
@@ -3035,7 +3184,28 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
     let builtins = getBuiltinRegistry()
     let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    eprintfn "[ic-slow-path] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
+    for f in lowProg.Functions do
+        eprintfn "[ic-func] name='%s' params=%d" f.Name f.Params
     let baseAddr = jit.WriteCode(code)
+    eprintfn "[ic-slow-path] baseAddr = 0x%X, size = %d" baseAddr code.Length
+
+    // Dump IC slow path function labels only
+    let sortedLabels = labels |> Map.toList |> List.sortBy snd
+    let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || name = "ic_slow_get$1" || name.StartsWith("scanComp"))
+    for (name, offset) in funcLabels do
+        eprintfn "[ic-func-label] %s @ +0x%X (%d)" name offset offset
+    eprintfn "[ic-labels] total=%d, first 3: %A, last 3: %A" sortedLabels.Length (sortedLabels |> List.take (min 3 sortedLabels.Length)) (sortedLabels |> List.rev |> List.take (min 3 sortedLabels.Length))
+    // Hex dump at ic_slow_get entry — dump 512 bytes to see full prologue
+    let icSlowGetOff = match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with Some o -> o | None -> 0
+    eprintfn "[ic-crash] ic_slow_get offset=0x%X, code size=%d, remaining after entry=%d" icSlowGetOff code.Length (code.Length - icSlowGetOff)
+    // Count sub rsp, 0x1000 (48 81 EC 00 10 00 00) in prologue region
+    let mutable subCount = 0
+    for i in icSlowGetOff .. min (icSlowGetOff + 2000) (code.Length - 7) do
+        if code.[i] = 0x48uy && code.[i+1] = 0x81uy && code.[i+2] = 0xECuy &&
+           code.[i+3] = 0x00uy && code.[i+4] = 0x10uy && code.[i+5] = 0x00uy && code.[i+6] = 0x00uy then
+            subCount <- subCount + 1
+    eprintfn "[ic-prologue] Found %d occurrences of 'sub rsp, 0x1000' in first 2000 bytes" subCount
 
     match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with
     | Some offset ->
@@ -3062,7 +3232,39 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let builtins = getBuiltinRegistry()
     let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    eprintfn "[obj_set_prop] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
+    for f in lowProg.Functions do
+        eprintfn "[obj_set_prop-func] name='%s' params=%d" f.Name f.Params
+    let sortedLabels = labels |> Map.toList |> List.sortBy snd
+    // Find labels around crash offset 0x191E
+    let crashOffset = 0x191E
+    let nearLabels = sortedLabels |> List.filter (fun (_, off) -> off >= crashOffset - 200 && off <= crashOffset + 200)
+    eprintfn "[obj_set_prop-crash-area] labels near offset 0x%X:" crashOffset
+    for (name, off) in nearLabels do
+        eprintfn "  %s @ +0x%X (%d)" name off off
+    // Also find the label that contains the crash offset (biggest label offset <= crashOffset)
+    let containingLabel = sortedLabels |> List.filter (fun (_, off) -> off <= crashOffset) |> List.tryLast
+    let nextLabel = sortedLabels |> List.tryFind (fun (_, off) -> off > crashOffset)
+    match containingLabel with
+    | Some (name, off) -> eprintfn "[obj_set_prop-crash] containing label: %s @ +0x%X, crash is +%d bytes into this block" name off (crashOffset - off)
+    | None -> eprintfn "[obj_set_prop-crash] no containing label found"
+    match nextLabel with
+    | Some (name, off) -> eprintfn "[obj_set_prop-crash] next label: %s @ +0x%X (%d bytes after crash)" name off (off - crashOffset)
+    | None -> ()
+    // Write binary to disk for disassembly
+    let crashDumpPath = "/tmp/obj_set_prop_code.bin"
+    System.IO.File.WriteAllBytes(crashDumpPath, code)
+    eprintfn "[obj_set_prop] wrote %d bytes to %s" code.Length crashDumpPath
+    // Dump ALL labels sorted by offset, grouped around crash
+    let labelsBeforeCrash = sortedLabels |> List.filter (fun (_, off) -> off >= crashOffset - 500 && off <= crashOffset + 100)
+    for (name, off) in labelsBeforeCrash do
+        eprintfn "[obj_set_prop-label-near] %s @ +0x%X (%d)" name off off
+    // Dump ALL function entry labels
+    let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || lowProg.Functions |> List.exists (fun f -> f.Name = name))
+    for (name, offset) in funcLabels do
+        eprintfn "[obj_set_prop-func-label] %s @ +0x%X (%d)" name offset offset
     let baseAddr = jit.WriteCode(code)
+    eprintfn "[obj_set_prop] baseAddr = 0x%X, size = %d" baseAddr code.Length
     match labels |> Map.tryFind (Id.toLabel (Id.gen "obj_set_prop")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
@@ -3951,6 +4153,10 @@ let initHeapState () =
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     // Initialize console output buffer
     Js.Runtime.Context.initConsoleOutput()
+    // Pin UCD trie data and store pointer in context for JIT regex unicode support
+    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
+    // Float-to-string trampoline (may be 0 if not yet initialized; set by Program.fs after initNumToStrTrampoline)
+    writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
 
 /// Initialize heap state for a specific tab's heap and shape table.
 /// Used by JsTabContext to set up a new tab's context without affecting global state.
@@ -3972,6 +4178,8 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     Js.Runtime.Context.initConsoleOutput()
+    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
+    writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.
@@ -4004,7 +4212,7 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     let mutable result = 0L
     let thread = System.Threading.Thread(
         (fun () -> result <- func.Invoke(contextPtr)),
-        8 * 1024 * 1024)  // 8 MB stack
+        64 * 1024 * 1024)  // 64 MB stack
     thread.Start()
     thread.Join()
     let result = result

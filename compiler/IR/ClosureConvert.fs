@@ -18,7 +18,7 @@ open Js.IR.Ident
 
 module C = Js.IR.Core
 
-let private traceCC = false
+let private traceCC = System.Environment.GetEnvironmentVariable("TRACE_CC") <> null
 
 // ============================================================================
 // Fresh name generator
@@ -159,7 +159,11 @@ let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
     | C.TBlock body | C.TLoop body -> mutatedVarsTerm body
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
     | C.TLetRec(funs, body) ->
-        let funMuts = funs |> List.fold (fun acc f -> Set.union acc (mutatedVarsTerm f.Body)) Set.empty
+        let funMuts = funs |> List.fold (fun acc f ->
+            let paramBound = Set.ofList f.Params
+            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+            let localBound = Set.union paramBound restBound
+            Set.union acc (Set.difference (mutatedVarsTerm f.Body) localBound)) Set.empty
         Set.union funMuts (mutatedVarsTerm body)
     | C.TTry(body, _, handler) -> Set.union (mutatedVarsTerm body) (mutatedVarsTerm handler)
     | C.TAwait(_, _, _, k) -> mutatedVarsTerm k
@@ -532,7 +536,12 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
                 match Map.tryFind boxName ctx.EnvVars with
                 | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
                 | None -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
-            | None -> C.SSet(v, rewriteExpr ctx e)
+            | None ->
+                // Check if target is a closure variable (LetRec function name with closure).
+                // Without this, reads go through closure var but writes bypass it.
+                match Map.tryFind v ctx.ClosureVars with
+                | Some closVar -> C.SSet(closVar, rewriteExpr ctx e)
+                | None -> C.SSet(v, rewriteExpr ctx e)
     | C.SDo e -> C.SDo(rewriteExpr ctx e)
     | C.SStore(w, ptr, v) -> C.SStore(w, rewriteExpr ctx ptr, rewriteExpr ctx v)
     | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(rewriteExpr ctx obj, prop, rewriteExpr ctx v)
@@ -549,7 +558,9 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
 let rec private preSibExpr (m: Map<Ident, C.Var>) (e: C.Expr) : C.Expr =
     match e with
     | C.EFuncAddr name ->
-        match Map.tryFind name m with Some v -> C.EVar v | None -> e
+        match Map.tryFind name m with
+        | Some v -> C.EVar v
+        | None -> e
     | C.ECall(C.EFuncAddr name, args) when Map.containsKey name m ->
         C.EClosureCall(C.EVar(Map.find name m), List.map (preSibExpr m) args)
     | C.ECall(f, args) -> C.ECall(preSibExpr m f, List.map (preSibExpr m) args)
@@ -574,7 +585,9 @@ let private preSibStmt (m: Map<Ident, C.Var>) (s: C.Stmt) : C.Stmt =
     let r = preSibExpr m
     match s with
     | C.SLet(v, e) -> C.SLet(v, r e)
-    | C.SSet(v, e) -> C.SSet(v, r e)
+    | C.SSet(v, e) ->
+        let v' = match Map.tryFind v m with Some closVar -> closVar | None -> v
+        C.SSet(v', r e)
     | C.SDo e -> C.SDo(r e)
     | C.SStore(w, p, v) -> C.SStore(w, r p, r v)
     | C.SJsPropSet(o, p, v) -> C.SJsPropSet(r o, p, r v)
@@ -646,7 +659,21 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         // the guard (both closures share the branch-allocated box).
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
         let thn' = rewriteTerm ctx thn
-        let els' = rewriteTerm ctx els
+        // Propagate boxing decisions from then-branch to else-branch context
+        // (same pattern as TSeqTerm). Without this, assignments to captured
+        // variables in the else branch use unboxed slots while reads elsewhere
+        // use boxed slots.
+        let elsCtx =
+            if ctx.BoxAccum.Count > savedKeys.Count then
+                let mutable newBoxed = ctx.BoxedVars
+                let mutable anyNew = false
+                for kv in ctx.BoxAccum do
+                    if not (Map.containsKey kv.Key newBoxed) then
+                        newBoxed <- Map.add kv.Key kv.Value newBoxed
+                        anyNew <- true
+                if anyNew then { ctx with BoxedVars = newBoxed } else ctx
+            else ctx
+        let els' = rewriteTerm elsCtx els
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (savedKeys.Contains kv.Key) then
@@ -656,14 +683,10 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         else
             let hoistStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
                 C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
-            C.TSeq(hoistStmts, C.TIf(rewriteExpr ctx cond, thn', els'))
+            C.TSeq(hoistStmts, C.TIf(rewriteExpr elsCtx cond, thn', els'))
     | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
     | C.TLoop body ->
         // Track box allocations created inside the loop body.
-        // If a TLetRec inside the body boxes a variable, the AllocBox must be
-        // hoisted BEFORE the loop (not inside it) so:
-        //   1. The box is allocated once, not every iteration
-        //   2. The loop condition and all body code read/write through the box
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
         let body' = rewriteTerm ctx body
         let newBoxEntries =
@@ -673,17 +696,28 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         if newBoxEntries.IsEmpty then
             C.TLoop(body')
         else
-            // New boxing was introduced inside the loop. We need to:
-            // 1. Hoist AllocBox before the loop
-            // 2. Re-process the body with updated BoxedVars so ALL references
-            //    (including the loop condition) go through the box
+            // Partition: variables defined inside the loop body (block-scoped const/let)
+            // need a fresh box per iteration. Variables defined outside (var) get one box
+            // hoisted before the loop.
+            let loopBodyDefs = definedVarsTerm body
+            let (loopLocalEntries, outerEntries) =
+                newBoxEntries |> List.partition (fun (origVar, _) -> Set.contains origVar loopBodyDefs)
+            // Re-process body with ALL boxed vars in context
             let updatedCtx =
                 newBoxEntries |> List.fold (fun c (origVar, boxName) ->
                     { c with BoxedVars = Map.add origVar boxName c.BoxedVars }) ctx
             let body'' = rewriteTerm updatedCtx body
-            let hoistStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+            // Per-iteration box allocations go at the start of the loop body
+            let perIterAllocs = loopLocalEntries |> List.map (fun (_, boxName) ->
+                C.SLet(boxName, C.EAllocBox(C.EUndefined)))
+            let bodyWithPerIter =
+                if perIterAllocs.IsEmpty then body''
+                else C.TSeq(perIterAllocs, body'')
+            // Outer box allocations are hoisted before the loop
+            let hoistStmts = outerEntries |> List.map (fun (origVar, boxName) ->
                 C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
-            C.TSeq(hoistStmts, C.TLoop(body''))
+            if hoistStmts.IsEmpty then C.TLoop(bodyWithPerIter)
+            else C.TSeq(hoistStmts, C.TLoop(bodyWithPerIter))
     | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr ctx))
     | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (rewriteExpr ctx))
     | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr ctx))
@@ -755,8 +789,21 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             let siblingInfo =
                 neededSiblingCaptures |> List.map (fun (name, captures) ->
                     let closVar = ctx.Gen.FreshCapturable(Ident.name name + "_sib")
-                    let captureExprs = captures |> List.map (resolveForCapture ctx)
-                    (name, closVar, C.SLet(closVar, C.EMakeClosure(name, captureExprs))))
+                    // Prefer loading from sibling closure box (preserves identity) over
+                    // creating a fresh EMakeClosure (which produces a different object
+                    // whose .prototype lacks methods set on the original).
+                    let expr =
+                        match Map.tryFind name ctx.SiblingClosureBoxSlots with
+                        | Some slot when ctx.IsEscaping ->
+                            C.ELoadBox(C.EEnvGet slot)
+                        | _ ->
+                        match Map.tryFind name ctx.SiblingClosureBoxVars with
+                        | Some boxVar ->
+                            C.ELoadBox(C.EVar boxVar)
+                        | None ->
+                            let captureExprs = captures |> List.map (resolveForCapture ctx)
+                            C.EMakeClosure(name, captureExprs)
+                    (name, closVar, C.SLet(closVar, expr)))
             let nameToVar =
                 siblingInfo |> List.fold (fun acc (name, closVar, _) ->
                     Map.add name closVar acc) Map.empty
@@ -852,11 +899,16 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
     // Iterate to fixed point: promoting a non-escaping function to escaping may introduce
     // new boxed variables, which may require promoting more functions.
     let allMutated =
-        let funMuts = funs |> List.fold (fun acc f -> Set.union acc (mutatedVarsTerm f.Body)) Set.empty
+        let funMuts = funs |> List.fold (fun acc f ->
+            let paramBound = Set.ofList f.Params
+            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+            let localBound = Set.union paramBound restBound
+            Set.union acc (Set.difference (mutatedVarsTerm f.Body) localBound)) Set.empty
         let localMuts = Set.union funMuts (mutatedVarsTerm body)
         // Include mutations from the enclosing scope so that sibling TLetRec groups
         // that capture the same variable both see it as mutated (shared mutable closure).
-        Set.union localMuts ctx.ScopeMutations
+        let result = Set.union localMuts ctx.ScopeMutations
+        result
 
     let parentBoxedNames = ctx.BoxedVars |> Map.toList |> List.map fst |> Set.ofList
 

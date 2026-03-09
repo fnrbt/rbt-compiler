@@ -182,6 +182,10 @@ module ContextOffsets =
     let ProxyTarget = 304L
     let ProxyPropKey = 312L
     let ProxyReceiver = 320L
+    // Unicode Character Database (pinned pointer to ucd.dat bytes)
+    let UcdBaseAddr = 328L
+    // Float-to-string managed trampoline address
+    let NumToStrFuncPtr = 336L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -198,7 +202,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 328
+let ContextSize = 344
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.
@@ -277,23 +281,15 @@ let initConsoleOutput () =
 
 /// Flush console output buffer: returns output string and resets position
 let flushConsoleOutput () : string option =
-    eprintfn "[flush] entering, contextPtr=0x%X" (int64 contextPtr)
     let pos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
-    eprintfn "[flush] pos=%d" pos
     if pos > 0L then
         let len = int pos
-        eprintfn "[flush] allocating %d bytes" len
         let bytes = Array.zeroCreate<byte> len
-        eprintfn "[flush] copying from 0x%X" (int64 consoleOutputPtr)
         Marshal.Copy(consoleOutputPtr, bytes, 0, len)
-        eprintfn "[flush] decoding"
         let output = System.Text.Encoding.UTF8.GetString(bytes, 0, len)
-        eprintfn "[flush] resetting pos"
         Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
-        eprintfn "[flush] done, len=%d" output.Length
         Some output
     else
-        eprintfn "[flush] nothing to flush"
         None
 
 let readCtx (offset: int) : nativeint = Marshal.ReadIntPtr(contextPtr + nativeint offset)

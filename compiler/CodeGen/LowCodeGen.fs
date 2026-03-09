@@ -103,7 +103,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 328
+let contextSize = 344
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -112,6 +112,8 @@ let mutable private indirectCallGuardEnd = 0L
 let mutable private indirectCallValidatorAddr = 0L
 let mutable private guardLabelCounter = 0
 let mutable private icGetCounter = 0
+/// Map from IC data address to property hash (for diagnostics)
+let icPropHashes = System.Collections.Generic.Dictionary<int64, int64>()
 let mutable private diagLetHeapLoad = 0
 let mutable private diagHeapStore = 0
 let mutable private diagLetAllocPtr = 0
@@ -216,6 +218,16 @@ let setTypeErrorThrow (addr: int64) = typeErrorThrowAddr <- addr
 
 /// Get the TypeError throw stub address
 let getTypeErrorThrow () = typeErrorThrowAddr
+
+/// Diagnostic: pinned buffer where typeErrorThrow writes its return address
+/// Layout: [0:8] return address, [8:8] property hash
+let typeErrorDiagBuf = Marshal.AllocHGlobal(16)
+do Marshal.WriteInt64(typeErrorDiagBuf, 0L); Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
+
+/// Read the last TypeError return address (for debugging)
+let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagBuf)
+/// Read the last TypeError property hash (for debugging)
+let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
 
 /// fn_apply builtin address (for calling getter functions from IC accessor path)
 let mutable private fnApplyAddr : int64 = 0L
@@ -564,6 +576,28 @@ let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
 
     // Return prologue and stack offset after params
     (prologue, localParamsBase - declaredParams * 8)
+
+/// Generate a call from JIT code to a managed trampoline.
+/// Saves all allocatable registers, syncs R12 to context, pushes the arg
+/// (must be last on stack for trampoline's [rbx+16] convention), calls it,
+/// reloads R12, and restores registers. Result in RAX (untouched by pops).
+let private genManagedCall (ctx: AllocCtx) (arg: LowIR.Atom) (ctxFieldOffset: int) : S =
+    seqList [
+        // Save allocatable regs (R8-R11, RSI, RDI, R13)
+        yield! allocatableRegs |> List.map (fun r -> Instr(X64.push r))
+        storeContextField 0 allocPtrReg             // sync R12 to ctx.AllocPtr
+        // Push arg LAST so trampoline reads it at [rbx+16]
+        loadAtomTo ctx arg Reg.RDI
+        Instr(X64.push Reg.RDI)
+        // Load trampoline addr and call
+        loadContextField Reg.RAX ctxFieldOffset
+        Instr(X64.callReg Reg.RAX)
+        // Result in RAX — clean up arg
+        Instr(X64.addImm32 Reg.RSP 8)
+        // Restore allocatable regs (RAX is untouched by these pops)
+        yield! allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r))
+        loadContextField allocPtrReg 0              // reload R12 (alloc ptr may have changed)
+    ]
 
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)
@@ -1853,7 +1887,8 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     // Heap base address (R14 register)
     | LowBuiltin("HeapBase"), [] ->
         // Return R14 (heap base register) in RAX
-        Instr(X64.movRegReg Reg.RAX heapBaseReg)
+        let bytes = X64.movRegReg Reg.RAX heapBaseReg
+        Instr(bytes)
 
     // Context pointer read — context is at [R14 - contextSize]
     | LowBuiltin("CtxPtr"), [] ->
@@ -1862,6 +1897,11 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.movRegReg Reg.RAX heapBaseReg)
             Instr(X64.subImm32 Reg.RAX contextSize)
         ]
+
+    // Float-to-string via managed trampoline (numToStr)
+    // Context offset 336 = NumToStrFuncPtr
+    | LowBuiltin("num_to_str"), [absPtr] ->
+        genManagedCall ctx absPtr 336
 
     // JS semantics operations
     | LowJsOp(JsAdd), [a; b] ->
@@ -3623,22 +3663,14 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Br(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl)
                     ])
                     (badLbl, seqList [
-                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        // Null/invalid call target → throw TypeError (matches V8: "x is not a function")
+                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        else Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
-                    (okLbl, seqList [
-                        if indirectCallValidatorAddr <> 0L then
-                            seqList [
-                                Instr(X64.movRegReg Reg.RDI Reg.RAX)
-                                Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr))
-                                Instr(X64.callReg Reg.RDX)
-                                Br(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl)
-                            ]
-                        else
-                            Goto okCallLbl
-                    ])
+                    // Range guard passed — target is in JIT region, skip redundant validator
+                    (okLbl, Goto okCallLbl)
                     (okCallLbl, seqList [
-                        // Validator call clobbers caller-saved regs; reload target before call.
                         loadAtomTo ctx addr Reg.RAX
                         Instr(callReg Reg.RAX)
                         Goto contLbl
@@ -3649,20 +3681,15 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 let okLbl = freshGuardLabel "join_K_calli_noguard_ok"
                 let badLbl = freshGuardLabel "join_K_calli_noguard_bad"
                 let contLbl = freshGuardLabel "join_K_calli_noguard_cont"
-                if indirectCallValidatorAddr <> 0L then
-                    acc.Add(Instr(X64.movRegReg Reg.RDI Reg.RAX))
-                    acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
-                    acc.Add(Instr(X64.callReg Reg.RDX))
-                    acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                else
-                    acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                // Inline null check instead of calling managed validator (avoids stack alignment issues)
+                acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
                 acc.Add(LabelBlock [
                     (badLbl, seqList [
-                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        else Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
                     (okLbl, seqList [
-                        // Validator call clobbers caller-saved regs; reload target before call.
                         loadAtomTo ctx addr Reg.RAX
                         Instr(callReg Reg.RAX)
                         Goto contLbl
@@ -3741,22 +3768,13 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Br(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl)
                     ])
                     (badLbl, seqList [
-                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        else Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
-                    (okLbl, seqList [
-                        if indirectCallValidatorAddr <> 0L then
-                            seqList [
-                                Instr(X64.movRegReg Reg.RDI Reg.RCX)
-                                Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr))
-                                Instr(X64.callReg Reg.RDX)
-                                Br(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl)
-                            ]
-                        else
-                            Goto okCallLbl
-                    ])
+                    // Range guard passed — target is in JIT region, skip redundant validator
+                    (okLbl, Goto okCallLbl)
                     (okCallLbl, seqList [
-                        // Validator call clobbers caller-saved regs; reload target before call.
                         loadAtomTo ctx addr Reg.RCX
                         Instr(callReg Reg.RCX)
                         Goto contLbl
@@ -3767,20 +3785,15 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 let okLbl = freshGuardLabel "join_K_jscalli_noguard_ok"
                 let badLbl = freshGuardLabel "join_K_jscalli_noguard_bad"
                 let contLbl = freshGuardLabel "join_K_jscalli_noguard_cont"
-                if indirectCallValidatorAddr <> 0L then
-                    acc.Add(Instr(X64.movRegReg Reg.RDI Reg.RCX))
-                    acc.Add(Instr(X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
-                    acc.Add(Instr(X64.callReg Reg.RDX))
-                    acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                else
-                    acc.Add(Br(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
+                // Inline null check instead of calling managed validator
+                acc.Add(Br(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
                 acc.Add(LabelBlock [
                     (badLbl, seqList [
-                        Instr(X64.movImm64 Reg.RAX 3UL)  // undefined
+                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        else Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
                     (okLbl, seqList [
-                        // Validator call clobbers caller-saved regs; reload target before call.
                         loadAtomTo ctx addr Reg.RCX
                         Instr(callReg Reg.RCX)
                         Goto contLbl
@@ -4046,7 +4059,12 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ("ic_throw_te", seqList (
                         // null or undefined → call trampoline which creates TypeError and throws
                         // The trampoline NEVER RETURNS (it unwinds to catch handler or aborts)
-                        [Instr(X64.push Reg.RAX)  // push original value as arg
+                        // Diagnostic: save property hash to diagBuf+8
+                        let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
+                        [Instr(X64.movImm64 Reg.RCX (uint64 propHash))
+                         Instr(X64.movImm64 Reg.RDX diagBufAddr8)
+                         Instr(movMemReg Reg.RDX Reg.RCX)
+                         Instr(X64.push Reg.RAX)  // push original value as arg
                          if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                          else Instr(X64.movImm32 Reg.RAX 3u)
                          // Unreachable if trampoline threw: fallback returns undefined
@@ -4387,15 +4405,17 @@ let genStackAlloc (frameSize: int) : S =
         // so the OS has a chance to extend the stack mapping.
         let pages = frameSize / 4096
         let remainder = frameSize % 4096
-        seqList [
-            for _ in 1 .. pages do
-                Instr(X64.subImm32 Reg.RSP 4096)
-                // test [rsp], rsp — touch the new page (read access triggers guard)
-                Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |])
-            if remainder > 0 then
-                Instr(X64.subImm32 Reg.RSP remainder)
-                Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |])
-        ]
+        let items = ResizeArray<S>()
+        for _ in 1 .. pages do
+            items.Add(Instr(X64.subImm32 Reg.RSP 4096))
+            // test [rsp], rsp — touch the new page (read access triggers guard)
+            items.Add(Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |]))
+        if remainder > 0 then
+            items.Add(Instr(X64.subImm32 Reg.RSP remainder))
+            items.Add(Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |]))
+        if frameSize > 70000 then
+            eprintfn "[genStackAlloc] frameSize=%d pages=%d items=%d" frameSize pages items.Count
+        seqList (items |> Seq.toList)
 
 /// Generate zero-init instructions for all stack slots.
 /// Zeroes from initialStackOffset down to (ctx.StackOffset + 8).
@@ -5197,15 +5217,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg block (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), badLbl, chkHi))
                 jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitTerm cfg badLbl (CJmp contLbl)
-                if indirectCallValidatorAddr <> 0L then
-                    jitEmit cfg okLbl (CRaw (X64.movRegReg Reg.RDI Reg.RAX))
-                    jitEmit cfg okLbl (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
-                    jitEmit cfg okLbl (CRaw (X64.callReg Reg.RDX))
-                    jitTerm cfg okLbl (CJcc(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl))
-                else
-                    jitTerm cfg okLbl (CJmp okCallLbl)
+                // Range guard passed — target is in JIT region, skip redundant validator
+                jitTerm cfg okLbl (CJmp okCallLbl)
                 jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
                 jitEmit cfg okCallLbl (CRaw (callReg Reg.RAX))
                 jitTerm cfg okCallLbl (CJmp contLbl)
@@ -5214,14 +5230,10 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let okLbl = jitNewBlock cfg
                 let badLbl = jitNewBlock cfg
                 let contLbl = jitNewBlock cfg
-                if indirectCallValidatorAddr <> 0L then
-                    jitEmit cfg block (CRaw (X64.movRegReg Reg.RDI Reg.RAX))
-                    jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
-                    jitEmit cfg block (CRaw (X64.callReg Reg.RDX))
-                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                else
-                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                // Inline null check instead of calling managed validator
+                jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
+                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitTerm cfg badLbl (CJmp contLbl)
                 jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
                 jitEmit cfg okLbl (CRaw (callReg Reg.RAX))
@@ -5296,15 +5308,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg block (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), badLbl, chkHi))
                 jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitTerm cfg badLbl (CJmp contLbl)
-                if indirectCallValidatorAddr <> 0L then
-                    jitEmit cfg okLbl (CRaw (X64.movRegReg Reg.RDI Reg.RCX))
-                    jitEmit cfg okLbl (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
-                    jitEmit cfg okLbl (CRaw (X64.callReg Reg.RDX))
-                    jitTerm cfg okLbl (CJcc(Cond.CNotZero(Reg.RAX), okCallLbl, badLbl))
-                else
-                    jitTerm cfg okLbl (CJmp okCallLbl)
+                // Range guard passed — target is in JIT region, skip redundant validator
+                jitTerm cfg okLbl (CJmp okCallLbl)
                 jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
                 jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
                 jitTerm cfg okCallLbl (CJmp contLbl)
@@ -5313,14 +5321,10 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let okLbl = jitNewBlock cfg
                 let badLbl = jitNewBlock cfg
                 let contLbl = jitNewBlock cfg
-                if indirectCallValidatorAddr <> 0L then
-                    jitEmit cfg block (CRaw (X64.movRegReg Reg.RDI Reg.RCX))
-                    jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallValidatorAddr)))
-                    jitEmit cfg block (CRaw (X64.callReg Reg.RDX))
-                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                else
-                    jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                // Inline null check instead of calling managed validator
+                jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
+                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitTerm cfg badLbl (CJmp contLbl)
                 jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
                 jitEmit cfg okLbl (CRaw (callReg Reg.RCX))
@@ -5376,7 +5380,12 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
             ])
             (il "ic_null_chk", Br(Cond.CZero Reg.RCX, il "ic_throw_te", il "ic_ret_undef"))
             (il "ic_throw_te", seqList (
-                [Instr(X64.push Reg.RAX)
+                // Diagnostic: save property hash to diagBuf+8
+                let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
+                [Instr(X64.movImm64 Reg.RCX (uint64 propHash))
+                 Instr(X64.movImm64 Reg.RDX diagBufAddr8)
+                 Instr(movMemReg Reg.RDX Reg.RCX)
+                 Instr(X64.push Reg.RAX)
                  if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                  else Instr(X64.movImm32 Reg.RAX 3u)
                  Instr(X64.addImm32 Reg.RSP 8)
@@ -5882,6 +5891,7 @@ and private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
         | LetICGet(vr, obj, propHash, icDataAddr, body) ->
             icGetCounter <- icGetCounter + 1
+            icPropHashes.[icDataAddr] <- propHash
             let loc = allocate ctx vr
             let icDoneBlock = jitCompileICGet ctx builtins cfg curBlock loc obj propHash icDataAddr
             // Iterate instead of recurse (tail call optimization)
@@ -5978,6 +5988,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
+        eprintfn "[jit-frame] '%s' frame=%d stackOffset=%d" func.Name frameSize ctx.StackOffset
         // Step 4: build prologue S tree
         let prologue = seqList [
             Instr(X64.push Reg.RBP)

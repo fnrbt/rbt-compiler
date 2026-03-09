@@ -1413,110 +1413,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // null/undefined sub-elements: write nothing
                             si <- si + 1L
                     elif heapTag = 0L then
-                        // Heap number: full float-to-string conversion
-                        let bits = Num.bits absElem
-                        let exp = (bits >>> 52) &&& 0x7FFL
-                        let man = bits &&& 0x000FFFFFFFFFFFFFL
-                        let sign = (bits >>> 63) &&& 1L
-                        if exp = 0x7FFL then
-                            if man <> 0L then
-                                // NaN
-                                Str.set strAddr writePos 78L; writePos <- writePos + 1L  // N
-                                Str.set strAddr writePos 97L; writePos <- writePos + 1L  // a
-                                Str.set strAddr writePos 78L; writePos <- writePos + 1L  // N
-                            elif sign = 1L then
-                                // -Infinity
-                                Str.set strAddr writePos 45L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 73L; writePos <- writePos + 1L; Str.set strAddr writePos 110L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 102L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 110L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 116L; writePos <- writePos + 1L; Str.set strAddr writePos 121L; writePos <- writePos + 1L
-                            else
-                                // Infinity
-                                Str.set strAddr writePos 73L; writePos <- writePos + 1L; Str.set strAddr writePos 110L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 102L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 110L; writePos <- writePos + 1L; Str.set strAddr writePos 105L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 116L; writePos <- writePos + 1L; Str.set strAddr writePos 121L; writePos <- writePos + 1L
-                        elif exp = 0L && man = 0L then
-                            Str.set strAddr writePos 48L; writePos <- writePos + 1L  // "0"
-                        else
-                            let e = exp - 1023L
-                            let fullMan = (1L <<< 52) ||| man
-                            if e >= 52L then
-                                // Large integer: no fractional part
-                                if sign = 1L then
-                                    Str.set strAddr writePos 45L; writePos <- writePos + 1L
-                                let mutable n = fullMan <<< int (e - 52L)
-                                let mutable dc = 0L
-                                let mutable tmp = n
-                                while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                                let mutable pos = writePos + dc - 1L
-                                while n > 0L do
-                                    Str.set strAddr pos (n % 10L + 48L)
-                                    pos <- pos - 1L
-                                    n <- n / 10L
-                                writePos <- writePos + dc
-                            elif e >= 0L then
-                                // Has integer part, may have fractional part
-                                let fracBits = 52L - e
-                                let fracMask = (1L <<< int fracBits) - 1L
-                                let intPart = fullMan >>> int fracBits
-                                let fracPart = fullMan &&& fracMask
-                                if sign = 1L then
-                                    Str.set strAddr writePos 45L; writePos <- writePos + 1L
-                                // Write integer part
-                                let mutable n = intPart
-                                let mutable dc = 0L
-                                let mutable tmp = n
-                                if tmp = 0L then dc <- 1L
-                                else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                                let mutable pos = writePos + dc - 1L
-                                if n = 0L then Str.set strAddr writePos 48L
-                                else
-                                    while n > 0L do
-                                        Str.set strAddr pos (n % 10L + 48L)
-                                        pos <- pos - 1L
-                                        n <- n / 10L
-                                writePos <- writePos + dc
-                                // Write fractional part if any
-                                if fracPart <> 0L then
-                                    Str.set strAddr writePos 46L; writePos <- writePos + 1L  // '.'
-                                    let mutable fv = fracPart
-                                    let mutable fd = 0L
-                                    let mutable maxFD = 15L
-                                    // Generate fractional digits into temp area
-                                    let fracStart = writePos
-                                    while fd < maxFD && fv > 0L do
-                                        fv <- fv * 10L
-                                        let digit = fv >>> int fracBits
-                                        Str.set strAddr writePos (digit + 48L)
-                                        writePos <- writePos + 1L
-                                        fv <- fv &&& fracMask
-                                        fd <- fd + 1L
-                                    // Trim trailing zeros
-                                    while writePos > fracStart && (Str.get strAddr (writePos - 1L)) = 48L do
-                                        writePos <- writePos - 1L
-                            else
-                                // |value| < 1.0 (negative exponent)
-                                if sign = 1L then
-                                    Str.set strAddr writePos 45L; writePos <- writePos + 1L
-                                Str.set strAddr writePos 48L; writePos <- writePos + 1L  // "0"
-                                Str.set strAddr writePos 46L; writePos <- writePos + 1L  // "."
-                                let totalShift = 52L - e
-                                let mutable fv = fullMan
-                                let mutable fd = 0L
-                                let mutable maxFD = 17L
-                                let fracStart = writePos
-                                while fd < maxFD && fv > 0L do
-                                    fv <- fv * 10L
-                                    let digit = fv >>> int totalShift
-                                    Str.set strAddr writePos (digit + 48L)
-                                    writePos <- writePos + 1L
-                                    fv <- fv &&& ((1L <<< int totalShift) - 1L)
-                                    fd <- fd + 1L
-                                // Trim trailing zeros
-                                while writePos > fracStart && (Str.get strAddr (writePos - 1L)) = 48L do
-                                    writePos <- writePos - 1L
+                        // Heap number: call managed numToStr trampoline
+                        let numStr = numToStr absElem
+                        let numLen = Str.length numStr
+                        let mutable nk = 0L
+                        while nk < numLen do
+                            Str.set strAddr writePos (Str.get numStr nk)
+                            writePos <- writePos + 1L
+                            nk <- nk + 1L
+                        () // heap number element handled
                     // else: object → write nothing (undefined/null elements empty per spec)
                 // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
                 i <- i + 1L
@@ -1877,266 +1782,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // JS + operator slow path: handles string concat and float add
         // Called when at least one operand is not a Smi
         define "js_add_slow" <@ fun (a: Val) (b: Val) ->
-            // Local helper: convert HeapNumber (absolute ptr) → string (absolute ptr)
-            let rec numToAbsStr (absPtr: int64) : int64 =
-                let bits = Num.bits absPtr
-                let sign = (bits >>> 63) &&& 1L
-                let exp = (bits >>> 52) &&& 0x7FFL
-                let man = bits &&& 0x000FFFFFFFFFFFFFL
-                if exp = 0x7FFL then
-                    // NaN/Infinity: return the same way regular numbers do (allocate inline)
-                    if man <> 0L then
-                        // "NaN"
-                        let strLen = 3L
-                        let s = Str.create strLen
-                        Str.set s 0L 78L  // 'N'
-                        Str.set s 1L 97L  // 'a'
-                        Str.set s 2L 78L  // 'N'
-                        let totalBytes = 4L + strLen * 2L
-                        let aligned = (totalBytes + 7L) &&& -8L
-                        allocPtrSet (s + aligned) |> ignore
-                        s
-                    elif sign = 1L then
-                        // "-Infinity"
-                        let strLen = 9L
-                        let s = Str.create strLen
-                        Str.set s 0L 45L   // '-'
-                        Str.set s 1L 73L   // 'I'
-                        Str.set s 2L 110L  // 'n'
-                        Str.set s 3L 102L  // 'f'
-                        Str.set s 4L 105L  // 'i'
-                        Str.set s 5L 110L  // 'n'
-                        Str.set s 6L 105L  // 'i'
-                        Str.set s 7L 116L  // 't'
-                        Str.set s 8L 121L  // 'y'
-                        let totalBytes = 4L + strLen * 2L
-                        let aligned = (totalBytes + 7L) &&& -8L
-                        allocPtrSet (s + aligned) |> ignore
-                        s
-                    else
-                        // "Infinity"
-                        let strLen = 8L
-                        let s = Str.create strLen
-                        Str.set s 0L 73L   // 'I'
-                        Str.set s 1L 110L  // 'n'
-                        Str.set s 2L 102L  // 'f'
-                        Str.set s 3L 105L  // 'i'
-                        Str.set s 4L 110L  // 'n'
-                        Str.set s 5L 105L  // 'i'
-                        Str.set s 6L 116L  // 't'
-                        Str.set s 7L 121L  // 'y'
-                        let totalBytes = 4L + strLen * 2L
-                        let aligned = (totalBytes + 7L) &&& -8L
-                        allocPtrSet (s + aligned) |> ignore
-                        s
-                elif exp = 0L && man = 0L then
-                    // Both +0 and -0 stringify to "0" per spec
-                    let s = Str.create 1L
-                    Str.set s 0L 48L  // '0'
-                    allocPtrSet (s + 8L) |> ignore  // 4+2 = 6, aligned to 8
-                    s
-                else
-                    let e = exp - 1023L
-                    let fullMan = (1L <<< 52) ||| man
-                    if e >= 52L && (e - 52L) <= 10L then
-                        // Integer that fits in int64: shift won't overflow (53+10=63 bits max)
-                        let mutable intVal = fullMan <<< int (e - 52L)
-                        let mutable digitCount = 0L
-                        let mutable tmp = intVal
-                        while tmp > 0L do
-                            digitCount <- digitCount + 1L
-                            tmp <- tmp / 10L
-                        let strLen = if sign = 1L then digitCount + 1L else digitCount
-                        let s = Str.create strLen
-                        let mutable pos = strLen - 1L
-                        while intVal > 0L do
-                            Str.set s pos (intVal % 10L + 48L)
-                            intVal <- intVal / 10L
-                            pos <- pos - 1L
-                        if sign = 1L then Str.set s 0L 45L
-                        Str.open_ (Str.finish s)
-                    elif e >= 52L then
-                        // Large integer: too big for int64, compute digits from mantissa
-                        // Extract significant digits from mantissa
-                        let mutable intPart = fullMan
-                        let mutable sigDigitCount = 0L
-                        let mutable tmpSig = intPart
-                        while tmpSig > 0L do
-                            sigDigitCount <- sigDigitCount + 1L
-                            tmpSig <- tmpSig / 10L
-                        // Total digits = significant digits + trailing zeros from 2^(e-52) contribution
-                        // The number is fullMan * 2^(e-52)
-                        // fullMan has sigDigitCount significant decimal digits
-                        // We need to multiply fullMan by 2^(e-52) = 5^(e-52) * 10^(e-52) / 5^(e-52) ... no
-                        // Simpler: multiply fullMan by 2 repeatedly, (e-52) times
-                        // But that could overflow. Instead: multiply and carry digit-by-digit
-                        // Use a digit buffer on the heap
-                        let maxDigits = 64L  // enough for any double (max ~309 digits, but integers max ~22)
-                        let digitBuf = allocPtr()  // use alloc space as temp buffer
-                        // Reserve space for digit buffer (advance allocPtr past it)
-                        allocPtrSet (digitBuf + maxDigits) |> ignore
-                        // Fill initial digits from fullMan
-                        let mutable n = intPart
-                        let mutable pos = maxDigits - 1L
-                        while n > 0L do
-                            store8i (digitBuf + pos) (int32 (n % 10L)) |> ignore
-                            n <- n / 10L
-                            pos <- pos - 1L
-                        let firstDigit = pos + 1L
-                        let mutable numDigits = maxDigits - firstDigit
-                        // Multiply by 2, (e-52) times
-                        let mutable mulCount = e - 52L
-                        while mulCount > 0L do
-                            let mutable carry = 0L
-                            let mutable i = maxDigits - 1L
-                            let start = maxDigits - numDigits
-                            while i >= start do
-                                let d = int64 (load8i (digitBuf + i)) * 2L + carry
-                                store8i (digitBuf + i) (int32 (d % 10L)) |> ignore
-                                carry <- d / 10L
-                                i <- i - 1L
-                            if carry > 0L then
-                                // Extend left
-                                let newStart = start - 1L
-                                store8i (digitBuf + newStart) (int32 carry) |> ignore
-                                numDigits <- numDigits + 1L
-                            mulCount <- mulCount - 1L
-                        let digitStart = maxDigits - numDigits
-                        if numDigits > 21L then
-                            // Exponential notation: e.g. "1e+21"
-                            // Limit to 17 significant digits (double has ~15-17 decimal digits)
-                            // then trim trailing zeros
-                            let mutable sigCount = if numDigits > 17L then 17L else numDigits
-                            while sigCount > 1L && (int64 (load8i (digitBuf + digitStart + sigCount - 1L))) = 0L do
-                                sigCount <- sigCount - 1L
-                            let expVal = numDigits - 1L
-                            // Count digits in exponent
-                            let mutable expDigits = 0L
-                            let mutable tmpExp = expVal
-                            while tmpExp > 0L do
-                                expDigits <- expDigits + 1L
-                                tmpExp <- tmpExp / 10L
-                            // Format: [sign]d[.ddd]e+exp
-                            let hasDot = sigCount > 1L
-                            let dotLen = if hasDot then 1L + sigCount - 1L else 0L // '.' + frac digits
-                            let strLen = (if sign = 1L then 1L else 0L) + 1L + dotLen + 2L + expDigits  // sign + first_digit + dot_frac + "e+" + exp
-                            let s = Str.create strLen
-                            let mutable wp = 0L
-                            if sign = 1L then Str.set s wp 45L; wp <- wp + 1L
-                            Str.set s wp (int64 (load8i (digitBuf + digitStart)) + 48L); wp <- wp + 1L
-                            if hasDot then
-                                Str.set s wp 46L; wp <- wp + 1L  // '.'
-                                let mutable fi = 1L
-                                while fi < sigCount do
-                                    Str.set s wp (int64 (load8i (digitBuf + digitStart + fi)) + 48L)
-                                    wp <- wp + 1L; fi <- fi + 1L
-                            Str.set s wp 101L; wp <- wp + 1L  // 'e'
-                            Str.set s wp 43L; wp <- wp + 1L   // '+'
-                            // Write exponent digits
-                            let mutable ep = wp + expDigits - 1L
-                            let mutable ev = expVal
-                            while ev > 0L do
-                                Str.set s ep (ev % 10L + 48L)
-                                ev <- ev / 10L; ep <- ep - 1L
-                            Str.open_ (Str.finish s)
-                        else
-                            // Normal notation
-                            let strLen = if sign = 1L then numDigits + 1L else numDigits
-                            let s = Str.create strLen
-                            let strStart = if sign = 1L then 1L else 0L
-                            if sign = 1L then Str.set s 0L 45L
-                            let mutable di = 0L
-                            while di < numDigits do
-                                let d = int64 (load8i (digitBuf + digitStart + di))
-                                Str.set s (strStart + di) (d + 48L)
-                                di <- di + 1L
-                            Str.open_ (Str.finish s)
-                    elif e >= 0L then
-                        let fracBits = 52L - e
-                        let fracMask = (1L <<< int fracBits) - 1L
-                        let intPart = fullMan >>> int fracBits
-                        let fracPart = fullMan &&& fracMask
-                        let mutable absIntVal = intPart
-                        let mutable intDigitCount = 0L
-                        let mutable tmp = absIntVal
-                        if tmp = 0L then intDigitCount <- 1L
-                        else
-                            while tmp > 0L do
-                                intDigitCount <- intDigitCount + 1L
-                                tmp <- tmp / 10L
-                        if fracPart = 0L then
-                            let strLen = if sign = 1L then intDigitCount + 1L else intDigitCount
-                            let s = Str.create strLen
-                            let mutable pos = strLen - 1L
-                            let mutable n = absIntVal
-                            if n = 0L then Str.set s pos 48L
-                            else
-                                while n > 0L do
-                                    Str.set s pos (n % 10L + 48L)
-                                    n <- n / 10L
-                                    pos <- pos - 1L
-                            if sign = 1L then Str.set s 0L 45L
-                            Str.open_ (Str.finish s)
-                        else
-                            // Has fractional part
-                            let mutable fracDigits = 0L
-                            let mutable fracVal = fracPart
-                            let mutable fracBuf = allocPtr()
-                            let maxFracDigits = 15L
-                            while fracDigits < maxFracDigits && fracVal > 0L do
-                                fracVal <- fracVal * 10L
-                                let digit = fracVal >>> int fracBits
-                                store8i (fracBuf + 100L + fracDigits) (int32 digit) |> ignore
-                                fracVal <- fracVal &&& fracMask
-                                fracDigits <- fracDigits + 1L
-                            let mutable trimmed = fracDigits
-                            while trimmed > 1L && (int64 (load8i(fracBuf + 100L + trimmed - 1L))) = 0L do
-                                trimmed <- trimmed - 1L
-                            let intStart = if sign = 1L then 1L else 0L
-                            let totalLen = intStart + intDigitCount + 1L + trimmed
-                            let s = Str.create totalLen
-                            if sign = 1L then Str.set s 0L 45L
-                            let mutable pos = intStart + intDigitCount - 1L
-                            let mutable n = absIntVal
-                            if n = 0L then Str.set s intStart 48L
-                            else
-                                while n > 0L do
-                                    Str.set s pos (n % 10L + 48L)
-                                    n <- n / 10L
-                                    pos <- pos - 1L
-                            Str.set s (intStart + intDigitCount) 46L
-                            let mutable fi = 0L
-                            while fi < trimmed do
-                                Str.set s (intStart + intDigitCount + 1L + fi) (int64 (load8i(fracBuf + 100L + fi)) + 48L)
-                                fi <- fi + 1L
-                            Str.open_ (Str.finish s)
-                    else
-                        // |value| < 1.0 (negative exponent)
-                        let totalShift = 52L - e
-                        let mutable fracVal = fullMan
-                        let mutable fracDigits = 0L
-                        let fracBuf = allocPtr()
-                        let maxFracDigits = 17L
-                        while fracDigits < maxFracDigits && fracVal > 0L do
-                            fracVal <- fracVal * 10L
-                            let digit = fracVal >>> int totalShift
-                            store8i (fracBuf + 100L + fracDigits) (int32 digit) |> ignore
-                            fracVal <- fracVal &&& ((1L <<< int totalShift) - 1L)
-                            fracDigits <- fracDigits + 1L
-                        let mutable trimmed = fracDigits
-                        while trimmed > 1L && (int64 (load8i(fracBuf + 100L + trimmed - 1L))) = 0L do
-                            trimmed <- trimmed - 1L
-                        let intStart = if sign = 1L then 1L else 0L
-                        let totalLen = intStart + 1L + 1L + trimmed
-                        let s = Str.create totalLen
-                        if sign = 1L then Str.set s 0L 45L
-                        Str.set s intStart 48L
-                        Str.set s (intStart + 1L) 46L
-                        let mutable fi = 0L
-                        while fi < trimmed do
-                            Str.set s (intStart + 2L + fi) (int64 (load8i(fracBuf + 100L + fi)) + 48L)
-                            fi <- fi + 1L
-                        Str.open_ (Str.finish s)
             let tagA = a &&& 7
             let tagB = b &&& 7
             // Check if either operand is a heap string or non-Number object
@@ -2188,7 +1833,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         absA <- toAbsolute (int32 fwdOfsA)
                         htA2 <- load8i absA
                     if htA2 = 0L then
-                        strA <- numToAbsStr absA
+                        strA <- numToStr absA
                     elif htA2 = 4L then
                         // Array: join elements with comma (like Array.toString)
                         let arrLen = (int64 (load32i absA)) >>> 16
@@ -2227,7 +1872,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 elif elem = 4L then elemStr <- Str.open_ (Str.literal "false")
                                 elif elemTag = 0L && elem <> 0L then
                                     let htE = load8i (toAbsolute (int32 elem))
-                                    if htE = 0L then elemStr <- numToAbsStr (toAbsolute (int32 elem))
+                                    if htE = 0L then elemStr <- numToStr (toAbsolute (int32 elem))
                                     elif htE = 1L then elemStr <- toAbsolute (int32 elem)
                                     else elemStr <- Str.open_ (Str.literal "[object Object]")
                                 else
@@ -2293,7 +1938,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         absB <- toAbsolute (int32 fwdOfsB)
                         htB2 <- load8i absB
                     if htB2 = 0L then
-                        strB <- numToAbsStr absB
+                        strB <- numToStr absB
                     elif htB2 = 4L then
                         // Array: join elements with comma
                         let arrLen = (int64 (load32i absB)) >>> 16
@@ -2332,7 +1977,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 elif elem = 4L then elemStr <- Str.open_ (Str.literal "false")
                                 elif elemTag = 0L && elem <> 0L then
                                     let htE = load8i (toAbsolute (int32 elem))
-                                    if htE = 0L then elemStr <- numToAbsStr (toAbsolute (int32 elem))
+                                    if htE = 0L then elemStr <- numToStr (toAbsolute (int32 elem))
                                     elif htE = 1L then elemStr <- toAbsolute (int32 elem)
                                     else elemStr <- Str.open_ (Str.literal "[object Object]")
                                 else
@@ -2915,228 +2560,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     store32i strAddr (int32 (0x4201L ||| (writePos <<< 16))) |> ignore
                     Str.finish strAddr
                 elif heapTag = 0L then
-                    // HeapNumber → decimal string conversion
-                    let bits = Num.bits absVal
-                    let sign = (bits >>> 63) &&& 1L
-                    let exp = (bits >>> 52) &&& 0x7FFL
-                    let man = bits &&& 0x000FFFFFFFFFFFFFL
-                    if exp = 0x7FFL then
-                        if man <> 0L then
-                            let ns = Str.create 3L
-                            Str.set ns 0L 78L; Str.set ns 1L 97L; Str.set ns 2L 78L
-                            Str.finish ns
-                        elif sign = 1L then
-                            let ns = Str.create 9L
-                            Str.set ns 0L 45L; Str.set ns 1L 73L; Str.set ns 2L 110L
-                            Str.set ns 3L 102L; Str.set ns 4L 105L; Str.set ns 5L 110L
-                            Str.set ns 6L 105L; Str.set ns 7L 116L; Str.set ns 8L 121L
-                            Str.finish ns
-                        else
-                            let ns = Str.create 8L
-                            Str.set ns 0L 73L; Str.set ns 1L 110L; Str.set ns 2L 102L
-                            Str.set ns 3L 105L; Str.set ns 4L 110L; Str.set ns 5L 105L
-                            Str.set ns 6L 116L; Str.set ns 7L 121L
-                            Str.finish ns
-                    elif exp = 0L && man = 0L then
-                        // Both +0 and -0 stringify to "0" per spec
-                        let ns = Str.create 1L
-                        Str.set ns 0L 48L
-                        Str.finish ns
-                    else
-                        let e = exp - 1023L
-                        let fullMan = (1L <<< 52) ||| man
-                        if e >= 52L && (e - 52L) <= 10L then
-                            // Integer that fits in int64: shift won't overflow (53+10=63 bits max)
-                            let mutable intVal = fullMan <<< int (e - 52L)
-                            let mutable digitCount = 0L
-                            let mutable tmp = intVal
-                            while tmp > 0L do
-                                digitCount <- digitCount + 1L
-                                tmp <- tmp / 10L
-                            let strLen = if sign = 1L then digitCount + 1L else digitCount
-                            let s = Str.create strLen
-                            let mutable pos = strLen - 1L
-                            while intVal > 0L do
-                                Str.set s pos (intVal % 10L + 48L)
-                                intVal <- intVal / 10L
-                                pos <- pos - 1L
-                            if sign = 1L then Str.set s 0L 45L  // '-'
-                            Str.finish s
-                        elif e >= 52L then
-                            // Large integer: too big for int64, use digit-by-digit multiply
-                            let mutable intPart = fullMan
-                            let maxDigits = 64L
-                            let digitBuf = allocPtr()
-                            allocPtrSet (digitBuf + maxDigits) |> ignore
-                            let mutable n = intPart
-                            let mutable pos = maxDigits - 1L
-                            while n > 0L do
-                                store8i (digitBuf + pos) (int32 (n % 10L)) |> ignore
-                                n <- n / 10L
-                                pos <- pos - 1L
-                            let mutable numDigits = maxDigits - pos - 1L
-                            let mutable mulCount = e - 52L
-                            while mulCount > 0L do
-                                let mutable carry = 0L
-                                let mutable i = maxDigits - 1L
-                                let start = maxDigits - numDigits
-                                while i >= start do
-                                    let d = int64 (load8i (digitBuf + i)) * 2L + carry
-                                    store8i (digitBuf + i) (int32 (d % 10L)) |> ignore
-                                    carry <- d / 10L
-                                    i <- i - 1L
-                                if carry > 0L then
-                                    let newStart = start - 1L
-                                    store8i (digitBuf + newStart) (int32 carry) |> ignore
-                                    numDigits <- numDigits + 1L
-                                mulCount <- mulCount - 1L
-                            let digitStart = maxDigits - numDigits
-                            if numDigits > 21L then
-                                // Exponential notation
-                                let mutable sigCount = if numDigits > 17L then 17L else numDigits
-                                while sigCount > 1L && (int64 (load8i (digitBuf + digitStart + sigCount - 1L))) = 0L do
-                                    sigCount <- sigCount - 1L
-                                let expVal = numDigits - 1L
-                                let mutable expDigits = 0L
-                                let mutable tmpExp = expVal
-                                while tmpExp > 0L do
-                                    expDigits <- expDigits + 1L
-                                    tmpExp <- tmpExp / 10L
-                                let hasDot = sigCount > 1L
-                                let dotLen = if hasDot then 1L + sigCount - 1L else 0L
-                                let strLen = (if sign = 1L then 1L else 0L) + 1L + dotLen + 2L + expDigits
-                                let s = Str.create strLen
-                                let mutable wp = 0L
-                                if sign = 1L then Str.set s wp 45L; wp <- wp + 1L
-                                Str.set s wp (int64 (load8i (digitBuf + digitStart)) + 48L); wp <- wp + 1L
-                                if hasDot then
-                                    Str.set s wp 46L; wp <- wp + 1L
-                                    let mutable fi = 1L
-                                    while fi < sigCount do
-                                        Str.set s wp (int64 (load8i (digitBuf + digitStart + fi)) + 48L)
-                                        wp <- wp + 1L; fi <- fi + 1L
-                                Str.set s wp 101L; wp <- wp + 1L  // 'e'
-                                Str.set s wp 43L; wp <- wp + 1L   // '+'
-                                let mutable ep = wp + expDigits - 1L
-                                let mutable ev = expVal
-                                while ev > 0L do
-                                    Str.set s ep (ev % 10L + 48L)
-                                    ev <- ev / 10L; ep <- ep - 1L
-                                Str.finish s
-                            else
-                                let strLen = if sign = 1L then numDigits + 1L else numDigits
-                                let s = Str.create strLen
-                                let strStart = if sign = 1L then 1L else 0L
-                                if sign = 1L then Str.set s 0L 45L
-                                let mutable di = 0L
-                                while di < numDigits do
-                                    let d = int64 (load8i (digitBuf + digitStart + di))
-                                    Str.set s (strStart + di) (d + 48L)
-                                    di <- di + 1L
-                                Str.finish s
-                        elif e >= 0L then
-                            // Has integer and possibly fractional part
-                            let fracBits = 52L - e
-                            let fracMask = (1L <<< int fracBits) - 1L
-                            let intPart = fullMan >>> int fracBits
-                            let fracPart = fullMan &&& fracMask
-                            // Convert integer part
-                            let mutable intVal = if sign = 1L then 0L - intPart else intPart
-                            let mutable absIntVal = intPart
-                            let mutable intDigitCount = 0L
-                            let mutable tmp = absIntVal
-                            if tmp = 0L then intDigitCount <- 1L
-                            else
-                                while tmp > 0L do
-                                    intDigitCount <- intDigitCount + 1L
-                                    tmp <- tmp / 10L
-                            if fracPart = 0L then
-                                // Exact integer (e.g. 3.0)
-                                let strLen = if sign = 1L then intDigitCount + 1L else intDigitCount
-                                let s = Str.create strLen
-                                let mutable pos = strLen - 1L
-                                let mutable n = absIntVal
-                                if n = 0L then Str.set s pos 48L
-                                else
-                                    while n > 0L do
-                                        Str.set s pos (n % 10L + 48L)
-                                        n <- n / 10L
-                                        pos <- pos - 1L
-                                if sign = 1L then Str.set s 0L 45L
-                                Str.finish s
-                            else
-                                // Has fractional part: compute decimal digits
-                                // fracPart/2^fracBits is the fraction
-                                // Extract up to 15 decimal digits
-                                let mutable fracDigits = 0L
-                                let mutable fracVal = fracPart
-                                let mutable fracBuf = allocPtr()  // temp buffer for frac digits
-                                let mutable trailing = 0L  // count trailing zeros to trim
-                                let maxFracDigits = 15L
-                                while fracDigits < maxFracDigits && fracVal > 0L do
-                                    fracVal <- fracVal * 10L
-                                    let digit = fracVal >>> int fracBits
-                                    store8i (fracBuf + 100L + fracDigits) (int32 digit) |> ignore
-                                    fracVal <- fracVal &&& fracMask
-                                    fracDigits <- fracDigits + 1L
-                                // Trim trailing zeros
-                                let mutable trimmed = fracDigits
-                                while trimmed > 1L && (int64 (load8i(fracBuf + 100L + trimmed - 1L))) = 0L do
-                                    trimmed <- trimmed - 1L
-                                let intStart = if sign = 1L then 1L else 0L
-                                let totalLen = intStart + intDigitCount + 1L + trimmed  // sign + int + '.' + frac
-                                let s = Str.create totalLen
-                                if sign = 1L then Str.set s 0L 45L
-                                // Write integer digits
-                                let mutable pos = intStart + intDigitCount - 1L
-                                let mutable n = absIntVal
-                                if n = 0L then Str.set s intStart 48L
-                                else
-                                    while n > 0L do
-                                        Str.set s pos (n % 10L + 48L)
-                                        n <- n / 10L
-                                        pos <- pos - 1L
-                                // Write decimal point
-                                Str.set s (intStart + intDigitCount) 46L  // '.'
-                                // Write fractional digits
-                                let mutable fi = 0L
-                                while fi < trimmed do
-                                    Str.set s (intStart + intDigitCount + 1L + fi) (int64 (load8i(fracBuf + 100L + fi)) + 48L)
-                                    fi <- fi + 1L
-                                Str.finish s
-                        else
-                            // |value| < 1.0 (negative exponent)
-                            let fracBits = 0L - e
-                            // Number is fullMan / 2^(52+|e|) = fullMan / 2^(52-e)
-                            // For simplicity, compute decimal digits
-                            // value = fullMan * 2^(e-52) = fullMan / 2^(52-e)
-                            let totalShift = 52L - e  // positive, how many bits to shift right
-                            // Start building decimal: "0." + digits
-                            let mutable fracVal = fullMan
-                            let mutable fracDigits = 0L
-                            let fracBuf2 = allocPtr()
-                            let maxFracDigits2 = 17L
-                            while fracDigits < maxFracDigits2 && fracVal > 0L do
-                                fracVal <- fracVal * 10L
-                                let digit = fracVal >>> int totalShift
-                                store8i (fracBuf2 + 100L + fracDigits) (int32 digit) |> ignore
-                                fracVal <- fracVal &&& ((1L <<< int totalShift) - 1L)
-                                fracDigits <- fracDigits + 1L
-                            // Trim trailing zeros
-                            let mutable trimmed2 = fracDigits
-                            while trimmed2 > 1L && (int64 (load8i(fracBuf2 + 100L + trimmed2 - 1L))) = 0L do
-                                trimmed2 <- trimmed2 - 1L
-                            let intStart2 = if sign = 1L then 1L else 0L
-                            let totalLen2 = intStart2 + 1L + 1L + trimmed2  // sign + "0" + "." + frac
-                            let s = Str.create totalLen2
-                            if sign = 1L then Str.set s 0L 45L
-                            Str.set s intStart2 48L  // '0'
-                            Str.set s (intStart2 + 1L) 46L  // '.'
-                            let mutable fi2 = 0L
-                            while fi2 < trimmed2 do
-                                Str.set s (intStart2 + 2L + fi2) (int64 (load8i(fracBuf2 + 100L + fi2)) + 48L)
-                                fi2 <- fi2 + 1L
-                            Str.finish s
+                    toOffset (numToStr absVal)
                 elif heapTag = 3L then
                     Str.literal "function() { [native code] }"
                 else
@@ -3898,20 +3322,68 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if cc = 93L then  // ']'
                                 classOpen <- 0L
                                 ppos <- ppos + 1L
-                            elif cc = 92L then  // '\' escape in class
-                                ppos <- ppos + 1L
-                                if ppos < patLen then
+                            else
+                                // Parse one atom inline (no nested functions allowed in QuoteLang)
+                                let mutable atomVal = -2L  // sentinel: -2=not set, -1=multi-range already emitted
+                                if cc = 92L && ppos + 1L < patLen then  // '\' escape
+                                    ppos <- ppos + 1L
                                     let ec = Str.get patStr ppos
-                                    let mutable lo = ec
-                                    let mutable hi = ec
-                                    if ec = 100L then lo <- 48L; hi <- 57L  // \d
-                                    elif ec = 119L then lo <- 0L; hi <- 0L   // \w handled specially
-                                    elif ec = 115L then lo <- 0L; hi <- 32L  // \s
-                                    elif ec = 110L then lo <- 10L; hi <- 10L // \n
-                                    elif ec = 114L then lo <- 13L; hi <- 13L // \r
-                                    elif ec = 116L then lo <- 9L; hi <- 9L   // \t
-                                    if ec = 119L then
-                                        // \w = [0-9A-Za-z_] - emit as 4 ranges
+                                    if ec = 120L && ppos + 2L < patLen then  // \xNN
+                                        let c1 = Str.get patStr (ppos + 1L)
+                                        let c2 = Str.get patStr (ppos + 2L)
+                                        let mutable h1 = -1L
+                                        if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                        elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                        elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                        let mutable h2 = -1L
+                                        if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                        elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                        elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                        ppos <- ppos + 3L
+                                        if h1 >= 0L && h2 >= 0L then atomVal <- h1 * 16L + h2
+                                        else atomVal <- ec
+                                    elif ec = 117L && ppos + 4L < patLen then  // \uNNNN
+                                        let c1 = Str.get patStr (ppos + 1L)
+                                        let c2 = Str.get patStr (ppos + 2L)
+                                        let c3 = Str.get patStr (ppos + 3L)
+                                        let c4 = Str.get patStr (ppos + 4L)
+                                        let mutable h1 = -1L
+                                        if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                        elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                        elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                        let mutable h2 = -1L
+                                        if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                        elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                        elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                        let mutable h3 = -1L
+                                        if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
+                                        elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
+                                        elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
+                                        let mutable h4 = -1L
+                                        if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
+                                        elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
+                                        elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
+                                        ppos <- ppos + 5L
+                                        if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                                            atomVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
+                                        else atomVal <- ec
+                                    elif ec = 110L then ppos <- ppos + 1L; atomVal <- 10L   // \n
+                                    elif ec = 114L then ppos <- ppos + 1L; atomVal <- 13L   // \r
+                                    elif ec = 116L then ppos <- ppos + 1L; atomVal <- 9L    // \t
+                                    elif ec = 100L then  // \d → emit [0-9] directly
+                                        ppos <- ppos + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 48L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 57L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        atomVal <- -1L
+                                    elif ec = 68L then  // \D
+                                        ppos <- ppos + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 48L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 57L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        atomVal <- -1L
+                                    elif ec = 119L then  // \w → emit 4 ranges
+                                        ppos <- ppos + 1L
                                         store8i (regexpAddr + rangeBase + rangeCount * 2L) 48L |> ignore
                                         store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 57L |> ignore
                                         rangeCount <- rangeCount + 1L
@@ -3924,30 +3396,108 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         store8i (regexpAddr + rangeBase + rangeCount * 2L) 95L |> ignore
                                         store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 95L |> ignore
                                         rangeCount <- rangeCount + 1L
-                                    elif ec = 100L then
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) lo |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) hi |> ignore
+                                        atomVal <- -1L
+                                    elif ec = 87L then  // \W → emit 4 ranges
+                                        ppos <- ppos + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 48L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 57L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 65L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 90L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 97L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 122L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 95L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 95L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        atomVal <- -1L
+                                    elif ec = 115L then  // \s → emit space/tab/nl/cr
+                                        ppos <- ppos + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 9L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 13L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 32L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 32L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        atomVal <- -1L
+                                    elif ec = 83L then  // \S
+                                        ppos <- ppos + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 9L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 13L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) 32L |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) 32L |> ignore
+                                        rangeCount <- rangeCount + 1L
+                                        atomVal <- -1L
+                                    else ppos <- ppos + 1L; atomVal <- ec  // literal escape
+                                else
+                                    ppos <- ppos + 1L
+                                    atomVal <- cc
+                                if atomVal >= 0L then
+                                    // Check for range: atom-atom
+                                    if ppos < patLen && Str.get patStr ppos = 45L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) <> 93L then
+                                        ppos <- ppos + 1L  // skip '-'
+                                        // Parse second atom inline
+                                        let mutable hiVal = atomVal  // default if parse fails
+                                        let cc2 = Str.get patStr ppos
+                                        if cc2 = 92L && ppos + 1L < patLen then
+                                            ppos <- ppos + 1L
+                                            let ec2 = Str.get patStr ppos
+                                            if ec2 = 120L && ppos + 2L < patLen then  // \xNN
+                                                let c1 = Str.get patStr (ppos + 1L)
+                                                let c2 = Str.get patStr (ppos + 2L)
+                                                let mutable h1 = -1L
+                                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                                let mutable h2 = -1L
+                                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                                ppos <- ppos + 3L
+                                                if h1 >= 0L && h2 >= 0L then hiVal <- h1 * 16L + h2
+                                                else hiVal <- ec2
+                                            elif ec2 = 117L && ppos + 4L < patLen then  // \uNNNN
+                                                let c1 = Str.get patStr (ppos + 1L)
+                                                let c2 = Str.get patStr (ppos + 2L)
+                                                let c3 = Str.get patStr (ppos + 3L)
+                                                let c4 = Str.get patStr (ppos + 4L)
+                                                let mutable h1 = -1L
+                                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                                let mutable h2 = -1L
+                                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                                let mutable h3 = -1L
+                                                if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
+                                                elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
+                                                elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
+                                                let mutable h4 = -1L
+                                                if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
+                                                elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
+                                                elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
+                                                ppos <- ppos + 5L
+                                                if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                                                    hiVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
+                                                else hiVal <- ec2
+                                            elif ec2 = 110L then ppos <- ppos + 1L; hiVal <- 10L
+                                            elif ec2 = 114L then ppos <- ppos + 1L; hiVal <- 13L
+                                            elif ec2 = 116L then ppos <- ppos + 1L; hiVal <- 9L
+                                            else ppos <- ppos + 1L; hiVal <- ec2
+                                        else
+                                            ppos <- ppos + 1L
+                                            hiVal <- cc2
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) atomVal |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) hiVal |> ignore
                                         rangeCount <- rangeCount + 1L
                                     else
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) lo |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) hi |> ignore
+                                        // Single char
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L) atomVal |> ignore
+                                        store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) atomVal |> ignore
                                         rangeCount <- rangeCount + 1L
-                                    ppos <- ppos + 1L
-                            else
-                                ppos <- ppos + 1L
-                                // Check for range: a-z
-                                if ppos < patLen && Str.get patStr ppos = 45L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) <> 93L then
-                                    ppos <- ppos + 1L  // skip '-'
-                                    let hi = Str.get patStr ppos
-                                    ppos <- ppos + 1L
-                                    store8i (regexpAddr + rangeBase + rangeCount * 2L) cc |> ignore
-                                    store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) hi |> ignore
-                                    rangeCount <- rangeCount + 1L
-                                else
-                                    // Single char
-                                    store8i (regexpAddr + rangeBase + rangeCount * 2L) cc |> ignore
-                                    store8i (regexpAddr + rangeBase + rangeCount * 2L + 1L) cc |> ignore
-                                    rangeCount <- rangeCount + 1L
                         // Write BRACKET header
                         store8i (regexpAddr + bpos) (8L * 4L + inverted) |> ignore  // BRACKET + invert flag
                         store8i (regexpAddr + bpos + 1L) (rangeCount >>> 8) |> ignore
@@ -4044,6 +3594,48 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
                                 bpos <- bpos + 3L
                                 ppos <- ppos + 1L
+                            elif ec = 120L && ppos + 2L < patLen then  // \xNN hex escape
+                                let c1 = Str.get patStr (ppos + 1L)
+                                let c2 = Str.get patStr (ppos + 2L)
+                                let mutable h1 = 0L
+                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                let mutable h2 = 0L
+                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                let hexCp = h1 * 16L + h2
+                                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                                let hexW = Utf8.encode (regexpAddr + bpos + 1L) 0L hexCp
+                                bpos <- bpos + 1L + hexW
+                                ppos <- ppos + 3L
+                            elif ec = 117L && ppos + 4L < patLen then  // \uNNNN unicode escape
+                                let c1 = Str.get patStr (ppos + 1L)
+                                let c2 = Str.get patStr (ppos + 2L)
+                                let c3 = Str.get patStr (ppos + 3L)
+                                let c4 = Str.get patStr (ppos + 4L)
+                                let mutable h1 = 0L
+                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                let mutable h2 = 0L
+                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                let mutable h3 = 0L
+                                if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
+                                elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
+                                elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
+                                let mutable h4 = 0L
+                                if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
+                                elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
+                                elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
+                                let uniCp = h1 * 4096L + h2 * 256L + h3 * 16L + h4
+                                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                                let uniW = Utf8.encode (regexpAddr + bpos + 1L) 0L uniCp
+                                bpos <- bpos + 1L + uniW
+                                ppos <- ppos + 5L
                             else
                                 // Escaped literal: \n, \r, \t, \\, \/, \.
                                 let mutable litChar = ec
@@ -4052,15 +3644,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 elif ec = 116L then litChar <- 9L  // \t
                                 // else: literal char (\\, \/, \., etc.)
                                 store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                                store8i (regexpAddr + bpos + 1L) litChar |> ignore
-                                bpos <- bpos + 2L
+                                let litW = Utf8.encode (regexpAddr + bpos + 1L) 0L litChar
+                                bpos <- bpos + 1L + litW
                                 ppos <- ppos + 1L
                     else  // literal character
                         store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                        // Store UTF-16 code unit as single byte in bytecode (ASCII range)
                         let cu = Str.get patStr ppos
-                        store8i (regexpAddr + bpos + 1L) cu |> ignore
-                        bpos <- bpos + 2L
+                        let cuW = Utf8.encode (regexpAddr + bpos + 1L) 0L cu
+                        bpos <- bpos + 1L + cuW
                         ppos <- ppos + 1L
 
                     // Handle quantifiers after atom

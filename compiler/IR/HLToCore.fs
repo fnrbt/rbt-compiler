@@ -43,6 +43,7 @@ type FreshGen() =
         let (dv, kf) = scopeStack.Pop()
         declaredVars <- dv
         knownFunctions <- kf
+    member _.ScopeDepth = scopeStack.Count
 
 // ============================================================================
 // HL.Literal → Core.Expr

@@ -266,7 +266,10 @@ let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
     | false, _ ->
         // Variable not found - this indicates a bug in linearization
         // (variable used before being defined)
-        eprintfn "WARNING: Variable '%s' used but not defined in func '%s'" (Ident.toLabel name) ctx.FuncName
+        eprintfn "WARNING: Variable '%s' used but not defined in func '%s' (ident=(%s,%d))" (Ident.toLabel name) ctx.FuncName (fst name) (snd name)
+        // Dump all known vars for debugging
+        if ctx.FuncName = "anon_1$1" && (Ident.toLabel name = "r" || Ident.toLabel name = "e" || Ident.toLabel name = "a") then
+            eprintfn "  Known vars in scope: %A" (ctx.Vars.Keys |> Seq.map Ident.toLabel |> Seq.sort |> Seq.toList)
         let v = fresh ctx
         ctx.Vars.[name] <- v
         ctx.UninitVRegs.Add(v)
