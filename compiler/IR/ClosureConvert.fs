@@ -476,7 +476,8 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
             else
                 // Check if target has a closure variable (body continuation scope)
                 match Map.tryFind name ctx.ClosureVars with
-                | Some closVar -> C.EClosureCall(C.EVar closVar, args')
+                | Some closVar ->
+                    C.EClosureCall(C.EVar closVar, args')
                 | None ->
                     // Check if target is an escaping sibling in the same TLetRec group
                     match Map.tryFind name ctx.EscapingSiblingCaptures with
@@ -755,11 +756,17 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         // dependencies (EFuncAddr is NOT counted as a free variable).
         // Also replace self-reference in escaping function bodies so nested
         // closures can capture the function via the env parameter.
-        let preReplaceMap =
+        // Use a FRESH ident for self-reference instead of envIdent.
+        // If we reuse envIdent, nested functions that get closure-converted
+        // receive their OWN env parameter (also named envIdent), which shadows
+        // the outer reference → name collision → crash.
+        let selfRefBindings, preReplaceMap =
             let m = ctx.ClosureVars
             match ctx.CurrentFunc, ctx.IsEscaping with
-            | Some name, true -> Map.add name envIdent m
-            | _ -> m
+            | Some name, true ->
+                let selfRef = ctx.Gen.Fresh(Ident.name name + "_self")
+                [C.SLet(selfRef, C.EVar envIdent)], Map.add name selfRef m
+            | _ -> [], m
         let funs, body =
             if Map.isEmpty preReplaceMap then funs, body
             else
@@ -767,8 +774,11 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     { f with Body = preSibTerm preReplaceMap f.Body })
                 let body' = preSibTerm preReplaceMap body
                 funs', body'
+        let wrapSelfRef result =
+            if List.isEmpty selfRefBindings then result
+            else C.TSeq(selfRefBindings, result)
         if Map.isEmpty ctx.EscapingSiblingCaptures then
-            convertLetRec ctx funs body
+            wrapSelfRef (convertLetRec ctx funs body)
         else
             // Outer escaping siblings exist. Nested closures may reference them via
             // EFuncAddr, but those functions are closure-converted and need env.
@@ -784,7 +794,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 |> List.filter (fun (name, _) -> Set.contains name referencedSiblingNames)
 
             if List.isEmpty neededSiblingCaptures then
-                convertLetRec ctx funs body
+                wrapSelfRef (convertLetRec ctx funs body)
             else
             let siblingInfo =
                 neededSiblingCaptures |> List.map (fun (name, captures) ->
@@ -820,7 +830,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     ClosureVars = newClosureVars
                     EscapingSiblingCaptures = Map.empty
             }
-            C.TSeq(stmts, convertLetRec newCtx funs' body')
+            wrapSelfRef (C.TSeq(stmts, convertLetRec newCtx funs' body'))
 
 /// Handle a TLetRec node.
 ///
@@ -830,7 +840,6 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
     let gen = ctx.Gen
     let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
     let freeVarsMap = computeFunFreeVars funs
-
     // Determine which functions escape (used as first-class values)
     let initialEscaping =
         let funEsc = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty

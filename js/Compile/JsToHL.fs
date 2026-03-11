@@ -489,12 +489,25 @@ let private emitKeyToString (ctx: CompileCtx) (key: HL.Expr) : HL.Expr * HL.Expr
 
 /// Emit dynamic property GET using obj_get_by_name builtin
 /// Checks for proxy/accessor sentinel (0x7) and dispatches via invoke_accessor_getter
+/// Throws TypeError if obj is null or undefined (matching spec behavior)
 let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.Expr * HL.Expr list =
     let (strKey, keyPre) = emitKeyToString ctx key
+    let objTmp = fresh ctx "dgpo"
     let tmp = fresh ctx "dgp"
     let valTmp = fresh ctx "dgpv"
+    // null=2, undefined=3; (val & ~1) == 2 catches both
+    let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
+    // Read pre-built TypeError from context: null→offset 232, undefined→offset 240
+    let typeErrorObj =
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
+              HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
+              HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
     (HL.Var valTmp, keyPre @
-     [HL.Set(tmp, HL.Builtin("obj_get_by_name", [obj; strKey]))
+     [HL.Set(objTmp, obj)
+      // Throw TypeError if null or undefined
+      HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
+      // Normal path
+      HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; strKey]))
       HL.Set(valTmp,
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
               HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
@@ -502,11 +515,20 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
 
 /// Emit dynamic property SET using obj_set_prop builtin
 /// Checks for setter sentinel (0x7) and invokes accessor setter if detected
+/// Throws TypeError if obj is null or undefined (matching spec behavior)
 let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (value: HL.Expr) : HL.Expr list =
     let (strKey, keyPre) = emitKeyToString ctx key
+    let objTmp = fresh ctx "dpso"
     let tmp = fresh ctx "dps"
     let setterTmp = fresh ctx "dpss"
-    keyPre @ [HL.Set(tmp, HL.Builtin("obj_set_prop", [obj; strKey; value]))
+    let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
+    let typeErrorObj =
+        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
+              HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
+              HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
+    keyPre @ [HL.Set(objTmp, obj)
+              HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
+              HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value]))
               HL.Set(setterTmp,
                 HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
                       HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
@@ -1459,6 +1481,39 @@ and private compileArgsSequential (ctx: CompileCtx) (args: Expr list) : HL.Expr 
 and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.Expr * HL.Expr list =
     let hasSpread = args |> List.exists (function ESpread _ -> true | _ -> false)
     match callee with
+    // IIFE: function(params){body}(args) or (()=>{body})(args) — desugar to var + call
+    // to avoid LetRec-in-Call-position which breaks the CPS pipeline in large scopes
+    | EFunction _
+    | EArrowFunction _
+    | EAsyncFunction _
+    | EGeneratorFunction _ ->
+        let (fExpr, fPre) = compileExpr ctx callee
+        let globalThisObj =
+            if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
+            else HL.Var (Id.gen "globalThis")
+        if hasSpread then
+            let iifeId = fresh ctx "iife"
+            let (argsArr, argsPre) = buildSpreadArgs ctx args
+            let resultTmp = fresh ctx "call"
+            (HL.Var resultTmp, fPre @ [HL.Set(iifeId, fExpr)]
+                @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var iifeId; globalThisObj; argsArr]))])
+        else
+            let (argExprs, argsPre) = compileArgsSequential ctx args
+            let resultTmp = fresh ctx "call"
+            // Place the call inside the LetRec body so the IIFE function doesn't escape.
+            // Previously, the function was stored in a variable (escaping use) then called
+            // through that variable. This caused the IIFE to be closure-converted with its
+            // own env parameter, shadowing the outer env. Calls to outer closure-converted
+            // functions from inside the IIFE would then lack the required env argument.
+            match fExpr with
+            | HL.LetRec(bindings, _) ->
+                let iifeFuncName = let (n,_,_,_) = List.head bindings in n
+                (HL.Var resultTmp, fPre @ argsPre @
+                    [HL.Set(resultTmp, HL.LetRec(bindings, HL.Call(HL.Var iifeFuncName, [globalThisObj] @ argExprs)))])
+            | _ ->
+                let iifeId = fresh ctx "iife"
+                (HL.Var resultTmp, fPre @ [HL.Set(iifeId, fExpr)]
+                    @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var iifeId, [globalThisObj] @ argExprs))])
     // Method call: obj.method(args) → get method, call with obj as __this
     | EProperty(obj, methodName) ->
         let (o, opre) = compileExpr ctx obj
@@ -2885,8 +2940,22 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let desugaredBody = Js.Lang.Ast.desugarWithBody withVar body
         let withVarId = Id.src withVar
         let bodyCtx = { ctx with Renames = Map.add withVar withVarId ctx.Renames }
+        // Handle let/const declarations in with body (same as SBlock)
+        let letConstNames = collectDirectLetConst desugaredBody
+        let bodyCtx, letConstBindings =
+            if letConstNames.IsEmpty then bodyCtx, []
+            else
+                let freshNames = letConstNames |> List.map (fun name -> (name, fresh ctx name))
+                let freshLabelSet = freshNames |> List.map (snd >> Id.toLabel) |> Set.ofList
+                let newRenames = freshNames |> List.fold (fun m (jsName, hlName) -> Map.add jsName hlName m) bodyCtx.Renames
+                let ctx' = { bodyCtx with Renames = newRenames
+                                          DeclaredVars = Set.union bodyCtx.DeclaredVars freshLabelSet
+                                          FunctionScopeVars = Set.union bodyCtx.FunctionScopeVars freshLabelSet }
+                ctx', freshNames
         let bodyCode = desugaredBody |> List.map (compileStmt bodyCtx) |> HL.seqList
-        HL.seqList (objPre @ [HL.Let([withVarId], objVal, bodyCode)])
+        let bodyWithLetConst =
+            List.foldBack (fun (_, hlName) acc -> HL.Let([hlName], jsUndefined, acc)) letConstBindings bodyCode
+        HL.seqList (objPre @ [HL.Let([withVarId], objVal, bodyWithLetConst)])
 
     // --- Empty ---
     | SEmpty -> HL.seqList []

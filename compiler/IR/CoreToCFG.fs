@@ -410,6 +410,41 @@ let rec private maxEnvGetTerm (t: C.Term) : int =
     | C.TAwait(e, _, _, k) -> max (maxEnvGetExpr e) (maxEnvGetTerm k)
     | C.TYield(e, _, _, k) -> max (maxEnvGetExpr e) (maxEnvGetTerm k)
 
+/// Find the max EMakeClosure capture count for any function in the given names set.
+/// This gives the shared env size from ClosureConvert.
+let rec private maxMakeClosureCapsExpr (names: Set<Ident>) (e: C.Expr) : int =
+    match e with
+    | C.EMakeClosure(name, caps) when Set.contains name names -> List.length caps
+    | C.EMakeClosure(_, caps) ->
+        caps |> List.fold (fun a c -> max a (maxMakeClosureCapsExpr names c)) 0
+    | C.ECall(f, args) | C.EClosureCall(f, args) ->
+        args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) (maxMakeClosureCapsExpr names f)
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+    | C.EBuiltin(_, args) | C.EIntrinsic(_, args) ->
+        args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) 0
+    | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxMakeClosureCapsExpr names ptr
+    | _ -> 0
+let private maxMakeClosureCapsStmt (names: Set<Ident>) (s: C.Stmt) : int =
+    match s with
+    | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> maxMakeClosureCapsExpr names e
+    | C.SStore(_, p, v) -> max (maxMakeClosureCapsExpr names p) (maxMakeClosureCapsExpr names v)
+    | C.SJsPropSet(o, _, v) -> max (maxMakeClosureCapsExpr names o) (maxMakeClosureCapsExpr names v)
+    | C.SJsPropSetDyn(o, k, v) -> max (maxMakeClosureCapsExpr names o) (max (maxMakeClosureCapsExpr names k) (maxMakeClosureCapsExpr names v))
+    | C.SJsArraySet(a, i, v) -> max (maxMakeClosureCapsExpr names a) (max (maxMakeClosureCapsExpr names i) (maxMakeClosureCapsExpr names v))
+    | C.SStoreBox(b, v) -> max (maxMakeClosureCapsExpr names b) (maxMakeClosureCapsExpr names v)
+let rec private maxMakeClosureCapsTerm (names: Set<Ident>) (t: C.Term) : int =
+    match t with
+    | C.THalt e -> maxMakeClosureCapsExpr names e
+    | C.TSeq(stmts, term) ->
+        let sMax = stmts |> List.fold (fun a s -> max a (maxMakeClosureCapsStmt names s)) 0
+        max sMax (maxMakeClosureCapsTerm names term)
+    | C.TSeqTerm(t1, t2) -> max (maxMakeClosureCapsTerm names t1) (maxMakeClosureCapsTerm names t2)
+    | C.TIf(c, t, e) -> max (maxMakeClosureCapsExpr names c) (max (maxMakeClosureCapsTerm names t) (maxMakeClosureCapsTerm names e))
+    | C.TLetRec(fs, b) ->
+        let fMax = fs |> List.fold (fun a f -> max a (maxMakeClosureCapsTerm names f.Body)) 0
+        max fMax (maxMakeClosureCapsTerm names b)
+    | _ -> 0
+
 /// Collect all EMakeClosure target names in a Core.Expr
 let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
@@ -891,6 +926,13 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
 
     | C.TLetRec(funs, body) ->
+        // Diagnostic: detect large letrec groups that might have Ta/wa
+        if funs.Length > 100 then
+            eprintfn "[CoreToCFG] TLetRec with %d functions" funs.Length
+            for i, f in List.indexed funs do
+                let label = Ident.toLabel f.Name
+                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
+                    eprintfn "[CoreToCFG]   #%d: %s (ident=%A)" i label f.Name
         // Compute free variables for each binding.
         let freeVarsMap = funDefFreeVars funs ctx.LambdaLifted
         // Split: extractable (no free vars) → separate CoreFunDef
@@ -987,8 +1029,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let allInlineLifted = capturableInline
         let capturableInline : C.FunDef list = []
 
-        // Merge all lambda-lifted functions
-        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted @ allInlineLifted
+        // Merge all lambda-lifted functions.
+        // Include capturableExtractable: these have free vars but aren't directly called,
+        // so they can't use inline dispatch. Lambda-lifting passes captures as extra params,
+        // ensuring the free vars are available when compiled as separate functions.
+        // (Without this, they'd be compiled as separate functions with EVar references
+        // to outer-scope variables that aren't defined in the extracted function.)
+        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted @ allInlineLifted @ capturableExtractable
+        let capturableExtractable : C.FunDef list = []
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
             lambdaLifted |> List.fold (fun acc (f: C.FunDef) ->
@@ -1004,6 +1052,19 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // Merge all renames so far
         let allRenames = Map.foldBack Map.add lambdaLiftedRenames ctx.FuncRenames
 
+        // Diagnostic: log lambda-lifted functions
+        if funs.Length > 100 then
+            eprintfn "[CoreToCFG] extractable=%d capturable=%d lambdaLifted=%d" extractable.Length capturable.Length lambdaLifted.Length
+            for f in lambdaLifted do
+                let label = Ident.toLabel f.Name
+                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
+                    let caps = Map.find f.Name freeVarsMap |> Set.toList |> List.map Ident.toLabel
+                    let rename = Map.tryFind f.Name lambdaLiftedRenames |> Option.map Ident.toLabel
+                    eprintfn "[CoreToCFG]   lambda-lift %s → rename=%A captures=[%s]" label rename (String.concat "," caps)
+            for f in extractable do
+                let label = Ident.toLabel f.Name
+                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
+                    eprintfn "[CoreToCFG]   extractable %s" label
         for f in lambdaLifted do
             let uniqueName = match Map.tryFind f.Name lambdaLiftedRenames with Some n -> n | None -> f.Name
             let captures = Map.find f.Name lambdaLiftedMap
@@ -1035,6 +1096,15 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             if captures.Length > 0 then
                 captureParamCounts.[Ident.toLabel uniqueName] <- captures.Length
 
+        // Diagnostic: log renames for key functions
+        if funs.Length > 100 then
+            for f in extractable do
+                let label = Ident.toLabel f.Name
+                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
+                    let rename = Map.tryFind f.Name lambdaLiftedRenames |> Option.map Ident.toLabel
+                    let ctxRename = Map.tryFind f.Name ctx.FuncRenames |> Option.map Ident.toLabel
+                    let unique = if ctx.UsedFuncNames.Contains(f.Name) then "COLLISION" else "ok"
+                    eprintfn "[CoreToCFG]   ext-pre-check %s: lambdaRename=%A ctxRename=%A usedNames=%s" label rename ctxRename unique
         // Compile extractable functions (no captures). Done AFTER lambda-lifting
         // so that extractable functions calling lambda-lifted siblings can see the
         // captures via mergedLambdaLifted.
@@ -1044,8 +1114,20 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             extractable |> List.fold (fun acc (f: C.FunDef) ->
                 let unique = uniqueFuncLabel ctx f.Name
                 if unique = f.Name then acc
-                else Map.add f.Name unique acc) Map.empty
+                else
+                    let label = Ident.toLabel f.Name
+                    let uniqLabel = Ident.toLabel unique
+                    if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
+                        eprintfn "[CoreToCFG]   RENAMED %s → %s" label uniqLabel
+                    Map.add f.Name unique acc) Map.empty
         let extractCtxRenames = Map.foldBack Map.add extractRenames ctx.FuncRenames
+        // Diagnostic: log final renames for extractable functions
+        if funs.Length > 100 then
+            for f in extractable do
+                let label = Ident.toLabel f.Name
+                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
+                    let resolvedLabel = match Map.tryFind f.Name extractCtxRenames with Some n -> Ident.toLabel n | None -> label
+                    eprintfn "[CoreToCFG]   ext-final %s → resolved=%s" label resolvedLabel
         for f in extractable do
             let uniqueName = match Map.tryFind f.Name extractRenames with Some n -> n | None -> f.Name
             let innerBb = BlockBuilder(ctx.Gen)
@@ -1099,6 +1181,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 if Set.isEmpty needed then acc
                 else Map.add f.Name (Set.toList needed) acc) Map.empty
 
+        // Compute the shared env size from ClosureConvert.
+        // ClosureConvert gives all escaping siblings the same env layout (shared capture list).
+        // We find the number of captures by scanning the body for EMakeClosure
+        // targeting any function in this group and counting the captures.
+        // This is the base env size; extra captures go after it.
+        let allFunNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+        let sharedEnvSize = maxMakeClosureCapsTerm allFunNames body
+
         for f in capturableExtractable do
             let uniqueName = match Map.tryFind f.Name capExtRenames with Some n -> n | None -> f.Name
             let innerBb = BlockBuilder(ctx.Gen)
@@ -1106,9 +1196,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             // Emit EEnvGet loads for extra captures at entry
             let extraCaps = match Map.tryFind f.Name capExtExtraCaps with Some c -> c | None -> []
             if not extraCaps.IsEmpty then
-                let ccCapCount = (maxEnvGetTerm f.Body) + 1
                 for i, c in List.indexed extraCaps do
-                    innerBb.Emit(SLet([c], EEnvGet (ccCapCount + i)))
+                    innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
             let innerCtx = {
                 Gen = ctx.Gen
                 Builder = innerBb

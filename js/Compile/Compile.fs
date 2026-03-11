@@ -275,6 +275,27 @@ let findLabelForAddress (addr: int64) =
     if bestLabel <> "" then Some (bestLabel, bestBlockBase, bestOffset, bestDelta)
     else None
 
+/// Find the nearest non-IC/non-join function label at a given address
+let findFuncLabelForAddress (addr: int64) =
+    let mutable bestLabel = ""
+    let mutable bestBlockBase = 0L
+    let mutable bestOffset = -1
+    let mutable bestDelta = 0
+    for (codeBase, codeSize, labels) in allCodeBlocks do
+        let offset = int (addr - codeBase)
+        if offset >= 0 && offset < codeSize then
+            for KeyValue(label, labelOff) in labels do
+                if labelOff <= offset && labelOff > bestOffset
+                   && not (label.StartsWith("ic_"))
+                   && not (label.StartsWith("join_"))
+                   && not (label.StartsWith("__body_")) then
+                    bestLabel <- label
+                    bestOffset <- labelOff
+                    bestBlockBase <- codeBase
+                    bestDelta <- offset - labelOff
+    if bestLabel <> "" then Some (bestLabel, bestBlockBase, bestOffset, bestDelta)
+    else None
+
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type IndirectCallValidatorDelegate = delegate of int64 -> int64
 
@@ -2898,6 +2919,7 @@ let private dynCompileCallback (argsVal: int64) : int64 =
                 let body = readJsString v
                 let source = sprintf "(function() { %s })" body
                 eprintfn "[dyn_compile] compile single-string bodyLen=%d srcLen=%d" body.Length source.Length
+                eprintfn "[dyn_compile] body: %s" body
                 match dynCompileJit, dynCompileFunc with
                 | Some jit, Some compile ->
                     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
@@ -2930,6 +2952,7 @@ let private dynCompileCallback (argsVal: int64) : int64 =
         let body = if arrLen > 0 then strings.[arrLen-1] else ""
         let source = sprintf "(function(%s) { %s })" paramNames body
         eprintfn "[dyn_compile] compile array argc=%d bodyLen=%d srcLen=%d" arrLen body.Length source.Length
+        eprintfn "[dyn_compile-source] %s" (source.Replace('\n', ' ').Replace('\r', ' '))
         match dynCompileJit, dynCompileFunc with
         | Some jit, Some compile ->
             Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
@@ -3019,6 +3042,15 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RDX diagBufAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RCX)           // *diagBuf = return address
 
+    // Increment raw counter at typeErrorDiagCount address (no managed callback - just a memory inc)
+    // Use RCX as scratch (will be restored below by push/pop of phase1)
+    let diagCountAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagCountPtr)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RCX diagCountAddr)
+    // lock inc qword [rcx]
+    buf.Emit([| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
+    buf.Emit(X64.pop Reg.RCX)
+
     // --- Phase 1: Choose pre-built TypeError object by input tag ---
     let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
     let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
@@ -3067,9 +3099,15 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // RAX already has the error value
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)          // RSP = handler frame
     buf.Emit(jmpReg Reg.R8)                           // jump to catch handler
-    // Abort path: no handler found
+    // Abort path: no handler found — call managed abort callback to throw .NET exception
     let abortPos = buf.Position
     buf.PatchInt32(patchOffset, abortPos - (patchOffset + 4))
+    // Call managed abort function that throws .NET exception (unwinds to managed caller)
+    // RDI = dummy arg (0), then call abort callback
+    buf.Emit(X64.movImm64 Reg.RDI 0UL)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.IR.LowCodeGen.typeErrorAbortCallbackAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    // If abort somehow returns (shouldn't), restore and return
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
@@ -3078,6 +3116,8 @@ let initTypeErrorThrow (jit: JitCompiler) =
     let addr = jit.WriteCode(code)
     let funcAddr = int64 addr
     Js.IR.LowCodeGen.setTypeErrorThrow funcAddr
+    Js.IR.LowCodeGen.findLabelForAddressHook <- Some findLabelForAddress
+    Js.IR.LowCodeGen.findFuncLabelForAddressHook <- Some findFuncLabelForAddress
     eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
 /// Compile prelude source: parse → rewrite $builtins → compile
@@ -3624,11 +3664,19 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let jmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 jmpEpilogueOffset))
 
-    // .bad_fn: non-callable/invalid fn input -> return undefined
+    // .bad_fn: non-callable/invalid fn input -> throw TypeError
     let badFnPos = buf.Position
     buf.PatchInt32(jnzBadFnPos + 2, badFnPos - (jnzBadFnPos + 6))
     buf.PatchInt32(jgeBadFnPos + 2, badFnPos - (jgeBadFnPos + 6))
     buf.PatchInt32(jneBadFnTagPos + 2, badFnPos - (jneBadFnTagPos + 6))
+    // Call typeErrorThrow trampoline with the non-callable value on the stack
+    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    if teAddr <> 0L then
+        buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+    // Fallback: return undefined (if typeErrorThrow returns somehow)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
     let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
@@ -4155,6 +4203,8 @@ let initHeapState () =
     Js.Runtime.Context.initConsoleOutput()
     // Pin UCD trie data and store pointer in context for JIT regex unicode support
     writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
+    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
+    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     // Float-to-string trampoline (may be 0 if not yet initialized; set by Program.fs after initNumToStrTrampoline)
     writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
 
@@ -4179,6 +4229,8 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize
     Js.Runtime.Context.initConsoleOutput()
     writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
+    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
+    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
@@ -4210,11 +4262,20 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // Run JIT code on a thread with a large stack to avoid stack overflow
     // from deeply nested closure calls (bridge prelude has 1MB+ frame)
     let mutable result = 0L
+    let mutable jitException : exn = null
     let thread = System.Threading.Thread(
-        (fun () -> result <- func.Invoke(contextPtr)),
+        (fun () ->
+            try
+                result <- func.Invoke(contextPtr)
+            with ex ->
+                eprintfn "[JIT-CRASH] Exception in JIT thread: %s" ex.Message
+                eprintfn "[JIT-CRASH] %s" ex.StackTrace
+                jitException <- ex),
         64 * 1024 * 1024)  // 64 MB stack
     thread.Start()
     thread.Join()
+    if jitException <> null then
+        eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
 
     // Sync F# heap's nextFree with JIT's updated AllocPtr

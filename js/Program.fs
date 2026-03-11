@@ -65,21 +65,20 @@ let ensureJitInitialized() =
         Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
         let t1 = sw.ElapsedMilliseconds
 
+        // Initialize TypeError throw stub (property access on null/undefined)
+        // Must be before initializeIC so fn_apply can reference typeErrorThrow address
+        Js.Compile.Compile.initTypeErrorThrow jit
         // Initialize IC slow path (needed for dynamic property access)
         Js.Compile.Compile.initializeIC jit
         // Initialize float-to-string managed trampoline (uses .NET Double.ToString)
         Js.Compile.Compile.initNumToStrTrampoline jit
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
-        let readBack = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr)
-        eprintfn "  numToStr trampoline addr=0x%X, ctx readback=0x%X, match=%b" Js.Compile.Compile.numToStrTrampolineAddr readBack (readBack = Js.Compile.Compile.numToStrTrampolineAddr)
         // Initialize lazy compilation (stubs + __compiledCount builtin)
         Js.Compile.Compile.initLazyCompilation jit
         // Initialize dynamic compilation (new Function("...") support)
         Js.Compile.Compile.initDynCompile jit
         // Register minimal DOM bridge builtin(s) used by browser script execution.
         Js.Compile.Compile.initDomBridge jit
-        // Initialize TypeError throw stub (property access on null/undefined)
-        Js.Compile.Compile.initTypeErrorThrow jit
         // Register real Date.now() — overrides the placeholder from BuiltinRegistry
         Js.Compile.Compile.registerDomBuiltin1 jit "date_now"
             (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->
@@ -117,6 +116,9 @@ let ensureJitInitialized() =
         Js.Runtime.Prelude.load jit
         // Register globalStore as GC roots so prelude globals survive collection
         Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
+        // Capture TypeErrorUndefined value for throw instrumentation
+        let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
+        Js.IR.LowCodeGen.setTypeErrorUndefValue teUndefVal
         let t3 = sw.ElapsedMilliseconds
 
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
@@ -141,9 +143,11 @@ let run (code: string) : JsValue =
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let numToStrAddr = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr)
-    eprintfn "[run] about to execute, numToStrAddr=0x%X" numToStrAddr
     let result = runWithHeap func
+    let abortFT = Js.IR.LowCodeGen.getIcAbortFallthroughCount()
+    let throwCount = Js.IR.LowCodeGen.throwCallbackCount
+    if abortFT > 0L || throwCount > 0 then
+        eprintfn "[post-run] icAbortFallthroughs=%d throwCallbackCount=%d typeErrorDiagCount=%d" abortFT throwCount Js.IR.LowCodeGen.typeErrorDiagCount
     JsValue.FromBits(int32 result)
 
 /// Run a JS module file (with import/export) and its dependency graph.

@@ -989,6 +989,11 @@ String.prototype = __StringProto;
 var __ObjectProto = {
     hasOwnProperty: function(key) {
         var self = $this_arg();
+        // For proxies, check the target object's own properties
+        var handler = $proxy_get_handler(self);
+        if (handler !== undefined) {
+            self = $proxy_get_target(self);
+        }
         if (Array.isArray(self)) {
             if (key === "length") return true;
             var idx = +key;
@@ -1034,6 +1039,14 @@ $obj_set_prop_flags(__ObjectProto, "valueOf", 5);
 
 function __forin_keys(obj) {
     if (obj === null || obj === undefined) return [];
+    // For proxies, enumerate the target's keys
+    var handler = $proxy_get_handler(obj);
+    if (handler !== undefined) {
+        if (typeof handler.ownKeys === "function") {
+            return handler.ownKeys($proxy_get_target(obj));
+        }
+        obj = $proxy_get_target(obj);
+    }
     var result = __sortKeys($obj_keys_enum(obj));
     var cur = obj.__proto__;
     while (cur !== null && cur !== undefined) {
@@ -1209,6 +1222,21 @@ Object.getOwnPropertyDescriptor = function(obj, key) {
             enumerable: (flags & 2) !== 0,
             configurable: (flags & 4) !== 0
         };
+    };
+Object.getOwnPropertySymbols = function(obj) {
+        if (obj === null || obj === undefined) return [];
+        var handler = $proxy_get_handler(obj);
+        if (handler !== undefined) {
+            if (typeof handler.ownKeys === "function") {
+                var allKeys = handler.ownKeys($proxy_get_target(obj));
+                var syms = [];
+                for (var si = 0; si < allKeys.length; si++) {
+                    if (typeof allKeys[si] === "symbol") syms.push(allKeys[si]);
+                }
+                return syms;
+            }
+        }
+        return [];
     };
 Object.getOwnPropertyNames = function(obj) {
         var handler = $proxy_get_handler(obj);

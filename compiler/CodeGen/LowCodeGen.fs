@@ -103,7 +103,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 344
+let contextSize = 360
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -228,6 +228,98 @@ do Marshal.WriteInt64(typeErrorDiagBuf, 0L); Marshal.WriteInt64(typeErrorDiagBuf
 let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagBuf)
 /// Read the last TypeError property hash (for debugging)
 let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
+
+/// Managed callback for TypeError diagnostics — called from the throw trampoline
+/// Parameter: pointer to diagBuf (contains retAddr at +0, propHash at +8)
+type TypeErrorDiagCallback = delegate of int64 -> unit
+let mutable typeErrorDiagCount = 0
+/// Pinned counter for raw JIT increment (no managed call needed)
+let private typeErrorDiagCountBuf = Marshal.AllocHGlobal(8)
+do Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
+let typeErrorDiagCountPtr = typeErrorDiagCountBuf
+let getTypeErrorDiagCountRaw () = Marshal.ReadInt64(typeErrorDiagCountBuf)
+let private diagCallbackImpl (diagBufAddr: int64) =
+    typeErrorDiagCount <- typeErrorDiagCount + 1
+    let retAddr = Marshal.ReadInt64(nativeint diagBufAddr)
+    let propHash = Marshal.ReadInt64(nativeint diagBufAddr + 8n)
+    eprintfn "[TypeError#%d] retAddr=0x%X propHash=0x%X" typeErrorDiagCount (uint64 retAddr) (uint64 propHash)
+let private diagCallback = TypeErrorDiagCallback(diagCallbackImpl)
+let private diagCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(diagCallback)
+let typeErrorDiagCallbackAddr =
+    Marshal.GetFunctionPointerForDelegate(diagCallback) |> int64
+
+/// Managed callback for uncaught TypeError abort — throws a .NET exception
+/// Called from typeErrorThrow trampoline when no JS catch handler is found
+type TypeErrorAbortCallback = delegate of int64 -> unit
+let mutable typeErrorAbortIsFatal = false  // TODO: make true once all TypeError sources fixed
+let mutable findLabelForAddressHook : (int64 -> (string * int64 * int * int) option) option = None
+let mutable findFuncLabelForAddressHook : (int64 -> (string * int64 * int * int) option) option = None
+
+let mutable typeErrorAbortCount = 0
+let private abortCallbackImpl (_dummy: int64) =
+    typeErrorAbortCount <- typeErrorAbortCount + 1
+    let retAddr = Marshal.ReadInt64(typeErrorDiagBuf)
+    let propHash = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
+    if typeErrorAbortIsFatal then
+        raise (System.InvalidOperationException(
+            sprintf "Uncaught TypeError: Cannot read properties of null/undefined (retAddr=0x%X, propHash=0x%X)" (uint64 retAddr) (uint64 propHash)))
+    else
+        let labelInfo =
+            match findLabelForAddressHook with
+            | Some hook -> hook retAddr
+            | None -> None
+        let funcInfo =
+            match findFuncLabelForAddressHook with
+            | Some hook -> hook retAddr
+            | None -> None
+        match labelInfo, funcInfo with
+        | Some (label, _, _, delta), Some (func, _, _, _) ->
+            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X in='%s' ic='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) func label delta
+        | Some (label, _, _, delta), None ->
+            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X func='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) label delta
+        | _ ->
+            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X (non-fatal)" (uint64 retAddr) (uint64 propHash)
+        eprintfn "[TypeError-ABORT] returning to trampoline (non-fatal)"
+let private abortCallback = TypeErrorAbortCallback(abortCallbackImpl)
+let private abortCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(abortCallback)
+let typeErrorAbortCallbackAddr =
+    Marshal.GetFunctionPointerForDelegate(abortCallback) |> int64
+
+/// Throw callback — fires on EVERY ThrowWithUnwind (not just TypeError trampoline)
+/// Parameters: exnValue (RDI), retAddr (RSI)
+type ThrowCallback = delegate of int64 * int64 -> unit
+let mutable throwCallbackCount = 0
+let mutable private typeErrorUndefValueForCheck : int64 = 0L
+let setTypeErrorUndefValue (v: int64) = typeErrorUndefValueForCheck <- v
+let mutable private throwPhase = 0  // 0=init, 1=userCode
+let setThrowPhase (p: int) = throwPhase <- p
+let private throwCallbackImpl (exnValue: int64) (sourceId: int64) =
+    throwCallbackCount <- throwCallbackCount + 1
+    if throwCallbackCount <= 200 then
+        let isTE = exnValue = typeErrorUndefValueForCheck && typeErrorUndefValueForCheck <> 0L
+        eprintfn "[THROW#%d] value=0x%X srcId=0x%X isPreallocTE=%b" throwCallbackCount (uint64 exnValue) (uint64 sourceId) isTE
+let private throwCallback = ThrowCallback(throwCallbackImpl)
+let private throwCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(throwCallback)
+let throwCallbackAddr =
+    Marshal.GetFunctionPointerForDelegate(throwCallback) |> int64
+
+/// Counter for IC abort fallthroughs (pinned memory for JIT access)
+let private icAbortFallthroughCountBuf = Marshal.AllocHGlobal(8)
+do Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
+let icAbortFallthroughCountPtr = icAbortFallthroughCountBuf
+let getIcAbortFallthroughCount () = Marshal.ReadInt64(icAbortFallthroughCountBuf)
+
+/// Counter for ThrowWithUnwind instruction (raw, pinned for JIT)
+let private throwWithUnwindCountBuf = Marshal.AllocHGlobal(48)  // [count:8][lastValue:8][lastIP:8][lastSiteId:8][lastChain:8][tookAbort:8]
+do for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 8), 0L)
+let throwWithUnwindCountPtr = throwWithUnwindCountBuf
+let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
+let getThrowWithUnwindLastValue () = Marshal.ReadInt64(throwWithUnwindCountBuf + 8n)
+let getThrowWithUnwindLastIP () = Marshal.ReadInt64(throwWithUnwindCountBuf + 16n)
+let getThrowWithUnwindLastSiteId () = Marshal.ReadInt64(throwWithUnwindCountBuf + 24n)
+let getThrowWithUnwindLastChain () = Marshal.ReadInt64(throwWithUnwindCountBuf + 32n)
+let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
+let mutable private twuSiteCounter = 0
 
 /// fn_apply builtin address (for calling getter functions from IC accessor path)
 let mutable private fnApplyAddr : int64 = 0L
@@ -585,7 +677,12 @@ let private genManagedCall (ctx: AllocCtx) (arg: LowIR.Atom) (ctxFieldOffset: in
     seqList [
         // Save allocatable regs (R8-R11, RSI, RDI, R13)
         yield! allocatableRegs |> List.map (fun r -> Instr(X64.push r))
-        storeContextField 0 allocPtrReg             // sync R12 to ctx.AllocPtr
+        // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
+        loadContextField Reg.RCX 0
+        Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+        Instr(X64.jleRel32 3)
+        Instr(X64.movRegReg allocPtrReg Reg.RCX)
+        storeContextField 0 allocPtrReg
         // Push arg LAST so trampoline reads it at [rbx+16]
         loadAtomTo ctx arg Reg.RDI
         Instr(X64.push Reg.RDI)
@@ -1880,7 +1977,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         seqList [
             loadAtomTo ctx newValue Reg.RAX
             Instr(X64.movRegReg allocPtrReg Reg.RAX)
-            // Keep context memory in sync so post-builtin-call reload sees correct value
             storeContextField 0 allocPtrReg
         ]
 
@@ -3422,8 +3518,12 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         let totalPushes = allocatedCallerSaved.Length + List.length args
         let alignPad = if totalPushes % 2 = 1 then 8 else 0
         seqList [
-            // Sync R12 (AllocPtr) to context before call so builtins that read
-            // AllocPtr from context memory see the current value.
+            // Sync R12→context[0] before call. Use MAX(R12, context[0]) because
+            // CPS builtins may advance context[0] via store64i without updating R12.
+            loadContextField Reg.RCX 0
+            Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+            Instr(X64.jleRel32 3)
+            Instr(X64.movRegReg allocPtrReg Reg.RCX)
             storeContextField 0 allocPtrReg
             // Save caller-saved registers
             yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
@@ -3569,10 +3669,21 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                     ])
                     ("gc_ok", Nil)
                 ])
-            ctx.VRegLoc.[vr] <- InReg allocPtrReg
+            // CRITICAL: Do NOT leave vr as InReg allocPtrReg (R12).
+            // R12 is the bump allocator pointer and changes with every subsequent
+            // allocation. If vr is used after another allocation (e.g., nested new),
+            // R12 will have advanced and vr would read the wrong value.
+            // Instead, copy R12 to a properly allocated location immediately.
+            let loc = allocate ctx vr
+            match loc with
+            | InReg reg -> acc.Add(Instr(X64.movRegReg reg allocPtrReg))
+            | Stack offset -> acc.Add(Instr(X64.movRegReg Reg.RAX allocPtrReg)); acc.Add(storeRegToStackSlot offset Reg.RAX)
             current <- body
         | SetAllocPtr(value, body) ->
             acc.Add(loadAtomTo ctx value allocPtrReg)
+            // Also write R12 to context so callers that reload from context
+            // (e.g. after builtin calls) see the updated allocPtr.
+            acc.Add(storeContextField 0 allocPtrReg)
             current <- body
         | LetFuncAddr(vr, funcName, body) ->
             let loc = allocate ctx vr
@@ -3636,6 +3747,8 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             let cleanup = args.Length * 8 + alignPad
             if cleanup > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            acc.Add(loadContextField allocPtrReg 0)
             acc.Add(storeTo ctx loc)
             current <- body
         | CallIndirect(vr, addr, args, body) ->
@@ -3663,9 +3776,11 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Br(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl)
                     ])
                     (badLbl, seqList [
-                        // Null/invalid call target → throw TypeError (matches V8: "x is not a function")
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                         else Instr(X64.movImm64 Reg.RAX 3UL)
+                    ])
+                    (freshGuardLabel "join_K_calli_bad_fb", seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
                     // Range guard passed — target is in JIT region, skip redundant validator
@@ -3687,6 +3802,9 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                         else Instr(X64.movImm64 Reg.RAX 3UL)
+                    ])
+                    (freshGuardLabel "join_K_calli_noguard_bad_fb", seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
                     (okLbl, seqList [
@@ -3699,6 +3817,8 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             let cleanup = args.Length * 8 + alignPad
             if cleanup > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            acc.Add(loadContextField allocPtrReg 0)
             acc.Add(storeTo ctx loc)
             current <- body
         | CallDirect(vr, addr, args, body) ->
@@ -3736,6 +3856,8 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            acc.Add(loadContextField allocPtrReg 0)
             acc.Add(storeTo ctx loc)
             current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
@@ -3770,6 +3892,9 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                         else Instr(X64.movImm64 Reg.RAX 3UL)
+                    ])
+                    (freshGuardLabel "join_K_jscalli_bad_fb", seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
                     // Range guard passed — target is in JIT region, skip redundant validator
@@ -3791,6 +3916,9 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                         else Instr(X64.movImm64 Reg.RAX 3UL)
+                    ])
+                    (freshGuardLabel "join_K_jscalli_noguard_bad_fb", seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL)
                         Goto contLbl
                     ])
                     (okLbl, seqList [
@@ -3803,6 +3931,8 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then acc.Add(Instr(X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            acc.Add(loadContextField allocPtrReg 0)
             acc.Add(storeTo ctx loc)
             current <- body
         | PopCatch(body) ->
@@ -3979,10 +4109,28 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             ])
 
         | ThrowWithUnwind(ctxAddr, value) ->
+            twuSiteCounter <- twuSiteCounter + 1
+            let siteId = twuSiteCounter
+            eprintfn "[TWU-compile-S#%d] value=%A" siteId value
             let exnChainOffset = 112  // RuntimeContext.ExceptionHandlerChain offset
+            let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
+            let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
+            let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
             acc.Add(LabelBlock [
                 ("throw_start", seqList [
                     loadAtom ctx value
+                    // Diagnostic: increment counter, store value and siteId
+                    Instr(X64.push Reg.RCX)
+                    Instr(X64.push Reg.RDX)
+                    Instr(X64.movImm64 Reg.RCX twuCountAddr)
+                    Instr([| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
+                    Instr(X64.movImm64 Reg.RCX twuValueAddr)
+                    Instr(movMemReg Reg.RCX Reg.RAX)  // store last exception value
+                    Instr(X64.movImm64 Reg.RCX twuSiteIdAddr)
+                    Instr(X64.movImm64 Reg.RDX (uint64 siteId))
+                    Instr(movMemReg Reg.RCX Reg.RDX)  // store site ID
+                    Instr(X64.pop Reg.RDX)
+                    Instr(X64.pop Reg.RCX)
                     Instr(X64.push Reg.RAX)
                     loadContextField Reg.RDX exnChainOffset
                     Instr(testRegReg Reg.RDX Reg.RDX)
@@ -4056,20 +4204,23 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.subImm32 Reg.RCX 2)
                     ])
                     ("ic_null_chk", Br(Cond.CZero Reg.RCX, "ic_throw_te", "ic_ret_undef"))
-                    ("ic_throw_te", seqList (
-                        // null or undefined → call trampoline which creates TypeError and throws
-                        // The trampoline NEVER RETURNS (it unwinds to catch handler or aborts)
-                        // Diagnostic: save property hash to diagBuf+8
+                    ("ic_throw_te", seqList [
+                        // null or undefined → call trampoline which creates TypeError and throws.
+                        // Save property hash to diagBuf, then call trampoline.
+                        // CallAddr is a TERMINAL in S-tree — trampoline either unwinds or returns here.
                         let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
-                        [Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                         Instr(X64.movImm64 Reg.RDX diagBufAddr8)
-                         Instr(movMemReg Reg.RDX Reg.RCX)
-                         Instr(X64.push Reg.RAX)  // push original value as arg
-                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                         else Instr(X64.movImm32 Reg.RAX 3u)
-                         // Unreachable if trampoline threw: fallback returns undefined
-                         Instr(X64.addImm32 Reg.RSP 8)
-                         Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        Instr(X64.movImm64 Reg.RCX (uint64 propHash))
+                        Instr(X64.movImm64 Reg.RDX diagBufAddr8)
+                        Instr(movMemReg Reg.RDX Reg.RCX)
+                        Instr(X64.push Reg.RAX)  // push original value as arg
+                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        else Instr(X64.movImm32 Reg.RAX 3u)
+                    ])
+                    // Trampoline returned → abort case (no catch handler).
+                    // Return undefined as the property value (graceful degradation).
+                    ("ic_abort_fallback", seqList (
+                        [Instr(X64.addImm32 Reg.RSP 8)   // pop arg
+                         Instr(X64.movImm64 Reg.RCX 3UL)  // undefined
                         ] @ restoreInstrs @ [
                          Instr(X64.movRegReg Reg.RAX Reg.RCX)
                          storeTo ctx loc
@@ -4123,9 +4274,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         ]))
                     ("ic_miss", seqList [
                             Instr(X64.pop Reg.RCX)
-                            // Sync R12 (alloc ptr) to context before slow path call —
-                            // the slow path may allocate (e.g. prototype auto-creation)
+                            // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
+                            Instr(X64.push Reg.RCX)
+                            loadContextField Reg.RCX 0
+                            Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                            Instr(X64.jleRel32 3)
+                            Instr(X64.movRegReg allocPtrReg Reg.RCX)
                             storeContextField 0 allocPtrReg
+                            Instr(X64.pop Reg.RCX)
                             Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
                             Instr(X64.push Reg.RAX)
                             Instr(X64.movImm64 Reg.RAX (uint64 propHash))
@@ -4134,6 +4290,10 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                             else Instr(X64.movImm64 Reg.RAX 0UL)
                             Instr(X64.addImm32 Reg.RSP 24)
+                            // Reload R12 from context[0] — the IC slow path is a CPS-compiled
+                            // function that may advance context[0] via store64i (e.g. function
+                            // prototype auto-creation) without updating R12.
+                            loadContextField allocPtrReg 0
                             // Check for accessor sentinel (value == 0x7, tag 7 Reserved2)
                             Instr(X64.movRegReg Reg.RDX Reg.RAX)
                             Instr(andImm32 Reg.RDX 7)
@@ -4250,15 +4410,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.subImm32 Reg.RCX 2)
                     ])
                     ("pic_null_chk", Br(Cond.CZero Reg.RCX, "pic_throw_te", "pic_ret_undef"))
-                    ("pic_throw_te", seqList (
-                        // null or undefined → call trampoline which creates TypeError and throws
-                        // The trampoline NEVER RETURNS (it unwinds to catch handler or aborts)
-                        [Instr(X64.push Reg.RAX)  // push original value as arg
-                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                         else Instr(X64.movImm32 Reg.RAX 3u)
-                         // Unreachable if trampoline threw: fallback returns undefined
-                         Instr(X64.addImm32 Reg.RSP 8)
-                         Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    ("pic_throw_te", seqList [
+                        Instr(X64.push Reg.RAX)
+                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        else Instr(X64.movImm32 Reg.RAX 3u)
+                    ])
+                    ("pic_abort_fallback", seqList (
+                        [Instr(X64.addImm32 Reg.RSP 8)
+                         Instr(X64.movImm64 Reg.RCX 3UL)
                         ] @ picRestoreInstrs @ [
                          Instr(X64.movRegReg Reg.RAX Reg.RCX)
                          storeTo ctx loc
@@ -4351,8 +4510,14 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                             Goto "pic_done" ]))
                     ("pic_miss", seqList (
                         [ Instr(X64.pop Reg.RCX)
-                          // Sync R12 (alloc ptr) to context before slow path call
+                          // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
+                          Instr(X64.push Reg.RCX)
+                          loadContextField Reg.RCX 0
+                          Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                          Instr(X64.jleRel32 3)
+                          Instr(X64.movRegReg allocPtrReg Reg.RCX)
                           storeContextField 0 allocPtrReg
+                          Instr(X64.pop Reg.RCX)
                           Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr)); Instr(X64.push Reg.RAX)
                           Instr(X64.movImm64 Reg.RAX (uint64 propHash)); Instr(X64.push Reg.RAX)
                           Instr(X64.push Reg.RCX)
@@ -4463,7 +4628,6 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         ExnChainSlot = Some exnChainSlot
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
-
     }
 
     let body = compile ctx builtins expr
@@ -4502,7 +4666,6 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         ExnChainSlot = Some exnChainSlot
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
-
     }
 
     let body = compile ctx builtins expr
@@ -4541,7 +4704,6 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ExnChainSlot = Some exnChainSlot
         IsMainEntry = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
-
     }
 
     // Load parameters from stack into vregs
@@ -4728,7 +4890,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ExnChainSlot = Some exnChainSlot
                 IsMainEntry = false
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
-        
             }
 
             // Load parameters into vregs
@@ -4785,7 +4946,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         ExnChainSlot = Some mainExnChainSlot2
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
-
     }
     let argReg = entryContextReg
     let mainBody = compile mainCtx builtins prog.Main
@@ -4811,6 +4971,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         let blocks = funcBlocks |> List.toArray
         for i = 0 to blocks.Length - 1 do
             let (name, _) = blocks.[i]
+            if seen.ContainsKey(name) then
+                eprintfn "[codegen-dedup] DUPLICATE label '%s': index %d replaced by %d" name seen.[name] i
             seen.[name] <- i
         let uniqueIndices = seen.Values |> Seq.toArray |> Array.sort
         uniqueIndices |> Array.map (fun i -> blocks.[i]) |> Array.toList
@@ -5125,10 +5287,22 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitFlattenS cfg trigBlock (loadContextField allocPtrReg 0) |> ignore
                 jitTerm cfg trigBlock (CJmp okBlock)
                 block <- okBlock
-            ctx.VRegLoc.[vr] <- InReg allocPtrReg
+            // CRITICAL: Copy R12 to a properly allocated location. R12 changes
+            // with every subsequent allocation; leaving vr mapped to R12 causes
+            // stale reads when vr is used after another allocation (nested new).
+            let loc = allocate ctx vr
+            match loc with
+            | InReg reg ->
+                block <- jitFlattenS cfg block (Instr(X64.movRegReg reg allocPtrReg))
+            | Stack offset ->
+                block <- jitFlattenS cfg block (Instr(X64.movRegReg Reg.RAX allocPtrReg))
+                block <- jitFlattenS cfg block (storeRegToStackSlot offset Reg.RAX)
             current <- body
         | SetAllocPtr(value, body) ->
             block <- jitFlattenS cfg block (loadAtomTo ctx value allocPtrReg)
+            // Also write R12 to context so callers that reload from context
+            // (e.g. after builtin calls) see the updated allocPtr.
+            block <- jitFlattenS cfg block (storeContextField 0 allocPtrReg)
             current <- body
         | LetFuncAddr(vr, funcName, body) ->
             let loc = allocate ctx vr
@@ -5193,6 +5367,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let cleanup = args.Length * 8 + alignPad
             if cleanup > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            block <- jitFlattenS cfg block (loadContextField allocPtrReg 0)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | CallIndirect(vr, addr, args, body) ->
@@ -5219,6 +5395,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
                 // Range guard passed — target is in JIT region, skip redundant validator
                 jitTerm cfg okLbl (CJmp okCallLbl)
@@ -5234,6 +5411,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
                 jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
                 jitEmit cfg okLbl (CRaw (callReg Reg.RAX))
@@ -5242,6 +5420,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let cleanup = args.Length * 8 + alignPad
             if cleanup > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            block <- jitFlattenS cfg block (loadContextField allocPtrReg 0)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | CallDirect(vr, addr, args, body) ->
@@ -5279,6 +5459,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            block <- jitFlattenS cfg block (loadContextField allocPtrReg 0)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
@@ -5310,6 +5492,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
                 // Range guard passed — target is in JIT region, skip redundant validator
                 jitTerm cfg okLbl (CJmp okCallLbl)
@@ -5318,21 +5501,24 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg okCallLbl (CJmp contLbl)
                 block <- contLbl
             else
-                let okLbl = jitNewBlock cfg
+                let okCallLbl = jitNewBlock cfg
                 let badLbl = jitNewBlock cfg
                 let contLbl = jitNewBlock cfg
                 // Inline null check instead of calling managed validator
-                jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
+                jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okCallLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
-                jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
-                jitEmit cfg okLbl (CRaw (callReg Reg.RCX))
-                jitTerm cfg okLbl (CJmp contLbl)
+                jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
+                jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
+                jitTerm cfg okCallLbl (CJmp contLbl)
                 block <- contLbl
             let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
+            // Reload R12 from context — callee may have bumped allocPtr
+            block <- jitFlattenS cfg block (loadContextField allocPtrReg 0)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | PopCatch(body) ->
@@ -5388,8 +5574,10 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                  Instr(X64.push Reg.RAX)
                  if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                  else Instr(X64.movImm32 Reg.RAX 3u)
-                 Instr(X64.addImm32 Reg.RSP 8)
-                 Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                ]))
+            (il "ic_abort_fb", seqList (
+                [Instr(X64.addImm32 Reg.RSP 8)
+                 Instr(X64.movImm64 Reg.RCX 3UL)
                 ] @ restoreInstrs @ [
                  Instr(X64.movRegReg Reg.RAX Reg.RCX)
                  storeTo ctx loc
@@ -5441,7 +5629,15 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                 ]))
             (il "ic_miss", seqList [
                     Instr(X64.pop Reg.RCX)
+                    // Use MAX(R12, context[0]) — CPS builtins (e.g. obj_create) may
+                    // advance context[0] via store64i without updating R12.
+                    Instr(X64.push Reg.RCX)
+                    loadContextField Reg.RCX 0
+                    Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                    Instr(X64.jleRel32 3)
+                    Instr(X64.movRegReg allocPtrReg Reg.RCX)
                     storeContextField 0 allocPtrReg
+                    Instr(X64.pop Reg.RCX)
                     Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
                     Instr(X64.push Reg.RAX)
                     Instr(X64.movImm64 Reg.RAX (uint64 propHash))
@@ -5450,6 +5646,8 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                     if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
                     else Instr(X64.movImm64 Reg.RAX 0UL)
                     Instr(X64.addImm32 Reg.RSP 24)
+                    // Reload R12 from context[0] — IC slow path may advance it
+                    loadContextField allocPtrReg 0
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImm32 Reg.RDX 7)
                     Instr(X64.subImm32 Reg.RDX 7)
@@ -5554,12 +5752,14 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                 Instr(X64.subImm32 Reg.RCX 2)
             ])
             (pl "pic_null_chk", Br(Cond.CZero Reg.RCX, pl "pic_throw_te", pl "pic_ret_undef"))
-            (pl "pic_throw_te", seqList (
-                [Instr(X64.push Reg.RAX)
-                 if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                 else Instr(X64.movImm32 Reg.RAX 3u)
-                 Instr(X64.addImm32 Reg.RSP 8)
-                 Instr(X64.movRegReg Reg.RCX Reg.RAX)
+            (pl "pic_throw_te", seqList [
+                Instr(X64.push Reg.RAX)
+                if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                else Instr(X64.movImm32 Reg.RAX 3u)
+            ])
+            (pl "pic_abort_fb", seqList (
+                [Instr(X64.addImm32 Reg.RSP 8)
+                 Instr(X64.movImm64 Reg.RCX 3UL)
                 ] @ picRestoreInstrs @ [
                  Instr(X64.movRegReg Reg.RAX Reg.RCX)
                  storeTo ctx loc
@@ -5650,7 +5850,14 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                     Goto (pl "pic_done") ]))
             (pl "pic_miss", seqList (
                 [ Instr(X64.pop Reg.RCX)
+                  // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
+                  Instr(X64.push Reg.RCX)
+                  loadContextField Reg.RCX 0
+                  Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                  Instr(X64.jleRel32 3)
+                  Instr(X64.movRegReg allocPtrReg Reg.RCX)
                   storeContextField 0 allocPtrReg
+                  Instr(X64.pop Reg.RCX)
                   Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr)); Instr(X64.push Reg.RAX)
                   Instr(X64.movImm64 Reg.RAX (uint64 propHash)); Instr(X64.push Reg.RAX)
                   Instr(X64.push Reg.RCX)
@@ -5731,7 +5938,7 @@ and private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                 jitTerm cfg curBlock (CJmp labelBlocks.[0])
             let mutable continuation = jitNewBlock cfg
             for i = 0 to blocks.Length - 1 do
-                let (_, _, body) = blocks.[i]
+                let (name_i, _, body) = blocks.[i]
                 let blockIdx = labelBlocks.[i]
                 let bodyCont = jitCompile ctx builtins cfg blockIdx body
                 let isLast = i = blocks.Length - 1
@@ -5855,10 +6062,34 @@ and private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
             iterating <- false
 
         | ThrowWithUnwind(ctxAddr, value) ->
+            twuSiteCounter <- twuSiteCounter + 1
+            let siteId = twuSiteCounter
+            eprintfn "[TWU-compile#%d] value=%A" siteId value
             let exnChainOffset = 112
+            let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
+            let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
+            let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
             jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
+            // Diagnostic: increment counter, store value and siteId
+            jitEmit cfg curBlock (CRaw (X64.push Reg.RCX))
+            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuCountAddr))
+            jitEmit cfg curBlock (CRaw [| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
+            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuValueAddr))
+            jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RAX))  // store last value
+            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuSiteIdAddr))
+            jitEmit cfg curBlock (CRaw (X64.push Reg.RDX))
+            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RDX (uint64 siteId)))
+            jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RDX))  // store site ID
+            jitEmit cfg curBlock (CRaw (X64.pop Reg.RDX))
+            jitEmit cfg curBlock (CRaw (X64.pop Reg.RCX))
             jitEmit cfg curBlock (CRaw (X64.push Reg.RAX))
             jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+            // Diagnostic: store chain value
+            let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
+            jitEmit cfg curBlock (CRaw (X64.push Reg.RCX))
+            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuChainAddr))
+            jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RDX))
+            jitEmit cfg curBlock (CRaw (X64.pop Reg.RCX))
             jitEmit cfg curBlock (CRaw (testRegReg Reg.RDX Reg.RDX))
             let abortBlock = jitNewBlock cfg
             let unwindBlock = jitNewBlock cfg
@@ -5873,7 +6104,12 @@ and private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
             jitEmit cfg unwindBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDX))
             jitEmit cfg unwindBlock (CRaw (jmpReg Reg.R8))
             jitTerm cfg unwindBlock CRet  // dead (jmpReg already transferred)
-            // Abort
+            // Abort - set abort flag
+            let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
+            jitEmit cfg abortBlock (CRaw (X64.push Reg.RCX))
+            jitEmit cfg abortBlock (CRaw (X64.movImm64 Reg.RCX twuAbortAddr))
+            jitEmit cfg abortBlock (CRaw [| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
+            jitEmit cfg abortBlock (CRaw (X64.pop Reg.RCX))
             jitEmit cfg abortBlock (CRaw (X64.pop Reg.RAX))
             jitFlattenS cfg abortBlock (storeContextField 192 Reg.RAX) |> ignore
             jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
@@ -5932,6 +6168,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         if fi > 0 && fi % 100 = 0 then
             eprintfn "[jit-codegen-funcs] %d/%d (%dms)" fi totalFuncs swFuncs.ElapsedMilliseconds
         let func = dedupedFuncs.[fi]
+        let twuBefore = twuSiteCounter
         let initialStackOffset = -8
         let exnChainSlot = initialStackOffset
         let ctx = {
@@ -5979,6 +6216,9 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         let jcBefore = diagJsCallIndirect
         try jitCompile ctx builtins cfg bodyStartBlock func.Body |> ignore
         with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
+        let twuAfter = twuSiteCounter
+        if twuAfter > twuBefore then
+            eprintfn "[jit-twu-range] func='%s' twuSites=%d..%d" func.Name (twuBefore+1) twuAfter
         let tFunc = swFunc.ElapsedMilliseconds
         let icCount = icGetCounter - icBefore
         let blocksCreated = cfg.Blocks.Count - blocksBefore
@@ -5988,7 +6228,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
-        eprintfn "[jit-frame] '%s' frame=%d stackOffset=%d" func.Name frameSize ctx.StackOffset
         // Step 4: build prologue S tree
         let prologue = seqList [
             Instr(X64.push Reg.RBP)
@@ -6054,4 +6293,9 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let tTotal = swTotal.ElapsedMilliseconds
     if tTotal > 200L then
         eprintfn "[jit-codegen] total=%dms (compile=%dms emit=%dms) blocks=%d codeSize=%d" tTotal tBuild (tTotal-tBuild) cfg.Blocks.Count code.Length
+    // Diagnostic: dump addresses for key Vue functions
+    for name in ["wa"; "Ta"; "ma"; "va"; "ga"] do
+        match Map.tryFind name labelOffsets with
+        | Some offset -> eprintfn "[jit-addr] %s → offset=0x%X" name offset
+        | None -> ()
     (code, labelOffsets)

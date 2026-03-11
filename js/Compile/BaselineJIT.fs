@@ -2469,12 +2469,21 @@ and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr l
     emit ctx curBlock (andImm32 Reg.RCX 7)
     jitTerm ctx.Cfg curBlock (CJcc(Cond.CNotZero(Reg.RCX), skipBlock, callBlock))
 
-    // Skip block: function is not a heap pointer, return undefined
-    emitMovImm64 ctx skipBlock Reg.RAX tagUndefined
-    // Clean up the pushed args
+    // Skip block: function is not callable — throw TypeError
+    // Clean up the pushed args first
     let cleanup = totalPushes * 8
     if cleanup > 0 then
         emit ctx skipBlock (X64.addImm32 Reg.RSP cleanup)
+    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    if teAddr <> 0L then
+        emitStoreCtx ctx skipBlock allocPtrOffset Reg.R12
+        emitLoadSlot ctx skipBlock Reg.RAX funcSlot
+        emitPush ctx skipBlock Reg.RAX
+        emitMovImm64 ctx skipBlock Reg.RAX (uint64 teAddr)
+        emit ctx skipBlock (X64.callReg Reg.RAX)
+        emit ctx skipBlock (X64.addImm32 Reg.RSP 8)
+        emitLoadCtx ctx skipBlock Reg.R12 allocPtrOffset
+    emitMovImm64 ctx skipBlock Reg.RAX tagUndefined
     jitTerm ctx.Cfg skipBlock (CJmp joinBlock)
 
     // Call block: function IS a heap pointer, proceed with call
@@ -2557,6 +2566,9 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
     | "AllocPtrSet" when args.Length = 1 ->
         let b1 = compileExpr ctx block args.[0]
         emitMovRR ctx b1 Reg.R12 Reg.RAX
+        // Also write R12 to context so callers that reload from context
+        // (e.g. after builtin calls) see the updated allocPtr.
+        emitStoreCtx ctx b1 allocPtrOffset Reg.R12
         b1
     | "HeapBase" ->
         emitMovRR ctx block Reg.RAX Reg.R14

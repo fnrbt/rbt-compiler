@@ -186,6 +186,9 @@ module ContextOffsets =
     let UcdBaseAddr = 328L
     // Float-to-string managed trampoline address
     let NumToStrFuncPtr = 336L
+    // UCD trie table offsets (relative to UcdBaseAddr)
+    let UcdCoreOff = 344L   // CORE table offset (GeneralCategory in low 5 bits)
+    let UcdBprpOff = 352L   // BPRP table offset (binary property flags, 16 bits)
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -202,7 +205,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 344
+let ContextSize = 360
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

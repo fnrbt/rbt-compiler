@@ -54,6 +54,10 @@ let callIndirect3 (funcPtr: int64) (arg1: int64) (arg2: int64) (arg3: int64) : i
 /// Convert heap number (absolute ptr) to heap string (absolute ptr)
 let numToStr (absPtr: int64) : int64 = 0L
 
+/// Regex VM: run bytecode on string, return 1 if matched, 0 if not.
+/// On match, captures are written to capsBase; group 0 end is at capsBase+4.
+let regexVmRun (bcBase: int64) (bcLen: int64) (strOff: int32) (flags: int64) (sp: int64) (numSlots: int64) (capsBase: int64) (stackBase: int64) : int64 = 0L
+
 /// Read allocation pointer
 let allocPtr () : int64 = 0L
 
