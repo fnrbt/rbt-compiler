@@ -759,6 +759,9 @@ __StringProto.split = function(sep, limit) {
             if (idx < 0) break;
             var m = $str_match_re(remaining, sep);
             result.push(remaining.substring(0, idx));
+            for (var ci = 1; ci < m.length; ci++) {
+                result.push(m[ci]);
+            }
             var matchLen = m[0].length;
             if (matchLen === 0) matchLen = 1;
             lastEnd = lastEnd + idx + matchLen;
