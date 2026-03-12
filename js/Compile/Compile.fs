@@ -4136,6 +4136,7 @@ let initializeIC (jit: JitCompiler) =
     let objSetPropAddr = compileObjSetProp jit ctxAddr
     // Compile Object.keys/values/entries/assign builtins
     compileSingleBuiltin jit (createObjKeysBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjSymbolKeysBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore

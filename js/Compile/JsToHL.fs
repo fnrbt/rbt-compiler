@@ -2937,7 +2937,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SWith(expr, body) ->
         let withVar = "__with_" + string ctx.LoopDepth
         let (objVal, objPre) = compileExpr ctx expr
-        let desugaredBody = Js.Lang.Ast.desugarWithBody withVar body
+        // Pass enclosing scope names (params, vars) so with-desugaring doesn't rewrite them
+        let enclosingScope = ctx.Renames |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+        let desugaredBody = Js.Lang.Ast.desugarWithBody withVar enclosingScope body
         let withVarId = Id.src withVar
         let bodyCtx = { ctx with Renames = Map.add withVar withVarId ctx.Renames }
         // Handle let/const declarations in with body (same as SBlock)

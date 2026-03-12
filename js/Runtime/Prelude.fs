@@ -588,6 +588,29 @@ var __NumberProto = {
         var m = rounded / Math.pow(10, e);
         var s = m.toFixed(precision - 1);
         return (neg ? "-" : "") + s + "e" + (e >= 0 ? "+" : "") + e;
+    },
+    toLocaleString: function() {
+        var x = $this_arg();
+        if (x !== x) return "NaN";
+        if (x === Infinity) return "Infinity";
+        if (x === -Infinity) return "-Infinity";
+        var neg = x < 0;
+        if (neg) x = -x;
+        var intPart = Math.floor(x);
+        var fracPart = x - intPart;
+        var s = "" + intPart;
+        var result = "";
+        var len = s.length;
+        for (var i = 0; i < len; i++) {
+            if (i > 0 && (len - i) % 3 === 0) result = result + ",";
+            result = result + s[i];
+        }
+        if (fracPart > 0) {
+            var frac = x.toFixed(3);
+            var dotIdx = frac.indexOf(".");
+            if (dotIdx >= 0) result = result + frac.slice(dotIdx);
+        }
+        return (neg ? "-" : "") + result;
     }
 };
 
@@ -1236,7 +1259,13 @@ Object.getOwnPropertySymbols = function(obj) {
                 return syms;
             }
         }
-        return [];
+        var keyStrs = $obj_symbol_keys(obj);
+        var result = [];
+        for (var ki = 0; ki < keyStrs.length; ki++) {
+            var sym = __symbolKeyMap[keyStrs[ki]];
+            if (sym !== undefined) result.push(sym);
+        }
+        return result;
     };
 Object.getOwnPropertyNames = function(obj) {
         var handler = $proxy_get_handler(obj);
@@ -1780,17 +1809,23 @@ var __SymbolProto = {
     },
     valueOf: function() { return $this_arg(); }
 };
+var __symbolKeyMap = {};
 var Symbol = function Symbol(description) {
     var sym = $symbol_alloc(0);
     if (description !== undefined) sym.description = "" + description;
     else sym.description = undefined;
     sym.__proto__ = __SymbolProto;
+    __symbolKeyMap[$symbol_to_key(sym)] = sym;
     return sym;
 };
 Symbol.iterator = $symbol_wellknown(1);
 Symbol.toPrimitive = $symbol_wellknown(2);
 Symbol.toStringTag = $symbol_wellknown(3);
 Symbol.hasInstance = $symbol_wellknown(4);
+__symbolKeyMap[$symbol_to_key(Symbol.iterator)] = Symbol.iterator;
+__symbolKeyMap[$symbol_to_key(Symbol.toPrimitive)] = Symbol.toPrimitive;
+__symbolKeyMap[$symbol_to_key(Symbol.toStringTag)] = Symbol.toStringTag;
+__symbolKeyMap[$symbol_to_key(Symbol.hasInstance)] = Symbol.hasInstance;
 Symbol.for = function(key) {
     key = "" + key;
     if (__symbolRegistry[key] !== undefined) return __symbolRegistry[key];

@@ -751,21 +751,22 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
     | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
     | C.TLetRec(funs, body) ->
-        // Pre-replace EFuncAddr → EVar for outer ClosureVars so that
-        // free-var analysis in convertLetRec can detect the closure variable
-        // dependencies (EFuncAddr is NOT counted as a free variable).
-        // Also replace self-reference in escaping function bodies so nested
-        // closures can capture the function via the env parameter.
-        // Use a FRESH ident for self-reference instead of envIdent.
-        // If we reuse envIdent, nested functions that get closure-converted
-        // receive their OWN env parameter (also named envIdent), which shadows
-        // the outer reference → name collision → crash.
         let selfRefBindings, preReplaceMap =
             let m = ctx.ClosureVars
             match ctx.CurrentFunc, ctx.IsEscaping with
             | Some name, true ->
                 let selfRef = ctx.Gen.Fresh(Ident.name name + "_self")
-                [C.SLet(selfRef, C.EVar envIdent)], Map.add name selfRef m
+                // Use the closure box to get the canonical self closure, not envIdent.
+                // When called from a sibling, envIdent is the CALLER's closure (shared layout)
+                // not the callee's own closure object. The box holds the correct identity.
+                let selfExpr =
+                    match Map.tryFind name ctx.SiblingClosureBoxSlots with
+                    | Some slot -> C.ELoadBox(C.EEnvGet slot)
+                    | None ->
+                        match Map.tryFind name ctx.SiblingClosureBoxVars with
+                        | Some boxVar -> C.ELoadBox(C.EVar boxVar)
+                        | None -> C.EVar envIdent
+                [C.SLet(selfRef, selfExpr)], Map.add name selfRef m
             | _ -> [], m
         let funs, body =
             if Map.isEmpty preReplaceMap then funs, body

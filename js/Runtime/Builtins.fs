@@ -2779,6 +2779,80 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_keys" quot.Raw
 
+/// Object.getOwnPropertySymbols: return array of symbol property key strings (@@-prefixed) for an object
+/// Parameters: obj (heap offset)
+/// Returns: array of @@-prefixed key strings (heap offset)
+let createObjSymbolKeysBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+    let maxPB = int64 MaxPropsPerBlock
+
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let mutable absPtr = obj + QMarkers.heapBase()
+                let mutable fwdTag = int64 (load32i absPtr) &&& 0xFFL
+                while fwdTag = 7L do
+                    let fwdOff = int64 (load32i (absPtr + 4L))
+                    absPtr <- fwdOff + QMarkers.heapBase()
+                    fwdTag <- int64 (load32i absPtr) &&& 0xFFL
+                let actualHeapTag = fwdTag
+                if actualHeapTag = 2L then
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let tableIndex = shapeId >>> 8
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descAddr = shapeTableBase + tableIndex * shapeDescSize
+                    let propCount = int64 (load32i(descAddr + propCountFieldOffset))
+                    // First pass: count symbol properties (starting with @@)
+                    let mutable blk0 = descAddr
+                    let mutable j0 = 0L
+                    let mutable i0 = 0L
+                    let mutable keyCount = 0L
+                    while i0 < propCount do
+                        if j0 >= maxPB then
+                            blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                            j0 <- 0L
+                        let pd0 = blk0 + shapeHeaderSize + j0 * propDescSize
+                        let ns0 = int64 (load32i(pd0 + descNameStrOffset))
+                        let nsAbs0 = ns0 + QMarkers.heapBase()
+                        let c0a = load16i(nsAbs0 + 4L)
+                        if c0a = 0x40L then  // starts with '@'
+                            let c1a = load16i(nsAbs0 + 6L)
+                            if c1a = 0x40L then keyCount <- keyCount + 1L  // second char is '@' → symbol
+                        j0 <- j0 + 1L
+                        i0 <- i0 + 1L
+                    let arr = Arr.create keyCount
+                    // Second pass: collect symbol property key strings
+                    let mutable blk = descAddr
+                    let mutable j = 0L
+                    let mutable i = 0L
+                    let mutable ki = 0L
+                    while i < propCount do
+                        if j >= maxPB then
+                            blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                            j <- 0L
+                        let pd = blk + shapeHeaderSize + j * propDescSize
+                        let nameStr = load32i(pd + descNameStrOffset)
+                        let nsAbs = int64 nameStr + QMarkers.heapBase()
+                        let c0 = load16i(nsAbs + 4L)
+                        if c0 = 0x40L then
+                            let c1 = load16i(nsAbs + 6L)
+                            if c1 = 0x40L then
+                                Arr.set arr ki nameStr
+                                ki <- ki + 1L
+                        j <- j + 1L
+                        i <- i + 1L
+                    int64 (Arr.finish arr)
+                else int64 (Arr.finish (Arr.create 0L))
+            else int64 (Arr.finish (Arr.create 0L))
+    @>
+    defineBuiltin "obj_symbol_keys" quot.Raw
+
 /// Object.values: return array of own property values
 /// Parameters: obj (heap offset)
 /// Returns: array of values (heap offset)

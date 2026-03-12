@@ -951,18 +951,44 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_arr_unshift" <@ fun (arr: Val) (value: Val) ->
             let a = Arr.open_ arr
             let oldLen = Arr.length a
-            let rec shiftUp (i: int64) : int64 =
-                if i > 0L then
-                    Arr.set a i (Arr.get a (i - 1L)) |> ignore
-                    shiftUp (i - 1L)
-                else 0L
-            shiftUp oldLen |> ignore
-            Arr.set a 0L value |> ignore
             let newLen = oldLen + 1L
-            Arr.setLength a newLen
-            // unshift grows array by 1; keep alloc pointer in sync.
-            Arr.finish a |> ignore
-            mkSmi (int32 newLen)
+            // Check if writing at oldLen would collide with another object
+            let writePos = a + 8L + oldLen * 4L
+            let cur = allocPtr()
+            if writePos < cur then
+                // Collision: relocate to a new array at the allocation frontier
+                let newCap = if newLen < 4L then 8L else newLen * 2L
+                let newArr = Arr.create newCap
+                store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
+                // Copy existing elements shifted by 1
+                let mutable ci = 0L
+                while ci < oldLen do
+                    Arr.set newArr (ci + 1L) (Arr.get a ci)
+                    ci <- ci + 1L
+                // Write new element at index 0
+                Arr.set newArr 0L value
+                Arr.setLength newArr newLen
+                // Bump alloc pointer past the new array's full capacity
+                let newEnd = newArr + 8L + newCap * 4L
+                let newAligned = (newEnd + 7L) &&& -8L
+                allocPtrSet newAligned |> ignore
+                // Write forwarding marker at old location
+                store32i a (int32 7L) |> ignore
+                let newOffset = int32 (newArr - heapBase())
+                store32i (a + 4L) newOffset |> ignore
+                mkSmi (int32 newLen)
+            else
+                // No collision: shift in place
+                let rec shiftUp (i: int64) : int64 =
+                    if i > 0L then
+                        Arr.set a i (Arr.get a (i - 1L)) |> ignore
+                        shiftUp (i - 1L)
+                    else 0L
+                shiftUp oldLen |> ignore
+                Arr.set a 0L value |> ignore
+                Arr.setLength a newLen
+                Arr.finish a |> ignore
+                mkSmi (int32 newLen)
         @>
 
         // indexOf: find element, return Smi index or Smi(-1)
