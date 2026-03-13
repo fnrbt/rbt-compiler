@@ -426,6 +426,26 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
                 match Map.tryFind boxName ctx.EnvVars with
                 | Some slot -> C.ELoadBox(C.EEnvGet slot)
                 | None -> C.ELoadBox(C.EVar boxName)
+            | None ->
+            // EVar for a sibling LetRec function name (e.g., `new Constructor()` compiles
+            // via compileExpr producing EVar, not EFuncAddr). Resolve the same way as
+            // EFuncAddr in non-call position — return the closure object.
+            if ctx.CurrentFunc = Some v && ctx.IsEscaping then
+                C.EVar envIdent
+            else
+            match Map.tryFind v ctx.ClosureVars with
+            | Some closVar -> C.EVar closVar
+            | None ->
+            match Map.tryFind v ctx.SiblingClosureBoxSlots with
+            | Some slot when ctx.IsEscaping -> C.ELoadBox(C.EEnvGet slot)
+            | _ ->
+            match Map.tryFind v ctx.SiblingClosureBoxVars with
+            | Some boxVar -> C.ELoadBox(C.EVar boxVar)
+            | None ->
+            match Map.tryFind v ctx.EscapingSiblingCaptures with
+            | Some captures ->
+                let captureExprs = captures |> List.map (resolveForCapture ctx)
+                C.EMakeClosure(v, captureExprs)
             | None -> e
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
     // EFuncAddr in non-call position — rewrite to closure variable when escaping
@@ -529,6 +549,8 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
                 | None -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
         | None -> C.SLet(v, rewriteExpr ctx e)
     | C.SSet(v, e) ->
+        if traceCC && Ident.name v = "b" && Map.containsKey v ctx.BoxedVars then
+            eprintfn "[CC-SSET-DBG] SSet(b) -> SStoreBox, boxName=%s, envVars=%b" (Ident.toLabel (Map.find v ctx.BoxedVars)) (Map.containsKey (Map.find v ctx.BoxedVars) ctx.EnvVars)
         match Map.tryFind v ctx.EnvVars with
         | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
         | None ->
@@ -538,6 +560,8 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
                 | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
                 | None -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
             | None ->
+                if traceCC && Ident.name v = "b" then
+                    eprintfn "[CC-SSET-DBG] SSet(b=%s) NOT boxed! isEscaping=%b currentFunc=%A envVars=%d boxedVars=%d" (Ident.toLabel v) ctx.IsEscaping ctx.CurrentFunc (Map.count ctx.EnvVars) (Map.count ctx.BoxedVars)
                 // Check if target is a closure variable (LetRec function name with closure).
                 // Without this, reads go through closure var but writes bypass it.
                 match Map.tryFind v ctx.ClosureVars with
@@ -1064,10 +1088,33 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
                 | _ -> acc) ctx.EnvVars
         let ctx = { ctx with EnvVars = strippedEnvVars }
 
+        // Variables defined in the body continuation that are also captured by
+        // escaping functions need boxing. Closures are created BEFORE the body
+        // runs (so captured values are visible to export assignments), but
+        // body-defined variables haven't been set yet at closure creation time.
+        // Boxing captures the box pointer (allocated before), and the body
+        // stores into the box, making the value visible to the closure.
+        let bodyDefinedVars =
+            let rec collectSLet (t: C.Term) (acc: Set<C.Var>) : Set<C.Var> =
+                match t with
+                | C.TSeq(stmts, term) ->
+                    let acc' = stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) acc
+                    collectSLet term acc'
+                | C.TSeqTerm(t1, t2) -> collectSLet t2 (collectSLet t1 acc)
+                | C.TIf(_, thn, els) -> collectSLet els (collectSLet thn acc)
+                | C.TBlock b | C.TLoop b -> collectSLet b acc
+                | C.TLetRec(_, b) -> collectSLet b acc
+                | C.TTry(b, _, h) -> collectSLet h (collectSLet b acc)
+                | _ -> acc
+            collectSLet body Set.empty
+        let bodyDefinedCaptured = Set.intersect closureFreeVars bodyDefinedVars
         let needsBoxing =
-            Set.intersect closureFreeVars allMutated
+            Set.union
+                (Set.intersect closureFreeVars allMutated)
+                bodyDefinedCaptured
             |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
-
+        if traceCC && not (Set.isEmpty needsBoxing) then
+            eprintfn "[CC-BOX] boxing %d vars for group [%s]: %s" (Set.count needsBoxing) (funcNames |> Set.toList |> List.map Ident.toLabel |> String.concat ", " |> fun s -> if s.Length > 80 then s.[..80] + "..." else s) (needsBoxing |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
         // Allocate boxes for mutable captured variables
         let newBoxedVars =
             needsBoxing |> Set.fold (fun acc v ->
@@ -1128,6 +1175,24 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
                 SiblingClosureBoxSlots = Map.empty
         }
 
+        // Debug trace: when group contains 'qe' with 'b' as a free var
+        if traceCC then
+            let hasQe = funcNames |> Set.exists (fun n -> Ident.name n = "qe")
+            let hasBFree = closureFreeVars |> Set.exists (fun n -> Ident.name n = "b")
+            if hasQe && hasBFree then
+                eprintfn "[CC-QE-DBG] Group has qe+b. needsBoxing=%d newBoxedVars=%d ctx.BoxedVars=%d" (Set.count needsBoxing) (Map.count newBoxedVars) (Map.count ctx.BoxedVars)
+                eprintfn "[CC-QE-DBG] ctx.BoxedVars entries:"
+                for kv in ctx.BoxedVars |> Map.toList do
+                    eprintfn "  %s -> %s" (Ident.toLabel (fst kv)) (Ident.toLabel (snd kv))
+                eprintfn "[CC-QE-DBG] newBoxedVars entries:"
+                for kv in newBoxedVars |> Map.toList do
+                    eprintfn "  %s -> %s" (Ident.toLabel (fst kv)) (Ident.toLabel (snd kv))
+                eprintfn "[CC-QE-DBG] sharedCaptureList0 (%d entries):" sharedCaptureList0.Length
+                for i, v in sharedCaptureList0 |> List.mapi (fun i v -> (i, v)) do
+                    let isBoxed = Map.containsKey v allBoxedVars
+                    let boxName = if isBoxed then sprintf " -> %s" (Ident.toLabel (Map.find v allBoxedVars)) else ""
+                    eprintfn "  slot %d: %s%s" i (Ident.toLabel v) boxName
+
         // Context for function bodies
         let bodyCtx = {
             ctx with
@@ -1172,9 +1237,21 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
                     | first :: rest -> first :: envIdent :: rest
                     | [] -> [envIdent]
                 let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
+                let rewrittenBody = rewriteTerm { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body } f.Body
+                // Extract env-captured variables into locals. Non-escaping lambda-lifted
+                // siblings may reference these as captures. CoreToCFG passes captures
+                // as AVar at call sites, but inside this escaping body the var was
+                // replaced by EEnvGet. Extracting into locals makes them available
+                // for lambda-lifted call sites (transitive capture propagation).
+                let boxExtractStmts =
+                    envVars |> Map.toList |> List.map (fun (v, slot) ->
+                        C.SLet(v, C.EEnvGet slot))
+                let bodyWithExtracts =
+                    if boxExtractStmts.IsEmpty then rewrittenBody
+                    else C.TSeq(boxExtractStmts, rewrittenBody)
                 { f with
                     Params = newParams
-                    Body = rewriteTerm { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body } f.Body })
+                    Body = bodyWithExtracts })
 
         // First rewrite pass
         let rwClosure0 = rewriteClosureWithCaptures sharedCaptureList0

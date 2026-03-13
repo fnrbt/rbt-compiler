@@ -926,13 +926,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
 
     | C.TLetRec(funs, body) ->
-        // Diagnostic: detect large letrec groups that might have Ta/wa
-        if funs.Length > 100 then
-            eprintfn "[CoreToCFG] TLetRec with %d functions" funs.Length
-            for i, f in List.indexed funs do
-                let label = Ident.toLabel f.Name
-                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
-                    eprintfn "[CoreToCFG]   #%d: %s (ident=%A)" i label f.Name
         // Compute free variables for each binding.
         let freeVarsMap = funDefFreeVars funs ctx.LambdaLifted
         // Split: extractable (no free vars) → separate CoreFunDef
@@ -1053,18 +1046,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let allRenames = Map.foldBack Map.add lambdaLiftedRenames ctx.FuncRenames
 
         // Diagnostic: log lambda-lifted functions
-        if funs.Length > 100 then
-            eprintfn "[CoreToCFG] extractable=%d capturable=%d lambdaLifted=%d" extractable.Length capturable.Length lambdaLifted.Length
-            for f in lambdaLifted do
-                let label = Ident.toLabel f.Name
-                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
-                    let caps = Map.find f.Name freeVarsMap |> Set.toList |> List.map Ident.toLabel
-                    let rename = Map.tryFind f.Name lambdaLiftedRenames |> Option.map Ident.toLabel
-                    eprintfn "[CoreToCFG]   lambda-lift %s → rename=%A captures=[%s]" label rename (String.concat "," caps)
-            for f in extractable do
-                let label = Ident.toLabel f.Name
-                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
-                    eprintfn "[CoreToCFG]   extractable %s" label
         for f in lambdaLifted do
             let uniqueName = match Map.tryFind f.Name lambdaLiftedRenames with Some n -> n | None -> f.Name
             let captures = Map.find f.Name lambdaLiftedMap
@@ -1415,6 +1396,13 @@ let convert (m: C.Module) : CoreModule =
     let mainResult = convertTerm ctx m.Main
     let _ = bb.Finish(THalt mainResult)
 
-    { Functions = Seq.toList extras
+    // Diagnostic: check for duplicate function names
+    let funcs = Seq.toList extras
+    let nameGroups = funcs |> List.groupBy (fun f -> Ident.toLabel f.Name)
+    for (label, group) in nameGroups do
+        if group.Length > 1 then
+            eprintfn "[CoreToCFG-DUP] DUPLICATE function label '%s' (%d occurrences)" label group.Length
+
+    { Functions = funcs
       MainBlocks = bb.GetBlocks()
       MainEntry = 0 }

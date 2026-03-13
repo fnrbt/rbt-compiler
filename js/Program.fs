@@ -77,6 +77,8 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initLazyCompilation jit
         // Initialize dynamic compilation (new Function("...") support)
         Js.Compile.Compile.initDynCompile jit
+        // Initialize dynamic import (import() expression support)
+        Js.Compile.Compile.initDynImport jit
         // Register minimal DOM bridge builtin(s) used by browser script execution.
         Js.Compile.Compile.initDomBridge jit
         // Register real Date.now() — overrides the placeholder from BuiltinRegistry

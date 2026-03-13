@@ -1844,6 +1844,23 @@ Symbol.keyFor = function(sym) {
     return undefined;
 };
 
+// __forOf: materialize any iterable into an array for for-of loops
+var __forOf = function(iterable) {
+    if (Array.isArray(iterable)) return iterable;
+    if (iterable != null && typeof iterable[Symbol.iterator] === "function") {
+        var result = [];
+        var iter = iterable[Symbol.iterator]();
+        var step = iter.next();
+        while (!step.done) {
+            result.push(step.value);
+            step = iter.next();
+        }
+        return result;
+    }
+    return iterable;
+};
+g.__forOf = __forOf;
+
 var isNaN = function(x) { if (x === undefined) return true; if (typeof x === "number") return $number_isNaN(x); return $number_isNaN($to_number(x)); };
 var isFinite = function(x) { return $number_isFinite(x); };
 var parseInt = function(s, radix) { return radix === undefined ? $parseInt(s) : $parseInt_radix(s, radix); };
@@ -2789,6 +2806,49 @@ $context_set("type_error_undefined", __TypeErrorUndefinedObj);
 Function.prototype = __FunctionProto;
 __FunctionProto.constructor = Function;
 RegExp.prototype = __RegExpProto;
+
+// Dynamic import: import(specifier) → Promise resolving to module namespace
+var __dynamicImport = function(specifier) {
+    return Promise.resolve($dynamic_import(specifier));
+};
+g.__dynamicImport = __dynamicImport;
+
+// Per-module URL cache — shared across dynamic import calls.
+// compileModuleGraph emits code that checks/populates this cache.
+var __esmCache = {};
+g.__esmCache = __esmCache;
+
+// MessageChannel polyfill
+g.MessageChannel = function() {
+    var port1 = { onmessage: null };
+    var port2 = { onmessage: null };
+    port1.postMessage = function(data) {
+        if (port2.onmessage) setTimeout(function() { port2.onmessage({ data: data }); }, 0);
+    };
+    port2.postMessage = function(data) {
+        if (port1.onmessage) setTimeout(function() { port1.onmessage({ data: data }); }, 0);
+    };
+    port1.close = function() {};
+    port2.close = function() {};
+    this.port1 = port1;
+    this.port2 = port2;
+};
+
+// performance polyfill (React scheduler uses performance.now())
+if (typeof g.performance === "undefined") {
+    g.performance = { now: function() { return Date.now(); } };
+}
+
+// requestAnimationFrame/requestIdleCallback polyfills (overridden by bridge in browser mode)
+if (typeof g.requestAnimationFrame === "undefined") {
+    var __rafId = 1;
+    g.requestAnimationFrame = function(cb) { var id = __rafId; __rafId = __rafId + 1; setTimeout(function() { cb(Date.now()); }, 16); return id; };
+    g.cancelAnimationFrame = function(id) {};
+}
+if (typeof g.requestIdleCallback === "undefined") {
+    g.requestIdleCallback = function(cb) { return setTimeout(function() { cb({ didTimeout: false, timeRemaining: function() { return 50; } }); }, 0); };
+    g.cancelIdleCallback = function(id) { clearTimeout(id); };
+}
 
 // globalThis aliases
 g.globalThis = g; g.self = g; g.global = g;

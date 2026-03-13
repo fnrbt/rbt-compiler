@@ -2893,6 +2893,30 @@ let private readJsString (v: int32) : string =
     let absPtr = Js.Value.Tagged.heapAbsolute v
     Js.Runtime.Heap.readString (nativeint absPtr)
 
+/// Invoke a dynamically compiled function with proper context isolation.
+/// Saves/clears ExceptionHandlerChain and EntryRBP so that if the inner
+/// code throws, it takes the abort path instead of unwinding through the
+/// managed callback frame to the outer JIT code's exception handlers.
+let private invokeDynCompiled (func: CompiledFuncWithHeap) : int64 =
+    let savedChain = readCtx64 (int ContextOffsets.ExceptionHandlerChain)
+    let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
+    writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
+    writeCtx64 (int ContextOffsets.EntryRBP) 0L
+    writeCtx64 (int ContextOffsets.ExceptionValue) 0L
+    let result = func.Invoke(contextPtr)
+    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+    writeCtx64 (int ContextOffsets.ExceptionHandlerChain) savedChain
+    writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
+    // If inner code threw (abort path sets ExceptionValue), clear it —
+    // dyn_compile is a builtin call, it returns a value, not an exception
+    let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
+    if exnVal <> 0L then
+        eprintfn "[dyn_compile] inner code threw (exnVal=0x%X), returning undefined" (uint64 exnVal)
+        writeCtx64 (int ContextOffsets.ExceptionValue) 0L
+        int64 Js.Value.Tagged.jsUndefined
+    else
+        result
+
 /// Dynamic compilation callback — called from JIT stub
 /// argsVal is a 32-bit tagged heap offset (the args array) zero-extended to int64.
 /// Reads string elements, builds "(function(p1,...){body})", compiles+runs, returns closure.
@@ -2926,8 +2950,7 @@ let private dynCompileCallback (argsVal: int64) : int64 =
                     let func = getOrCompileDynamic jit compile source
                     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
                     ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 512)
-                    let result = func.Invoke(contextPtr)
-                    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+                    let result = invokeDynCompiled func
                     result
                 | _ -> int64 Js.Value.Tagged.jsUndefined
             else
@@ -2959,8 +2982,7 @@ let private dynCompileCallback (argsVal: int64) : int64 =
             let func = getOrCompileDynamic jit compile source
             Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
             ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 512)
-            let result = func.Invoke(contextPtr)
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            let result = invokeDynCompiled func
             result
         | _ -> int64 Js.Value.Tagged.jsUndefined
     with ex ->

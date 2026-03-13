@@ -12,6 +12,8 @@ type ResolvedModule = {
     Imports: (string * ImportClause) list       // (sourcePath, clause)
     Exports: Map<string, string>                // externalName -> internalName
     DefaultExport: Expr option                  // export default expr
+    ReExportFrom: (string * (string * string) list) list  // (resolvedPath, [(localName, exportedName)])
+    ReExportStar: string list                              // resolved paths for export * from
 }
 
 /// Extract import metadata from a parsed module
@@ -54,6 +56,19 @@ let private extractExports (stmts: Stmt list) : Map<string, string> * Expr optio
         | _ -> ()
     (exports, defaultExport)
 
+/// Extract re-export specifiers from a parsed module
+let private extractReExports (stmts: Stmt list) : (string * (string * string) list) list * string list =
+    let mutable reExportFrom = []
+    let mutable reExportStar = []
+    for s in stmts do
+        match s with
+        | SExport(ExportFrom(names, path)) ->
+            reExportFrom <- (path, names) :: reExportFrom
+        | SExport(ExportAllFrom path) ->
+            reExportStar <- path :: reExportStar
+        | _ -> ()
+    (List.rev reExportFrom, List.rev reExportStar)
+
 /// Resolve a module path relative to the importing module's directory
 let private resolvePath (importerPath: string) (specifier: string) : string =
     if specifier.StartsWith("./") || specifier.StartsWith("../") then
@@ -88,9 +103,18 @@ let resolveModules (entryPath: string) : ResolvedModule list =
             let srcType = classifySource ast
             let imports = extractImports ast
             let (exports, defaultExport) = extractExports ast
+            let (reExportFrom, reExportStar) = extractReExports ast
 
             // Recursively resolve dependencies
             for (specifier, _) in imports do
+                let depPath = resolvePath path specifier
+                visit depPath
+
+            // Also resolve re-export dependencies
+            for (specifier, _) in reExportFrom do
+                let depPath = resolvePath path specifier
+                visit depPath
+            for specifier in reExportStar do
                 let depPath = resolvePath path specifier
                 visit depPath
 
@@ -101,6 +125,8 @@ let resolveModules (entryPath: string) : ResolvedModule list =
                 Imports = imports |> List.map (fun (spec, clause) -> (resolvePath path spec, clause))
                 Exports = exports
                 DefaultExport = defaultExport
+                ReExportFrom = reExportFrom |> List.map (fun (spec, names) -> (resolvePath path spec, names))
+                ReExportStar = reExportStar |> List.map (fun spec -> resolvePath path spec)
             }
             resolved.[path] <- m
             visiting.Remove(path) |> ignore
@@ -141,8 +167,27 @@ let resolveModulesFromUrl (entryUrl: string) (entrySource: string) (fetchSource:
             let srcType = classifySource ast
             let imports = extractImports ast
             let (exports, defaultExport) = extractExports ast
+            let (reExportFrom, reExportStar) = extractReExports ast
 
             for (specifier, _) in imports do
+                let depUrl = resolveUrl url specifier
+                if not (resolved.ContainsKey(depUrl)) then
+                    try
+                        let depSource = fetchSource depUrl
+                        visit depUrl depSource
+                    with ex ->
+                        eprintfn "[module] Failed to fetch %s: %s" depUrl ex.Message
+
+            // Also resolve re-export dependencies
+            for (specifier, _) in reExportFrom do
+                let depUrl = resolveUrl url specifier
+                if not (resolved.ContainsKey(depUrl)) then
+                    try
+                        let depSource = fetchSource depUrl
+                        visit depUrl depSource
+                    with ex ->
+                        eprintfn "[module] Failed to fetch %s: %s" depUrl ex.Message
+            for specifier in reExportStar do
                 let depUrl = resolveUrl url specifier
                 if not (resolved.ContainsKey(depUrl)) then
                     try
@@ -158,6 +203,8 @@ let resolveModulesFromUrl (entryUrl: string) (entrySource: string) (fetchSource:
                 Imports = imports |> List.map (fun (spec, clause) -> (resolveUrl url spec, clause))
                 Exports = exports
                 DefaultExport = defaultExport
+                ReExportFrom = reExportFrom |> List.map (fun (spec, names) -> (resolveUrl url spec, names))
+                ReExportStar = reExportStar |> List.map (fun spec -> resolveUrl url spec)
             }
             resolved.[url] <- m
             visiting.Remove(url) |> ignore
