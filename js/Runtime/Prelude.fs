@@ -2158,6 +2158,36 @@ var __awaitSync = function(v) {
     return v;
 };
 
+// for...of helper: materialize any iterable into an array
+// Fast path: arrays pass through; otherwise use Symbol.iterator protocol
+function __forOf(iterable) {
+    if (iterable === null || iterable === undefined) throw new TypeError("Cannot iterate over " + iterable);
+    if (Array.isArray(iterable)) return iterable;
+    if (typeof iterable === "string") {
+        var chars = [];
+        for (var si = 0; si < iterable.length; si++) chars.push(iterable[si]);
+        return chars;
+    }
+    var iterFn = iterable[Symbol.iterator];
+    if (typeof iterFn === "function") {
+        var iter = iterFn.call(iterable);
+        var result = [];
+        var next = iter.next();
+        while (!next.done) {
+            result.push(next.value);
+            next = iter.next();
+        }
+        return result;
+    }
+    // Array-like fallback (arguments, NodeList, etc.)
+    if (typeof iterable.length === "number") {
+        var arr = [];
+        for (var ai = 0; ai < iterable.length; ai++) arr.push(iterable[ai]);
+        return arr;
+    }
+    throw new TypeError("object is not iterable");
+}
+
 var Function = function Function() {
     var args = [];
     for (var i = 0; i < arguments.length; i++) {
