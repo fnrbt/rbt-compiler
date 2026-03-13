@@ -184,6 +184,7 @@ type ICDataAllocator() =
 /// Module-level IC data allocator (lives for the process lifetime)
 let private icDataAllocator = ICDataAllocator()
 
+
 /// Public accessor for baseline JIT to allocate IC data slots
 let allocICSlot () : nativeint = icDataAllocator.Allocate()
 
@@ -1836,6 +1837,10 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     if innerFuncs.Length >= 50 then
         let names = innerFuncs |> List.map (fun (n,_,_,_) -> Id.toLabel n) |> List.truncate 10
         eprintfn "[JSTOHLDBG] compileFunctionExpr '%s' has %d inner funcs: %s..." (Id.toLabel funcName) innerFuncs.Length (String.concat ", " names)
+    // DEBUG: trace variable renames for module IIFEs
+    if bodyVarRenames.Count > 0 && bodyDeclared.Count > 20 then
+        let renames = bodyVarRenames |> Seq.map (fun (k,v) -> sprintf "%s->%s" k (Id.toLabel v)) |> Seq.toList
+        eprintfn "[IIFE-RENAME] func '%s' has %d body var renames: %s" (Id.toLabel funcName) renames.Length (String.concat ", " (List.truncate 30 renames))
     let bodyVarRenameMap = bodyVarRenames |> Seq.map (fun (k,v) -> (k, v)) |> Map.ofSeq
     let resolveVarName (name: string) =
         match Map.tryFind name bodyVarRenameMap with
@@ -2220,7 +2225,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 let tmp = fresh ctx "gvi"
                 HL.seqList (pre @ [HL.Set(tmp, v)] @ emitGlobalVarWrite ctx name (HL.Var tmp))
             | None ->
-                HL.seqList (emitGlobalVarWrite ctx name jsUndefined)
+                // var declarations without initializer are no-ops (hoisted already)
+                HL.seqList []
         else
             let hlName = resolveName ctx name
             match init with
@@ -2228,7 +2234,11 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 let (v, pre) = compileExpr ctx expr
                 HL.seqList (pre @ [HL.Set(hlName, v)])
             | None ->
-                HL.Set(hlName, jsUndefined)
+                // var declarations without initializer are no-ops at their declaration site.
+                // The variable is already initialized to undefined by hoisting at the top
+                // of the enclosing function/program scope. Re-setting here would clobber
+                // any value assigned before the declaration (e.g. `q = 42; var q;`).
+                HL.seqList []
 
     | SLet(name, init) ->
         let hlName = resolveName ctx name
@@ -2493,7 +2503,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             else
                 [HL.Set(hlVarName, valExpr)]
         let result = HL.seqList (ipre @ [
-            HL.Set(arrTmp, iter)
+            HL.Set(arrTmp, HL.Call(HL.Var(Id.src "__forOf"), [iter]))
         ] @ lenPre @ [
             HL.Set(lenTmp, lenExpr)
             HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
@@ -3226,8 +3236,21 @@ let compileProgramToIR (program: Program) : HL.Module =
     // because var declarations hoist to function scope in JS
     let globalVarNames = collectVarHoistNames mainStmts |> Set.ofList
 
+    // DEBUG: dump top-level scope info for module graph
+    if declaredVars.Count > 10 then
+        let shortNames = declaredVars |> Set.filter (fun n -> n.Length <= 2) |> Set.toList
+        if shortNames.Length > 0 then
+            eprintfn "[MODGRAPH-DBG] declaredVars has %d names, %d short (<=2 chars): %s" declaredVars.Count shortNames.Length (String.concat ", " (List.truncate 50 shortNames))
+        let globalShort = globalVarNames |> Set.filter (fun n -> n.Length <= 2) |> Set.toList
+        if globalShort.Length > 0 then
+            eprintfn "[MODGRAPH-DBG] globalVarNames has %d short: %s" globalShort.Length (String.concat ", " (List.truncate 50 globalShort))
+
     // Initialize context
-    let ctx = { ctx with DeclaredVars = declaredVars; GlobalVarNames = globalVarNames }
+    // Include top-level let/const in FunctionScopeVars so they propagate into
+    // function declarations as captured local vars (not globalThis reads).
+    // Without this, `let x; function f() { x; }` reads x from globalThis (undefined)
+    // instead of capturing the local x binding.
+    let ctx = { ctx with DeclaredVars = declaredVars; GlobalVarNames = globalVarNames; FunctionScopeVars = topLetConst }
 
     // Compile function declarations
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)
@@ -3359,6 +3382,50 @@ let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : 
     // Variable name for each module's exports object: __mod0, __mod1, etc.
     let modVar (idx: int) = sprintf "__mod%d" idx
 
+    // Pre-compute fully resolved export names for each module (in topological order).
+    // This is needed so that `export * from 'dep'` knows which names to re-export.
+    let resolvedExportNames = Array.create modules.Length Set.empty<string>
+    for i in 0 .. modules.Length - 1 do
+        let m = modules.[i]
+        let mutable names = m.Exports |> Map.toList |> List.map fst |> Set.ofList
+        // Add names from export { x as y } from 'dep'
+        for (_, specs) in m.ReExportFrom do
+            for (_, exported) in specs do
+                names <- Set.add exported names
+        // Add names from export * from 'dep' (excluding default)
+        for depPath in m.ReExportStar do
+            if moduleIndex.ContainsKey(depPath) then
+                let depIdx = moduleIndex.[depPath]
+                for name in resolvedExportNames.[depIdx] do
+                    if name <> "default" then
+                        names <- Set.add name names
+        resolvedExportNames.[i] <- names
+
+    /// Build export properties for a module, including re-exports
+    let buildExportProps (m: Js.Compile.ModuleLoader.ResolvedModule) =
+        // Direct exports
+        let mutable props =
+            m.Exports |> Map.toList |> List.map (fun (exported, internalName) ->
+                // Only use __default when it came from SExportDefault (both = "default")
+                let varName = if exported = "default" && internalName = "default" then "__default" else internalName
+                (PropName exported, EVar varName))
+        // export { foo as bar } from 'dep'
+        for (depPath, names) in m.ReExportFrom do
+            if moduleIndex.ContainsKey(depPath) then
+                let depIdx = moduleIndex.[depPath]
+                let depVar = modVar depIdx
+                for (local, exported) in names do
+                    props <- (PropName exported, EProperty(EVar depVar, local)) :: props
+        // export * from 'dep'
+        for depPath in m.ReExportStar do
+            if moduleIndex.ContainsKey(depPath) then
+                let depIdx = moduleIndex.[depPath]
+                let depVar = modVar depIdx
+                for name in resolvedExportNames.[depIdx] do
+                    if name <> "default" then
+                        props <- (PropName name, EProperty(EVar depVar, name)) :: props
+        props
+
     let allStmts =
         modules |> List.collect (fun m ->
             let idx = moduleIndex.[m.Path]
@@ -3388,10 +3455,17 @@ let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : 
                         | SExport(ExportNames _) -> None
                         | SExport(ExportFrom _) -> None
                         | SExport(ExportAllFrom _) -> None
-                        | SExportDefault expr -> Some (SExpr expr)
+                        | SExportDefault expr ->
+                            Some (SVar("__default", Some expr))
                         | other -> Some other)
 
-                importBindings @ bodyStmts
+                // Build namespace object from entry module's exports (including re-exports)
+                let exportProps = buildExportProps m
+                let namespaceReturn =
+                    if exportProps.IsEmpty then []
+                    else [SReturn(Some (EObject exportProps))]
+
+                importBindings @ bodyStmts @ namespaceReturn
             else
                 // Non-entry module: wrap in IIFE, return exports object
                 // var __modN = (function() { <body>; return { export1: export1, ... }; })();
@@ -3422,15 +3496,17 @@ let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : 
                             [SVar(local, Some (EVar depVar))]
                         | ImportSideEffect -> [])
 
-                // Build the return object with all exports
-                let exportProps =
-                    m.Exports |> Map.toList |> List.map (fun (exported, internalName) ->
-                        let varName = if exported = "default" then "__default" else internalName
-                        (PropName exported, EVar varName))
+                // Build the return object with all exports (including re-exports)
+                let exportProps = buildExportProps m
                 let returnStmt = SReturn(Some (EObject exportProps))
 
                 let iifeBody = importBindings @ bodyStmts @ [returnStmt]
                 let iife = ECall(EFunction(None, [], iifeBody), [])
-                [SVar(modVar idx, Some iife)])
+                // Cache module namespace by URL so shared deps aren't re-executed:
+                // var __modN = __esmCache[url] || (__esmCache[url] = (function(){...})());
+                let cacheKey = EString m.Path
+                let cacheRead = EIndex(EVar "__esmCache", cacheKey)
+                let cacheWrite = EAssign(EIndex(EVar "__esmCache", cacheKey), iife)
+                [SVar(modVar idx, Some (EBinary(Or, cacheRead, cacheWrite)))])
 
     compileProgramToIR allStmts

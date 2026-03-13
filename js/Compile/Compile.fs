@@ -3020,6 +3020,189 @@ let initDynCompile (jit: JitCompiler) =
     eprintfn "  registered dyn_compile(1 params) @ 0x%X" funcAddr
 
 // ============================================================================
+// Dynamic Import (import() expression support)
+// ============================================================================
+
+/// Delegate type for dynamic_import callback from JIT
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type DynImportDelegate = delegate of int64 -> int64
+
+/// Module fetcher callback — set by browser bridge to enable HTTP fetching
+let mutable dynamicImportFetcher: (string -> string) option = None
+
+/// Module compile callback — set after compileModuleGraph is defined
+let mutable private dynImportCompileFunc: (JitCompiler -> Js.Compile.ModuleLoader.ResolvedModule list -> CompiledFuncWithHeap) option = None
+
+/// Prevent GC from collecting the delegate
+let mutable private dynImportDelegate: DynImportDelegate = null
+
+/// Cache of already-imported module namespace objects (URL → JS value).
+/// Ensures that `import('react')` called twice returns the same namespace.
+let private moduleCache = System.Collections.Generic.Dictionary<string, int64>()
+
+/// Clear module cache (called on navigation reset)
+let clearModuleCache () = moduleCache.Clear()
+
+/// Pinned buffer for saving ExceptionHandlerChain across dynamic import calls
+let private dynImportChainSaveBuf = Marshal.AllocHGlobal(8)
+do Marshal.WriteInt64(dynImportChainSaveBuf, 0L)
+
+/// Dynamic import callback — called from JIT trampoline
+/// Takes a URL string from JIT, fetches+compiles+executes the module graph,
+/// returns the module namespace object.
+let private dynImportCallback (urlVal: int64) : int64 =
+    try
+        let v = int32 urlVal
+        let tag = v &&& 7
+        if tag <> 0 || v = 0 then
+            eprintfn "[dynamic_import] arg is not a heap object (tag=%d)" tag
+            int64 Js.Value.Tagged.jsUndefined
+        else
+        let absPtr = nativeint (Js.Value.Tagged.heapAbsolute v)
+        let heapTag = Marshal.ReadByte(absPtr)
+        if heapTag <> 1uy then // not a string
+            eprintfn "[dynamic_import] arg is not a string (heapTag=%d)" heapTag
+            int64 Js.Value.Tagged.jsUndefined
+        else
+        let url = readJsString v
+        eprintfn "[dynamic_import] importing: %s" url
+        // Return cached namespace if already imported
+        match moduleCache.TryGetValue(url) with
+        | true, cached ->
+            eprintfn "[dynamic_import] returning cached module for %s" url
+            cached
+        | _ ->
+        match dynamicImportFetcher, dynCompileJit, dynImportCompileFunc with
+        | Some fetcher, Some jit, Some compileGraph ->
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            let source = fetcher url
+            let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl url source fetcher
+            eprintfn "[dynamic_import] resolved %d modules:" modules.Length
+            for i in 0 .. modules.Length - 1 do
+                let m = modules.[i]
+                eprintfn "  [mod %d] %s" i m.Path
+                eprintfn "    exports: %s" (m.Exports |> Map.toList |> List.map fst |> String.concat ",")
+                eprintfn "    imports: %d  reExportStar: %d  reExportFrom: %d" m.Imports.Length m.ReExportStar.Length m.ReExportFrom.Length
+            let func = compileGraph jit modules
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 2048)
+            eprintfn "[dynamic_import] invoking compiled module..."
+            // Save and clear EntryRBP so module gets its own entry frame.
+            // Without this, abort path would unwind to the OUTER JIT activation,
+            // skipping the managed dynImportCallback frame entirely.
+            let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
+            writeCtx64 (int ContextOffsets.EntryRBP) 0L
+            let result = func.Invoke(contextPtr)
+            // Restore EntryRBP
+            writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
+            eprintfn "[dynamic_import] invoke returned, result=0x%X" (uint64 result)
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            // Check if module execution threw (abort path sets ExceptionValue)
+            let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
+            eprintfn "[dynamic_import] exnVal=0x%X chain=0x%X" (uint64 exnVal) (uint64 (readCtx64 (int ContextOffsets.ExceptionHandlerChain)))
+            if exnVal <> 0L then
+                eprintfn "[dynamic_import] module threw during execution (exnVal=0x%X)" (uint64 exnVal)
+                // Don't cache; trampoline will re-throw
+                result
+            else
+                moduleCache.[url] <- result
+                result
+        | _ ->
+            eprintfn "[dynamic_import] not configured (fetcher=%b jit=%b compile=%b)" dynamicImportFetcher.IsSome dynCompileJit.IsSome dynImportCompileFunc.IsSome
+            int64 Js.Value.Tagged.jsUndefined
+    with ex ->
+        eprintfn "[dynamic_import] EXCEPTION: %s" ex.Message
+        int64 Js.Value.Tagged.jsUndefined
+
+/// Initialize dynamic import infrastructure
+let initDynImport (jit: JitCompiler) =
+    dynImportDelegate <- DynImportDelegate(dynImportCallback)
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(dynImportDelegate)
+
+    // Trampoline: sync R12, save/clear ExceptionHandlerChain,
+    // call managed callback, restore chain, check for thrown exception.
+    // If module code threw (abort path), re-throw to caller's handler.
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    let exnChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
+    let exnValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+    let chainSaveAddr = uint64 (int64 dynImportChainSaveBuf)
+    // Sync alloc ptr
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    // Save ExceptionHandlerChain to pinned buffer (survives managed calls + JIT abort)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 exnChainDisp)
+    buf.Emit(X64.movImm64 Reg.RDX chainSaveAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    // Clear ExceptionHandlerChain so throws in module code take abort path
+    buf.Emit(X64.movImm64 Reg.RCX 0UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 exnChainDisp Reg.RCX)
+    // Clear ExceptionValue so we can detect if module threw
+    buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RCX)
+    // Load argument (specifier) from stack
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    // Align stack for managed call
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    // Reload alloc ptr
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // Restore ExceptionHandlerChain from pinned buffer
+    buf.Emit(X64.movImm64 Reg.RDX chainSaveAddr)
+    buf.Emit(movRegMem Reg.RCX Reg.RDX)
+    buf.Emit(movMemDisp32Reg Reg.R14 exnChainDisp Reg.RCX)
+    // Check if module code threw an exception (ExceptionValue != 0)
+    buf.Emit(X64.push Reg.RAX)  // save return value
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 exnValueDisp)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jneRel32 0)
+    let jneThrowPatch = buf.Position - 4
+    // No exception — normal return
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    // Exception path: re-throw to caller's handler via ThrowWithUnwind
+    let throwPos = buf.Position
+    buf.PatchInt32(jneThrowPatch, throwPos - (jneThrowPatch + 4))
+    buf.Emit(X64.pop Reg.RAX)  // discard saved return value
+    // RAX = exception value from context
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
+    // Clear ExceptionValue (consumed)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RCX 0UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RCX)
+    buf.Emit(X64.pop Reg.RCX)
+    // Load handler chain (restored above)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exnChainDisp)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    let jeAbortPatch = buf.Position - 4
+    // Unwind to caller's catch handler
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)    // handler address
+    buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)   // saved RBP
+    buf.Emit(movRegMem Reg.R9 Reg.RDX)              // prev handler
+    buf.Emit(movMemDisp32Reg Reg.R14 exnChainDisp Reg.R9)  // unlink handler
+    buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RAX) // store exception value
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)         // RSP = handler frame
+    buf.Emit(jmpReg Reg.R8)                          // jump to catch handler
+    // Abort path (no handler) — return undefined, exception stays in context
+    let abortPos = buf.Position
+    buf.PatchInt32(jeAbortPatch, abortPos - (jeAbortPatch + 4))
+    buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RAX) // keep exception in context
+    buf.Emit(X64.movImm64 Reg.RAX 3UL)              // return undefined
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "dynamic_import" funcAddr 1
+    eprintfn "  registered dynamic_import(1 params) @ 0x%X" funcAddr
+
+// ============================================================================
 // TypeError Throw (property access on null/undefined)
 // ============================================================================
 
@@ -3197,6 +3380,9 @@ let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.Reso
     syncShapeTable()
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
+// Wire up the dynamic import compilation function reference
+do dynImportCompileFunc <- Some compileModuleGraph
 
 // ============================================================================
 // IC Slow Path Compilation
