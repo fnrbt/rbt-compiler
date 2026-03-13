@@ -4743,11 +4743,16 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     Js.Asm.StructuredAsm.compile backend func.Name full
 
 /// Generate JsCall convention param loading for a function
+/// Frame layout: [RBP+16]=thisArg, [RBP+24]=argCount, [RBP+32+]=args
+/// For closures: args = [env, userArg0, userArg1, ...], argCount includes env
+/// For non-closures: args = [userArg0, userArg1, ...], argCount = user args only
 let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
     let paramLocs = [0 .. func.Params - 1] |> List.map (fun i -> allocate ctx i)
-    // When ThisParam: param 0 from [RBP+16], params 1+ from [RBP+32+(i-1)*8]
+    // When ThisParam: param 0 from [RBP+16], params 1+ from [RBP+32+]
     let thisOff = if func.ThisParam then 1 else 0
-    let userParamCount = func.Params - thisOff
+    let envOff = if func.EnvParam then 1 else 0
+    // "user params" here means everything loaded from [RBP+32+]: env + actual user params
+    let allStackParams = func.Params - thisOff  // includes env if present
     let loadThisParam =
         if func.ThisParam then
             match paramLocs.[0] with
@@ -4758,7 +4763,7 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
                     storeTo ctx (Stack stackOff)
                 ]
         else Nil
-    let loadUserParam i =  // i is 0-based user param index
+    let loadStackParam i =  // i is 0-based index into [RBP+32+] (includes env at i=0 for closures)
         let offset = 32 + i * 8
         let paramIdx = i + thisOff
         match paramLocs.[paramIdx] with
@@ -4771,7 +4776,7 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
                 else Instr(movRegMemDisp32 Reg.RAX Reg.RBP offset)
                 storeTo ctx (Stack stackOff)
             ]
-    let setUserUndefined i =
+    let setStackUndefined i =
         let paramIdx = i + thisOff
         match paramLocs.[paramIdx] with
         | InReg reg -> Instr(X64.movImm64 reg 3UL)
@@ -4780,43 +4785,58 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
                 Instr(X64.movImm64 Reg.RAX 3UL)
                 storeTo ctx (Stack stackOff)
             ]
-    if userParamCount = 0 then loadThisParam
+    if allStackParams = 0 then loadThisParam
     else
         let pl s = func.Name + "_p" + s
+        // For closures: env is always present (caller always passes it), so we only need
+        // slow-path checking for the user params after the env.
+        // Load env unconditionally, then check remaining arg count for user params.
+        let loadEnvParam =
+            if func.EnvParam then loadStackParam 0
+            else Nil
+        // User params start at index envOff in the stack params
+        let userParamCount = allStackParams - envOff
+        if userParamCount = 0 then
+            seqList [loadThisParam; loadEnvParam]
+        else
         let slowBlocks =
             let initBlock =
                 (pl "slow", seqList [
-                    yield! [0 .. userParamCount - 1] |> List.map setUserUndefined
+                    // Set all user params (after env) to undefined
+                    yield! [0 .. userParamCount - 1] |> List.map (fun i -> setStackUndefined (i + envOff))
                     Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
-                    Instr(X64.movImm64 Reg.RCX 1UL)
+                    // Need at least (1 + envOff) args to have the first user param
+                    Instr(X64.movImm64 Reg.RCX (uint64 (1 + envOff)))
                     Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "done", pl "s1")
                 ])
             let loadBlocks =
                 [0 .. userParamCount - 1] |> List.map (fun i ->
                     if i < userParamCount - 1 then
                         (pl (sprintf "s%d" (i + 1)), seqList [
-                            loadUserParam i
+                            loadStackParam (i + envOff)
                             Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
-                            Instr(X64.movImm64 Reg.RCX (uint64 (i + 2)))
+                            Instr(X64.movImm64 Reg.RCX (uint64 (i + 2 + envOff)))
                             Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "done", pl (sprintf "s%d" (i + 2)))
                         ])
                     else
                         (pl (sprintf "s%d" (i + 1)), seqList [
-                            loadUserParam i
+                            loadStackParam (i + envOff)
                             Goto (pl "done")
                         ])
                 )
             initBlock :: loadBlocks
         seqList [
             loadThisParam
+            loadEnvParam
             LabelBlock ([
                 (pl "chk", seqList [
                     Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
-                    Instr(X64.movImm64 Reg.RCX (uint64 userParamCount))
+                    // argCount includes env; we need argCount >= userParamCount + envOff
+                    Instr(X64.movImm64 Reg.RCX (uint64 (userParamCount + envOff)))
                     Br(Cond.CLess(Reg.RAX, Reg.RCX), pl "slow", pl "fast")
                 ])
                 (pl "fast", seqList [
-                    yield! [0 .. userParamCount - 1] |> List.map loadUserParam
+                    yield! [0 .. userParamCount - 1] |> List.map (fun i -> loadStackParam (i + envOff))
                     Goto (pl "done")
                 ])
             ] @ slowBlocks @ [(pl "done", Nil)])

@@ -685,6 +685,7 @@ and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 Name = nameLabel
                 Params = List.length pars
                 ThisParam = false
+                EnvParam = false
                 Body = lowContBody
             }
             ctx.LiftedConts.Add(contFun)
@@ -885,6 +886,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         { Low.Name = fNameLabel
           Low.Params = List.length f.Params
           Low.ThisParam = hasThisParam
+          Low.EnvParam = hasEnvParam
           Low.Body = prependUninitInits ctx body }
 
     let mainCtx = {

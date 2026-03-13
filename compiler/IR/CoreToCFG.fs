@@ -220,7 +220,7 @@ let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> 
     | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
 
 /// Compute free variables of a Core.FunDef (vars used in body but not in params).
-let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, Ident list>) : Map<Ident, Set<Ident>> =
+let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, Ident list * int>) : Map<Ident, Set<Ident>> =
     let funNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
     let directFreeVars =
         funs |> List.map (fun f ->
@@ -251,7 +251,7 @@ let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, 
                 | _ ->
                 // Check outer lambda-lifted captures
                 match Map.tryFind callee outerLambdaLifted with
-                | Some caps -> extra <- caps |> List.fold (fun s c -> Set.add c s) extra
+                | Some (caps, _) -> extra <- caps |> List.fold (fun s c -> Set.add c s) extra
                 | None -> ()
             if not (Set.isEmpty extra) then
                 let bound = Set.union funNames (Set.union (Set.ofList f.Params) (match f.Rest with Some r -> Set.singleton r | None -> Set.empty))
@@ -609,8 +609,8 @@ type ConvertCtx = {
     TryStack: TryInfo list
     ExtraFunctions: ResizeArray<CoreFunDef>
     LetRecBindings: Map<Ident, LetRecBinding>
-    /// Lambda-lifted functions: name → list of extra capture params to pass at call sites
-    LambdaLifted: Map<Ident, Ident list>
+    /// Lambda-lifted functions: name → (extra capture params, original param count including __this)
+    LambdaLifted: Map<Ident, Ident list * int>
     /// Extra captures to append to EMakeClosure for closure-only functions
     /// that call lambda-lifted siblings. Maps function name → captures list.
     ClosureExtraCaptures: Map<Ident, Ident list>
@@ -720,11 +720,25 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
             let argAtoms = args |> List.map (exprToAtom ctx)
             // Lambda-lifted functions have captures appended after user params.
             // Definition: Params = f.Params @ captures = [this, userParams..., captures...]
-            // Call: argAtoms @ captureAtoms = [this, userArgs..., capture0, capture1, ...]
+            // Call: thisArg + paddedUserArgs + captureAtoms
+            // Padding ensures captures land at the right position even when
+            // fewer user args are supplied than user params.
             match Map.tryFind func ctx.LambdaLifted with
-            | Some captures ->
+            | Some (captures, origParamCount) ->
                 let captureAtoms = captures |> List.map (fun c -> AVar c)
-                bb.Emit(SCall(r, resolvedFunc, argAtoms @ captureAtoms))
+                // origParamCount includes __this; user param count = origParamCount - 1
+                // argAtoms includes thisArg; user arg count = argAtoms.Length - 1
+                let userParamCount = origParamCount - 1
+                let userArgCount = argAtoms.Length - 1
+                let paddedArgs =
+                    if userArgCount >= userParamCount then
+                        argAtoms @ captureAtoms
+                    else
+                        let thisAtom = List.head argAtoms
+                        let userArgs = List.tail argAtoms
+                        let padding = List.replicate (userParamCount - userArgCount) AUndefined
+                        thisAtom :: userArgs @ padding @ captureAtoms
+                bb.Emit(SCall(r, resolvedFunc, paddedArgs))
             | None ->
                 bb.Emit(SCall(r, resolvedFunc, argAtoms))
     | C.ECall(addr, args) ->
@@ -1039,7 +1053,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let lambdaLiftedMap =
             lambdaLifted |> List.map (fun f ->
                 let captures = Map.find f.Name freeVarsMap |> Set.toList
-                (f.Name, captures)) |> Map.ofList
+                (f.Name, (captures, f.Params.Length))) |> Map.ofList
         let mergedLambdaLifted = Map.foldBack Map.add lambdaLiftedMap ctx.LambdaLifted
 
         // Merge all renames so far
@@ -1048,7 +1062,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         // Diagnostic: log lambda-lifted functions
         for f in lambdaLifted do
             let uniqueName = match Map.tryFind f.Name lambdaLiftedRenames with Some n -> n | None -> f.Name
-            let captures = Map.find f.Name lambdaLiftedMap
+            let captures, _ = Map.find f.Name lambdaLiftedMap
             let renamedBody = prefixLocalVars ctx.Gen (Set.ofList captures) f.Body
             let innerBb = BlockBuilder(ctx.Gen)
             let entryId = innerBb.CurrentBlockId
@@ -1154,7 +1168,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 let needed =
                     callees |> Set.fold (fun vars callee ->
                         match Map.tryFind callee mergedLambdaLifted with
-                        | Some caps -> caps |> List.fold (fun s c -> Set.add c s) vars
+                        | Some (caps, _) -> caps |> List.fold (fun s c -> Set.add c s) vars
                         | None -> vars) Set.empty
                 // Remove vars already accessible via the function's own params or env
                 let paramSet = Set.ofList f.Params

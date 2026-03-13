@@ -114,8 +114,9 @@ type Expr =
 /// Function definition
 type FunDef = {
     Name: string
-    Params: int  // Number of parameters (including __this if ThisParam=true)
+    Params: int  // Number of parameters (including __this if ThisParam=true, and env if EnvParam=true)
     ThisParam: bool  // If true, param 0 = this from JsCall [RBP+16]; params 1+ from [RBP+32+]
+    EnvParam: bool   // If true, param 1 = closure env from [RBP+32]; user params from [RBP+40+]
     Body: Expr
 }
 
@@ -631,6 +632,7 @@ let lowerProgram (cpsProg: LinearCps.Program) : Program =
             { FunDef.Name = Ident.toLabel cpsFunc.Name
               Params = List.length cpsFunc.Params
               ThisParam = false
+              EnvParam = false
               Body = lowerWithVars paramVars cpsFunc.Body })
 
     // Lower main
@@ -649,4 +651,5 @@ let lowerFunction (cpsFunc: LinearCps.FunDef) : FunDef =
     { FunDef.Name = Ident.toLabel cpsFunc.Name
       Params = List.length cpsFunc.Params
       ThisParam = false
+      EnvParam = false
       Body = lowerWithVars paramVars cpsFunc.Body }
