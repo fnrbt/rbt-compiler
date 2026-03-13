@@ -4468,6 +4468,9 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // stack frame which no longer exists, causing GC to scan stale/garbage memory.
     writeCtx64 (int ContextOffsets.EntryRBP) 0L
 
+    // Clear ExceptionHandlerChain to avoid stale stack pointers from previous thread
+    writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
+
     // Run JIT code on a thread with a large stack to avoid stack overflow
     // from deeply nested closure calls (bridge prelude has 1MB+ frame)
     let mutable result = 0L
@@ -4477,7 +4480,7 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             try
                 result <- func.Invoke(contextPtr)
             with ex ->
-                eprintfn "[JIT-CRASH] Exception in JIT thread: %s" ex.Message
+                eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
                 jitException <- ex),
         64 * 1024 * 1024)  // 64 MB stack
@@ -4517,7 +4520,7 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             | Some caller ->
                 let thread = System.Threading.Thread(
                     (fun () -> caller.Invoke(contextPtr) |> ignore),
-                    8 * 1024 * 1024)
+                    64 * 1024 * 1024)
                 thread.Start()
                 thread.Join()
             | None -> ()
