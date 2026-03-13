@@ -1562,6 +1562,7 @@ let mutable private domCreateElementHandler: (string -> int) option = None
 let mutable private domCreateTextNodeHandler: (string -> int) option = None
 let mutable private domCreateCommentHandler: (string -> int) option = None
 let mutable private domCreateDocumentFragmentHandler: (unit -> int) option = None
+let mutable private domCreateShadowRootHandler: (int -> string -> int) option = None
 let mutable private domAppendChildHandler: (int -> int -> bool) option = None
 let mutable private domRemoveChildHandler: (int -> int -> bool) option = None
 let mutable private domInsertBeforeHandler: (int -> int -> int -> bool) option = None
@@ -1610,6 +1611,8 @@ let setDomCreateCommentHandler (handler: (string -> int) option) =
     domCreateCommentHandler <- handler
 let setDomCreateDocumentFragmentHandler (handler: (unit -> int) option) =
     domCreateDocumentFragmentHandler <- handler
+let setDomCreateShadowRootHandler (handler: (int -> string -> int) option) =
+    domCreateShadowRootHandler <- handler
 let setDomAppendChildHandler (handler: (int -> int -> bool) option) =
     domAppendChildHandler <- handler
 let setDomRemoveChildHandler (handler: (int -> int -> bool) option) =
@@ -1778,6 +1781,21 @@ let private domCreateDocumentFragmentCallback () : int64 =
             | None -> 0
         domDebug (sprintf "builtin bridge_createDocumentFragment -> %d" handle)
         domInt handle
+    with _ ->
+        domFailInt()
+
+let private domCreateShadowRootCallback (hostVal: int64) (modeVal: int64) : int64 =
+    try
+        match domValueToInt32 hostVal with
+        | Some hostHandle ->
+            let mode = domValueToString modeVal
+            let handle =
+                match domCreateShadowRootHandler with
+                | Some handler -> handler hostHandle mode
+                | None -> 0
+            domDebug (sprintf "builtin bridge_createShadowRoot host=%d mode=%s -> %d" hostHandle mode handle)
+            domInt handle
+        | None -> domFailInt()
     with _ ->
         domFailInt()
 
@@ -2501,6 +2519,7 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin1 jit "bridge_createTextNode" (DomUnaryDelegate(domCreateTextNodeCallback))
         registerDomBuiltin1 jit "bridge_createComment" (DomUnaryDelegate(domCreateCommentCallback))
         registerDomBuiltin0 jit "bridge_createDocumentFragment" (DomNullaryDelegate(domCreateDocumentFragmentCallback))
+        registerDomBuiltin2 jit "bridge_createShadowRoot" (DomBinaryDelegate(domCreateShadowRootCallback))
         registerDomBuiltin2 jit "bridge_appendChild" (DomBinaryDelegate(domAppendChildCallback))
         registerDomBuiltin2 jit "bridge_removeChild" (DomBinaryDelegate(domRemoveChildCallback))
         registerDomBuiltin3 jit "bridge_insertBefore" (DomTernaryDelegate(domInsertBeforeCallback))
