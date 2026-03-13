@@ -66,6 +66,56 @@ let private tryConsumeIdent state =
     | TYield -> advance state |> ignore; Some "yield"
     | _ -> None
 
+/// Consume any token as an identifier name for import/export specifiers.
+/// In ES modules, any keyword can appear as a binding name in specifiers
+/// (e.g., `export { as as patchProp }`, `import { delete as del } from "..."`).
+let private consumeSpecifierName state =
+    match peek state with
+    | TIdent n -> advance state |> ignore; n
+    | TDefault -> advance state |> ignore; "default"
+    | TFrom -> advance state |> ignore; "from"
+    | TAs -> advance state |> ignore; "as"
+    | TOf -> advance state |> ignore; "of"
+    | TVar -> advance state |> ignore; "var"
+    | TLet -> advance state |> ignore; "let"
+    | TConst -> advance state |> ignore; "const"
+    | TFunction -> advance state |> ignore; "function"
+    | TReturn -> advance state |> ignore; "return"
+    | TIf -> advance state |> ignore; "if"
+    | TElse -> advance state |> ignore; "else"
+    | TWhile -> advance state |> ignore; "while"
+    | TFor -> advance state |> ignore; "for"
+    | TDo -> advance state |> ignore; "do"
+    | TIn -> advance state |> ignore; "in"
+    | TSwitch -> advance state |> ignore; "switch"
+    | TCase -> advance state |> ignore; "case"
+    | TFinally -> advance state |> ignore; "finally"
+    | TTrue -> advance state |> ignore; "true"
+    | TFalse -> advance state |> ignore; "false"
+    | TNull -> advance state |> ignore; "null"
+    | TUndefined -> advance state |> ignore; "undefined"
+    | TNew -> advance state |> ignore; "new"
+    | TThis -> advance state |> ignore; "this"
+    | TTypeOf -> advance state |> ignore; "typeof"
+    | TVoid -> advance state |> ignore; "void"
+    | TBreak -> advance state |> ignore; "break"
+    | TContinue -> advance state |> ignore; "continue"
+    | TThrow -> advance state |> ignore; "throw"
+    | TTry -> advance state |> ignore; "try"
+    | TCatch -> advance state |> ignore; "catch"
+    | TAsync -> advance state |> ignore; "async"
+    | TAwait -> advance state |> ignore; "await"
+    | TYield -> advance state |> ignore; "yield"
+    | TClass -> advance state |> ignore; "class"
+    | TExtends -> advance state |> ignore; "extends"
+    | TSuper -> advance state |> ignore; "super"
+    | TStatic -> advance state |> ignore; "static"
+    | TInstanceOf -> advance state |> ignore; "instanceof"
+    | TDelete -> advance state |> ignore; "delete"
+    | TImport -> advance state |> ignore; "import"
+    | TExport -> advance state |> ignore; "export"
+    | tok -> failwithf "Expected identifier in specifier, got %A" tok
+
 // ============================================================================
 // Combinators
 // ============================================================================
@@ -149,6 +199,13 @@ let rec private parsePrimary state =
         | TLBrace -> parseObjectLiteral state
         | TLBracket -> parseArrayLiteral state
         | TFunction -> parseFunctionExpr state
+        | TImport ->
+            // import(specifier) — dynamic import expression
+            advance state |> ignore
+            expect state TLParen
+            let specifier = parseExpr state
+            expect state TRParen
+            ECall(EVar "__dynamicImport", [specifier])
         | TNew -> parseNewExpr state
         | TAsync -> parseAsyncFunctionExpr state
         | TClass -> parseClassExpr state
@@ -569,11 +626,53 @@ and private parseCall state =
             let tmpVar = EVar tmpName
             // Use == (loose eq) so null==undefined catches both
             let isNullish = EBinary(Eq, tmpVar, ENull)
-            match peek state with
-            | TIdent _ ->
-                let prop = match advance state with TIdent p -> p | _ -> ""
+            // Resolve property name: identifier or keyword-as-property
+            let propOpt =
+                match peek state with
+                | TIdent _ -> let p = match advance state with TIdent p -> p | _ -> "" in Some p
+                | TDelete -> advance state |> ignore; Some "delete"
+                | TNew -> advance state |> ignore; Some "new"
+                | TReturn -> advance state |> ignore; Some "return"
+                | TThrow -> advance state |> ignore; Some "throw"
+                | TClass -> advance state |> ignore; Some "class"
+                | TIf -> advance state |> ignore; Some "if"
+                | TElse -> advance state |> ignore; Some "else"
+                | TFor -> advance state |> ignore; Some "for"
+                | TWhile -> advance state |> ignore; Some "while"
+                | TDo -> advance state |> ignore; Some "do"
+                | TSwitch -> advance state |> ignore; Some "switch"
+                | TCase -> advance state |> ignore; Some "case"
+                | TDefault -> advance state |> ignore; Some "default"
+                | TTry -> advance state |> ignore; Some "try"
+                | TFinally -> advance state |> ignore; Some "finally"
+                | TTypeOf -> advance state |> ignore; Some "typeof"
+                | TInstanceOf -> advance state |> ignore; Some "instanceof"
+                | TVoid -> advance state |> ignore; Some "void"
+                | TIn -> advance state |> ignore; Some "in"
+                | TVar -> advance state |> ignore; Some "var"
+                | TConst -> advance state |> ignore; Some "const"
+                | TLet -> advance state |> ignore; Some "let"
+                | TFunction -> advance state |> ignore; Some "function"
+                | TThis -> advance state |> ignore; Some "this"
+                | TCatch -> advance state |> ignore; Some "catch"
+                | TExtends -> advance state |> ignore; Some "extends"
+                | TSuper -> advance state |> ignore; Some "super"
+                | TStatic -> advance state |> ignore; Some "static"
+                | TYield -> advance state |> ignore; Some "yield"
+                | TAsync -> advance state |> ignore; Some "async"
+                | TAwait -> advance state |> ignore; Some "await"
+                | TFrom -> advance state |> ignore; Some "from"
+                | TAs -> advance state |> ignore; Some "as"
+                | TImport -> advance state |> ignore; Some "import"
+                | TExport -> advance state |> ignore; Some "export"
+                | TOf -> advance state |> ignore; Some "of"
+                | _ -> None
+            match propOpt with
+            | Some prop ->
                 // (function(__oc_N) { return __oc_N == null ? undefined : __oc_N.prop })(expr)
                 expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EProperty(tmpVar, prop))))]), [expr])
+            | None ->
+            match peek state with
             | TLParen ->
                 // Optional call: expr?.(...args)
                 advance state |> ignore
@@ -850,14 +949,9 @@ and private parseImport state : Stmt =
         advance state |> ignore
         let specs = ResizeArray<string * string>()
         while not (check state TRBrace) && not (atEnd state) do
-            let imported =
-                match peek state with
-                | TIdent n -> advance state |> ignore; n
-                | TDefault -> advance state |> ignore; "default"
-                | _ -> failwith "Expected identifier in import specifier"
+            let imported = consumeSpecifierName state
             let local =
-                if matchTok state TAs then
-                    match advance state with TIdent n -> n | _ -> failwith "Expected local name after 'as'"
+                if matchTok state TAs then consumeSpecifierName state
                 else imported
             specs.Add((imported, local))
             if not (check state TRBrace) then expect state TComma
@@ -877,14 +971,9 @@ and private parseImport state : Stmt =
                 let specs = ResizeArray<string * string>()
                 specs.Add(("default", name))
                 while not (check state TRBrace) && not (atEnd state) do
-                    let imported =
-                        match peek state with
-                        | TIdent n -> advance state |> ignore; n
-                        | TDefault -> advance state |> ignore; "default"
-                        | _ -> failwith "Expected identifier in import specifier"
+                    let imported = consumeSpecifierName state
                     let local =
-                        if matchTok state TAs then
-                            match advance state with TIdent n -> n | _ -> failwith "Expected local name after 'as'"
+                        if matchTok state TAs then consumeSpecifierName state
                         else imported
                     specs.Add((imported, local))
                     if not (check state TRBrace) then expect state TComma
@@ -943,17 +1032,9 @@ and private parseExport state : Stmt =
         advance state |> ignore
         let specs = ResizeArray<string * string>()
         while not (check state TRBrace) && not (atEnd state) do
-            let local =
-                match peek state with
-                | TIdent n -> advance state |> ignore; n
-                | TDefault -> advance state |> ignore; "default"
-                | _ -> failwith "Expected identifier in export specifier"
+            let local = consumeSpecifierName state
             let exported =
-                if matchTok state TAs then
-                    match peek state with
-                    | TIdent n -> advance state |> ignore; n
-                    | TDefault -> advance state |> ignore; "default"
-                    | _ -> failwith "Expected export name after 'as'"
+                if matchTok state TAs then consumeSpecifierName state
                 else local
             specs.Add((local, exported))
             if not (check state TRBrace) then expect state TComma
@@ -1018,6 +1099,11 @@ and private parseStmt state : Stmt =
     | TConst -> parseConstDecl state
     | TFunction -> parseFunctionDecl state
     | TAsync -> parseAsyncFunctionDecl state
+    | TImport when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLParen ->
+        // import() expression — fall through to expression statement parsing
+        let expr = parseExpr state
+        matchTok state TSemi |> ignore
+        SExpr expr
     | TImport -> parseImport state
     | TExport -> parseExport state
     | TIf -> parseIf state
