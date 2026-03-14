@@ -81,10 +81,13 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 let compile (m: HL.Module) : CpsProgram =
     // Lower HighLang → Core (tree) → CFG (flat)
     let sw = System.Diagnostics.Stopwatch.StartNew()
+    eprintfn "[cps] hlUniquify start..."
+    let hl = HLUniquify.convert m
+    let t0 = sw.ElapsedMilliseconds
     eprintfn "[cps] hlToCore start..."
-    let core = HLToCore.convert m
+    let core = HLToCore.convert hl
     let t1 = sw.ElapsedMilliseconds
-    eprintfn "[cps] hlToCore done in %dms, closureConvert start..." t1
+    eprintfn "[cps] hlUniquify done in %dms, hlToCore done in %dms, closureConvert start..." t0 (t1-t0)
     let core = ClosureConvert.convert core
     let t2 = sw.ElapsedMilliseconds
     eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1)
@@ -107,7 +110,7 @@ let compile (m: HL.Module) : CpsProgram =
     let t5 = sw.ElapsedMilliseconds
 
     if t5 > 500L then
-        eprintfn "[cps-pipeline] hlToCore=%dms closureConvert=%dms coreToCfg=%dms functions=%dms main=%dms total=%dms" t1 (t2-t1) (t3-t2) (t4-t3) (t5-t4) t5
+        eprintfn "[cps-pipeline] hlUniquify=%dms hlToCore=%dms closureConvert=%dms coreToCfg=%dms functions=%dms main=%dms total=%dms" t0 (t1-t0) (t2-t1) (t3-t2) (t4-t3) (t5-t4) t5
 
     // Keep CPS direct for now; contification can be reintroduced once catch-handler
     // continuation naming is made robust across all lowering paths.
@@ -121,10 +124,11 @@ let compile (m: HL.Module) : CpsProgram =
 /// Dump all intermediate representations for a module
 let dumpPipeline (m: HL.Module) : unit =
     printfn "=== Source (HighLang) ==="
-    printfn "%s" (HL.prettyPrint m.Main)
+    let hl = HLUniquify.convert m
+    printfn "%s" (HL.prettyPrint hl.Main)
     printfn ""
 
-    let core = HLToCore.convert m
+    let core = HLToCore.convert hl
     printfn "=== Core IR (tree) ==="
     printfn "%s" (Js.IR.Core.prettyModule core)
     printfn ""

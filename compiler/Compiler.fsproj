@@ -12,6 +12,7 @@
     <Compile Include="IR\StructLayout.fs" />
     <Compile Include="IR\LinearCps.fs" />
     <Compile Include="IR\HighLang.fs" />
+    <Compile Include="IR\HLUniquify.fs" />
     <Compile Include="IR\Core.fs" />
     <Compile Include="IR\CfgIR.fs" />
     <Compile Include="IR\HLToCore.fs" />

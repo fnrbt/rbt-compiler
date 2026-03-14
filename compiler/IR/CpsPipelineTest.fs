@@ -266,13 +266,14 @@ let test11_loopStructure () =
 // ============================================================================
 
 module PIPE2 = Js.IR.Pipeline
+module HLU = Js.IR.HLUniquify
 
 /// Run a HL.Module through the pipeline and print each stage
 let private newPipelineTest (label: string) (m: HL.Module) : bool =
     printHeader (sprintf "Pipeline: %s" label)
     try
         // Dump Core IR (tree)
-        let treeCore = Js.IR.HLToCore.convert m
+        let treeCore = Js.IR.HLToCore.convert (HLU.convert m)
         printSection "Core IR (tree)"
         printfn "%s" (Js.IR.Core.prettyModule treeCore)
 
@@ -423,6 +424,25 @@ let testNP14_multiFun () =
     let m = { HL.Main = HL.LetRec([(Ident.src "add", [Ident.src "a"; Ident.src "b"], None, addBody); (Ident.src "mul", [Ident.src "a"; Ident.src "b"], None, mulBody)], main) }
     newPipelineTest "Multi-function (add(3,4)*mul(2,5))" m
 
+/// Test NP15: Shadowed source names get distinct binders before closure conversion.
+let testNP15_shadowedBinders () =
+    let innerBody =
+        HL.Return [
+            HL.Let(
+                [Ident.src "i"],
+                HL.Var (Ident.src "x"),
+                HL.Var (Ident.src "i"))
+        ]
+    let main =
+        HL.Let(
+            [Ident.src "i"],
+            HL.lit 1L,
+            HL.LetRec(
+                [(Ident.src "f", [Ident.src "x"], None, innerBody)],
+                HL.Call(HL.Var (Ident.src "f"), [HL.lit 2L])))
+    let m = { HL.Main = main }
+    newPipelineTest "Shadowed binders are uniquified" m
+
 let runNewPipelineTests () =
     printfn ""
     printfn "=============================================="
@@ -450,6 +470,7 @@ let runNewPipelineTests () =
     run testNP12_blockBreak
     run testNP13_seq
     run testNP14_multiFun
+    run testNP15_shadowedBinders
 
     printfn ""
     printfn "=============================================="

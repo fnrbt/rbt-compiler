@@ -415,75 +415,81 @@ let private envIdent : C.Var = Ident.gen "env"
 
 let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term) : unit =
     if not boxedVars.IsEmpty then
-        let boxedSet = boxedVars |> Map.toSeq |> Seq.map fst |> Set.ofSeq
-        let boxNameSet = boxedVars |> Map.toSeq |> Seq.map snd |> Set.ofSeq
+        let boxedSet0 = boxedVars |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+        let boxNameSet0 = boxedVars |> Map.toSeq |> Seq.map snd |> Set.ofSeq
         let fail kind v detail =
             failwithf "ClosureConvert invariant failed: stale %s of boxed var '%s'%s" kind (Ident.toLabel v) detail
-        let rec validateExpr allowBoxInit e =
+        let rec validateExpr boxedSet allowBoxInit e =
             match e with
             | C.EVar v when Set.contains v boxedSet && not allowBoxInit -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
             | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
             | C.EBuiltin(_, args) | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) ->
-                args |> List.iter (validateExpr false)
-            | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> validateExpr false ptr
-            | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> validateExpr false obj
+                args |> List.iter (validateExpr boxedSet false)
+            | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> validateExpr boxedSet false ptr
+            | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> validateExpr boxedSet false obj
             | C.EJsPropGetDyn(obj, key) | C.EJsArrayGet(obj, key) ->
-                validateExpr false obj
-                validateExpr false key
+                validateExpr boxedSet false obj
+                validateExpr boxedSet false key
             | C.EJsNewObject props ->
-                props |> List.iter (snd >> validateExpr false)
+                props |> List.iter (snd >> validateExpr boxedSet false)
             | C.ECall(f, args) | C.EClosureCall(f, args) ->
-                validateExpr false f
-                args |> List.iter (validateExpr false)
+                validateExpr boxedSet false f
+                args |> List.iter (validateExpr boxedSet false)
             | _ -> ()
-        let rec validateStmt s =
-            match s with
-            | C.SLet(v, C.EAllocBox init) when Set.contains v boxNameSet ->
-                validateExpr true init
-            | C.SLet(_, e) -> validateExpr false e
-            | C.SSet(v, e) ->
-                if Set.contains v boxedSet then fail "write" v (sprintf " in stmt `%s`" (C.prettyStmt s))
-                validateExpr false e
-            | C.SDo e -> validateExpr false e
-            | C.SStore(_, ptr, v) -> validateExpr false ptr; validateExpr false v
-            | C.SJsPropSet(obj, _, v) -> validateExpr false obj; validateExpr false v
-            | C.SJsPropSetDyn(obj, key, v) ->
-                validateExpr false obj
-                validateExpr false key
-                validateExpr false v
-            | C.SJsArraySet(arr, idx, v) ->
-                validateExpr false arr
-                validateExpr false idx
-                validateExpr false v
-            | C.SStoreBox(b, v) ->
-                validateExpr false b
-                validateExpr false v
-        let rec validateTerm t =
-            match t with
-            | C.THalt e -> validateExpr false e
-            | C.TSeq(stmts, term) ->
-                stmts |> List.iter validateStmt
-                validateTerm term
-            | C.TSeqTerm(t1, t2) ->
-                validateTerm t1
-                validateTerm t2
-            | C.TIf(cond, thn, els) ->
-                validateExpr false cond
-                validateTerm thn
-                validateTerm els
-            | C.TBlock body | C.TLoop body -> validateTerm body
-            | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-                vs |> List.iter (validateExpr false)
-            | C.TLetRec(funs, body) ->
-                funs |> List.iter (fun f -> validateTerm f.Body)
-                validateTerm body
-            | C.TTry(body, _, handler) ->
-                validateTerm body
-                validateTerm handler
-            | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) ->
-                validateExpr false e
-                validateTerm k
-        validateTerm t
+        let rec validateStmt boxedSet boxNameSet s =
+            try
+                match s with
+                | C.SLet(v, C.EAllocBox init) when Set.contains v boxNameSet ->
+                    validateExpr boxedSet true init
+                | C.SLet(_, e) -> validateExpr boxedSet false e
+                | C.SSet(v, e) ->
+                    if Set.contains v boxedSet then fail "write" v (sprintf " in stmt `%s`" (C.prettyStmt s))
+                    validateExpr boxedSet false e
+                | C.SDo e -> validateExpr boxedSet false e
+                | C.SStore(_, ptr, v) -> validateExpr boxedSet false ptr; validateExpr boxedSet false v
+                | C.SJsPropSet(obj, _, v) -> validateExpr boxedSet false obj; validateExpr boxedSet false v
+                | C.SJsPropSetDyn(obj, key, v) ->
+                    validateExpr boxedSet false obj
+                    validateExpr boxedSet false key
+                    validateExpr boxedSet false v
+                | C.SJsArraySet(arr, idx, v) ->
+                    validateExpr boxedSet false arr
+                    validateExpr boxedSet false idx
+                    validateExpr boxedSet false v
+                | C.SStoreBox(b, v) ->
+                    validateExpr boxedSet false b
+                    validateExpr boxedSet false v
+            with ex ->
+                failwithf "%s\nwhile validating stmt `%s`" ex.Message (C.prettyStmt s)
+        let rec validateTerm boxedSet boxNameSet t =
+            try
+                match t with
+                | C.THalt e -> validateExpr boxedSet false e
+                | C.TSeq(stmts, term) ->
+                    stmts |> List.iter (validateStmt boxedSet boxNameSet)
+                    validateTerm boxedSet boxNameSet term
+                | C.TSeqTerm(t1, t2) ->
+                    validateTerm boxedSet boxNameSet t1
+                    validateTerm boxedSet boxNameSet t2
+                | C.TIf(cond, thn, els) ->
+                    validateExpr boxedSet false cond
+                    validateTerm boxedSet boxNameSet thn
+                    validateTerm boxedSet boxNameSet els
+                | C.TBlock body | C.TLoop body -> validateTerm boxedSet boxNameSet body
+                | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+                    vs |> List.iter (validateExpr boxedSet false)
+                | C.TLetRec(funs, body) ->
+                    funs |> List.iter (fun f -> validateTerm boxedSet boxNameSet f.Body)
+                    validateTerm boxedSet boxNameSet body
+                | C.TTry(body, _, handler) ->
+                    validateTerm boxedSet boxNameSet body
+                    validateTerm boxedSet boxNameSet handler
+                | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) ->
+                    validateExpr boxedSet false e
+                    validateTerm boxedSet boxNameSet k
+            with ex ->
+                failwithf "%s\nwhile validating term `%s`" ex.Message (C.prettyTerm "" t)
+        validateTerm boxedSet0 boxNameSet0 t
 
 let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
     match e with
@@ -826,7 +832,29 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(initExpr)))
             C.TSeq(hoistStmts, C.TIf(rewriteExpr updatedCtx cond, thn'', els''))
-    | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
+    | C.TBlock body ->
+        // Track boxing introduced inside a block. Blocks execute exactly once,
+        // so any required box allocation can be inserted at the block entry.
+        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
+        let body' = rewriteTerm ctx body
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (savedKeys.Contains kv.Key) then
+                    yield (kv.Key, kv.Value) ]
+        if newBoxEntries.IsEmpty then
+            C.TBlock(body')
+        else
+            let updatedCtx =
+                newBoxEntries |> List.fold (fun c (origVar, boxName) ->
+                    { c with BoxedVars = Map.add origVar boxName c.BoxedVars }) ctx
+            let body'' = rewriteTerm updatedCtx body
+            let blockDefined = definedVarsTerm body
+            let blockStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+                let initExpr =
+                    if Set.contains origVar blockDefined then C.EUndefined
+                    else rewriteExpr ctx (C.EVar origVar)
+                C.SLet(boxName, C.EAllocBox(initExpr)))
+            C.TBlock(C.TSeq(blockStmts, body''))
     | C.TLoop body ->
         // Track box allocations created inside the loop body.
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
@@ -893,8 +921,54 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(initExpr)))
             C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
-    | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
-    | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
+    | C.TAwait(e, ap, r, k) ->
+        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
+        let k1 = rewriteTerm ctx k
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (savedKeys.Contains kv.Key) then
+                    yield (kv.Key, kv.Value) ]
+        if newBoxEntries.IsEmpty then
+            C.TAwait(rewriteExpr ctx e, ap, r, k1)
+        else
+            let updatedBoxed =
+                newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
+            let updatedCtx = { ctx with BoxedVars = updatedBoxed }
+            let k2 = rewriteTerm updatedCtx k
+            let contDefined = definedVarsTerm k
+            let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+                let initExpr =
+                    if Set.contains origVar contDefined then C.EUndefined
+                    else rewriteExpr ctx (C.EVar origVar)
+                C.SLet(boxName, C.EAllocBox(initExpr)))
+            let k' =
+                if boxStmts.IsEmpty then k2
+                else C.TSeq(boxStmts, k2)
+            C.TAwait(rewriteExpr updatedCtx e, ap, r, k')
+    | C.TYield(e, gs, r, k) ->
+        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
+        let k1 = rewriteTerm ctx k
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (savedKeys.Contains kv.Key) then
+                    yield (kv.Key, kv.Value) ]
+        if newBoxEntries.IsEmpty then
+            C.TYield(rewriteExpr ctx e, gs, r, k1)
+        else
+            let updatedBoxed =
+                newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
+            let updatedCtx = { ctx with BoxedVars = updatedBoxed }
+            let k2 = rewriteTerm updatedCtx k
+            let contDefined = definedVarsTerm k
+            let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
+                let initExpr =
+                    if Set.contains origVar contDefined then C.EUndefined
+                    else rewriteExpr ctx (C.EVar origVar)
+                C.SLet(boxName, C.EAllocBox(initExpr)))
+            let k' =
+                if boxStmts.IsEmpty then k2
+                else C.TSeq(boxStmts, k2)
+            C.TYield(rewriteExpr updatedCtx e, gs, r, k')
     | C.TLetRec(funs, body) ->
         let selfRefBindings, preReplaceMap =
             let m = ctx.ClosureVars
@@ -1328,7 +1402,9 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
         // Use allBoxedVars (not filtered by fv) because non-escaping functions may create
         // inline closures for escaping siblings that need boxed var pointers as captures.
         let rwOther = otherFuns |> List.map (fun f ->
-            { f with Body = rewriteTerm { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body } f.Body })
+            let funCtx =
+                { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body }
+            { f with Body = rewriteTerm funCtx f.Body })
 
         // Shared env layout for all escaping functions in the group.
         // Add aliases for generated box symbols so both `x` and `x_box_N`
@@ -1358,7 +1434,9 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
                     | first :: rest -> first :: envIdent :: rest
                     | [] -> [envIdent]
                 let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
-                let rewrittenBody = rewriteTerm { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body } f.Body
+                let funCtx =
+                    { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body }
+                let rewrittenBody = rewriteTerm funCtx f.Body
                 // Extract env-captured variables into locals. Non-escaping lambda-lifted
                 // siblings may reference these as captures. CoreToCFG passes captures
                 // as AVar at call sites, but inside this escaping body the var was
