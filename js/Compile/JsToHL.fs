@@ -111,6 +111,11 @@ let rec private collectDirectLetConst (stmts: Stmt list) : string list =
     stmts |> List.collect (function
         | SLet(name, _) | SConst(name, _) -> [name]
         | SSeq inner -> collectDirectLetConst inner
+        | SFor(Some init, _, _, _) ->
+            match init with
+            | SLet(name, _) | SConst(name, _) -> [name]
+            | SSeq inner -> collectDirectLetConst inner
+            | _ -> []
         | _ -> [])
 
 /// Collect only `let` names (not `const`). Used to determine which names need
@@ -120,6 +125,11 @@ let rec private collectDirectLetOnly (stmts: Stmt list) : string list =
     stmts |> List.collect (function
         | SLet(name, _) -> [name]
         | SSeq inner -> collectDirectLetOnly inner
+        | SFor(Some init, _, _, _) ->
+            match init with
+            | SLet(name, _) -> [name]
+            | SSeq inner -> collectDirectLetOnly inner
+            | _ -> []
         | _ -> [])
 
 // ============================================================================

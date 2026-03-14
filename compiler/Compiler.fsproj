@@ -16,6 +16,7 @@
     <Compile Include="IR\Core.fs" />
     <Compile Include="IR\CfgIR.fs" />
     <Compile Include="IR\HLToCore.fs" />
+    <Compile Include="IR\CoreUniquify.fs" />
     <Compile Include="IR\ClosureConvert.fs" />
     <Compile Include="IR\CoreToCFG.fs" />
     <Compile Include="IR\CFG.fs" />

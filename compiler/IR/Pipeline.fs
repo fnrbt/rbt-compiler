@@ -87,10 +87,14 @@ let compile (m: HL.Module) : CpsProgram =
     eprintfn "[cps] hlToCore start..."
     let core = HLToCore.convert hl
     let t1 = sw.ElapsedMilliseconds
-    eprintfn "[cps] hlUniquify done in %dms, hlToCore done in %dms, closureConvert start..." t0 (t1-t0)
+    // Temporary safety net: remove this once HL lowering/uniquify guarantees
+    // all source binders are uniquely identified before Core.
+    let core = CoreUniquify.convert core
+    let t1b = sw.ElapsedMilliseconds
+    eprintfn "[cps] hlUniquify done in %dms, hlToCore done in %dms, coreUniquify done in %dms, closureConvert start..." t0 (t1-t0) (t1b-t1)
     let core = ClosureConvert.convert core
     let t2 = sw.ElapsedMilliseconds
-    eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1)
+    eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
     eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
@@ -110,7 +114,7 @@ let compile (m: HL.Module) : CpsProgram =
     let t5 = sw.ElapsedMilliseconds
 
     if t5 > 500L then
-        eprintfn "[cps-pipeline] hlUniquify=%dms hlToCore=%dms closureConvert=%dms coreToCfg=%dms functions=%dms main=%dms total=%dms" t0 (t1-t0) (t2-t1) (t3-t2) (t4-t3) (t5-t4) t5
+        eprintfn "[cps-pipeline] hlUniquify=%dms hlToCore=%dms coreUniquify=%dms closureConvert=%dms coreToCfg=%dms functions=%dms main=%dms total=%dms" t0 (t1-t0) (t1b-t1) (t2-t1b) (t3-t2) (t4-t3) (t5-t4) t5
 
     // Keep CPS direct for now; contification can be reintroduced once catch-handler
     // continuation naming is made robust across all lowering paths.
@@ -128,7 +132,11 @@ let dumpPipeline (m: HL.Module) : unit =
     printfn "%s" (HL.prettyPrint hl.Main)
     printfn ""
 
-    let core = HLToCore.convert hl
+    let core =
+        HLToCore.convert hl
+        // Temporary safety net: remove this once HL lowering/uniquify guarantees
+        // all source binders are uniquely identified before Core.
+        |> CoreUniquify.convert
     printfn "=== Core IR (tree) ==="
     printfn "%s" (Js.IR.Core.prettyModule core)
     printfn ""

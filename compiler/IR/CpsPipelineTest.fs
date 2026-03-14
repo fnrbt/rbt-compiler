@@ -267,13 +267,14 @@ let test11_loopStructure () =
 
 module PIPE2 = Js.IR.Pipeline
 module HLU = Js.IR.HLUniquify
+module CU = Js.IR.CoreUniquify
 
 /// Run a HL.Module through the pipeline and print each stage
 let private newPipelineTest (label: string) (m: HL.Module) : bool =
     printHeader (sprintf "Pipeline: %s" label)
     try
         // Dump Core IR (tree)
-        let treeCore = Js.IR.HLToCore.convert (HLU.convert m)
+        let treeCore = Js.IR.HLToCore.convert (HLU.convert m) |> CU.convert
         printSection "Core IR (tree)"
         printfn "%s" (Js.IR.Core.prettyModule treeCore)
 
