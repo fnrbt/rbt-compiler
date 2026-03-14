@@ -2569,6 +2569,18 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     HL.Set(matchIdx, HL.Const(int64 di <<< 1 ||| 1L)),
                     HL.seqList [])]
             | None -> []
+        // Collect let/const names from all case bodies (switch has single block scope)
+        let allCaseStmts = cases |> List.collect (fun c -> c.Body)
+        let switchLetConst = collectDirectLetConst allCaseStmts
+        let ctx =
+            if switchLetConst.IsEmpty then ctx
+            else
+                let freshNames = switchLetConst |> List.map (fun name -> (name, fresh ctx name))
+                let freshLabelSet = freshNames |> List.map (snd >> Id.toLabel) |> Set.ofList
+                let newRenames = freshNames |> List.fold (fun m (jsName, hlName) -> Map.add jsName hlName m) ctx.Renames
+                { ctx with Renames = newRenames
+                           DeclaredVars = Set.union ctx.DeclaredVars freshLabelSet
+                           FunctionScopeVars = Set.union ctx.FunctionScopeVars freshLabelSet }
         // Phase 2: execute bodies from matchIdx onward (fall-through)
         let bodyExec =
             cases |> List.mapi (fun i case ->
@@ -2581,7 +2593,14 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             ) |> List.collect id
         // matchIdx starts at numCases (meaning "no match")
         let initIdx = int64 numCases <<< 1 ||| 1L
-        let switchBody = HL.seqList ([HL.Set(matchIdx, HL.Const(initIdx))] @ idxChecks @ defaultFallback @ bodyExec)
+        let switchBodyInner = HL.seqList ([HL.Set(matchIdx, HL.Const(initIdx))] @ idxChecks @ defaultFallback @ bodyExec)
+        // Wrap with HL.Let bindings for switch-scoped let/const declarations
+        let switchBody =
+            if switchLetConst.IsEmpty then switchBodyInner
+            else
+                let freshNames = switchLetConst |> List.map (fun name ->
+                    match Map.tryFind name ctx.Renames with Some id -> (name, id) | None -> (name, Id.src name))
+                List.foldBack (fun (_, hlName) acc -> HL.Let([hlName], jsUndefined, acc)) freshNames switchBodyInner
 
         HL.seqList (pre @ [HL.Set(switchTmp, e); HL.Block(switchBody)])
 
