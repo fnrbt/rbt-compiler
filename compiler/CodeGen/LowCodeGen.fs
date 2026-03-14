@@ -257,29 +257,32 @@ let mutable findFuncLabelForAddressHook : (int64 -> (string * int64 * int * int)
 
 let mutable typeErrorAbortCount = 0
 let private abortCallbackImpl (_dummy: int64) =
-    typeErrorAbortCount <- typeErrorAbortCount + 1
-    let retAddr = Marshal.ReadInt64(typeErrorDiagBuf)
-    let propHash = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
-    if typeErrorAbortIsFatal then
-        raise (System.InvalidOperationException(
-            sprintf "Uncaught TypeError: Cannot read properties of null/undefined (retAddr=0x%X, propHash=0x%X)" (uint64 retAddr) (uint64 propHash)))
-    else
-        let labelInfo =
-            match findLabelForAddressHook with
-            | Some hook -> hook retAddr
-            | None -> None
-        let funcInfo =
-            match findFuncLabelForAddressHook with
-            | Some hook -> hook retAddr
-            | None -> None
-        match labelInfo, funcInfo with
-        | Some (label, _, _, delta), Some (func, _, _, _) ->
-            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X in='%s' ic='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) func label delta
-        | Some (label, _, _, delta), None ->
-            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X func='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) label delta
-        | _ ->
-            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X (non-fatal)" (uint64 retAddr) (uint64 propHash)
-        eprintfn "[TypeError-ABORT] returning to trampoline (non-fatal)"
+    try
+        typeErrorAbortCount <- typeErrorAbortCount + 1
+        let retAddr = Marshal.ReadInt64(typeErrorDiagBuf)
+        let propHash = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
+        if typeErrorAbortIsFatal then
+            raise (System.InvalidOperationException(
+                sprintf "Uncaught TypeError: Cannot read properties of null/undefined (retAddr=0x%X, propHash=0x%X)" (uint64 retAddr) (uint64 propHash)))
+        else
+            let labelInfo =
+                match findLabelForAddressHook with
+                | Some hook -> hook retAddr
+                | None -> None
+            let funcInfo =
+                match findFuncLabelForAddressHook with
+                | Some hook -> hook retAddr
+                | None -> None
+            match labelInfo, funcInfo with
+            | Some (label, _, _, delta), Some (func, _, _, _) ->
+                eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X in='%s' ic='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) func label delta
+            | Some (label, _, _, delta), None ->
+                eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X func='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) label delta
+            | _ ->
+                eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X (non-fatal)" (uint64 retAddr) (uint64 propHash)
+            eprintfn "[TypeError-ABORT] returning to trampoline (non-fatal)"
+    with ex ->
+        eprintfn "[TypeError-ABORT] diagnostics callback failed: %s" ex.Message
 let private abortCallback = TypeErrorAbortCallback(abortCallbackImpl)
 let private abortCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(abortCallback)
 let typeErrorAbortCallbackAddr =
@@ -5897,268 +5900,273 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
 
 /// JIT compile LowIR to JitCfg blocks — mirrors compile but emits directly.
 /// LetICGet is extracted to jitCompileICGet to reduce stack frame size.
-and private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (block: int) (expr: Expr) : int =
-    let mutable iterBlock = block
-    let mutable iterExpr = expr
-    let mutable iterating = true
+type private JitCompileWorkItem =
+    | CompileExpr of int * Expr * (int -> unit)
+    | DeliverCont of (int -> unit) * int
+
+let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (block: int) (expr: Expr) : int =
+    let work = System.Collections.Generic.Stack<JitCompileWorkItem>()
     let mutable result = 0
-    while iterating do
-        let (curBlock, terminal) = jitCompileLinear ctx builtins cfg iterBlock iterExpr
-        match terminal with
-        | Return(atom) ->
-            if ctx.IsMainEntry then
-                jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
-                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RCX Reg.RAX))
-                jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
-                jitFlattenS cfg curBlock (storeContextField 0 Reg.R12) |> ignore
-                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RAX Reg.RCX))
-                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RBP -32y))
-                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RBP -24y))
-                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RBP -16y))
-                jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RBP -8y))
-                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
-                jitEmit cfg curBlock (CRaw (X64.pop Reg.RBP))
-                jitTerm cfg curBlock CRet
-            else
-                jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
-                jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
-                jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
-                jitEmit cfg curBlock (CRaw (X64.pop Reg.RBP))
-                jitTerm cfg curBlock CRet
-            result <- jitNewBlock cfg  // dead continuation
-            iterating <- false
+    let push block expr cont = work.Push(CompileExpr(block, expr, cont))
+    let deliver cont nextBlock = work.Push(DeliverCont(cont, nextBlock))
 
-        | Throw(contLabel, value) ->
-            jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
-            let tgt = jitLabel cfg contLabel
-            jitTerm cfg curBlock (CJmp tgt)
-            result <- jitNewBlock cfg  // dead continuation
-            iterating <- false
+    push block expr (fun nextBlock -> result <- nextBlock)
 
-        | LowIR.Goto(name) ->
-            let tgt = jitLabel cfg name
-            jitTerm cfg curBlock (CJmp tgt)
-            result <- jitNewBlock cfg  // dead continuation
-            iterating <- false
+    while work.Count > 0 do
+        match work.Pop() with
+        | DeliverCont(cont, nextBlock) ->
+            cont nextBlock
 
-        | Label(name, body) ->
-            let labelBlock = jitLabel cfg name
-            if cfg.Blocks.[curBlock].Term.IsNone then
-                jitTerm cfg curBlock (CJmp labelBlock)
-            // Iterate instead of recurse (tail call optimization)
-            iterBlock <- labelBlock
-            iterExpr <- body
-
-        | MultiLabel(blocks) ->
-            for (_, paramVregs, _) in blocks do
-                for vr in paramVregs do
-                    allocate ctx vr |> ignore
-            let labelBlocks = blocks |> List.map (fun (name, _, _) -> jitLabel cfg name)
-            if cfg.Blocks.[curBlock].Term.IsNone then
-                jitTerm cfg curBlock (CJmp labelBlocks.[0])
-            let mutable continuation = jitNewBlock cfg
-            for i = 0 to blocks.Length - 1 do
-                let (name_i, _, body) = blocks.[i]
-                let blockIdx = labelBlocks.[i]
-                let bodyCont = jitCompile ctx builtins cfg blockIdx body
-                let isLast = i = blocks.Length - 1
-                if cfg.Blocks.[bodyCont].Term.IsNone then
-                    if not isLast then
-                        jitTerm cfg bodyCont (CJmp labelBlocks.[i + 1])
+        | CompileExpr(block, expr, itemCont) ->
+            let mutable iterBlock = block
+            let mutable iterExpr = expr
+            let mutable iterating = true
+            while iterating do
+                let (curBlock, terminal) = jitCompileLinear ctx builtins cfg iterBlock iterExpr
+                match terminal with
+                | Return(atom) ->
+                    if ctx.IsMainEntry then
+                        jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
+                        jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RCX Reg.RAX))
+                        jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                        jitFlattenS cfg curBlock (storeContextField 0 Reg.R12) |> ignore
+                        jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RAX Reg.RCX))
+                        jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RBP -32y))
+                        jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RBP -24y))
+                        jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RBP -16y))
+                        jitEmit cfg curBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RBP -8y))
+                        jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
+                        jitEmit cfg curBlock (CRaw (X64.pop Reg.RBP))
+                        jitTerm cfg curBlock CRet
                     else
-                        continuation <- bodyCont
-                elif isLast then
-                    continuation <- jitNewBlock cfg
-            result <- continuation
-            iterating <- false
+                        jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
+                        jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                        jitEmit cfg curBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
+                        jitEmit cfg curBlock (CRaw (X64.pop Reg.RBP))
+                        jitTerm cfg curBlock CRet
+                    deliver itemCont (jitNewBlock cfg)
+                    iterating <- false
 
-        | Case(cond, thenBranch, elseBranch) ->
-            // Flatten chained Case
-            let cases = ResizeArray<_>()
-            let mutable idx = 0
-            let mutable cur_cond = cond
-            let mutable cur_then = thenBranch
-            let mutable cur_else = elseBranch
-            let mutable flattening = true
-            while flattening do
-                cases.Add((idx, cur_cond, cur_then))
-                idx <- idx + 1
-                match cur_else with
-                | Case(c, t, e) ->
-                    cur_cond <- c
-                    cur_then <- t
-                    cur_else <- e
-                | _ -> flattening <- false
-            // Create blocks
-            let checkBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
-            let thenBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
-            let elseBlock = jitNewBlock cfg
-            let doneBlock = jitNewBlock cfg
-            // Jump to first check
-            if cfg.Blocks.[curBlock].Term.IsNone then
-                jitTerm cfg curBlock (CJmp checkBlocks.[0])
-            // Emit checks
-            for i = 0 to cases.Count - 1 do
-                let (_, c, _) = cases.[i]
-                let nextCheck = if i < cases.Count - 1 then checkBlocks.[i + 1] else elseBlock
-                jitFlattenS cfg checkBlocks.[i] (loadAtom ctx c) |> ignore
-                jitEmit cfg checkBlocks.[i] (CRaw (X64.orImm32 Reg.RAX 4))
-                jitEmit cfg checkBlocks.[i] (CRaw (X64.movImm64 Reg.RCX 4UL))
-                jitTerm cfg checkBlocks.[i] (CJcc(Cond.CEqual(Reg.RAX, Reg.RCX), nextCheck, thenBlocks.[i]))
-            // Compile then branches
-            for i = 0 to cases.Count - 1 do
-                let (_, _, t) = cases.[i]
-                let cont = jitCompile ctx builtins cfg thenBlocks.[i] t
-                if cfg.Blocks.[cont].Term.IsNone then
-                    jitTerm cfg cont (CJmp doneBlock)
-            // Compile else
-            let elseCont = jitCompile ctx builtins cfg elseBlock cur_else
-            if cfg.Blocks.[elseCont].Term.IsNone then
-                jitTerm cfg elseCont (CJmp doneBlock)
-            result <- doneBlock
-            iterating <- false
+                | Throw(contLabel, value) ->
+                    jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
+                    let tgt = jitLabel cfg contLabel
+                    jitTerm cfg curBlock (CJmp tgt)
+                    deliver itemCont (jitNewBlock cfg)
+                    iterating <- false
 
-        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-            let exnChainOffset = 112
-            let savedRegsSize = allocatableRegs.Length * 8
-            let bodyLocalLabels = collectLabelsInExpr body
-            let bodyWithPop = ensurePopCatchOnNormalExit bodyLocalLabels body
-            let bodyBlock = jitNewBlock cfg
-            let popBlock = jitNewBlock cfg
-            let handlerBlock = jitLabel cfg handlerLabel
-            let afterBlock = jitNewBlock cfg
-            // Push: save regs, setup catch frame
-            for reg in allocatableRegs do jitEmit cfg curBlock (CRaw (X64.push reg))
-            jitEmit cfg curBlock (CRaw (X64.subImm32 Reg.RSP 24))
-            jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
-            jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
-            jitEmit cfg curBlock (CLeaLabel(Reg.RCX, handlerBlock))
-            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RCX))
-            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 16y Reg.RBP))
-            jitFlattenS cfg curBlock (storeContextField exnChainOffset Reg.RSP) |> ignore
-            jitTerm cfg curBlock (CJmp bodyBlock)
-            // Body
-            let bodyCont = jitCompile ctx builtins cfg bodyBlock bodyWithPop
-            if cfg.Blocks.[bodyCont].Term.IsNone then
-                jitTerm cfg bodyCont (CJmp popBlock)
-            // Pop: unlink frame, jump to after
-            jitEmit cfg popBlock (CRaw (movRegMem Reg.RDX Reg.RSP))
-            jitFlattenS cfg popBlock (storeContextField exnChainOffset Reg.RDX) |> ignore
-            jitEmit cfg popBlock (CRaw (X64.addImm32 Reg.RSP (24 + savedRegsSize)))
-            jitTerm cfg popBlock (CJmp afterBlock)
-            // Handler: unlink, restore regs, compile afterBody
-            jitEmit cfg handlerBlock (CRaw (movRegMem Reg.RDX Reg.RSP))
-            jitFlattenS cfg handlerBlock (storeContextField exnChainOffset Reg.RDX) |> ignore
-            jitEmit cfg handlerBlock (CRaw (X64.addImm32 Reg.RSP 24))
-            for reg in List.rev allocatableRegs do jitEmit cfg handlerBlock (CRaw (X64.pop reg))
-            let handlerCont = jitCompile ctx builtins cfg handlerBlock afterBody
-            if cfg.Blocks.[handlerCont].Term.IsNone then
-                jitTerm cfg handlerCont (CJmp afterBlock)
-            result <- afterBlock
-            iterating <- false
+                | LowIR.Goto(name) ->
+                    let tgt = jitLabel cfg name
+                    jitTerm cfg curBlock (CJmp tgt)
+                    deliver itemCont (jitNewBlock cfg)
+                    iterating <- false
 
-        | PushCatch(handlerLabel, body) ->
-            let exnChainOffset = 112
-            let bodyBlock = jitNewBlock cfg
-            let stubBlock = jitNewBlock cfg
-            // Push: save regs, setup frame
-            for reg in allocatableRegs do jitEmit cfg curBlock (CRaw (X64.push reg))
-            jitEmit cfg curBlock (CRaw (X64.subImm32 Reg.RSP 24))
-            jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
-            jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
-            jitEmit cfg curBlock (CLeaLabel(Reg.RCX, stubBlock))
-            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RCX))
-            jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 16y Reg.RBP))
-            jitFlattenS cfg curBlock (storeContextField exnChainOffset Reg.RSP) |> ignore
-            jitTerm cfg curBlock (CJmp bodyBlock)
-            // Body
-            let bodyCont = jitCompile ctx builtins cfg bodyBlock body
-            // Stub: pop frame, restore regs, jump to handler
-            jitEmit cfg stubBlock (CRaw (X64.addImm32 Reg.RSP 24))
-            for reg in List.rev allocatableRegs do jitEmit cfg stubBlock (CRaw (X64.pop reg))
-            let handlerBlockIdx = jitLabel cfg handlerLabel
-            jitTerm cfg stubBlock (CJmp handlerBlockIdx)
-            result <- bodyCont
-            iterating <- false
+                | Label(name, body) ->
+                    let labelBlock = jitLabel cfg name
+                    if cfg.Blocks.[curBlock].Term.IsNone then
+                        jitTerm cfg curBlock (CJmp labelBlock)
+                    iterBlock <- labelBlock
+                    iterExpr <- body
 
-        | ThrowWithUnwind(ctxAddr, value) ->
-            twuSiteCounter <- twuSiteCounter + 1
-            let siteId = twuSiteCounter
-            eprintfn "[TWU-compile#%d] value=%A" siteId value
-            let exnChainOffset = 112
-            let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
-            let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
-            let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
-            jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
-            // Diagnostic: increment counter, store value and siteId
-            jitEmit cfg curBlock (CRaw (X64.push Reg.RCX))
-            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuCountAddr))
-            jitEmit cfg curBlock (CRaw [| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
-            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuValueAddr))
-            jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RAX))  // store last value
-            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuSiteIdAddr))
-            jitEmit cfg curBlock (CRaw (X64.push Reg.RDX))
-            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RDX (uint64 siteId)))
-            jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RDX))  // store site ID
-            jitEmit cfg curBlock (CRaw (X64.pop Reg.RDX))
-            jitEmit cfg curBlock (CRaw (X64.pop Reg.RCX))
-            jitEmit cfg curBlock (CRaw (X64.push Reg.RAX))
-            jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
-            // Diagnostic: store chain value
-            let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
-            jitEmit cfg curBlock (CRaw (X64.push Reg.RCX))
-            jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuChainAddr))
-            jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RDX))
-            jitEmit cfg curBlock (CRaw (X64.pop Reg.RCX))
-            jitEmit cfg curBlock (CRaw (testRegReg Reg.RDX Reg.RDX))
-            let abortBlock = jitNewBlock cfg
-            let unwindBlock = jitNewBlock cfg
-            jitTerm cfg curBlock (CJcc(Cond.CZero Reg.RDX, abortBlock, unwindBlock))
-            // Unwind
-            jitEmit cfg unwindBlock (CRaw (movRegMemDisp8 Reg.R8 Reg.RDX 8y))
-            jitEmit cfg unwindBlock (CRaw (movRegMemDisp8 Reg.RBP Reg.RDX 16y))
-            jitEmit cfg unwindBlock (CRaw (movRegMem Reg.R9 Reg.RDX))
-            jitFlattenS cfg unwindBlock (storeContextField exnChainOffset Reg.R9) |> ignore
-            jitEmit cfg unwindBlock (CRaw (X64.pop Reg.RAX))
-            jitFlattenS cfg unwindBlock (storeContextField 192 Reg.RAX) |> ignore
-            jitEmit cfg unwindBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDX))
-            jitEmit cfg unwindBlock (CRaw (jmpReg Reg.R8))
-            jitTerm cfg unwindBlock CRet  // dead (jmpReg already transferred)
-            // Abort - set abort flag
-            let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
-            jitEmit cfg abortBlock (CRaw (X64.push Reg.RCX))
-            jitEmit cfg abortBlock (CRaw (X64.movImm64 Reg.RCX twuAbortAddr))
-            jitEmit cfg abortBlock (CRaw [| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
-            jitEmit cfg abortBlock (CRaw (X64.pop Reg.RCX))
-            jitEmit cfg abortBlock (CRaw (X64.pop Reg.RAX))
-            jitFlattenS cfg abortBlock (storeContextField 192 Reg.RAX) |> ignore
-            jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
-            jitFlattenS cfg abortBlock (loadContextField Reg.RDI 168) |> ignore
-            jitFlattenS cfg abortBlock (storeContextField 0 Reg.R12) |> ignore
-            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RDI -32y))
-            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RDI -24y))
-            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RDI -16y))
-            jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RDI -8y))
-            jitEmit cfg abortBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDI))
-            jitEmit cfg abortBlock (CRaw (X64.pop Reg.RBP))
-            jitTerm cfg abortBlock CRet
-            result <- jitNewBlock cfg  // dead continuation
-            iterating <- false
+                | MultiLabel(blocks) ->
+                    for (_, paramVregs, _) in blocks do
+                        for vr in paramVregs do
+                            allocate ctx vr |> ignore
+                    let labelBlocks = blocks |> List.map (fun (name, _, _) -> jitLabel cfg name)
+                    if cfg.Blocks.[curBlock].Term.IsNone then
+                        jitTerm cfg curBlock (CJmp labelBlocks.[0])
+                    let continuation = ref (jitNewBlock cfg)
+                    let rec enqueueBlock i =
+                        if i >= blocks.Length then
+                            deliver itemCont !continuation
+                        else
+                            let (_, _, body) = blocks.[i]
+                            let blockIdx = labelBlocks.[i]
+                            push blockIdx body (fun bodyCont ->
+                                let isLast = i = blocks.Length - 1
+                                if cfg.Blocks.[bodyCont].Term.IsNone then
+                                    if not isLast then
+                                        jitTerm cfg bodyCont (CJmp labelBlocks.[i + 1])
+                                    else
+                                        continuation := bodyCont
+                                elif isLast then
+                                    continuation := jitNewBlock cfg
+                                enqueueBlock (i + 1))
+                    enqueueBlock 0
+                    iterating <- false
 
-        | LetICGet(vr, obj, propHash, icDataAddr, body) ->
-            icGetCounter <- icGetCounter + 1
-            icPropHashes.[icDataAddr] <- propHash
-            let loc = allocate ctx vr
-            let icDoneBlock = jitCompileICGet ctx builtins cfg curBlock loc obj propHash icDataAddr
-            // Iterate instead of recurse (tail call optimization)
-            iterBlock <- icDoneBlock
-            iterExpr <- body
+                | Case(cond, thenBranch, elseBranch) ->
+                    let cases = ResizeArray<_>()
+                    let mutable idx = 0
+                    let mutable cur_cond = cond
+                    let mutable cur_then = thenBranch
+                    let mutable cur_else = elseBranch
+                    let mutable flattening = true
+                    while flattening do
+                        cases.Add((idx, cur_cond, cur_then))
+                        idx <- idx + 1
+                        match cur_else with
+                        | Case(c, t, e) ->
+                            cur_cond <- c
+                            cur_then <- t
+                            cur_else <- e
+                        | _ -> flattening <- false
+                    let checkBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
+                    let thenBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
+                    let elseBlock = jitNewBlock cfg
+                    let doneBlock = jitNewBlock cfg
+                    if cfg.Blocks.[curBlock].Term.IsNone then
+                        jitTerm cfg curBlock (CJmp checkBlocks.[0])
+                    for i = 0 to cases.Count - 1 do
+                        let (_, c, _) = cases.[i]
+                        let nextCheck = if i < cases.Count - 1 then checkBlocks.[i + 1] else elseBlock
+                        jitFlattenS cfg checkBlocks.[i] (loadAtom ctx c) |> ignore
+                        jitEmit cfg checkBlocks.[i] (CRaw (X64.orImm32 Reg.RAX 4))
+                        jitEmit cfg checkBlocks.[i] (CRaw (X64.movImm64 Reg.RCX 4UL))
+                        jitTerm cfg checkBlocks.[i] (CJcc(Cond.CEqual(Reg.RAX, Reg.RCX), nextCheck, thenBlocks.[i]))
+                    let rec enqueueThen i =
+                        if i >= cases.Count then
+                            push elseBlock cur_else (fun elseCont ->
+                                if cfg.Blocks.[elseCont].Term.IsNone then
+                                    jitTerm cfg elseCont (CJmp doneBlock)
+                                deliver itemCont doneBlock)
+                        else
+                            let (_, _, t) = cases.[i]
+                            push thenBlocks.[i] t (fun cont ->
+                                if cfg.Blocks.[cont].Term.IsNone then
+                                    jitTerm cfg cont (CJmp doneBlock)
+                                enqueueThen (i + 1))
+                    enqueueThen 0
+                    iterating <- false
 
-        | Loop(_, _, _, _, _) ->
-            failwith "Loop construct not yet implemented"
+                | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
+                    let exnChainOffset = 112
+                    let savedRegsSize = allocatableRegs.Length * 8
+                    let bodyLocalLabels = collectLabelsInExpr body
+                    let bodyWithPop = ensurePopCatchOnNormalExit bodyLocalLabels body
+                    let bodyBlock = jitNewBlock cfg
+                    let popBlock = jitNewBlock cfg
+                    let handlerBlock = jitLabel cfg handlerLabel
+                    let afterBlock = jitNewBlock cfg
+                    for reg in allocatableRegs do jitEmit cfg curBlock (CRaw (X64.push reg))
+                    jitEmit cfg curBlock (CRaw (X64.subImm32 Reg.RSP 24))
+                    jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+                    jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
+                    jitEmit cfg curBlock (CLeaLabel(Reg.RCX, handlerBlock))
+                    jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RCX))
+                    jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 16y Reg.RBP))
+                    jitFlattenS cfg curBlock (storeContextField exnChainOffset Reg.RSP) |> ignore
+                    jitTerm cfg curBlock (CJmp bodyBlock)
+                    push bodyBlock bodyWithPop (fun bodyCont ->
+                        if cfg.Blocks.[bodyCont].Term.IsNone then
+                            jitTerm cfg bodyCont (CJmp popBlock)
+                        jitEmit cfg popBlock (CRaw (movRegMem Reg.RDX Reg.RSP))
+                        jitFlattenS cfg popBlock (storeContextField exnChainOffset Reg.RDX) |> ignore
+                        jitEmit cfg popBlock (CRaw (X64.addImm32 Reg.RSP (24 + savedRegsSize)))
+                        jitTerm cfg popBlock (CJmp afterBlock)
+                        jitEmit cfg handlerBlock (CRaw (movRegMem Reg.RDX Reg.RSP))
+                        jitFlattenS cfg handlerBlock (storeContextField exnChainOffset Reg.RDX) |> ignore
+                        jitEmit cfg handlerBlock (CRaw (X64.addImm32 Reg.RSP 24))
+                        for reg in List.rev allocatableRegs do jitEmit cfg handlerBlock (CRaw (X64.pop reg))
+                        push handlerBlock afterBody (fun handlerCont ->
+                            if cfg.Blocks.[handlerCont].Term.IsNone then
+                                jitTerm cfg handlerCont (CJmp afterBlock)
+                            deliver itemCont afterBlock))
+                    iterating <- false
 
-        | other ->
-            failwithf "jitCompile: unexpected terminal node: %A" other
+                | PushCatch(handlerLabel, body) ->
+                    let exnChainOffset = 112
+                    let bodyBlock = jitNewBlock cfg
+                    let stubBlock = jitNewBlock cfg
+                    for reg in allocatableRegs do jitEmit cfg curBlock (CRaw (X64.push reg))
+                    jitEmit cfg curBlock (CRaw (X64.subImm32 Reg.RSP 24))
+                    jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+                    jitEmit cfg curBlock (CRaw (movMemReg Reg.RSP Reg.RDX))
+                    jitEmit cfg curBlock (CLeaLabel(Reg.RCX, stubBlock))
+                    jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RCX))
+                    jitEmit cfg curBlock (CRaw (movMemDisp8Reg Reg.RSP 16y Reg.RBP))
+                    jitFlattenS cfg curBlock (storeContextField exnChainOffset Reg.RSP) |> ignore
+                    jitTerm cfg curBlock (CJmp bodyBlock)
+                    push bodyBlock body (fun bodyCont ->
+                        jitEmit cfg stubBlock (CRaw (X64.addImm32 Reg.RSP 24))
+                        for reg in List.rev allocatableRegs do jitEmit cfg stubBlock (CRaw (X64.pop reg))
+                        let handlerBlockIdx = jitLabel cfg handlerLabel
+                        jitTerm cfg stubBlock (CJmp handlerBlockIdx)
+                        deliver itemCont bodyCont)
+                    iterating <- false
+
+                | ThrowWithUnwind(ctxAddr, value) ->
+                    twuSiteCounter <- twuSiteCounter + 1
+                    let siteId = twuSiteCounter
+                    eprintfn "[TWU-compile#%d] value=%A" siteId value
+                    let exnChainOffset = 112
+                    let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
+                    let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
+                    let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
+                    jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
+                    jitEmit cfg curBlock (CRaw (X64.push Reg.RCX))
+                    jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuCountAddr))
+                    jitEmit cfg curBlock (CRaw [| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])
+                    jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuValueAddr))
+                    jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RAX))
+                    jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuSiteIdAddr))
+                    jitEmit cfg curBlock (CRaw (X64.push Reg.RDX))
+                    jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RDX (uint64 siteId)))
+                    jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RDX))
+                    jitEmit cfg curBlock (CRaw (X64.pop Reg.RDX))
+                    jitEmit cfg curBlock (CRaw (X64.pop Reg.RCX))
+                    jitEmit cfg curBlock (CRaw (X64.push Reg.RAX))
+                    jitFlattenS cfg curBlock (loadContextField Reg.RDX exnChainOffset) |> ignore
+                    let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
+                    jitEmit cfg curBlock (CRaw (X64.push Reg.RCX))
+                    jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RCX twuChainAddr))
+                    jitEmit cfg curBlock (CRaw (movMemReg Reg.RCX Reg.RDX))
+                    jitEmit cfg curBlock (CRaw (X64.pop Reg.RCX))
+                    jitEmit cfg curBlock (CRaw (testRegReg Reg.RDX Reg.RDX))
+                    let abortBlock = jitNewBlock cfg
+                    let unwindBlock = jitNewBlock cfg
+                    jitTerm cfg curBlock (CJcc(Cond.CZero Reg.RDX, abortBlock, unwindBlock))
+                    jitEmit cfg unwindBlock (CRaw (movRegMemDisp8 Reg.R8 Reg.RDX 8y))
+                    jitEmit cfg unwindBlock (CRaw (movRegMemDisp8 Reg.RBP Reg.RDX 16y))
+                    jitEmit cfg unwindBlock (CRaw (movRegMem Reg.R9 Reg.RDX))
+                    jitFlattenS cfg unwindBlock (storeContextField exnChainOffset Reg.R9) |> ignore
+                    jitEmit cfg unwindBlock (CRaw (X64.pop Reg.RAX))
+                    jitFlattenS cfg unwindBlock (storeContextField 192 Reg.RAX) |> ignore
+                    jitEmit cfg unwindBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDX))
+                    jitEmit cfg unwindBlock (CRaw (jmpReg Reg.R8))
+                    jitTerm cfg unwindBlock CRet
+                    let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
+                    jitEmit cfg abortBlock (CRaw (X64.push Reg.RCX))
+                    jitEmit cfg abortBlock (CRaw (X64.movImm64 Reg.RCX twuAbortAddr))
+                    jitEmit cfg abortBlock (CRaw [| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])
+                    jitEmit cfg abortBlock (CRaw (X64.pop Reg.RCX))
+                    jitEmit cfg abortBlock (CRaw (X64.pop Reg.RAX))
+                    jitFlattenS cfg abortBlock (storeContextField 192 Reg.RAX) |> ignore
+                    jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
+                    jitFlattenS cfg abortBlock (loadContextField Reg.RDI 168) |> ignore
+                    jitFlattenS cfg abortBlock (storeContextField 0 Reg.R12) |> ignore
+                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RDI -32y))
+                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RDI -24y))
+                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RDI -16y))
+                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RDI -8y))
+                    jitEmit cfg abortBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDI))
+                    jitEmit cfg abortBlock (CRaw (X64.pop Reg.RBP))
+                    jitTerm cfg abortBlock CRet
+                    deliver itemCont (jitNewBlock cfg)
+                    iterating <- false
+
+                | LetICGet(vr, obj, propHash, icDataAddr, body) ->
+                    icGetCounter <- icGetCounter + 1
+                    icPropHashes.[icDataAddr] <- propHash
+                    let loc = allocate ctx vr
+                    let icDoneBlock = jitCompileICGet ctx builtins cfg curBlock loc obj propHash icDataAddr
+                    iterBlock <- icDoneBlock
+                    iterExpr <- body
+
+                | Loop(_, _, _, _, _) ->
+                    failwith "Loop construct not yet implemented"
+
+                | other ->
+                    failwithf "jitCompile: unexpected terminal node: %A" other
     result
 
 

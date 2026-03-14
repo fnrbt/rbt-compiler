@@ -124,6 +124,10 @@ type LowerCtx = {
     ForceOneShotLabels: bool
 }
 
+type private LowerWorkItem =
+    | LowerExpr of LowerCtx * LExpr * (Low.Expr -> unit)
+    | DeliverResult of (Low.Expr -> unit) * Low.Expr
+
 /// Check if an expression contains AppCont to a specific continuation
 let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     match e with
@@ -317,493 +321,392 @@ let prependUninitInits (ctx: LowerCtx) (body: Low.Expr) : Low.Expr =
         Low.LetAtom(vreg, Low.Lit 3L, acc)) body
 
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
-    // Iterate down the linear body chain, collecting wrapper frames
-    let frames = ResizeArray<Low.Expr -> Low.Expr>()
-    let mutable cur = e
-    let mutable keepGoing = true
-    while keepGoing do
-        match cur with
-        | LLetVal(var, value, body) ->
-            let vreg = bindVar ctx var
-            let atom = lowerValue ctx value
-            frames.Add(fun b -> Low.LetAtom(vreg, atom, b)); cur <- body
+    let applyFrames (result: Low.Expr) (frames: ResizeArray<Low.Expr -> Low.Expr>) =
+        let mutable r = result
+        for i = frames.Count - 1 downto 0 do
+            r <- frames.[i] r
+        r
 
-        | LLetPrim(var, LBuiltin "js_arg_count", [], body) ->
-            let vreg = bindVar ctx var
-            let envAdj = if ctx.HasEnvParam then 1 else 0
-            let totalAdj = envAdj + ctx.CaptureParamCount
-            if totalAdj > 0 then
-                // Closure-converted/lambda-lifted function: argCount includes env + capture slots, subtract them
-                let rawReg = fresh ctx
-                frames.Add(fun b -> Low.LetJsArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit (int64 totalAdj)], b)))
-            else
-                frames.Add(fun b -> Low.LetJsArgCount(vreg, b))
-            cur <- body
+    let work = System.Collections.Generic.Stack<LowerWorkItem>()
+    let mutable result : Low.Expr option = None
+    let push ctx expr cont = work.Push(LowerExpr(ctx, expr, cont))
+    let deliver cont expr = work.Push(DeliverResult(cont, expr))
 
-        | LLetPrim(var, LBuiltin "js_args_base", [], body) ->
-            let vreg = bindVar ctx var
-            let envAdj = if ctx.HasEnvParam then 8 else 0
-            let captureAdj = ctx.CaptureParamCount * 8
-            let totalBaseAdj = envAdj + captureAdj
-            if totalBaseAdj > 0 then
-                // Skip env slot and/or lambda-lifted capture params
-                let rawReg = fresh ctx
-                frames.Add(fun b -> Low.LetJsArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit (int64 totalBaseAdj)], b)))
-            else
-                frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
-            cur <- body
+    let bindParamsIter (ctx: LowerCtx) (pars: Ident list) (args: LValue list) (tail: Low.Expr) : Low.Expr =
+        let pairs = List.zip pars args
+        let mutable res = tail
+        for i = pairs.Length - 1 downto 0 do
+            let (p, a) = pairs.[i]
+            let vreg = bindVar ctx p
+            let atom = lowerValue ctx a
+            res <- Low.LetAtom(vreg, atom, res)
+        res
 
-        | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
-            let contLabel = name.Substring(11) // e.g. "K_B3$1" (Ident.toLabel of handler cont)
-            let _ = bindVar ctx var
-            // Look up handler label via reverse lookup dictionary
-            match ctx.LoopContsByLabel.TryGetValue(contLabel) with
-            | true, (handlerLabel, _) ->
-                frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
-            | false, _ ->
-                failwithf "push_catch references unknown handler continuation: %s" contLabel
-            cur <- body
+    let assignParamsIter (ctx: LowerCtx) (labelName: string) (paramVregs: Low.VReg list) (args: LValue list) : Low.Expr =
+        let pairs = List.zip paramVregs args
+        let mutable res = Low.Goto labelName
+        for i = pairs.Length - 1 downto 0 do
+            let (v, a) = pairs.[i]
+            let atom = lowerValue ctx a
+            res <- Low.LetAtom(v, atom, res)
+        res
 
-        | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
-            let _ = bindVar ctx var
-            frames.Add(fun b -> Low.PopCatch(b))
-            cur <- body
+    push ctx e (fun low -> result <- Some low)
 
-        | LLetPrim(var, prim, args, body) ->
-            let vreg = bindVar ctx var
-            let largs = lowerValues ctx args
-            frames.Add(fun b -> Low.LetPrim(vreg, lowerPrim prim, largs, b)); cur <- body
+    while work.Count > 0 do
+        match work.Pop() with
+        | DeliverResult(cont, expr) ->
+            cont expr
+        | LowerExpr(ctx, expr, itemCont) ->
+            let frames = ResizeArray<Low.Expr -> Low.Expr>()
+            let mutable cur = expr
+            let mutable keepGoing = true
+            while keepGoing do
+                match cur with
+                | LLetVal(var, value, body) ->
+                    let vreg = bindVar ctx var
+                    let atom = lowerValue ctx value
+                    frames.Add(fun b -> Low.LetAtom(vreg, atom, b)); cur <- body
+                | LLetPrim(var, LBuiltin "js_arg_count", [], body) ->
+                    let vreg = bindVar ctx var
+                    let envAdj = if ctx.HasEnvParam then 1 else 0
+                    let totalAdj = envAdj + ctx.CaptureParamCount
+                    if totalAdj > 0 then
+                        let rawReg = fresh ctx
+                        frames.Add(fun b -> Low.LetJsArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit (int64 totalAdj)], b)))
+                    else
+                        frames.Add(fun b -> Low.LetJsArgCount(vreg, b))
+                    cur <- body
+                | LLetPrim(var, LBuiltin "js_args_base", [], body) ->
+                    let vreg = bindVar ctx var
+                    let envAdj = if ctx.HasEnvParam then 8 else 0
+                    let captureAdj = ctx.CaptureParamCount * 8
+                    let totalBaseAdj = envAdj + captureAdj
+                    if totalBaseAdj > 0 then
+                        let rawReg = fresh ctx
+                        frames.Add(fun b -> Low.LetJsArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit (int64 totalBaseAdj)], b)))
+                    else
+                        frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
+                    cur <- body
+                | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
+                    let contLabel = name.Substring(11)
+                    let _ = bindVar ctx var
+                    match ctx.LoopContsByLabel.TryGetValue(contLabel) with
+                    | true, (handlerLabel, _) -> frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
+                    | false, _ -> failwithf "push_catch references unknown handler continuation: %s" contLabel
+                    cur <- body
+                | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
+                    let _ = bindVar ctx var
+                    frames.Add(fun b -> Low.PopCatch(b))
+                    cur <- body
+                | LLetPrim(var, prim, args, body) ->
+                    let vreg = bindVar ctx var
+                    let largs = lowerValues ctx args
+                    frames.Add(fun b -> Low.LetPrim(vreg, lowerPrim prim, largs, b)); cur <- body
+                | LLetDup(var1, var2, src, body) ->
+                    let srcAtom = lowerValue ctx src
+                    let vreg1 = bindVar ctx var1
+                    let vreg2 = bindVar ctx var2
+                    frames.Add(fun b -> Low.LetAtom(vreg1, srcAtom, Low.LetAtom(vreg2, srcAtom, b))); cur <- body
+                | LDrop(_, body) ->
+                    cur <- body
+                | LLetLoad(var, width, ptr, body) ->
+                    let vreg = bindVar ctx var
+                    let ptrAtom = lowerValue ctx ptr
+                    frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
+                | LStore(width, ptr, value, body) ->
+                    let ptrAtom = lowerValue ctx ptr
+                    let valAtom = lowerValue ctx value
+                    frames.Add(fun b -> Low.Store(width, ptrAtom, valAtom, b)); cur <- body
+                | LLetAllocBox(var, initial, body) ->
+                    let vreg = bindVar ctx var
+                    let initAtom = lowerValue ctx initial
+                    let allocPtrReg = fresh ctx
+                    let newAllocPtrReg = fresh ctx
+                    frames.Add(fun b ->
+                        Low.LetAllocPtr(allocPtrReg,
+                            Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
+                                Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
+                                    Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                        Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
+                                            Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
+                    cur <- body
+                | LLetLoadBox(var, box, body) ->
+                    let vreg = bindVar ctx var
+                    let boxAtom = lowerValue ctx box
+                    frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
+                    cur <- body
+                | LStoreBox(box, value, body) ->
+                    let boxAtom = lowerValue ctx box
+                    let valAtom = lowerValue ctx value
+                    frames.Add(fun b -> Low.HeapStore(W32, boxAtom, BoxLayout.ValueOffset, valAtom, b))
+                    cur <- body
+                | LLetMakeClosure(var, funcName, captures, body) ->
+                    let vreg = bindVar ctx var
+                    let funcLabel = Ident.toLabel funcName
+                    let closureSize = ClosureLayout.size (List.length captures)
+                    let allocPtrReg = fresh ctx
+                    let newAllocPtrReg = fresh ctx
+                    let smiIdx = reserveFuncTableSlot funcLabel
+                    let headerVal = 3L ||| (0x42L <<< 8) ||| ((3L + int64 captures.Length) <<< 16)
+                    let companionVal =
+                        match funcUserParamCounts.TryGetValue(funcName) with
+                        | true, pc -> (int64 pc <<< 3) ||| 1L
+                        | false, _ -> 3L
+                    let nameVal =
+                        match funcJsNames.TryGetValue(funcName) with
+                        | true, "" -> 3L
+                        | true, jsName -> allocPermanentString jsName
+                        | false, _ -> 3L
+                    let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
+                    frames.Add(fun b ->
+                        let mutable cont = b
+                        for i = captureAtoms.Length - 1 downto 0 do
+                            let (idx, capAtom) = captureAtoms.[i]
+                            cont <- Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.captureOffset idx, capAtom, cont)
+                        Low.LetAllocPtr(allocPtrReg,
+                            Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
+                                Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
+                                    Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
+                                            Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
+                                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit companionVal,
+                                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal, cont)))))))))
+                    cur <- body
+                | LLetEnvGet(var, slot, body) ->
+                    let vreg = bindVar ctx var
+                    let envReg = getVar ctx (Ident.gen "env")
+                    frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
+                    cur <- body
+                | LLetJsPropGet(var, obj, prop, body) ->
+                    let vreg = bindVar ctx var
+                    let objAtom = lowerValue ctx obj
+                    frames.Add(fun b -> Low.LetJsPropGet(vreg, objAtom, prop, b)); cur <- body
+                | LJsPropSet(obj, prop, value, body) ->
+                    let objAtom = lowerValue ctx obj
+                    let valAtom = lowerValue ctx value
+                    frames.Add(fun b -> Low.JsPropSet(objAtom, prop, valAtom, b)); cur <- body
+                | LLetJsPropGetDyn(var, obj, key, body) ->
+                    let vreg = bindVar ctx var
+                    let objAtom = lowerValue ctx obj
+                    let keyAtom = lowerValue ctx key
+                    frames.Add(fun b -> Low.LetJsPropGetDyn(vreg, objAtom, keyAtom, b)); cur <- body
+                | LJsPropSetDyn(obj, key, value, body) ->
+                    let objAtom = lowerValue ctx obj
+                    let keyAtom = lowerValue ctx key
+                    let valAtom = lowerValue ctx value
+                    frames.Add(fun b -> Low.JsPropSetDyn(objAtom, keyAtom, valAtom, b)); cur <- body
+                | LLetJsArrayGet(var, arr, idx, body) ->
+                    let vreg = bindVar ctx var
+                    let arrAtom = lowerValue ctx arr
+                    let idxAtom = lowerValue ctx idx
+                    frames.Add(fun b -> Low.LetJsArrayGet(vreg, arrAtom, idxAtom, b)); cur <- body
+                | LJsArraySet(arr, idx, value, body) ->
+                    let arrAtom = lowerValue ctx arr
+                    let idxAtom = lowerValue ctx idx
+                    let valAtom = lowerValue ctx value
+                    frames.Add(fun b -> Low.JsArraySet(arrAtom, idxAtom, valAtom, b)); cur <- body
+                | LLetJsNewArray(var, elems, body) ->
+                    let vreg = bindVar ctx var
+                    let elemAtoms = lowerValues ctx elems
+                    frames.Add(fun b -> Low.LetJsNewArray(vreg, elemAtoms, b)); cur <- body
+                | LLetJsNewObject(var, props, body) ->
+                    let vreg = bindVar ctx var
+                    let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
+                    frames.Add(fun b -> Low.LetJsNewObject(vreg, propAtoms, b)); cur <- body
+                | LLetFuncAddr(var, funcName, body) ->
+                    let vreg = bindVar ctx var
+                    frames.Add(fun b -> Low.LetFuncAddr(vreg, Ident.toLabel funcName, b)); cur <- body
+                | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+                    let vreg = bindVar ctx var
+                    let objAtom = lowerValue ctx obj
+                    frames.Add(fun b -> Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b)); cur <- body
+                | LCall(var, func, args, body) ->
+                    let vreg = bindVar ctx var
+                    let argAtoms = lowerValues ctx args
+                    let funcLabel = Ident.toLabel func
+                    if ctx.JsCallConvention then
+                        match argAtoms with
+                        | thisAtom :: restArgAtoms -> frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisAtom, restArgAtoms, b))
+                        | [] -> frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
+                    else
+                        frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
+                    cur <- body
+                | LCallIndirect(var, addr, args, body) ->
+                    let vreg = bindVar ctx var
+                    let addrAtom = lowerValue ctx addr
+                    let argAtoms = lowerValues ctx args
+                    if ctx.JsCallConvention then
+                        match argAtoms with
+                        | thisAtom :: restArgAtoms -> frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisAtom, restArgAtoms, b))
+                        | [] -> frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b))
+                    else
+                        frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b))
+                    cur <- body
+                | LClosureCall(var, closure, args, body) ->
+                    let vreg = bindVar ctx var
+                    let closureAtom = lowerValue ctx closure
+                    let argAtoms = lowerValues ctx args
+                    let fIdxReg = fresh ctx
+                    let idxReg = fresh ctx
+                    let entryAddrReg = fresh ctx
+                    let funcPtrReg = fresh ctx
+                    let funcTableBase = funcTableBaseAddr
+                    let thisArg, restArgs =
+                        match argAtoms with
+                        | h :: t -> h, t
+                        | [] -> Low.Lit 3L, []
+                    frames.Add(fun b ->
+                        Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                        (if ctx.JsCallConvention then
+                                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
+                                         else
+                                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))
+                    cur <- body
+                | LLetCont _ | LAppCont _ | LIf _ | LTry _ | LThrow _ | LRethrow _ | LHalt _ ->
+                    keepGoing <- false
 
-        | LLetDup(var1, var2, src, body) ->
-            let srcAtom = lowerValue ctx src
-            let vreg1 = bindVar ctx var1
-            let vreg2 = bindVar ctx var2
-            frames.Add(fun b -> Low.LetAtom(vreg1, srcAtom, Low.LetAtom(vreg2, srcAtom, b))); cur <- body
-
-        | LDrop(var, body) ->
-            cur <- body
-
-        | LLetLoad(var, width, ptr, body) ->
-            let vreg = bindVar ctx var
-            let ptrAtom = lowerValue ctx ptr
-            frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
-
-        | LStore(width, ptr, value, body) ->
-            let ptrAtom = lowerValue ctx ptr
-            let valAtom = lowerValue ctx value
-            frames.Add(fun b -> Low.Store(width, ptrAtom, valAtom, b)); cur <- body
-
-        | LLetAllocBox(var, initial, body) ->
-            let vreg = bindVar ctx var
-            let initAtom = lowerValue ctx initial
-            let allocPtrReg = fresh ctx
-            let newAllocPtrReg = fresh ctx
-            // Box layout: [header:4][value:4] = 8 bytes, tag=5
-            // Box pointer is stored as heap-relative offset (fits in 32-bit capture slots)
-            // Use HeapStore to avoid storing absolute addresses on the stack (GC safety)
-            frames.Add(fun b ->
-                Low.LetAllocPtr(allocPtrReg,
-                    Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
-                        Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
-                            Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
-                                    Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
-            cur <- body
-
-        | LLetLoadBox(var, box, body) ->
-            let vreg = bindVar ctx var
-            let boxAtom = lowerValue ctx box
-            // Load W32 from heap object at ValueOffset (adds R14 on-the-fly, no absolute on stack)
-            frames.Add(fun b ->
-                Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
-            cur <- body
-
-        | LStoreBox(box, value, body) ->
-            let boxAtom = lowerValue ctx box
-            let valAtom = lowerValue ctx value
-            // Store W32 at heap object ValueOffset (adds R14 on-the-fly, no absolute on stack)
-            frames.Add(fun b ->
-                Low.HeapStore(W32, boxAtom, BoxLayout.ValueOffset, valAtom, b))
-            cur <- body
-
-        | LLetMakeClosure(var, funcName, captures, body) ->
-            let vreg = bindVar ctx var
-            let funcLabel = Ident.toLabel funcName
-            let numCaptures = List.length captures
-            let closureSize = ClosureLayout.size numCaptures
-            let allocPtrReg = fresh ctx
-            let newAllocPtrReg = fresh ctx
-            let smiIdx = reserveFuncTableSlot funcLabel
-            let headerVal = 3L ||| (0x42L <<< 8) ||| ((3L + int64 numCaptures) <<< 16)
-            // function.length: store user-visible param count as SMI in companion slot
-            let companionVal =
-                match funcUserParamCounts.TryGetValue(funcName) with
-                | true, pc -> (int64 pc <<< 3) ||| 1L  // SMI-encoded param count
-                | false, _ -> 3L  // undefined (fallback for continuations)
-            // function.name: allocate name string on heap
-            let nameVal =
-                match funcJsNames.TryGetValue(funcName) with
-                | true, "" -> 3L  // anonymous → undefined (will show as "")
-                | true, jsName -> allocPermanentString jsName
-                | false, _ -> 3L
-            // Pre-compute capture atoms
-            let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
-            frames.Add(fun b ->
-                // Use HeapStore to avoid storing absolute addresses on the stack (GC safety)
-                let rec storeCaps caps cont =
-                    match caps with
-                    | [] -> cont
-                    | (idx, capAtom) :: rest ->
-                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.captureOffset idx, capAtom,
-                            storeCaps rest cont)
-                Low.LetAllocPtr(allocPtrReg,
-                    Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
-                        Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
-                            Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
-                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
-                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit companionVal,
-                                            Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal,
-                                                storeCaps captureAtoms b)))))))))
-            cur <- body
-
-        | LLetEnvGet(var, slot, body) ->
-            let vreg = bindVar ctx var
-            let envReg = getVar ctx (Ident.gen "env")
-            // Load capture from closure env (adds R14 on-the-fly, no absolute on stack)
-            frames.Add(fun b ->
-                Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
-            cur <- body
-
-        | LLetJsPropGet(var, obj, prop, body) ->
-            let vreg = bindVar ctx var
-            let objAtom = lowerValue ctx obj
-            frames.Add(fun b -> Low.LetJsPropGet(vreg, objAtom, prop, b)); cur <- body
-
-        | LJsPropSet(obj, prop, value, body) ->
-            let objAtom = lowerValue ctx obj
-            let valAtom = lowerValue ctx value
-            frames.Add(fun b -> Low.JsPropSet(objAtom, prop, valAtom, b)); cur <- body
-
-        | LLetJsPropGetDyn(var, obj, key, body) ->
-            let vreg = bindVar ctx var
-            let objAtom = lowerValue ctx obj
-            let keyAtom = lowerValue ctx key
-            frames.Add(fun b -> Low.LetJsPropGetDyn(vreg, objAtom, keyAtom, b)); cur <- body
-
-        | LJsPropSetDyn(obj, key, value, body) ->
-            let objAtom = lowerValue ctx obj
-            let keyAtom = lowerValue ctx key
-            let valAtom = lowerValue ctx value
-            frames.Add(fun b -> Low.JsPropSetDyn(objAtom, keyAtom, valAtom, b)); cur <- body
-
-        | LLetJsArrayGet(var, arr, idx, body) ->
-            let vreg = bindVar ctx var
-            let arrAtom = lowerValue ctx arr
-            let idxAtom = lowerValue ctx idx
-            frames.Add(fun b -> Low.LetJsArrayGet(vreg, arrAtom, idxAtom, b)); cur <- body
-
-        | LJsArraySet(arr, idx, value, body) ->
-            let arrAtom = lowerValue ctx arr
-            let idxAtom = lowerValue ctx idx
-            let valAtom = lowerValue ctx value
-            frames.Add(fun b -> Low.JsArraySet(arrAtom, idxAtom, valAtom, b)); cur <- body
-
-        | LLetJsNewArray(var, elems, body) ->
-            let vreg = bindVar ctx var
-            let elemAtoms = lowerValues ctx elems
-            frames.Add(fun b -> Low.LetJsNewArray(vreg, elemAtoms, b)); cur <- body
-
-        | LLetJsNewObject(var, props, body) ->
-            let vreg = bindVar ctx var
-            let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
-            frames.Add(fun b -> Low.LetJsNewObject(vreg, propAtoms, b)); cur <- body
-
-        | LLetFuncAddr(var, funcName, body) ->
-            let vreg = bindVar ctx var
-            frames.Add(fun b -> Low.LetFuncAddr(vreg, Ident.toLabel funcName, b)); cur <- body
-
-        | LLetICGet(var, obj, propHash, icDataAddr, body) ->
-            let vreg = bindVar ctx var
-            let objAtom = lowerValue ctx obj
-            frames.Add(fun b -> Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b)); cur <- body
-
-        | LCall(var, func, args, body) ->
-            let vreg = bindVar ctx var
-            let argAtoms = lowerValues ctx args
-            let funcLabel = Ident.toLabel func
-            if ctx.JsCallConvention then
-                match argAtoms with
-                | thisAtom :: restArgAtoms ->
-                    frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisAtom, restArgAtoms, b)); cur <- body
-                | [] ->
-                    frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b)); cur <- body
-            else
-                frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b)); cur <- body
-
-        | LCallIndirect(var, addr, args, body) ->
-            let vreg = bindVar ctx var
-            let addrAtom = lowerValue ctx addr
-            let argAtoms = lowerValues ctx args
-            if ctx.JsCallConvention then
-                match argAtoms with
-                | thisAtom :: restArgAtoms ->
-                    frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisAtom, restArgAtoms, b)); cur <- body
-                | [] ->
-                    frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b)); cur <- body
-            else
-                frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b)); cur <- body
-
-        | LClosureCall(var, closure, args, body) ->
-            let vreg = bindVar ctx var
-            let closureAtom = lowerValue ctx closure
-            let argAtoms = lowerValues ctx args
-            let fIdxReg = fresh ctx
-            let idxReg = fresh ctx
-            let entryAddrReg = fresh ctx
-            let funcPtrReg = fresh ctx
-            let funcTableBase = funcTableBaseAddr
-            // Args layout: [thisArg, arg1, arg2, ...]
-            // Function params: [__this, __env, arg1, arg2, ...]
-            // Insert closure (__env) after thisArg (args[0])
-            let thisArg, restArgs =
-                match argAtoms with
-                | h :: t -> h, t
-                | [] -> Low.Lit 3L, []  // undefined thisArg fallback
-            // Use LetHeapLoad to load funcIdx from closure (adds R14 on-the-fly, no absolute on stack)
-            frames.Add(fun b ->
-                Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
-                    Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                            Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                (if ctx.JsCallConvention then
-                                    Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
-                                 else
-                                    Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))
-            cur <- body
-
-        // Nodes with branches or terminals — stop iteration
-        | LLetCont _ | LAppCont _ | LIf _
-        | LTry _ | LThrow _ | LRethrow _ | LHalt _ ->
-            keepGoing <- false
-
-    // Process the terminal/branching node
-    let result = lowerNonLinear ctx cur
-    // Rebuild chain from bottom up
-    let mutable r = result
-    for i = frames.Count - 1 downto 0 do
-        r <- frames.[i] r
-    r
-
-and lowerNonLinear (ctx: LowerCtx) (e: LExpr) : Low.Expr =
-    match e with
-    | LLetCont(name, pars, kind, contBody, body) ->
-        let nameLabel = Ident.toLabel name
-        match kind with
-        | Linearity.OneShot ->
-            if ctx.ForceOneShotLabels then
-                let labelName =
-                    match ctx.LoopConts.TryGetValue(name) with
-                    | true, (existingLabel, _) -> existingLabel
-                    | _ -> (+) "join_" nameLabel
-                let paramVregs =
-                    match ctx.LoopConts.TryGetValue(name) with
-                    | true, (_, regs) -> regs
-                    | _ ->
-                        let regs = pars |> List.map (bindVar ctx)
-                        ctx.LoopConts.[name] <- (labelName, regs)
-                        ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, regs)
-                        regs
-                let lowContBody = lower ctx contBody
-                let lowBody = lower ctx body
-                Low.MultiLabel([
-                    ("__body_" + nameLabel, [], lowBody)
-                    (labelName, paramVregs, lowContBody)
-                ])
-            else
-            // Force handler continuations to MultiLabel (implicit use from PushCatch)
-            if ctx.CatchHandlerConts.Contains(nameLabel) then
-                // LoopConts entry was pre-registered by preRegisterHandlerConts.
-                // If not (shouldn't happen), register now.
-                if not (ctx.LoopConts.ContainsKey(name)) then
-                    let labelName = (+) "join_" nameLabel
-                    let paramVregs = pars |> List.map (bindVar ctx)
-                    ctx.LoopConts.[name] <- (labelName, paramVregs)
-                    ctx.LoopContsByLabel.[nameLabel] <- (labelName, paramVregs)
-                let (labelName, paramVregs) = ctx.LoopConts.[name]
-                let lowContBody = lower ctx contBody
-                let lowBody = lower ctx body
-                Low.MultiLabel([
-                    ("__body_" + nameLabel, [], lowBody)
-                    (labelName, paramVregs, lowContBody)
-                ])
-            // OneShot (administrative): represent as explicit join labels.
-            // This avoids repeated full-tree continuation-use scans on large functions.
-            else
-                let labelName = (+) "join_" nameLabel
-                let paramVregs = pars |> List.map (bindVar ctx)
-                ctx.LoopConts.[name] <- (labelName, paramVregs)
-                ctx.LoopContsByLabel.[nameLabel] <- (labelName, paramVregs)
-                let lowContBody = lower ctx contBody
-                let lowBody = lower ctx body
-                Low.MultiLabel([
-                    ("__body_" + nameLabel, [], lowBody)
-                    (labelName, paramVregs, lowContBody)
-                ])
-
-        | Linearity.AwaitResume | Linearity.Escaping ->
-            // Closure-converted continuation: emit as a separate function
-            // The closure will reference this function by name
-            //
-            // Create a fresh context for the continuation function
-            // First parameter is 'env' (the closure pointer), rest are the actual params
-            let contCtx = {
-                FuncName = ctx.FuncName + "/" + nameLabel
-                Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
-                NextVReg = 0
-                PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
-                LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
-                LoopContsByLabel = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
-                LiftedConts = ctx.LiftedConts  // Share lifted conts collection
-                ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()  // Fresh for nested
-                JsCallConvention = ctx.JsCallConvention
-                HasEnvParam = false
-                CaptureParamCount = 0
-                UninitVRegs = ResizeArray<Low.VReg>()
-                CatchHandlerConts = System.Collections.Generic.HashSet<string>()
-                ForceOneShotLabels = ctx.ForceOneShotLabels
-            }
-            // Bind parameters to VRegs (env is first if present)
-            pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
-            contCtx.NextVReg <- List.length pars
-
-            // Lower the continuation body
-            let lowContBody = lower contCtx contBody |> prependUninitInits contCtx
-
-            // Add to lifted functions
-            let contFun: Low.FunDef = {
-                Name = nameLabel
-                Params = List.length pars
-                ThisParam = false
-                EnvParam = false
-                Body = lowContBody
-            }
-            ctx.LiftedConts.Add(contFun)
-
-            // Register as closure-converted continuation
-            // Parameters include env, so actual arg count is (pars.Length - 1)
-            // But wait - the linearization adds env to params, so we need to track the actual param count
-            // Looking at linearization: envParams = envParam :: pars, so pars here already has env prepended
-            // The call will be LClosureCall(name, args) where args excludes env (runtime provides it)
-            ctx.ClosureConts.[name] <- List.length pars - 1  // Exclude env param
-
-            // Continue with the main body
-            lower ctx body
-
-    | LAppCont(cont, args) ->
-        // Check if this is a loop back-edge
-        match ctx.LoopConts.TryGetValue(cont) with
-        | true, (labelName, paramVregs) ->
-            // Loop back: assign args to param vregs and goto
-            let argAtoms = args |> List.map (lowerValue ctx)
-            let rec assignParams vregs atoms =
-                match vregs, atoms with
-                | [], [] -> Low.Goto labelName
-                | v :: vs, a :: as' ->
-                    Low.LetAtom(v, a, assignParams vs as')
-                | _ -> failwith "Param/arg count mismatch in loop"
-            assignParams paramVregs argAtoms
-        | false, _ ->
-            // Check if this is a closure-converted continuation
-            match ctx.ClosureConts.TryGetValue(cont) with
-            | true, _ ->
-                // Closure call: closure is heap-relative
-                let closureAtom = lowerValue ctx (LVar cont)
-                let argAtoms = args |> List.map (lowerValue ctx)
-                let resultReg = fresh ctx
-                let fIdxReg = fresh ctx
-                let idxReg = fresh ctx
-                let entryAddrReg = fresh ctx
-                let funcPtrReg = fresh ctx
-                let funcTableBase = funcTableBaseAddr
-                // Use LetHeapLoad to load funcIdx (adds R14 on-the-fly, no absolute on stack)
-                Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
-                    Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                            Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                // Pass heap-relative closure as env (first arg)
-                                (if ctx.JsCallConvention then
-                                    Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms,
-                                        Low.Return(Low.Vreg resultReg))
-                                 else
-                                    Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms,
-                                        Low.Return(Low.Vreg resultReg)))))))
-            | false, _ ->
-                // Check pending continuations for inlining
-                match ctx.PendingConts.TryGetValue(cont) with
-                | true, (pars, contBody) ->
-                    // Bind args to params
-                    let rec bindParams pars args =
-                        match pars, args with
-                        | [], [] -> lower ctx contBody
-                        | p :: ps, a :: as' ->
-                            let vreg = bindVar ctx p
-                            let atom = lowerValue ctx a
-                            Low.LetAtom(vreg, atom, bindParams ps as')
-                        | _ -> failwith "Param/arg count mismatch"
-                    bindParams pars args
+            match cur with
+            | LLetCont(name, pars, kind, contBody, body) ->
+                let nameLabel = Ident.toLabel name
+                match kind with
+                | Linearity.OneShot ->
+                    let ensureLoopCont () =
+                        if ctx.ForceOneShotLabels then
+                            match ctx.LoopConts.TryGetValue(name) with
+                            | true, (existingLabel, regs) -> existingLabel, regs
+                            | _ ->
+                                let labelName = "join_" + nameLabel
+                                let regs = pars |> List.map (bindVar ctx)
+                                ctx.LoopConts.[name] <- (labelName, regs)
+                                ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, regs)
+                                labelName, regs
+                        elif ctx.CatchHandlerConts.Contains(nameLabel) then
+                            if not (ctx.LoopConts.ContainsKey(name)) then
+                                let labelName = "join_" + nameLabel
+                                let regs = pars |> List.map (bindVar ctx)
+                                ctx.LoopConts.[name] <- (labelName, regs)
+                                ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
+                            ctx.LoopConts.[name]
+                        else
+                            let labelName = "join_" + nameLabel
+                            let regs = pars |> List.map (bindVar ctx)
+                            ctx.LoopConts.[name] <- (labelName, regs)
+                            ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
+                            labelName, regs
+                    let (labelName, paramVregs) = ensureLoopCont()
+                    push ctx contBody (fun lowContBody ->
+                        push ctx body (fun lowBody ->
+                            deliver itemCont (applyFrames (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)])) frames)))
+                | Linearity.AwaitResume | Linearity.Escaping ->
+                    let contCtx = {
+                        FuncName = ctx.FuncName + "/" + nameLabel
+                        Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
+                        NextVReg = 0
+                        PendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
+                        LoopConts = System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>()
+                        LoopContsByLabel = System.Collections.Generic.Dictionary<string, string * Low.VReg list>()
+                        LiftedConts = ctx.LiftedConts
+                        ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
+                        JsCallConvention = ctx.JsCallConvention
+                        HasEnvParam = false
+                        CaptureParamCount = 0
+                        UninitVRegs = ResizeArray<Low.VReg>()
+                        CatchHandlerConts = System.Collections.Generic.HashSet<string>()
+                        ForceOneShotLabels = ctx.ForceOneShotLabels
+                    }
+                    pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
+                    contCtx.NextVReg <- List.length pars
+                    push contCtx contBody (fun lowContBody ->
+                        let contFun: Low.FunDef = {
+                            Name = nameLabel
+                            Params = List.length pars
+                            ThisParam = false
+                            EnvParam = false
+                            Body = prependUninitInits contCtx lowContBody
+                        }
+                        ctx.LiftedConts.Add(contFun)
+                        ctx.ClosureConts.[name] <- List.length pars - 1
+                        push ctx body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
+            | LAppCont(cont, args) ->
+                match ctx.LoopConts.TryGetValue(cont) with
+                | true, (labelName, paramVregs) ->
+                    let low = assignParamsIter ctx labelName paramVregs args
+                    deliver itemCont (applyFrames low frames)
                 | false, _ ->
-                    // Unknown continuation - shouldn't happen in well-formed CPS
-                    failwithf "Unknown continuation: %s" (Ident.toLabel cont)
+                    match ctx.ClosureConts.TryGetValue(cont) with
+                    | true, _ ->
+                        let closureAtom = lowerValue ctx (LVar cont)
+                        let argAtoms = args |> List.map (lowerValue ctx)
+                        let resultReg = fresh ctx
+                        let fIdxReg = fresh ctx
+                        let idxReg = fresh ctx
+                        let entryAddrReg = fresh ctx
+                        let funcPtrReg = fresh ctx
+                        let funcTableBase = funcTableBaseAddr
+                        let low =
+                            Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                                Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                    Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                        Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                            (if ctx.JsCallConvention then
+                                                Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
+                                             else
+                                                Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg)))))))
+                        deliver itemCont (applyFrames low frames)
+                    | false, _ ->
+                        match ctx.PendingConts.TryGetValue(cont) with
+                        | true, (pars, contBody) ->
+                            push ctx contBody (fun lowBody ->
+                                let low = bindParamsIter ctx pars args lowBody
+                                deliver itemCont (applyFrames low frames))
+                        | false, _ ->
+                            failwithf "Unknown continuation: %s" (Ident.toLabel cont)
+            | LIf(cond, thn, els) ->
+                let condAtom = lowerValue ctx cond
+                push ctx thn (fun lowThn ->
+                    push ctx els (fun lowEls ->
+                        deliver itemCont (applyFrames (Low.Case(condAtom, lowThn, lowEls)) frames)))
+            | LTry(body, catches, catchAll) ->
+                let handlerLabel = "catch_" + string (fresh ctx)
+                let scheduleHandler finish =
+                    match catchAll with
+                    | Some h -> push ctx h finish
+                    | None ->
+                        match catches with
+                        | (_, pars, h) :: _ ->
+                            if not (List.isEmpty pars) then
+                                let p = List.head pars
+                                let exnReg = fresh ctx
+                                ctx.Vars.[p] <- exnReg
+                            push ctx h finish
+                        | [] -> finish (Low.Return(Low.Lit 0L))
+                scheduleHandler (fun handlerBody ->
+                    push ctx body (fun lowBody ->
+                        deliver itemCont (applyFrames (Low.PushCatchFrame(Low.Lit 0L, handlerLabel, lowBody, handlerBody)) frames)))
+            | LThrow(_, payload) ->
+                let payloadAtom =
+                    match payload with
+                    | v :: _ -> lowerValue ctx v
+                    | [] -> Low.Lit 0L
+                deliver itemCont (applyFrames (Low.ThrowWithUnwind(Low.Lit 0L, payloadAtom)) frames)
+            | LRethrow _ ->
+                deliver itemCont (applyFrames (Low.ThrowWithUnwind(Low.Lit 0L, Low.Lit 0L)) frames)
+            | LHalt v ->
+                let atom = lowerValue ctx v
+                deliver itemCont (applyFrames (Low.Return(atom)) frames)
+            | other ->
+                failwithf "Unexpected node in lower: %A" (other.GetType().Name)
 
-    | LIf(cond, thn, els) ->
-        let condAtom = lowerValue ctx cond
-        Low.Case(condAtom, lower ctx thn, lower ctx els)
+    match result with
+    | Some low -> low
+    | None -> failwith "lower produced no result"
 
-    | LTry(body, catches, catchAll) ->
-        // Lower to PushCatchFrame for real exception handling
-        let handlerLabel = "catch_" + string (fresh ctx)
-
-        // Build handler body (catch handler code)
-        let handlerBody =
-            match catchAll with
-            | Some h -> lower ctx h
-            | None ->
-                match catches with
-                | (_, pars, h) :: _ ->
-                    // Bind exception value to first param
-                    // After ThrowWithUnwind jumps to handler, RAX has exception value
-                    // __get_exn_payload will read it from RAX
-                    if not (List.isEmpty pars) then
-                        let p = List.head pars
-                        let exnReg = fresh ctx
-                        ctx.Vars.[p] <- exnReg
-                    lower ctx h
-                | [] -> Low.Return(Low.Lit 0L)
-
-        let lowBody = lower ctx body
-        Low.PushCatchFrame(Low.Lit 0L, handlerLabel, lowBody, handlerBody)
-
-    | LThrow(tag, payload) ->
-        // Lower to ThrowWithUnwind
-        let payloadAtom =
-            match payload with
-            | v :: _ -> lowerValue ctx v
-            | [] -> Low.Lit 0L
-        Low.ThrowWithUnwind(Low.Lit 0L, payloadAtom)  // ctx addr would come from runtime
-
-    | LRethrow depth ->
-        Low.ThrowWithUnwind(Low.Lit 0L, Low.Lit 0L)
-
-    // Note: LAwait no longer exists - await is expanded at CPS level into control flow
-
-    | LHalt v ->
-        let atom = lowerValue ctx v
-        Low.Return(atom)
-
-    | other ->
-        // Linear nodes should be handled by the iterative loop in 'lower'
-        failwithf "Unexpected node in lowerNonLinear: %A" (other.GetType().Name)
+and lowerNonLinear (_ctx: LowerCtx) (_e: LExpr) : Low.Expr =
+    failwith "lowerNonLinear is obsolete; use lower"
 
 // ============================================================================
 // Entry points

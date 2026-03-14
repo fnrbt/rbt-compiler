@@ -8,6 +8,7 @@ module Js.IR.Linearity
 
 open Js.IR.Ident
 open Js.IR.CpsConvert
+open System.Threading
 
 // ============================================================================
 // Linear CPS IR (CpsExpr + linearity nodes)
@@ -390,6 +391,13 @@ type LinearCtx = {
     HoistedFuns: ResizeArray<LFunDef>
 }
 
+type private LinearizeWorkItem = {
+    Ctx: LinearCtx
+    Expr: CpsExpr
+    Stack: (LExpr -> LExpr) list
+    Cont: LExpr -> unit
+}
+
 /// Get a copy of a variable (consumes one copy, mutates ctx.Copies)
 let getCopy (ctx: LinearCtx) (var: Ident) : Ident =
     match ctx.Copies.TryGetValue(var) with
@@ -450,11 +458,33 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 remaining <- rest
         res
 
-    let rec descend (ctx: LinearCtx) (e: CpsExpr) (stack: (LExpr -> LExpr) list) : LExpr =
-        // Peel sequential cons-shaped chains iteratively.
-        let mutable curCtx = ctx
-        let mutable curExpr = e
-        let mutable curStack = stack
+    let work = System.Collections.Generic.Stack<LinearizeWorkItem>()
+    let mutable result : LExpr option = None
+
+    let push ctx expr stack cont =
+        work.Push({ Ctx = ctx; Expr = expr; Stack = stack; Cont = cont })
+
+    let rec addEnvGets (slot: int) (fvs: Ident list) (innerBody: LExpr) : LExpr =
+        match fvs with
+        | [] -> innerBody
+        | fv :: rest -> LLetEnvGet(fv, slot, addEnvGets (slot + 1) rest innerBody)
+
+    let rec scheduleCatchHandlers (curCtx: LinearCtx) (catches: (int * Ident list * CpsExpr) list)
+                                 (acc: (int * Ident list * LExpr) list)
+                                 (finish: (int * Ident list * LExpr) list -> unit) =
+        match catches with
+        | [] -> finish (List.rev acc)
+        | (tag, pars, h) :: rest ->
+            push curCtx h [] (fun lh ->
+                scheduleCatchHandlers curCtx rest ((tag, pars, lh) :: acc) finish)
+
+    push ctx e [] (fun l -> result <- Some l)
+
+    while work.Count > 0 do
+        let item = work.Pop()
+        let mutable curCtx = item.Ctx
+        let mutable curExpr = item.Expr
+        let mutable curStack = item.Stack
         let mutable continuePeeling = true
 
         while continuePeeling do
@@ -464,220 +494,126 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetVal(var, lv, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetVal(var, lv, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetPrim(var, prim, args, body) ->
                 let largs = linearizeValues curCtx args
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetPrim(var, linearizePrim prim, largs, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetPrim(var, linearizePrim prim, largs, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetLoad(var, width, ptr, body) ->
                 let lptr = linearizeValue curCtx ptr
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetLoad(var, width, lptr, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetLoad(var, width, lptr, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsStore(width, ptr, value, body) ->
                 let lptr = linearizeValue curCtx ptr
                 let lvalue = linearizeValue curCtx value
-                let frame = fun result -> LStore(width, lptr, lvalue, result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LStore(width, lptr, lvalue, result)) :: curStack
                 curExpr <- body
-
             | CpsLetAllocBox(var, initial, body) ->
                 let linitial = linearizeValue curCtx initial
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetAllocBox(var, linitial, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetAllocBox(var, linitial, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetLoadBox(var, box, body) ->
                 let lbox = linearizeValue curCtx box
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetLoadBox(var, lbox, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetLoadBox(var, lbox, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsStoreBox(box, value, body) ->
                 let lbox = linearizeValue curCtx box
                 let lvalue = linearizeValue curCtx value
-                let frame = fun result -> LStoreBox(lbox, lvalue, result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LStoreBox(lbox, lvalue, result)) :: curStack
                 curExpr <- body
-
             | CpsLetMakeClosure(var, funcName, captures, body) ->
                 let lcaptures = linearizeValues curCtx captures
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetEnvGet(var, slot, body) ->
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetEnvGet(var, slot, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetEnvGet(var, slot, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetJsPropGet(var, obj, prop, body) ->
                 let lobj = linearizeValue curCtx obj
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetJsPropGet(var, lobj, prop, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetJsPropGet(var, lobj, prop, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsJsPropSet(obj, prop, value, body) ->
                 let lobj = linearizeValue curCtx obj
                 let lvalue = linearizeValue curCtx value
-                let frame = fun result -> LJsPropSet(lobj, prop, lvalue, result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LJsPropSet(lobj, prop, lvalue, result)) :: curStack
                 curExpr <- body
-
             | CpsLetJsPropGetDyn(var, obj, key, body) ->
                 let lobj = linearizeValue curCtx obj
                 let lkey = linearizeValue curCtx key
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetJsPropGetDyn(var, lobj, lkey, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetJsPropGetDyn(var, lobj, lkey, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsJsPropSetDyn(obj, key, value, body) ->
                 let lobj = linearizeValue curCtx obj
                 let lkey = linearizeValue curCtx key
                 let lvalue = linearizeValue curCtx value
-                let frame = fun result -> LJsPropSetDyn(lobj, lkey, lvalue, result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LJsPropSetDyn(lobj, lkey, lvalue, result)) :: curStack
                 curExpr <- body
-
             | CpsLetJsArrayGet(var, arr, idx, body) ->
                 let larr = linearizeValue curCtx arr
                 let lidx = linearizeValue curCtx idx
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetJsArrayGet(var, larr, lidx, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetJsArrayGet(var, larr, lidx, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsJsArraySet(arr, idx, value, body) ->
                 let larr = linearizeValue curCtx arr
                 let lidx = linearizeValue curCtx idx
                 let lvalue = linearizeValue curCtx value
-                let frame = fun result -> LJsArraySet(larr, lidx, lvalue, result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LJsArraySet(larr, lidx, lvalue, result)) :: curStack
                 curExpr <- body
-
             | CpsLetJsNewArray(var, elems, body) ->
                 let lelems = linearizeValues curCtx elems
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetJsNewArray(var, lelems, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetJsNewArray(var, lelems, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetJsNewObject(var, props, body) ->
                 let lprops = props |> List.map (fun (name, v) -> (name, linearizeValue curCtx v))
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetJsNewObject(var, lprops, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetJsNewObject(var, lprops, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetFuncAddr(var, funcName, body) ->
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetFuncAddr(var, funcName, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetFuncAddr(var, funcName, wrapper result)) :: curStack
                 curExpr <- body
-
             | CpsLetICGet(var, obj, propHash, icDataAddr, body) ->
                 let lobj = linearizeValue curCtx obj
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                let frame = fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)
-                curStack <- frame :: curStack
+                curStack <- (fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)) :: curStack
                 curExpr <- body
-
-            | CpsLetCont(name, pars, kind, contBody, body) ->
-                let contCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
-                let lcontBody = descend contCtx contBody []
-                let lkind = match kind with
-                            | CpsConvert.OneShot -> OneShot
-                            | CpsConvert.AwaitResume -> AwaitResume
-                            | CpsConvert.Escaping -> Escaping
-
-                match lkind with
-                | OneShot ->
-                    let frame = fun result -> LLetCont(name, pars, OneShot, lcontBody, result)
-                    curStack <- frame :: curStack
-                    curExpr <- body
-
-                | AwaitResume | Escaping ->
-                    let bodyFreeVars = freeVarsL lcontBody
-                    let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
-                    let isSelfRef = List.contains name freeVars
-                    let captureVars = if isSelfRef then List.filter (fun v -> v <> name) freeVars else freeVars
-                    let needsEnvParam = containsEnvGet lcontBody
-
-                    if List.isEmpty captureVars && not isSelfRef && not needsEnvParam then
-                        let frame = fun result -> LLetCont(name, pars, Escaping, lcontBody, result)
-                        curStack <- frame :: curStack
-                        curExpr <- body
-                    else
-                        let envParam = Ident.gen "env"
-                        let envParams = envParam :: pars
-
-                        let rec addEnvGets (slot: int) (fvs: Ident list) (innerBody: LExpr) : LExpr =
-                            match fvs with
-                            | [] -> innerBody
-                            | fv :: rest ->
-                                LLetEnvGet(fv, slot, addEnvGets (slot + 1) rest innerBody)
-
-                        let lcontBodyWithEnv = addEnvGets 0 captureVars lcontBody
-                        let lcontBodyFinal =
-                            if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
-                            else lcontBodyWithEnv
-
-                        let captureVals = captureVars |> List.map (fun fv -> linearizeValue curCtx (CpsVar fv))
-
-                        let frame =
-                            fun result ->
-                                LLetCont(name, envParams, Escaping, lcontBodyFinal,
-                                    LLetMakeClosure(name, name, captureVals, result))
-                        curStack <- frame :: curStack
-                        curExpr <- body
-
-            | CpsLetRec(funs, body) ->
-                for f in funs do
-                    let funCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
-                    let lfunBody = descend funCtx f.Body []
-                    curCtx.HoistedFuns.Add({ Name = f.Name; Params = f.Params; Body = lfunBody })
-                curExpr <- body
-
             | _ ->
                 continuePeeling <- false
 
@@ -685,57 +621,93 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
         | CpsAppFun(func, args, cont) ->
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "call"
-            let terminal = LCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))
-            applyStack terminal curStack
-
+            item.Cont (applyStack (LCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppFunIndirect(addr, args, cont) ->
             let laddr = linearizeValue curCtx addr
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "calli"
-            let terminal = LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))
-            applyStack terminal curStack
-
+            item.Cont (applyStack (LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppClosure(closure, args, cont) ->
             let lclosure = linearizeValue curCtx closure
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "clo"
-            let terminal = LClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))
-            applyStack terminal curStack
-
+            item.Cont (applyStack (LClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsIf(cond, thn, els) ->
             let lcond = linearizeValue curCtx cond
-            // No cloning needed: copy counts are pre-computed for the full expression,
-            // so each branch consumes its share from the shared mutable Copies dict
-            let lthn = descend curCtx thn []
-            let lels = descend curCtx els []
-            applyStack (LIf(lcond, lthn, lels)) curStack
-
+            push curCtx thn [] (fun lthn ->
+                push curCtx els [] (fun lels ->
+                    item.Cont (applyStack (LIf(lcond, lthn, lels)) curStack)))
         | CpsTry(body, catches, catchAll) ->
-            let lbody = descend curCtx body []
-            let lcatches = catches |> List.map (fun (tag, pars, h) ->
-                (tag, pars, descend curCtx h []))
-            let lcatchAll = catchAll |> Option.map (fun h -> descend curCtx h [])
-            applyStack (LTry(lbody, lcatches, lcatchAll)) curStack
-
+            push curCtx body [] (fun lbody ->
+                scheduleCatchHandlers curCtx catches [] (fun lcatches ->
+                    match catchAll with
+                    | Some h ->
+                        push curCtx h [] (fun lcatchAll ->
+                            item.Cont (applyStack (LTry(lbody, lcatches, Some lcatchAll)) curStack))
+                    | None ->
+                        item.Cont (applyStack (LTry(lbody, lcatches, None)) curStack)))
         | CpsAppCont(cont, args) ->
             let largs = linearizeValues curCtx args
-            applyStack (LAppCont(cont, largs)) curStack
-
+            item.Cont (applyStack (LAppCont(cont, largs)) curStack)
         | CpsThrow(tag, payload) ->
             let lpayload = linearizeValues curCtx payload
-            applyStack (LThrow(tag, lpayload)) curStack
-
+            item.Cont (applyStack (LThrow(tag, lpayload)) curStack)
         | CpsRethrow depth ->
-            applyStack (LRethrow depth) curStack
-
+            item.Cont (applyStack (LRethrow depth) curStack)
         | CpsHalt v ->
             let lv = linearizeValue curCtx v
-            applyStack (LHalt lv) curStack
+            item.Cont (applyStack (LHalt lv) curStack)
+        | CpsLetCont(name, pars, kind, contBody, body) ->
+            let contCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
+            push contCtx contBody [] (fun lcontBody ->
+                let lkind =
+                    match kind with
+                    | CpsConvert.OneShot -> OneShot
+                    | CpsConvert.AwaitResume -> AwaitResume
+                    | CpsConvert.Escaping -> Escaping
 
+                match lkind with
+                | OneShot ->
+                    push curCtx body ((fun result -> LLetCont(name, pars, OneShot, lcontBody, result)) :: curStack) item.Cont
+                | AwaitResume
+                | Escaping ->
+                    let bodyFreeVars = freeVarsL lcontBody
+                    let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
+                    let isSelfRef = List.contains name freeVars
+                    let captureVars = if isSelfRef then List.filter (fun v -> v <> name) freeVars else freeVars
+                    let needsEnvParam = containsEnvGet lcontBody
+
+                    if List.isEmpty captureVars && not isSelfRef && not needsEnvParam then
+                        push curCtx body ((fun result -> LLetCont(name, pars, Escaping, lcontBody, result)) :: curStack) item.Cont
+                    else
+                        let envParam = Ident.gen "env"
+                        let envParams = envParam :: pars
+                        let lcontBodyWithEnv = addEnvGets 0 captureVars lcontBody
+                        let lcontBodyFinal =
+                            if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
+                            else lcontBodyWithEnv
+                        let captureVals = captureVars |> List.map (fun fv -> linearizeValue curCtx (CpsVar fv))
+                        let frame =
+                            fun result ->
+                                LLetCont(name, envParams, Escaping, lcontBodyFinal,
+                                    LLetMakeClosure(name, name, captureVals, result))
+                        push curCtx body (frame :: curStack) item.Cont)
+        | CpsLetRec(funs, body) ->
+            let rec scheduleFuns (remaining: CpsFunDef list) : unit =
+                match remaining with
+                | [] -> push curCtx body curStack item.Cont
+                | f :: rest ->
+                    let funCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
+                    push funCtx f.Body [] (fun lfunBody ->
+                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = f.Params; Body = lfunBody } : LFunDef))
+                        scheduleFuns rest)
+            scheduleFuns funs
         | _ ->
             failwith "internal linearizeWithCounts: unhandled sequential form after peeling"
 
-    descend ctx e []
+    match result with
+    | Some l -> l
+    | None -> failwith "linearizeWithCounts produced no result"
 
 /// Create copies for a variable based on use count
 /// Returns: list of copy names, wrapper function
@@ -768,7 +740,7 @@ and createCopies (fresh: FreshGen) (var: Ident) (uses: int) : Ident list * (LExp
 // ============================================================================
 
 /// Linearize a CPS program
-let linearizeProgram (prog: CpsProgram) : LProgram =
+let private linearizeProgramDirect (prog: CpsProgram) : LProgram =
     let fresh = FreshGen()
     let hoisted = ResizeArray<LFunDef>()
 
@@ -785,6 +757,22 @@ let linearizeProgram (prog: CpsProgram) : LProgram =
 
     { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)
       Main = linearize { Fresh = fresh; Copies = System.Collections.Generic.Dictionary<Ident, Ident list>(); HoistedFuns = hoisted } prog.Main }
+
+let linearizeProgram (prog: CpsProgram) : LProgram =
+    let mutable result = Unchecked.defaultof<LProgram>
+    let mutable error: exn option = None
+    let worker =
+        Thread(ThreadStart(fun () ->
+            try
+                result <- linearizeProgramDirect prog
+            with ex ->
+                error <- Some ex
+        ), 1024 * 1024 * 1024)
+    worker.Start()
+    worker.Join()
+    match error with
+    | Some ex -> raise ex
+    | None -> result
 
 // ============================================================================
 // Pretty printer
