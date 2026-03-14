@@ -413,6 +413,78 @@ let private resolveForCapture (ctx: RewriteCtx) (v: C.Var) : C.Expr =
 
 let private envIdent : C.Var = Ident.gen "env"
 
+let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term) : unit =
+    if not boxedVars.IsEmpty then
+        let boxedSet = boxedVars |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+        let boxNameSet = boxedVars |> Map.toSeq |> Seq.map snd |> Set.ofSeq
+        let fail kind v detail =
+            failwithf "ClosureConvert invariant failed: stale %s of boxed var '%s'%s" kind (Ident.toLabel v) detail
+        let rec validateExpr allowBoxInit e =
+            match e with
+            | C.EVar v when Set.contains v boxedSet && not allowBoxInit -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
+            | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
+            | C.EBuiltin(_, args) | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) ->
+                args |> List.iter (validateExpr false)
+            | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> validateExpr false ptr
+            | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> validateExpr false obj
+            | C.EJsPropGetDyn(obj, key) | C.EJsArrayGet(obj, key) ->
+                validateExpr false obj
+                validateExpr false key
+            | C.EJsNewObject props ->
+                props |> List.iter (snd >> validateExpr false)
+            | C.ECall(f, args) | C.EClosureCall(f, args) ->
+                validateExpr false f
+                args |> List.iter (validateExpr false)
+            | _ -> ()
+        let rec validateStmt s =
+            match s with
+            | C.SLet(v, C.EAllocBox init) when Set.contains v boxNameSet ->
+                validateExpr true init
+            | C.SLet(_, e) -> validateExpr false e
+            | C.SSet(v, e) ->
+                if Set.contains v boxedSet then fail "write" v (sprintf " in stmt `%s`" (C.prettyStmt s))
+                validateExpr false e
+            | C.SDo e -> validateExpr false e
+            | C.SStore(_, ptr, v) -> validateExpr false ptr; validateExpr false v
+            | C.SJsPropSet(obj, _, v) -> validateExpr false obj; validateExpr false v
+            | C.SJsPropSetDyn(obj, key, v) ->
+                validateExpr false obj
+                validateExpr false key
+                validateExpr false v
+            | C.SJsArraySet(arr, idx, v) ->
+                validateExpr false arr
+                validateExpr false idx
+                validateExpr false v
+            | C.SStoreBox(b, v) ->
+                validateExpr false b
+                validateExpr false v
+        let rec validateTerm t =
+            match t with
+            | C.THalt e -> validateExpr false e
+            | C.TSeq(stmts, term) ->
+                stmts |> List.iter validateStmt
+                validateTerm term
+            | C.TSeqTerm(t1, t2) ->
+                validateTerm t1
+                validateTerm t2
+            | C.TIf(cond, thn, els) ->
+                validateExpr false cond
+                validateTerm thn
+                validateTerm els
+            | C.TBlock body | C.TLoop body -> validateTerm body
+            | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+                vs |> List.iter (validateExpr false)
+            | C.TLetRec(funs, body) ->
+                funs |> List.iter (fun f -> validateTerm f.Body)
+                validateTerm body
+            | C.TTry(body, _, handler) ->
+                validateTerm body
+                validateTerm handler
+            | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) ->
+                validateExpr false e
+                validateTerm k
+        validateTerm t
+
 let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
     match e with
     | C.EVar v ->
@@ -648,16 +720,26 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     | C.TSeq(stmts, term) ->
         C.TSeq(stmts |> List.map (rewriteStmt ctx), rewriteTerm ctx term)
     | C.TSeqTerm _ ->
-        // Iterative processing of TSeqTerm chains to avoid deep stack growth (200K+ nodes)
-        let frames = ResizeArray<C.Term>()
+        // Iterative processing of TSeqTerm chains to avoid deep stack growth (200K+ nodes).
+        // A later sibling can force boxing for an outer variable used by earlier siblings,
+        // so we may need a second pass with the final boxed set for the whole chain.
+        let parts = ResizeArray<C.Term>()
         let mutable cur = t
-        let mutable curCtx = ctx
         let mutable looping = true
         while looping do
             match cur with
             | C.TSeqTerm(t1, t2) ->
-                frames.Add(rewriteTerm curCtx t1)
-                // Propagate boxing decisions from t1 to t2 via the mutable BoxAccum
+                parts.Add(t1)
+                cur <- t2
+            | _ ->
+                parts.Add(cur)
+                looping <- false
+
+        let rewriteChain (baseCtx: RewriteCtx) =
+            let rewritten = ResizeArray<C.Term>(parts.Count)
+            let mutable curCtx = baseCtx
+            for part in parts do
+                rewritten.Add(rewriteTerm curCtx part)
                 if curCtx.BoxAccum.Count > 0 then
                     let mutable newBoxed = curCtx.BoxedVars
                     let mutable anyNew = false
@@ -666,15 +748,37 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                             newBoxed <- Map.add kv.Key kv.Value newBoxed
                             anyNew <- true
                     if anyNew then curCtx <- { curCtx with BoxedVars = newBoxed }
-                cur <- t2
-            | _ -> looping <- false
-        // Process final term
-        let last = rewriteTerm curCtx cur
-        // Rebuild chain right-to-left
-        let mutable result = last
-        for i = frames.Count - 1 downto 0 do
-            result <- C.TSeqTerm(frames.[i], result)
-        result
+            rewritten
+
+        let firstPass = rewriteChain ctx
+        let newBoxEntries =
+            [ for kv in ctx.BoxAccum do
+                if not (Map.containsKey kv.Key ctx.BoxedVars) then
+                    yield (kv.Key, kv.Value) ]
+        let finalParts =
+            if newBoxEntries.IsEmpty then
+                firstPass
+            else
+                let updatedBoxed =
+                    newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
+                let updatedCtx = { ctx with BoxedVars = updatedBoxed }
+                rewriteChain updatedCtx
+
+        let mutable result = finalParts.[finalParts.Count - 1]
+        for i = finalParts.Count - 2 downto 0 do
+            result <- C.TSeqTerm(finalParts.[i], result)
+        if newBoxEntries.IsEmpty then
+            result
+        else
+            let chainDefined =
+                parts |> Seq.fold (fun acc part -> Set.union acc (definedVarsTerm part)) Set.empty
+            let hoistStmts =
+                newBoxEntries |> List.map (fun (origVar, boxName) ->
+                    let initExpr =
+                        if Set.contains origVar chainDefined then C.EUndefined
+                        else rewriteExpr ctx (C.EVar origVar)
+                    C.SLet(boxName, C.EAllocBox(initExpr)))
+            C.TSeq(hoistStmts, result)
     | C.TIf(cond, thn, els) ->
         // Track box allocations created inside conditional branches.
         // If a TLetRec inside a branch boxes a variable (adding to BoxAccum),
@@ -706,9 +810,22 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
         if newBoxEntries.IsEmpty then
             C.TIf(rewriteExpr ctx cond, thn', els')
         else
+            // Re-rewrite both branches with the shared boxed context. Without this,
+            // a branch that does not introduce the boxing itself can still emit
+            // stale SSet/EVar nodes targeting the pre-boxed variable, while
+            // code after the TIf reads through the hoisted box.
+            let updatedBoxed =
+                newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
+            let updatedCtx = { ctx with BoxedVars = updatedBoxed }
+            let thn'' = rewriteTerm updatedCtx thn
+            let els'' = rewriteTerm updatedCtx els
+            let branchDefined = Set.union (definedVarsTerm thn) (definedVarsTerm els)
             let hoistStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
-                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
-            C.TSeq(hoistStmts, C.TIf(rewriteExpr elsCtx cond, thn', els'))
+                let initExpr =
+                    if Set.contains origVar branchDefined then C.EUndefined
+                    else rewriteExpr ctx (C.EVar origVar)
+                C.SLet(boxName, C.EAllocBox(initExpr)))
+            C.TSeq(hoistStmts, C.TIf(rewriteExpr updatedCtx cond, thn'', els''))
     | C.TBlock body -> C.TBlock(rewriteTerm ctx body)
     | C.TLoop body ->
         // Track box allocations created inside the loop body.
@@ -769,8 +886,12 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             let updatedCtx = { ctx with BoxedVars = updatedBoxed }
             let body2 = rewriteTerm updatedCtx body
             let handler' = rewriteTerm updatedCtx handler
+            let tryDefined = definedVarsTerm body
             let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
-                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
+                let initExpr =
+                    if Set.contains origVar tryDefined then C.EUndefined
+                    else rewriteExpr ctx (C.EVar origVar)
+                C.SLet(boxName, C.EAllocBox(initExpr)))
             C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
     | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteExpr ctx e, ap, r, rewriteTerm ctx k)
     | C.TYield(e, gs, r, k) -> C.TYield(rewriteExpr ctx e, gs, r, rewriteTerm ctx k)
@@ -1280,7 +1401,13 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
         // Emit AllocBox for each newly boxed variable
         let boxAllocStmts =
             newBoxedVars |> Map.toList |> List.map (fun (origVar, boxName) ->
-                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
+                // If the captured variable is defined in the LetRec body continuation,
+                // it does not exist yet at closure-allocation time. Seed its box with
+                // undefined and let the later body assignments populate the box.
+                let initExpr =
+                    if Set.contains origVar bodyDefinedCaptured then C.EUndefined
+                    else rewriteExpr ctx (C.EVar origVar)
+                C.SLet(boxName, C.EAllocBox(initExpr)))
 
         // Allocate boxes for closure sharing between siblings
         let closureBoxAllocStmts =
@@ -1316,6 +1443,8 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
             if allBoxAllocStmts.IsEmpty then result
             else C.TSeq(allBoxAllocStmts, result)
 
+        validateNoStaleBoxedAccess allBoxedVars withBoxAllocs
+
         // Wrap with env-extract stmts (hoists env-captured vars into locals)
         if envExtractStmts.IsEmpty then withBoxAllocs
         else C.TSeq(envExtractStmts, withBoxAllocs)
@@ -1339,4 +1468,9 @@ let convert (m: C.Module) : C.Module =
         SiblingClosureBoxSlots = Map.empty
         SiblingClosureBoxVars = Map.empty
     }
-    { C.Module.Main = rewriteTerm ctx m.Main }
+    let main' = rewriteTerm ctx m.Main
+    let mutable finalBoxed = ctx.BoxedVars
+    for kv in ctx.BoxAccum do
+        finalBoxed <- Map.add kv.Key kv.Value finalBoxed
+    validateNoStaleBoxedAccess finalBoxed main'
+    { C.Module.Main = main' }

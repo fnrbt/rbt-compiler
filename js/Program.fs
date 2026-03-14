@@ -3453,6 +3453,9 @@ let testLevel58() =
     test "fn factory" "function makeAdder(n) { return function(x) { return x + n; }; } var add5 = makeAdder(5); var add10 = makeAdder(10); add5(3) + ',' + add10(3)" "8,13"
     // Immediately invoked arrow-like (via function expression)
     test "closure counter" "function counter() { var n = 0; return { next: function() { n++; return n; } }; } var c = counter(); c.next(); c.next(); c.next()" "3"
+    // Branch-local boxing introduced by a dead closure branch must still rewrite
+    // writes in the taken branch to the shared box.
+    test "boxed branch write stays visible" "function M(e){return null!==e&&'object'==typeof e;} function rp(e,t,n){return e;} function rh2(e){ let t, n = e.type, {mixins:r, extends:i}=n, {mixins:l, optionsCache:s, config:{optionMergeStrategies:o}} = e.appContext, a = s.get(n); return a ? t = a : l.length || r || i ? (t = {}, l.length && l.forEach(function(e) { rp(t, e, o, true); }), rp(t, n, o)) : t = n, M(n) && s.set(n, t), t; } var type = { render: function(){} }; var cache = new WeakMap(); cache.set(type, type); var ctx = { mixins: [], optionsCache: cache, config: { optionMergeStrategies: {} } }; var result = rh2({ type: type, appContext: ctx }); (result === type) + ',' + (ctx.optionsCache.get(type) === type)" "true,true"
 
     printfn "  Level 58: %d/%d passed" passed total
     (passed, total)
