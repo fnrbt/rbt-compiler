@@ -22,6 +22,33 @@ let createWithInput (tokens: TokenInfo list) (input: string) =
 let mutable private destructTmpCounter = 0
 let mutable private forOfTmpCounter = 0
 let mutable private optionalChainCounter = 0
+let mutable private privateScopeCounter = 0
+/// Maps private field name → unique int ID for the current class being parsed
+let mutable private privateSymbolMap: Map<string, int> = Map.empty
+/// Stack of private symbol maps for nested classes
+let mutable private privateSymbolStack: Map<string, int> list = []
+
+let private getOrCreatePrivateSymbol (name: string) : int =
+    match Map.tryFind name privateSymbolMap with
+    | Some id -> id
+    | None ->
+        privateScopeCounter <- privateScopeCounter + 1
+        privateSymbolMap <- Map.add name privateScopeCounter privateSymbolMap
+        privateScopeCounter
+
+let private resolvePrivateIdent (name: string) : Expr =
+    match Map.tryFind name privateSymbolMap with
+    | Some id -> EPrivateSymbol id
+    | None ->
+        // Check outer class scopes
+        let rec search stk =
+            match stk with
+            | [] -> failwithf "Private field #%s used outside of class body" name
+            | m :: rest ->
+                match Map.tryFind name m with
+                | Some id -> EPrivateSymbol id
+                | None -> search rest
+        search privateSymbolStack
 
 let private atEnd state =
     state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
@@ -505,20 +532,24 @@ and private parseNewExpr state =
         match peek state with
         | TDot ->
             advance state |> ignore
-            let propName =
-                match advance state with
-                | TIdent p -> p
-                | TFrom -> "from" | TAs -> "as" | TImport -> "import" | TExport -> "export"
-                | TOf -> "of" | TCatch -> "catch" | TDelete -> "delete" | TNew -> "new"
-                | TReturn -> "return" | TThrow -> "throw" | TClass -> "class"
-                | TIf -> "if" | TElse -> "else" | TFor -> "for" | TWhile -> "while"
-                | TDo -> "do" | TSwitch -> "switch" | TCase -> "case" | TDefault -> "default"
-                | TTry -> "try" | TFinally -> "finally" | TTypeOf -> "typeof"
-                | TInstanceOf -> "instanceof" | TVoid -> "void" | TIn -> "in"
-                | TVar -> "var" | TConst -> "const" | TLet -> "let" | TFunction -> "function"
-                | TThis -> "this"
-                | tok -> failwithf "Expected property name after '.', got %A" tok
-            ctor <- EProperty(ctor, propName)
+            match advance state with
+            | TPrivateIdent name ->
+                ctor <- EIndex(ctor, resolvePrivateIdent name)
+            | tok ->
+                let propName =
+                    match tok with
+                    | TIdent p -> p
+                    | TFrom -> "from" | TAs -> "as" | TImport -> "import" | TExport -> "export"
+                    | TOf -> "of" | TCatch -> "catch" | TDelete -> "delete" | TNew -> "new"
+                    | TReturn -> "return" | TThrow -> "throw" | TClass -> "class"
+                    | TIf -> "if" | TElse -> "else" | TFor -> "for" | TWhile -> "while"
+                    | TDo -> "do" | TSwitch -> "switch" | TCase -> "case" | TDefault -> "default"
+                    | TTry -> "try" | TFinally -> "finally" | TTypeOf -> "typeof"
+                    | TInstanceOf -> "instanceof" | TVoid -> "void" | TIn -> "in"
+                    | TVar -> "var" | TConst -> "const" | TLet -> "let" | TFunction -> "function"
+                    | TThis -> "this"
+                    | _ -> failwithf "Expected property name after '.', got %A" tok
+                ctor <- EProperty(ctor, propName)
         | TLBracket ->
             advance state |> ignore
             let idx = parseExpr state
@@ -560,63 +591,67 @@ and private parseCall state =
         | TDot ->
             advance state |> ignore
             let tok = advance state
-            let propOpt =
-                match tok with
-                | TIdent p -> Some p
-                | TReturn -> Some "return"
-                | TDelete -> Some "delete"
-                | TNew -> Some "new"
-                | TThis -> Some "this"
-                | TTypeOf -> Some "typeof"
-                | TVoid -> Some "void"
-                | TVar -> Some "var"
-                | TLet -> Some "let"
-                | TConst -> Some "const"
-                | TFunction -> Some "function"
-                | TIf -> Some "if"
-                | TElse -> Some "else"
-                | TWhile -> Some "while"
-                | TFor -> Some "for"
-                | TDo -> Some "do"
-                | TIn -> Some "in"
-                | TOf -> Some "of"
-                | TTrue -> Some "true"
-                | TFalse -> Some "false"
-                | TNull -> Some "null"
-                | TUndefined -> Some "undefined"
-                | TThrow -> Some "throw"
-                | TTry -> Some "try"
-                | TCatch -> Some "catch"
-                | TFinally -> Some "finally"
-                | TBreak -> Some "break"
-                | TContinue -> Some "continue"
-                | TSwitch -> Some "switch"
-                | TCase -> Some "case"
-                | TDefault -> Some "default"
-                | TClass -> Some "class"
-                | TExtends -> Some "extends"
-                | TSuper -> Some "super"
-                | TStatic -> Some "static"
-                | TInstanceOf -> Some "instanceof"
-                | TYield -> Some "yield"
-                | TAsync -> Some "async"
-                | TAwait -> Some "await"
-                | TFrom -> Some "from"
-                | TAs -> Some "as"
-                | TImport -> Some "import"
-                | TExport -> Some "export"
-                // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
-                | _ -> None
-            match propOpt with
-            | Some prop ->
-                match expr with
-                | EVar className ->
-                    match Map.tryFind className state.StaticMethods with
-                    | Some methods when Set.contains prop methods ->
-                        expr <- EVar(className + "$" + prop)
+            match tok with
+            | TPrivateIdent name ->
+                expr <- EIndex(expr, resolvePrivateIdent name)
+            | _ ->
+                let propOpt =
+                    match tok with
+                    | TIdent p -> Some p
+                    | TReturn -> Some "return"
+                    | TDelete -> Some "delete"
+                    | TNew -> Some "new"
+                    | TThis -> Some "this"
+                    | TTypeOf -> Some "typeof"
+                    | TVoid -> Some "void"
+                    | TVar -> Some "var"
+                    | TLet -> Some "let"
+                    | TConst -> Some "const"
+                    | TFunction -> Some "function"
+                    | TIf -> Some "if"
+                    | TElse -> Some "else"
+                    | TWhile -> Some "while"
+                    | TFor -> Some "for"
+                    | TDo -> Some "do"
+                    | TIn -> Some "in"
+                    | TOf -> Some "of"
+                    | TTrue -> Some "true"
+                    | TFalse -> Some "false"
+                    | TNull -> Some "null"
+                    | TUndefined -> Some "undefined"
+                    | TThrow -> Some "throw"
+                    | TTry -> Some "try"
+                    | TCatch -> Some "catch"
+                    | TFinally -> Some "finally"
+                    | TBreak -> Some "break"
+                    | TContinue -> Some "continue"
+                    | TSwitch -> Some "switch"
+                    | TCase -> Some "case"
+                    | TDefault -> Some "default"
+                    | TClass -> Some "class"
+                    | TExtends -> Some "extends"
+                    | TSuper -> Some "super"
+                    | TStatic -> Some "static"
+                    | TInstanceOf -> Some "instanceof"
+                    | TYield -> Some "yield"
+                    | TAsync -> Some "async"
+                    | TAwait -> Some "await"
+                    | TFrom -> Some "from"
+                    | TAs -> Some "as"
+                    | TImport -> Some "import"
+                    | TExport -> Some "export"
+                    // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
+                    | _ -> None
+                match propOpt with
+                | Some prop ->
+                    match expr with
+                    | EVar className ->
+                        match Map.tryFind className state.StaticMethods with
+                        | Some methods when Set.contains prop methods ->
+                            expr <- EVar(className + "$" + prop)
+                        | _ -> expr <- EProperty(expr, prop)
                     | _ -> expr <- EProperty(expr, prop)
-                | _ -> expr <- EProperty(expr, prop)
-            | None -> failwith "Expected property name after '.'"
+                | None -> failwith "Expected property name after '.'"
         | TQuestionDot ->
             advance state |> ignore
             // Use temp var to avoid exponential expression duplication in chains:
@@ -626,9 +661,17 @@ and private parseCall state =
             let tmpVar = EVar tmpName
             // Use == (loose eq) so null==undefined catches both
             let isNullish = EBinary(Eq, tmpVar, ENull)
-            // Resolve property name: identifier or keyword-as-property
+            // Resolve property name: identifier, private ident, or keyword-as-property
+            let mutable privateOptChain = false
             let propOpt =
                 match peek state with
+                | TPrivateIdent _ ->
+                    let pn = match advance state with TPrivateIdent n -> n | _ -> ""
+                    let sym = resolvePrivateIdent pn
+                    // this?.#x → (__oc_N = expr, __oc_N == null ? undefined : __oc_N[sym])
+                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, sym))))]), [expr])
+                    privateOptChain <- true
+                    None
                 | TIdent _ -> let p = match advance state with TIdent p -> p | _ -> "" in Some p
                 | TDelete -> advance state |> ignore; Some "delete"
                 | TNew -> advance state |> ignore; Some "new"
@@ -667,31 +710,32 @@ and private parseCall state =
                 | TExport -> advance state |> ignore; Some "export"
                 | TOf -> advance state |> ignore; Some "of"
                 | _ -> None
-            match propOpt with
-            | Some prop ->
-                // (function(__oc_N) { return __oc_N == null ? undefined : __oc_N.prop })(expr)
-                expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EProperty(tmpVar, prop))))]), [expr])
-            | None ->
-            match peek state with
-            | TLParen ->
-                // Optional call: expr?.(...args)
-                advance state |> ignore
-                let args = if check state TRParen then []
-                           else sepByUntil state TRParen TComma (fun state ->
-                               if peek state = TDotDotDot then
-                                   advance state |> ignore
-                                   ESpread(parseAssignment state)
-                               else
-                                   parseAssignment state)
-                expect state TRParen
-                expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, ECall(tmpVar, args))))]), [expr])
-            | TLBracket ->
-                // Optional computed: expr?.[key]
-                advance state |> ignore
-                let index = parseExpr state
-                expect state TRBracket
-                expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, index))))]), [expr])
-            | _ -> failwith "Expected property name, '(' or '[' after '?.'"
+            if not privateOptChain then
+                match propOpt with
+                | Some prop ->
+                    // (function(__oc_N) { return __oc_N == null ? undefined : __oc_N.prop })(expr)
+                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EProperty(tmpVar, prop))))]), [expr])
+                | None ->
+                match peek state with
+                | TLParen ->
+                    // Optional call: expr?.(...args)
+                    advance state |> ignore
+                    let args = if check state TRParen then []
+                               else sepByUntil state TRParen TComma (fun state ->
+                                   if peek state = TDotDotDot then
+                                       advance state |> ignore
+                                       ESpread(parseAssignment state)
+                                   else
+                                       parseAssignment state)
+                    expect state TRParen
+                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, ECall(tmpVar, args))))]), [expr])
+                | TLBracket ->
+                    // Optional computed: expr?.[key]
+                    advance state |> ignore
+                    let index = parseExpr state
+                    expect state TRBracket
+                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, index))))]), [expr])
+                | _ -> failwith "Expected property name, '(' or '[' after '?.'"
         | TLBracket ->
             advance state |> ignore
             let index = parseExpr state
@@ -1815,6 +1859,10 @@ and private parseClassBody state className =
             | _ -> failwith "Expected parent class name"
         else None
 
+    // Push private scope for this class
+    privateSymbolStack <- privateSymbolMap :: privateSymbolStack
+    privateSymbolMap <- Map.empty
+
     // Parse class body { ... }
     expect state TLBrace
     let mutable constructorParams = []
@@ -1825,6 +1873,8 @@ and private parseClassBody state className =
     let mutable staticFields: (string * Expr) list = []
     let mutable instanceFields: (string * Expr) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
+    // Private fields/methods: (privateSymbolId, initExpr)
+    let mutable privateInstanceFields: (int * Expr) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
         // Skip semicolons (empty statements in class body)
@@ -1840,7 +1890,12 @@ and private parseClassBody state className =
             let body = parseBlock state
             computedMethods <- computedMethods @ [(keyExpr, parameters, defaultStmts @ body)]
         else
+        // Check for private field/method
+        let isPrivate = match peek state with TPrivateIdent _ -> true | _ -> false
+        let privateSymId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
         let methodName =
+            if isPrivate then "__private__"  // dummy, not used
+            else
             match advance state with
             | TIdent name -> name
             | TString name -> name
@@ -1862,9 +1917,9 @@ and private parseClassBody state className =
             | _ -> failwith "Expected method name in class body"
         // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
         let (actualName, isGetter, isSetter) =
-            if (methodName = "get" || methodName = "set") && (match peek state with TIdent _ | TLParen -> false | _ -> false) then
+            if not isPrivate && (methodName = "get" || methodName = "set") && (match peek state with TIdent _ | TLParen -> false | _ -> false) then
                 (methodName, false, false)
-            elif (methodName = "get" || methodName = "set") && (match peek state with TIdent _ -> true | _ -> false) then
+            elif not isPrivate && (methodName = "get" || methodName = "set") && (match peek state with TIdent _ -> true | _ -> false) then
                 let propName = match advance state with TIdent n -> n | _ -> ""
                 (propName, methodName = "get", methodName = "set")
             else
@@ -1880,10 +1935,14 @@ and private parseClassBody state className =
                 else
                     ignore (matchTok state TSemi) // optional semicolon
                     EUndefined
-            if isStatic then
-                staticFields <- staticFields @ [(actualName, value)]
-            else
-                instanceFields <- instanceFields @ [(actualName, value)]
+            match privateSymId with
+            | Some id ->
+                privateInstanceFields <- privateInstanceFields @ [(id, value)]
+            | None ->
+                if isStatic then
+                    staticFields <- staticFields @ [(actualName, value)]
+                else
+                    instanceFields <- instanceFields @ [(actualName, value)]
         else
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
@@ -1894,7 +1953,13 @@ and private parseClassBody state className =
             elif isStatic then
                 staticMethods <- staticMethods @ [(actualName, false, false, isAsync, parameters', body')]
             else
-                methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
+                match privateSymId with
+                | Some id ->
+                    // Private method: emit as computed-key field initialized to function
+                    let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
+                    privateInstanceFields <- privateInstanceFields @ [(id, funcExpr)]
+                | None ->
+                    methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
 
     expect state TRBrace
 
@@ -1983,7 +2048,11 @@ and private parseClassBody state className =
     let instanceFieldInits =
         instanceFields |> List.map (fun (name, value) ->
             SExpr(EAssign(EProperty(EThis, name), value)))
-    let fullBody = instanceFieldInits @ constructorBody'
+    // Private field initializers: this[EPrivateSymbol(id)] = value (symbol-keyed)
+    let privateFieldInits =
+        privateInstanceFields |> List.map (fun (id, value) ->
+            SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
+    let fullBody = instanceFieldInits @ privateFieldInits @ constructorBody'
 
     // Rewrite super references in method bodies for child classes
     let rewriteSuperInBody body =
@@ -2111,8 +2180,22 @@ and private parseClassBody state className =
         staticFields |> List.map (fun (name, value) ->
             SExpr(EAssign(EProperty(EVar className, name), value)))
 
+    // Emit SPrivateSymbolDecl for each private field in this class
+    let privateSymbolDecls =
+        privateSymbolMap |> Map.toList |> List.map (fun (_name, id) ->
+            SPrivateSymbolDecl id)
+
+    // Pop private scope
+    match privateSymbolStack with
+    | outer :: rest ->
+        privateSymbolMap <- outer
+        privateSymbolStack <- rest
+    | [] ->
+        privateSymbolMap <- Map.empty
+
     let allStmts =
-        [SFunction(className, constructorParams, fullBody)]
+        privateSymbolDecls
+        @ [SFunction(className, constructorParams, fullBody)]
         @ inheritStmts
         @ protoMethodStmts
         @ staticStmts
@@ -2120,7 +2203,7 @@ and private parseClassBody state className =
 
     match allStmts with
     | [single] -> single
-    | _ -> SBlock(allStmts)
+    | _ -> SSeq(allStmts)
 
 let parse (input: string) : Program =
     let tokens = Lexer.tokenize input

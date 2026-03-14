@@ -19,6 +19,7 @@ type Token =
     | TAsync | TAwait  // async/await
     | TYield  // generators
     | TClass | TExtends | TSuper | TStatic  // classes
+    | TPrivateIdent of string  // #privateField
     | TInstanceOf | TDelete  // instanceof, delete
     | TImport | TExport | TFrom | TAs  // ES modules
     // Operators
@@ -548,11 +549,18 @@ let nextToken state : TokenInfo =
                 advance state |> ignore
                 if not (atEnd state) then advance state |> ignore
                 TIdent("\\")
-            | '#' | '@' ->
-                // Hash/at characters: may appear inside regex literals (re-lexed later by parser).
-                // Consume as dummy identifiers to avoid crashing the lexer pass.
+            | '#' ->
                 advance state |> ignore
-                TIdent(string c)
+                if not (atEnd state) && (System.Char.IsLetter(peek state) || peek state = '_') then
+                    let startPos = state.Pos
+                    while not (atEnd state) && (System.Char.IsLetterOrDigit(peek state) || peek state = '_') do
+                        advance state |> ignore
+                    TPrivateIdent(state.Input.Substring(startPos, state.Pos - startPos))
+                else
+                    TIdent("#")
+            | '@' ->
+                advance state |> ignore
+                TIdent("@")
             | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 
         { Token = token; Line = line; Column = column }

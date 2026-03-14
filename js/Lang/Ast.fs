@@ -76,6 +76,8 @@ and Expr =
     | ERegex of string * string  // /pattern/flags
     // Builtin call (only available in prelude via $ syntax)
     | EBuiltinCall of string * Expr list  // $name(args) → calls registered builtin
+    // Private class field symbol reference (unique int ID per #field per class)
+    | EPrivateSymbol of int
 
 /// Statement AST
 and Stmt =
@@ -127,6 +129,8 @@ and Stmt =
     | SImport of ImportClause * string           // import { ... } from "path"
     | SExport of ExportClause                    // export ...
     | SExportDefault of Expr                     // export default expr
+    // Private class field symbol declaration (JsToHL creates Id.gen var holding Symbol())
+    | SPrivateSymbolDecl of int
 
 /// Import clause variants
 and ImportClause =
@@ -217,6 +221,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | EComma exprs -> exprs |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | ERegex _ -> Set.empty
     | EBuiltinCall(_, args) -> args |> List.map exprFreeVars |> List.fold Set.union Set.empty
+    | EPrivateSymbol _ -> Set.empty
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with
@@ -298,6 +303,7 @@ and stmtFreeVars (stmt: Stmt) : string list =
     | SExport(ExportFrom _) -> []
     | SExport(ExportAllFrom _) -> []
     | SExportDefault e -> exprFreeVars e |> Set.toList
+    | SPrivateSymbolDecl _ -> []
 
 /// Rewrite $name calls to EBuiltinCall nodes (prelude-only AST pass)
 /// Converts ECall(EVar "$name", args) → EBuiltinCall("name", args)
@@ -365,7 +371,7 @@ let rec private rewriteExpr (expr: Expr) : Expr =
     | ESpread e -> ESpread(rewriteExpr e)
     | EComma exprs -> EComma(exprs |> List.map rewriteExpr)
     | EBuiltinCall(name, args) -> EBuiltinCall(name, args |> List.map rewriteExpr)
-    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ -> expr
+    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ | EPrivateSymbol _ -> expr
 
 and private rewriteStmt (stmt: Stmt) : Stmt =
     match stmt with

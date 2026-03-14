@@ -242,6 +242,10 @@ let private fresh (ctx: CompileCtx) (prefix: string) : Ident =
     ctx.FreshCounter.Value <- ctx.FreshCounter.Value + 1
     Id.gen (sprintf "%s_%d" prefix ctx.FreshCounter.Value)
 
+/// Private field symbol materialization: EPrivateSymbol(id) → Id.gen variable
+/// The symbol is created by a SPrivateSymbolDecl statement at class level.
+let private privateSymbolIdents = System.Collections.Generic.Dictionary<int, Ident>()
+
 /// Heap-tagged values (tag=000, non-zero) are not GC-stable as compile-time constants.
 let private isGcStableGlobalConst (value: int64) : bool =
     value = 0L || ((value &&& 7L) <> 0L)
@@ -824,6 +828,17 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let pre = compiledArgs |> List.collect snd
         let argExprs = compiledArgs |> List.map fst
         (HL.Builtin(name, argExprs), pre)
+
+    | EPrivateSymbol id ->
+        let ident =
+            match privateSymbolIdents.TryGetValue(id) with
+            | true, existing -> existing
+            | false, _ ->
+                // Lazily create ident — may be referenced before SPrivateSymbolDecl runs (hoisting)
+                let newIdent = fresh ctx "ps"
+                privateSymbolIdents.[id] <- newIdent
+                newIdent
+        (HL.Var ident, [])
 
 // ============================================================================
 // Binary Operator Compilation
@@ -2976,6 +2991,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SImport _ -> HL.seqList []
     | SExport(ExportDecl inner) -> compileStmt ctx inner
     | SExport _ -> HL.seqList []
+    | SPrivateSymbolDecl _ ->
+        // Symbol creation is handled by HL.Let bindings at the program top level
+        HL.seqList []
+
     | SExportDefault expr ->
         let (v, pre) = compileExpr ctx expr
         HL.seqList (pre @ [HL.Set(Id.src"default", v)])
@@ -3179,7 +3198,7 @@ and private preRegisterShapesStmt (shapes: ShapeRegistryAdapter) (stmt: Stmt) : 
     | SExport(ExportDecl inner) -> preRegisterShapesStmt shapes inner
     | SExport _ -> ()
     | SExportDefault e -> preRegisterShapesExpr shapes e
-    | SImport _ -> ()
+    | SImport _ | SPrivateSymbolDecl _ -> ()
 
 // ============================================================================
 // Program Compilation (Entry Points)
@@ -3200,6 +3219,9 @@ let getFuncExprJsName (label: string) : string option =
 /// Compile JS program to IR Module (functions + main)
 let compileProgramToIR (program: Program) : HL.Module =
     let ctx = makeCtx ()
+
+    // Clear private symbol idents from previous compilations
+    privateSymbolIdents.Clear()
 
     // Pre-register shapes from all object literals
     let shapes = ShapeRegistryAdapter()
@@ -3251,6 +3273,18 @@ let compileProgramToIR (program: Program) : HL.Module =
     // Without this, `let x; function f() { x; }` reads x from globalThis (undefined)
     // instead of capturing the local x binding.
     let ctx = { ctx with DeclaredVars = declaredVars; GlobalVarNames = globalVarNames; FunctionScopeVars = topLetConst }
+
+    // Pre-create idents for all private symbol declarations (must happen before
+    // hoisted functions are compiled, since they may reference EPrivateSymbol)
+    let rec collectPrivateSymbolDecls stmts =
+        for stmt in stmts do
+            match stmt with
+            | SPrivateSymbolDecl id ->
+                if not (privateSymbolIdents.ContainsKey(id)) then
+                    privateSymbolIdents.[id] <- fresh ctx "ps"
+            | SBlock ss | SSeq ss -> collectPrivateSymbolDecls ss
+            | _ -> ()
+    collectPrivateSymbolDecls program
 
     // Compile function declarations
     let funcInitCode = funcStmts |> List.map (compileStmt ctx)
@@ -3321,13 +3355,19 @@ let compileProgramToIR (program: Program) : HL.Module =
     let withGlobalHoists =
         if globalVarHoistCode.IsEmpty then withVarHoists
         else HL.seqList(globalVarHoistCode @ [withVarHoists])
+    // Wrap with HL.Let bindings for private field symbols (initialized via symbol_alloc builtin)
+    let withPrivateSymbols =
+        privateSymbolIdents |> Seq.fold (fun acc kv ->
+            HL.Let([kv.Value], HL.Builtin("symbol_alloc", [HL.Const 0L]), acc)
+        ) withGlobalHoists
     // Declare globalThis once at function top — GC forwards this stack slot automatically
     let withGlobalThisDecl =
-        HL.Let([Id.gen "globalThis"], HL.Builtin("load_global_this", []), withGlobalHoists)
+        HL.Let([Id.gen "globalThis"], HL.Builtin("load_global_this", []), withPrivateSymbols)
     { HL.Main = withGlobalThisDecl }
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
 let compileProgram (program: Program) : HL.Expr =
+    privateSymbolIdents.Clear()
     let ctx = makeCtx ()
     let declaredVars = collectAllDeclaredNames program
     let topLetConst = collectDirectLetConst program |> Set.ofList
