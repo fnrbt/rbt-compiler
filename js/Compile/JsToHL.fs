@@ -1761,7 +1761,10 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     let allParams = thisParam :: (cleanParms |> List.map Id.src)
 
     // Record param count for the function.
-    let funcName = match name with Some n -> Id.src n | None -> fresh ctx "anon"
+    // Named function expressions need a distinct internal binder. Using the source
+    // name directly here makes the function's self-name collide with an outer
+    // variable of the same name in shapes like `var f = function f() {}`.
+    let funcName = match name with Some n -> fresh ctx n | None -> fresh ctx "anon"
     let funcLabel = Id.toLabel funcName
 
     ctx.FunctionParamCounts.[funcLabel] <- cleanParms.Length
@@ -3133,6 +3136,9 @@ let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry
     let shapes = ShapeRegistryAdapter(shapeRegistry)
     let ctx = makeCtx shapes
 
+    // Generated function labels restart from a fresh counter on each compile, so
+    // this name table must not leak across sequential page-script compilations.
+    funcExprJsNames.Clear()
     // Clear private symbol idents from previous compilations
     privateSymbolIdents.Clear()
 

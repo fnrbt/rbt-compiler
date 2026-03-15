@@ -28,6 +28,14 @@ let mutable private privateSymbolMap: Map<string, int> = Map.empty
 /// Stack of private symbol maps for nested classes
 let mutable private privateSymbolStack: Map<string, int> list = []
 
+let resetParserState () =
+    destructTmpCounter <- 0
+    forOfTmpCounter <- 0
+    optionalChainCounter <- 0
+    privateScopeCounter <- 0
+    privateSymbolMap <- Map.empty
+    privateSymbolStack <- []
+
 let private getOrCreatePrivateSymbol (name: string) : int =
     match Map.tryFind name privateSymbolMap with
     | Some id -> id
@@ -2206,6 +2214,7 @@ and private parseClassBody state className =
     | _ -> SSeq(allStmts)
 
 let parse (input: string) : Program =
+    resetParserState ()
     let tokens = Lexer.tokenize input
     let state = createWithInput tokens input
     manyUntil state TEof (fun state -> parseStmt state)

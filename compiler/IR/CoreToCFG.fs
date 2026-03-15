@@ -445,6 +445,77 @@ let rec private maxMakeClosureCapsTerm (names: Set<Ident>) (t: C.Term) : int =
         max fMax (maxMakeClosureCapsTerm names b)
     | _ -> 0
 
+let private blocksContainEnvGet (blocks: CoreBlock list) : bool =
+    blocks
+    |> List.exists (fun b ->
+        b.Stmts
+        |> List.exists (function
+            | SLet(_, EEnvGet _) -> true
+            | _ -> false))
+
+let private formatCoreExpr (e: C.Expr) : string =
+    match e with
+    | C.EVar v -> sprintf "EVar(%s)" (Ident.toLabel v)
+    | C.EEnvGet slot -> sprintf "EEnvGet(%d)" slot
+    | C.EFuncAddr f -> sprintf "EFuncAddr(%s)" (Ident.toLabel f)
+    | C.EMakeClosure(f, caps) -> sprintf "EMakeClosure(%s,%d caps)" (Ident.toLabel f) caps.Length
+    | C.ECall(C.EFuncAddr f, args) -> sprintf "ECall(EFuncAddr(%s),%d args)" (Ident.toLabel f) args.Length
+    | C.ECall(_, args) -> sprintf "ECall(%d args)" args.Length
+    | C.EClosureCall(_, args) -> sprintf "EClosureCall(%d args)" args.Length
+    | C.EJsPropGet(_, p) -> sprintf "EJsPropGet(%s)" p
+    | C.EICGet(_, _, _) -> "EICGet"
+    | C.EBuiltin(name, args) -> sprintf "EBuiltin(%s,%d args)" name args.Length
+    | C.EIntrinsic(_, args) -> sprintf "EIntrinsic(%d args)" args.Length
+    | C.EPrim(_, args) -> sprintf "EPrim(%d args)" args.Length
+    | C.EJsPrim(_, args) -> sprintf "EJsPrim(%d args)" args.Length
+    | C.EJsNewObject props -> sprintf "EJsNewObject(%d props)" props.Length
+    | C.EJsNewArray elems -> sprintf "EJsNewArray(%d elems)" elems.Length
+    | C.ELoad(_, _) -> "ELoad"
+    | C.EAllocBox _ -> "EAllocBox"
+    | C.ELoadBox _ -> "ELoadBox"
+    | C.EJsPropGetDyn(_, _) -> "EJsPropGetDyn"
+    | C.EJsArrayGet(_, _) -> "EJsArrayGet"
+    | C.ELit n -> sprintf "ELit(%d)" n
+    | C.EFloat _ -> "EFloat"
+    | C.EString s -> sprintf "EString(%d)" s.Length
+    | C.EBool b -> sprintf "EBool(%b)" b
+    | C.ENull -> "ENull"
+    | C.EUndefined -> "EUndefined"
+
+let private formatCoreStmt (s: C.Stmt) : string =
+    match s with
+    | C.SLet(v, e) -> sprintf "SLet(%s,%s)" (Ident.toLabel v) (formatCoreExpr e)
+    | C.SSet(v, e) -> sprintf "SSet(%s,%s)" (Ident.toLabel v) (formatCoreExpr e)
+    | C.SDo e -> sprintf "SDo(%s)" (formatCoreExpr e)
+    | C.SStore(_, _, v) -> sprintf "SStore(%s)" (formatCoreExpr v)
+    | C.SJsPropSet(_, p, v) -> sprintf "SJsPropSet(%s,%s)" p (formatCoreExpr v)
+    | C.SJsPropSetDyn(_, _, v) -> sprintf "SJsPropSetDyn(%s)" (formatCoreExpr v)
+    | C.SJsArraySet(_, _, v) -> sprintf "SJsArraySet(%s)" (formatCoreExpr v)
+    | C.SStoreBox(_, v) -> sprintf "SStoreBox(%s)" (formatCoreExpr v)
+
+let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
+    let rec loop term =
+        match term with
+        | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> ()
+        | C.TSeq(stmts, next) ->
+            for s in stmts do
+                match s with
+                | C.SLet(_, C.EEnvGet _)
+                | C.SSet(_, C.EEnvGet _)
+                | C.SDo(C.EEnvGet _) ->
+                    eprintfn "%s %s" prefix (formatCoreStmt s)
+                | _ -> ()
+            loop next
+        | C.TSeqTerm(t1, t2) -> loop t1; loop t2
+        | C.TIf(_, thn, els) -> loop thn; loop els
+        | C.TBlock body | C.TLoop body -> loop body
+        | C.TLetRec(funs, body) ->
+            for f in funs do loop f.Body
+            loop body
+        | C.TTry(body, _, handler) -> loop body; loop handler
+        | C.TAwait(_, _, _, cont) | C.TYield(_, _, _, cont) -> loop cont
+    loop t
+
 /// Collect all EMakeClosure target names in a Core.Expr
 let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
@@ -1036,14 +1107,10 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let allInlineLifted = capturableInline
         let capturableInline : C.FunDef list = []
 
-        // Merge all lambda-lifted functions.
-        // Include capturableExtractable: these have free vars but aren't directly called,
-        // so they can't use inline dispatch. Lambda-lifting passes captures as extra params,
-        // ensuring the free vars are available when compiled as separate functions.
-        // (Without this, they'd be compiled as separate functions with EVar references
-        // to outer-scope variables that aren't defined in the extracted function.)
-        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted @ allInlineLifted @ capturableExtractable
-        let capturableExtractable : C.FunDef list = []
+        // Merge lambda-lifted functions that are called directly from compiled code.
+        // capturableExtractable functions are compiled separately below because they are
+        // reached via closures and still need env-based capture access.
+        let lambdaLifted = cyclicLifted @ extraLambdaLifted @ restLifted @ allInlineLifted
         // Lambda-lifted functions: extract as standalone with captures as extra params
         let lambdaLiftedRenames =
             lambdaLifted |> List.fold (fun acc (f: C.FunDef) ->
@@ -1081,10 +1148,17 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             }
             let result = convertTerm innerCtx renamedBody
             let _ = innerBb.Finish(THalt result)
+            let blocks = innerBb.GetBlocks()
+            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") (f.Params @ captures))) then
+                eprintfn "[coretocfg-diag] site=lambdaLifted orig=%s name=%s params=%A captures=%A envget=%b"
+                    (Ident.toLabel f.Name) (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (captures |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
+                if Ident.toLabel uniqueName = "b$949" then
+                    eprintfn "[coretocfg-diag] lambdaLifted-body=%A" renamedBody
+                dumpCoreTermEnvGetStmts "[coretocfg-diag] lambdaLifted-core-envget" renamedBody
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = f.Params @ captures
-                Blocks = innerBb.GetBlocks()
+                Blocks = blocks
                 Entry = entryId
                 CaptureCount = captures.Length
             })
@@ -1142,10 +1216,13 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             }
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
+            let blocks = innerBb.GetBlocks()
+            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+                eprintfn "[coretocfg-diag] site=extractable name=%s params=%A envget=%b" (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = f.Params
-                Blocks = innerBb.GetBlocks()
+                Blocks = blocks
                 Entry = entryId
                 CaptureCount = 0
             })
@@ -1190,6 +1267,12 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let entryId = innerBb.CurrentBlockId
             // Emit EEnvGet loads for extra captures at entry
             let extraCaps = match Map.tryFind f.Name capExtExtraCaps with Some c -> c | None -> []
+            let paramsWithEnv =
+                if List.isEmpty extraCaps then f.Params
+                else
+                    match f.Params with
+                    | thisParam :: rest -> thisParam :: Ident.gen "env" :: rest
+                    | [] -> [Ident.gen "env"]
             if not extraCaps.IsEmpty then
                 for i, c in List.indexed extraCaps do
                     innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
@@ -1208,10 +1291,13 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             }
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
+            let blocks = innerBb.GetBlocks()
+            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") paramsWithEnv)) then
+                eprintfn "[coretocfg-diag] site=capturableExtractable name=%s params=%A extraCaps=%A envget=%b" (Ident.toLabel uniqueName) (paramsWithEnv |> List.map Ident.toLabel) (extraCaps |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
-                Params = f.Params
-                Blocks = innerBb.GetBlocks()
+                Params = paramsWithEnv
+                Blocks = blocks
                 Entry = entryId
                 CaptureCount = 0
             })
@@ -1383,9 +1469,12 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     }
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
+    let blocks = bb.GetBlocks()
+    if Ident.toLabel f.Name = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+        eprintfn "[coretocfg-diag] site=convertFunction name=%s params=%A envget=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
     { Name = f.Name
       Params = f.Params
-      Blocks = bb.GetBlocks()
+      Blocks = blocks
       Entry = entryId
       CaptureCount = 0 }
 
