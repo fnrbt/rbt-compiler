@@ -540,7 +540,7 @@ let nextToken state : TokenInfo =
                     if peek state = '=' then
                         advance state |> ignore; TQuestionQuestionAssign
                     else TQuestionQuestion
-                elif peek state = '.' then
+                elif peek state = '.' && not (isDigit (peekNext state)) then
                     advance state |> ignore; TQuestionDot
                 else TQuestion
             | '\\' ->

@@ -3139,6 +3139,9 @@ let testLevel50() =
     test "opt chain null" "var o = {a: null}; o?.a?.b" "undefined"
     // Optional chaining - undefined root
     test "opt chain undef" "var o = undefined; o?.a?.b" "undefined"
+    // Minified ternary with decimal literals must not lex as optional chaining
+    test "ternary decimal no optchain" "var x = true; x?.5:.25" "0.5"
+    test "ternary decimal no optchain false" "var x = false; x?.5:.25" "0.25"
     // Nested object construction
     test "nested obj build" "function make(x) { return {inner: {val: x * 2}}; } make(5).inner.val + make(3).inner.val" "16"
     // Array of objects

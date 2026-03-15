@@ -324,6 +324,15 @@ let getThrowWithUnwindLastChain () = Marshal.ReadInt64(throwWithUnwindCountBuf +
 let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
 let mutable private twuSiteCounter = 0
 
+let resetTypeErrorDiagnostics () =
+    typeErrorDiagCount <- 0
+    typeErrorAbortCount <- 0
+    Marshal.WriteInt64(typeErrorDiagBuf, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
+    Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
+    Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
+    for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 8), 0L)
+
 /// fn_apply builtin address (for calling getter functions from IC accessor path)
 let mutable private fnApplyAddr : int64 = 0L
 let setFnApply (addr: int64) = fnApplyAddr <- addr

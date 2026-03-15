@@ -104,16 +104,22 @@ let setPropNameStringCache (cache: System.Collections.Generic.Dictionary<string,
 let syncShapeTable () =
     let allShapes = Js.Object.Shape.registry.AllShapes()
     let heap = Js.Runtime.Heap.get()
-    // First pass: count total entries needed (shapes + overflow blocks)
-    let mutable totalEntries = List.length allShapes
+    let nextCounter = int Js.Object.Shape.registry.NextCounter
+    let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
+    // Shape descriptors are indexed by shapeId >>> 8, not by registry cardinality.
+    // Reserve shape-table space above the highest allocated/reserved shape index, then
+    // place compile-time overflow blocks after that reserved prefix.
+    let baseEntries = max nextCounter currentCount
+    // First pass: count total entries needed (reserved shape slots + overflow blocks)
+    let mutable totalEntries = baseEntries
     for shape in allShapes do
         let propCount = shape.PropertyMap |> Seq.length
         if propCount > MaxPropsPerBlock then
             // Need (propCount - 1) / MaxPropsPerBlock overflow blocks
             totalEntries <- totalEntries + (propCount - 1) / MaxPropsPerBlock
     ensureShapeCapacity totalEntries
-    // Track the next free overflow entry index (starts after all shape entries)
-    let mutable overflowIdx = List.length allShapes
+    // Track the next free overflow entry index (starts after reserved shape entries)
+    let mutable overflowIdx = baseEntries
     for shape in allShapes do
         let tableIndex = shape.Id >>> 8
         if tableIndex >= 0L then
@@ -185,8 +191,6 @@ let syncShapeTable () =
     // ShapeCount must be at least nextCounter (highest managed index + 1) so JIT
     // builtins allocate new shapes beyond all managed shapes.
     writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
-    let nextCounter = int Js.Object.Shape.registry.NextCounter
-    let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
     let newCount = max nextCounter (max totalEntries currentCount)
     writeCtx(int ContextOffsets.ShapeCount) (nativeint newCount)
 
