@@ -19,6 +19,12 @@ open Js.IR.Ident
 module C = Js.IR.Core
 
 let private traceCC = System.Environment.GetEnvironmentVariable("TRACE_CC") <> null
+let private traceCCTiming = System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING") <> null
+let private ccTimingThresholdMs =
+    match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING_MS")) with
+    | true, ms when ms >= 0 -> ms
+    | _ -> 50
+let private simpleEscapingSingletonCache = System.Collections.Generic.Dictionary<struct(Ident * C.Var list), C.FunDef>()
 
 // ============================================================================
 // Fresh name generator
@@ -104,6 +110,60 @@ let rec private containsEnvGetTerm (t: C.Term) : bool =
     | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) ->
         containsEnvGetExpr e || containsEnvGetTerm k
 
+let private containsNestedLetRecTerm (t: C.Term) : bool =
+    let work = System.Collections.Generic.Stack<C.Term>()
+    work.Push(t)
+    let mutable found = false
+    while not found && work.Count > 0 do
+        match work.Pop() with
+        | C.THalt _ -> ()
+        | C.TSeq(_, term) -> work.Push(term)
+        | C.TSeqTerm(t1, t2) ->
+            work.Push(t2)
+            work.Push(t1)
+        | C.TIf(_, thn, els) ->
+            work.Push(els)
+            work.Push(thn)
+        | C.TBlock body | C.TLoop body -> work.Push(body)
+        | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> ()
+        | C.TLetRec(funs, body) ->
+            found <- true
+            work.Push(body)
+            for f in funs do work.Push(f.Body)
+        | C.TTry(body, _, handler) ->
+            work.Push(handler)
+            work.Push(body)
+        | C.TAwait(_, _, _, k) | C.TYield(_, _, _, k) ->
+            work.Push(k)
+    found
+
+let private termNodeCount (t: C.Term) : int =
+    let work = System.Collections.Generic.Stack<C.Term>()
+    work.Push(t)
+    let mutable count = 0
+    while work.Count > 0 do
+        count <- count + 1
+        match work.Pop() with
+        | C.THalt _ -> ()
+        | C.TSeq(_, term) -> work.Push(term)
+        | C.TSeqTerm(t1, t2) ->
+            work.Push(t2)
+            work.Push(t1)
+        | C.TIf(_, thn, els) ->
+            work.Push(els)
+            work.Push(thn)
+        | C.TBlock body | C.TLoop body -> work.Push(body)
+        | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> ()
+        | C.TLetRec(funs, body) ->
+            work.Push(body)
+            for f in funs do work.Push(f.Body)
+        | C.TTry(body, _, handler) ->
+            work.Push(handler)
+            work.Push(body)
+        | C.TAwait(_, _, _, k) | C.TYield(_, _, _, k) ->
+            work.Push(k)
+    count
+
 let private freeVarsStmt (s: C.Stmt) : Set<C.Var> * Set<C.Var> =
     match s with
     | C.SLet(v, e) -> (freeVarsExpr e, Set.singleton v)
@@ -145,10 +205,26 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
             free <- Set.union free (Set.difference sfree bound)
             bound <- Set.union bound sdefined
         Set.union free (Set.difference (freeVarsTerm term) bound)
-    | C.TSeqTerm(t1, t2) ->
-        // Bindings from t1 carry forward to t2 (shared scope)
-        let t1defined = definedVarsTerm t1
-        Set.union (freeVarsTerm t1) (Set.difference (freeVarsTerm t2) t1defined)
+    | C.TSeqTerm _ ->
+        // Iterative processing avoids quadratic recomputation of definedVarsTerm on
+        // long cons-shaped sequence chains.
+        let parts = ResizeArray<C.Term>()
+        let mutable cur = t
+        let mutable looping = true
+        while looping do
+            match cur with
+            | C.TSeqTerm(t1, t2) ->
+                parts.Add(t1)
+                cur <- t2
+            | _ ->
+                parts.Add(cur)
+                looping <- false
+        let mutable free = Set.empty
+        let mutable defined = Set.empty
+        for part in parts do
+            free <- Set.union free (Set.difference (freeVarsTerm part) defined)
+            defined <- Set.union defined (definedVarsTerm part)
+        free
     | C.TIf(cond, thn, els) ->
         Set.unionMany [freeVarsExpr cond; freeVarsTerm thn; freeVarsTerm els]
     | C.TBlock body | C.TLoop body -> freeVarsTerm body
@@ -694,6 +770,53 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     | C.SJsArraySet(arr, idx, v) -> C.SJsArraySet(rewriteExpr ctx arr, rewriteExpr ctx idx, rewriteExpr ctx v)
     | C.SStoreBox(b, v) -> C.SStoreBox(rewriteExpr ctx b, rewriteExpr ctx v)
 
+/// Fast-path rewrite for escaping singleton wrappers with no captures/boxes/env state.
+/// In this shape, closure conversion only needs to:
+/// - rewrite self references to the closure/env object
+/// - thread env through self-recursive direct calls
+/// - recursively process nested TLetRec groups
+/// Everything else can remain structurally unchanged.
+let rec private rewriteSelfOnlyExpr (selfName: Ident) (e: C.Expr) : C.Expr =
+    match e with
+    | C.EVar v when v = selfName -> C.EVar envIdent
+    | C.EFuncAddr name when name = selfName -> C.EVar envIdent
+    | C.EPrim(op, args) -> C.EPrim(op, args |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.ELoad(w, ptr) -> C.ELoad(w, rewriteSelfOnlyExpr selfName ptr)
+    | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteSelfOnlyExpr selfName obj, prop)
+    | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteSelfOnlyExpr selfName obj, rewriteSelfOnlyExpr selfName key)
+    | C.EJsArrayGet(arr, idx) -> C.EJsArrayGet(rewriteSelfOnlyExpr selfName arr, rewriteSelfOnlyExpr selfName idx)
+    | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EJsNewObject props -> C.EJsNewObject(props |> List.map (fun (k, v) -> (k, rewriteSelfOnlyExpr selfName v)))
+    | C.EICGet(obj, h, ic) -> C.EICGet(rewriteSelfOnlyExpr selfName obj, h, ic)
+    | C.ECall(C.EFuncAddr name, args) when name = selfName ->
+        let args' = args |> List.map (rewriteSelfOnlyExpr selfName)
+        match args' with
+        | thisArg :: rest -> C.ECall(C.EFuncAddr name, thisArg :: C.EVar envIdent :: rest)
+        | [] -> C.ECall(C.EFuncAddr name, [C.EVar envIdent])
+    | C.ECall(f, args) -> C.ECall(rewriteSelfOnlyExpr selfName f, args |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EClosureCall(clo, args) ->
+        C.EClosureCall(rewriteSelfOnlyExpr selfName clo, args |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EBuiltin(name, args) -> C.EBuiltin(name, args |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map (rewriteSelfOnlyExpr selfName))
+    | C.EAllocBox e -> C.EAllocBox(rewriteSelfOnlyExpr selfName e)
+    | C.ELoadBox e -> C.ELoadBox(rewriteSelfOnlyExpr selfName e)
+    | _ -> e
+
+let private rewriteSelfOnlyStmt (selfName: Ident) (s: C.Stmt) : C.Stmt =
+    match s with
+    | C.SLet(v, e) -> C.SLet(v, rewriteSelfOnlyExpr selfName e)
+    | C.SSet(v, e) -> C.SSet(v, rewriteSelfOnlyExpr selfName e)
+    | C.SDo e -> C.SDo(rewriteSelfOnlyExpr selfName e)
+    | C.SStore(w, ptr, v) -> C.SStore(w, rewriteSelfOnlyExpr selfName ptr, rewriteSelfOnlyExpr selfName v)
+    | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(rewriteSelfOnlyExpr selfName obj, prop, rewriteSelfOnlyExpr selfName v)
+    | C.SJsPropSetDyn(obj, key, v) ->
+        C.SJsPropSetDyn(rewriteSelfOnlyExpr selfName obj, rewriteSelfOnlyExpr selfName key, rewriteSelfOnlyExpr selfName v)
+    | C.SJsArraySet(arr, idx, v) ->
+        C.SJsArraySet(rewriteSelfOnlyExpr selfName arr, rewriteSelfOnlyExpr selfName idx, rewriteSelfOnlyExpr selfName v)
+    | C.SStoreBox(b, v) -> C.SStoreBox(rewriteSelfOnlyExpr selfName b, rewriteSelfOnlyExpr selfName v)
+
 // ============================================================================
 // Pre-replacement of EFuncAddr → EVar for outer sibling closures
 // ============================================================================
@@ -1099,11 +1222,32 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
 /// Only performs closure conversion on functions that ESCAPE (used as values).
 /// Non-escaping functions are left untouched for CoreToCFG inline dispatch.
 and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : C.Term =
+    let ccSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+    let mutable timeFree = 0L
+    let mutable timeEscape = 0L
+    let mutable timeCross = 0L
+    let mutable timeFixpoint = 0L
+    let mutable timeNested = 0L
+    let mutable timeResidualProbe = 0L
+    let mutable timeRwOther = 0L
+    let mutable timeRwClosure = 0L
+    let mutable timeBody = 0L
+    let mutable timeValidate = 0L
     let gen = ctx.Gen
     let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-    let freeVarsMap = computeFunFreeVars funs
+    let freeVarsMap =
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+        let res = computeFunFreeVars funs
+        match sw with | Some s -> timeFree <- timeFree + s.ElapsedMilliseconds | None -> ()
+        res
+    let funMutationsMap =
+        funs
+        |> List.map (fun f -> (f.Name, mutatedVarsTerm f.Body))
+        |> Map.ofList
+    let bodyMutations = mutatedVarsTerm body
     // Determine which functions escape (used as first-class values)
     let initialEscaping =
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
         let funEsc = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
         let bodyEsc = escapingAddrsTerm body
         let result = Set.intersect funcNames (Set.union funEsc bodyEsc)
@@ -1114,6 +1258,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 eprintfn "[CC-ESC] from fun bodies: %s" (fromFun |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
             if not (Set.isEmpty fromBody) then
                 eprintfn "[CC-ESC] from body: %s" (fromBody |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
+        match sw with | Some s -> timeEscape <- timeEscape + s.ElapsedMilliseconds | None -> ()
         Set.union result forcedEscaping
 
     // Nested letrecs inside an escaping function can reference outer captures via EnvVars.
@@ -1151,14 +1296,18 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // variables by value, breaking shared mutable state across function boundaries.
     // Example: IIFE capturing `count` where a nested callback does `count = count - 1`.
     let crossBoundaryPromoted =
-        funs |> List.fold (fun acc f ->
-            if Set.contains f.Name initialEscaping then acc
-            else
-                let fv = Map.find f.Name freeVarsMap
-                let bodyMuts = mutatedVarsTerm f.Body
-                if Set.isEmpty (Set.intersect fv bodyMuts) then acc
-                else Set.add f.Name acc
-        ) Set.empty
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+        let res =
+            funs |> List.fold (fun acc f ->
+                if Set.contains f.Name initialEscaping then acc
+                else
+                    let fv = Map.find f.Name freeVarsMap
+                    let bodyMuts = Map.find f.Name funMutationsMap
+                    if Set.isEmpty (Set.intersect fv bodyMuts) then acc
+                    else Set.add f.Name acc
+            ) Set.empty
+        match sw with | Some s -> timeCross <- timeCross + s.ElapsedMilliseconds | None -> ()
+        res
     let initialEscaping =
         if Set.isEmpty crossBoundaryPromoted then initialEscaping
         else
@@ -1174,8 +1323,8 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             let paramBound = Set.ofList f.Params
             let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
             let localBound = Set.union paramBound restBound
-            Set.union acc (Set.difference (mutatedVarsTerm f.Body) localBound)) Set.empty
-        let localMuts = Set.union funMuts (mutatedVarsTerm body)
+            Set.union acc (Set.difference (Map.find f.Name funMutationsMap) localBound)) Set.empty
+        let localMuts = Set.union funMuts bodyMutations
         // Include mutations from the enclosing scope so that sibling TLetRec groups
         // that capture the same variable both see it as mutated (shared mutable closure).
         let result = Set.union localMuts ctx.ScopeMutations
@@ -1205,7 +1354,11 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             if promoted = escaping then escaping  // stable
             else fixpoint promoted
 
-    let allEscaping = fixpoint initialEscaping
+    let allEscaping =
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+        let res = fixpoint initialEscaping
+        match sw with | Some s -> timeFixpoint <- timeFixpoint + s.ElapsedMilliseconds | None -> ()
+        res
 
     // Promote non-escaping functions that have NON-TAIL recursive calls AND free vars.
     // CoreToCFG's inline dispatch for capturable functions uses a shared return-address
@@ -1234,8 +1387,10 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // capturable function in this group, that function must be a module-level symbol.
     // Closure conversion achieves this by making it a proper closure.
     let nestedRefs =
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
         let bodyRefs = funcAddrsInNestedFunBodies body
         let funBodyRefs = funs |> List.fold (fun acc f -> Set.union acc (funcAddrsInNestedFunBodies f.Body)) Set.empty
+        match sw with | Some s -> timeNested <- timeNested + s.ElapsedMilliseconds | None -> ()
         Set.intersect funcNames (Set.union bodyRefs funBodyRefs)
     let allEscaping =
         if Set.isEmpty nestedRefs then allEscaping
@@ -1273,23 +1428,38 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     eprintfn "[CC] Promoting due to nested function body reference: %s" (promoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
                 fixpoint (Set.union allEscaping promoted)
 
+    let allEscaping =
+        if funs.Length <> 1 then allEscaping
+        else
+            let f = funs.Head
+            if Set.contains f.Name allEscaping then allEscaping
+            else
+                let bodyNodes = termNodeCount f.Body
+                if bodyNodes >= 5000 && containsNestedLetRecTerm f.Body then
+                    fixpoint (Set.add f.Name allEscaping)
+                else allEscaping
+
     // A function whose rewritten body still contains EEnvGet is not actually
     // lambda-liftable as a plain capture-param function. This usually comes from
     // nested closure/self-box rewriting inside the body. Promote it so closure
     // conversion gives it an env parameter explicitly.
     let residualEnvPromoted =
-        funs |> List.fold (fun acc f ->
-            if Set.contains f.Name allEscaping then acc
-            else
-                let probeCtx =
-                    { ctx with
-                        CurrentFunc = Some f.Name
-                        IsEscaping = false
-                        BoxAccum = System.Collections.Generic.Dictionary<_,_>()
-                        ScopeMutations = mutatedVarsTerm f.Body }
-                let rewrittenBody = rewriteTerm probeCtx f.Body
-                if containsEnvGetTerm rewrittenBody then Set.add f.Name acc else acc
-        ) Set.empty
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+        let res =
+            funs |> List.fold (fun acc f ->
+                if Set.contains f.Name allEscaping then acc
+                else
+                    let probeCtx =
+                        { ctx with
+                            CurrentFunc = Some f.Name
+                            IsEscaping = false
+                            BoxAccum = System.Collections.Generic.Dictionary<_,_>()
+                            ScopeMutations = Map.find f.Name funMutationsMap }
+                    let rewrittenBody = rewriteTerm probeCtx f.Body
+                    if containsEnvGetTerm rewrittenBody then Set.add f.Name acc else acc
+            ) Set.empty
+        match sw with | Some s -> timeResidualProbe <- timeResidualProbe + s.ElapsedMilliseconds | None -> ()
+        res
     let allEscaping =
         if Set.isEmpty residualEnvPromoted then allEscaping
         else
@@ -1307,7 +1477,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // If no functions need closure conversion, just recurse into bodies for nested TLetRec
     if Set.isEmpty needsClosureConversion then
         let funs' = funs |> List.map (fun f ->
-            { f with Body = rewriteTerm { ctx with BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body } f.Body })
+            { f with Body = rewriteTerm { ctx with BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap } f.Body })
         let residualEnvPromoted =
             funs'
             |> List.choose (fun f -> if containsEnvGetTerm f.Body then Some f.Name else None)
@@ -1491,13 +1661,18 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         // Rewrite "other" function bodies (non-escaping + escaping-no-capture)
         // Use allBoxedVars (not filtered by fv) because non-escaping functions may create
         // inline closures for escaping siblings that need boxed var pointers as captures.
-        let rwOther = otherFuns |> List.map (fun f ->
-            let funCtx =
-                { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body }
-            let body = rewriteTerm funCtx f.Body
-            if Ident.toLabel f.Name = "b$949" then
-                eprintfn "[cc-b949] rwOther freeVars=%A" (freeVarsTerm body |> Set.toList |> List.map Ident.toLabel)
-            { f with Body = body })
+        let rwOther =
+            let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+            let res =
+                otherFuns |> List.map (fun f ->
+                    let funCtx =
+                        { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                    let body = rewriteTerm funCtx f.Body
+                    if Ident.toLabel f.Name = "b$949" then
+                        eprintfn "[cc-b949] rwOther freeVars=%A" (freeVarsTerm body |> Set.toList |> List.map Ident.toLabel)
+                    { f with Body = body })
+            match sw with | Some s -> timeRwOther <- timeRwOther + s.ElapsedMilliseconds | None -> ()
+            res
 
         let residualEnvPromoted =
             rwOther
@@ -1527,40 +1702,163 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
 
             let rewriteClosureWithCaptures (captureList: C.Var list) =
                 let sharedEnvVars = mkSharedEnvVars captureList
+                let simpleSelfOnly =
+                    closureFuns.Length = 1
+                    && otherFuns.IsEmpty
+                    && Map.isEmpty allBoxedVars
+                    && closureBoxMap.IsEmpty
+                    && envExtractStmts.IsEmpty
+                let simpleCacheable =
+                    simpleSelfOnly
+                    && not (containsNestedLetRecTerm closureFuns.Head.Body)
+                    && Map.isEmpty ctx.EnvVars
+                    && Map.isEmpty allBoxedVars
+                    && Map.isEmpty ctx.ClosureVars
+                    && Map.isEmpty ctx.EscapingSiblingCaptures
+                    && Map.isEmpty ctx.SiblingClosureBoxSlots
+                    && Map.isEmpty ctx.SiblingClosureBoxVars
                 closureFuns |> List.map (fun f ->
-                    // Keep all boxed vars visible in closure bodies because nested rewrites can
-                    // reference sibling-box symbols even when not directly in this function's FV set.
-                    let relevantBoxedVars = allBoxedVars
-                    let envVars = sharedEnvVars
-                    // Add env as second param (after __this, before user params)
                     let newParams =
                         match f.Params with
                         | first :: rest -> first :: envIdent :: rest
                         | [] -> [envIdent]
-                    let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
                     let funCtx =
-                        { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = mutatedVarsTerm f.Body }
-                    let rewrittenBody = rewriteTerm funCtx f.Body
-                    // Extract env-captured variables into locals. Non-escaping lambda-lifted
-                    // siblings may reference these as captures. CoreToCFG passes captures
-                    // as AVar at call sites, but inside this escaping body the var was
-                    // replaced by EEnvGet. Extracting into locals makes them available
-                    // for lambda-lifted call sites (transitive capture propagation).
-                    let boxExtractStmts =
-                        envVars |> Map.toList |> List.map (fun (v, slot) ->
-                            C.SLet(v, C.EEnvGet slot))
-                    let bodyWithExtracts =
-                        if boxExtractStmts.IsEmpty then rewrittenBody
-                        else C.TSeq(boxExtractStmts, rewrittenBody)
-                    if Ident.toLabel f.Name = "b$949" then
-                        eprintfn "[cc-b949] rwClosure freeVars=%A paramsBefore=%A paramsAfter=%A"
-                            (freeVarsTerm bodyWithExtracts |> Set.toList |> List.map Ident.toLabel) (f.Params |> List.map Ident.toLabel) (newParams |> List.map Ident.toLabel)
-                    { f with
-                        Params = newParams
-                        Body = bodyWithExtracts })
+                        { bodyCtx with EnvVars = sharedEnvVars; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = Map.empty; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                    let rec rewriteFastExpr (e: C.Expr) : C.Expr =
+                        match e with
+                        | C.EVar v ->
+                            match Map.tryFind v sharedEnvVars with
+                            | Some slot -> C.EEnvGet slot
+                            | None when v = f.Name -> C.EVar envIdent
+                            | None -> e
+                        | C.EFuncAddr name when name = f.Name -> C.EVar envIdent
+                        | C.EPrim(op, args) -> C.EPrim(op, args |> List.map rewriteFastExpr)
+                        | C.EJsPrim(op, args) -> C.EJsPrim(op, args |> List.map rewriteFastExpr)
+                        | C.ELoad(w, ptr) -> C.ELoad(w, rewriteFastExpr ptr)
+                        | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteFastExpr obj, prop)
+                        | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteFastExpr obj, rewriteFastExpr key)
+                        | C.EJsArrayGet(arr, idx) -> C.EJsArrayGet(rewriteFastExpr arr, rewriteFastExpr idx)
+                        | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map rewriteFastExpr)
+                        | C.EJsNewObject props -> C.EJsNewObject(props |> List.map (fun (k, v) -> (k, rewriteFastExpr v)))
+                        | C.EICGet(obj, h, ic) -> C.EICGet(rewriteFastExpr obj, h, ic)
+                        | C.ECall(callee, args) ->
+                            let args' = args |> List.map rewriteFastExpr
+                            match callee with
+                            | C.EFuncAddr name when name = f.Name ->
+                                match args' with
+                                | thisArg :: rest -> C.ECall(C.EFuncAddr name, thisArg :: C.EVar envIdent :: rest)
+                                | [] -> C.ECall(C.EFuncAddr name, [C.EVar envIdent])
+                            | C.EFuncAddr name ->
+                                C.ECall(C.EFuncAddr name, args')
+                            | C.EVar _ ->
+                                C.EClosureCall(rewriteFastExpr callee, args')
+                            | C.ELit _ ->
+                                C.ECall(callee, args')
+                            | _ ->
+                                C.EClosureCall(rewriteFastExpr callee, args')
+                        | C.EClosureCall(clo, args) -> C.EClosureCall(rewriteFastExpr clo, args |> List.map rewriteFastExpr)
+                        | C.EBuiltin(name, args) -> C.EBuiltin(name, args |> List.map rewriteFastExpr)
+                        | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map rewriteFastExpr)
+                        | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map rewriteFastExpr)
+                        | C.EAllocBox e -> C.EAllocBox(rewriteFastExpr e)
+                        | C.ELoadBox e -> C.ELoadBox(rewriteFastExpr e)
+                        | _ -> e
+                    let rewriteFastStmt (s: C.Stmt) : C.Stmt =
+                        match s with
+                        | C.SLet(v, e) -> C.SLet(v, rewriteFastExpr e)
+                        | C.SSet(v, e) -> C.SSet(v, rewriteFastExpr e)
+                        | C.SDo e -> C.SDo(rewriteFastExpr e)
+                        | C.SStore(w, ptr, v) -> C.SStore(w, rewriteFastExpr ptr, rewriteFastExpr v)
+                        | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(rewriteFastExpr obj, prop, rewriteFastExpr v)
+                        | C.SJsPropSetDyn(obj, key, v) -> C.SJsPropSetDyn(rewriteFastExpr obj, rewriteFastExpr key, rewriteFastExpr v)
+                        | C.SJsArraySet(arr, idx, v) -> C.SJsArraySet(rewriteFastExpr arr, rewriteFastExpr idx, rewriteFastExpr v)
+                        | C.SStoreBox(b, v) -> C.SStoreBox(rewriteFastExpr b, rewriteFastExpr v)
+                    let rec rewriteFastTerm (t: C.Term) : C.Term =
+                        match t with
+                        | C.THalt e -> C.THalt(rewriteFastExpr e)
+                        | C.TSeq(stmts, term) -> C.TSeq(stmts |> List.map rewriteFastStmt, rewriteFastTerm term)
+                        | C.TSeqTerm _ ->
+                            let parts = ResizeArray<C.Term>()
+                            let mutable cur = t
+                            let mutable looping = true
+                            while looping do
+                                match cur with
+                                | C.TSeqTerm(t1, t2) ->
+                                    parts.Add(t1)
+                                    cur <- t2
+                                | _ ->
+                                    parts.Add(cur)
+                                    looping <- false
+                            let rewritten = parts |> Seq.map rewriteFastTerm |> ResizeArray
+                            let mutable result = rewritten.[rewritten.Count - 1]
+                            for i = rewritten.Count - 2 downto 0 do
+                                result <- C.TSeqTerm(rewritten.[i], result)
+                            result
+                        | C.TIf(cond, thn, els) -> C.TIf(rewriteFastExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
+                        | C.TBlock body -> C.TBlock(rewriteFastTerm body)
+                        | C.TLoop body -> C.TLoop(rewriteFastTerm body)
+                        | C.TBreak(label, vs) -> C.TBreak(label, vs |> List.map rewriteFastExpr)
+                        | C.TContinue(label, vs) -> C.TContinue(label, vs |> List.map rewriteFastExpr)
+                        | C.TReturn vs -> C.TReturn(vs |> List.map rewriteFastExpr)
+                        | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map rewriteFastExpr)
+                        | C.TLetRec(nestedFuns, nestedBody) ->
+                            let selfRef = funCtx.Gen.Fresh(Ident.name f.Name + "_self")
+                            let preReplaceMap = Map.add f.Name selfRef funCtx.ClosureVars
+                            let nestedFuns' = nestedFuns |> List.map (fun nf -> { nf with Body = preSibTerm preReplaceMap nf.Body })
+                            let nestedBody' = preSibTerm preReplaceMap nestedBody
+                            C.TSeq([C.SLet(selfRef, C.EVar envIdent)], convertLetRec funCtx nestedFuns' nestedBody')
+                        | C.TTry(body, exn, handler) -> C.TTry(rewriteFastTerm body, exn, rewriteFastTerm handler)
+                        | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteFastExpr e, ap, r, rewriteFastTerm k)
+                        | C.TYield(e, gs, r, k) -> C.TYield(rewriteFastExpr e, gs, r, rewriteFastTerm k)
+                    if simpleCacheable then
+                        let cacheKey = struct (f.Name, captureList)
+                        match simpleEscapingSingletonCache.TryGetValue(cacheKey) with
+                        | true, cached -> cached
+                        | _ ->
+                            let rewrittenBody = rewriteFastTerm f.Body
+                            let cached = { f with Params = newParams; Body = rewrittenBody }
+                            simpleEscapingSingletonCache.[cacheKey] <- cached
+                            cached
+                    elif simpleSelfOnly then
+                        { f with Params = newParams; Body = rewriteFastTerm f.Body }
+                    else
+                        // Keep all boxed vars visible in closure bodies because nested rewrites can
+                        // reference sibling-box symbols even when not directly in this function's FV set.
+                        let relevantBoxedVars = allBoxedVars
+                        let envVars = sharedEnvVars
+                        // Add env as second param (after __this, before user params)
+                        let newParams =
+                            match f.Params with
+                            | first :: rest -> first :: envIdent :: rest
+                            | [] -> [envIdent]
+                        let selfRemoved = Map.remove f.Name bodyCtx.EscapingSiblingCaptures
+                        let funCtx =
+                            { bodyCtx with EnvVars = envVars; BoxedVars = relevantBoxedVars; CurrentFunc = Some f.Name; IsEscaping = true; EscapingSiblingCaptures = selfRemoved; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
+                        let rewrittenBody = rewriteTerm funCtx f.Body
+                        // Extract env-captured variables into locals. Non-escaping lambda-lifted
+                        // siblings may reference these as captures. CoreToCFG passes captures
+                        // as AVar at call sites, but inside this escaping body the var was
+                        // replaced by EEnvGet. Extracting into locals makes them available
+                        // for lambda-lifted call sites (transitive capture propagation).
+                        let boxExtractStmts =
+                            envVars |> Map.toList |> List.map (fun (v, slot) ->
+                                C.SLet(v, C.EEnvGet slot))
+                        let bodyWithExtracts =
+                            if boxExtractStmts.IsEmpty then rewrittenBody
+                            else C.TSeq(boxExtractStmts, rewrittenBody)
+                        if Ident.toLabel f.Name = "b$949" then
+                            eprintfn "[cc-b949] rwClosure freeVars=%A paramsBefore=%A paramsAfter=%A"
+                                (freeVarsTerm bodyWithExtracts |> Set.toList |> List.map Ident.toLabel) (f.Params |> List.map Ident.toLabel) (newParams |> List.map Ident.toLabel)
+                        { f with
+                            Params = newParams
+                            Body = bodyWithExtracts })
 
             // First rewrite pass
-            let rwClosure0 = rewriteClosureWithCaptures sharedCaptureList0
+            let rwClosure0 =
+                let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+                let res = rewriteClosureWithCaptures sharedCaptureList0
+                match sw with | Some s -> timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds | None -> ()
+                res
             // Nested conversion can introduce direct references to generated box symbols.
             // If so, expand the shared capture list and rewrite once more with the final env.
             let boxSymbolSet = allBoxedVars |> Map.toList |> List.map snd |> Set.ofList
@@ -1579,9 +1877,17 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     sharedCaptureList0 @ extras
             let rwClosure =
                 if sharedCaptureList = sharedCaptureList0 then rwClosure0
-                else rewriteClosureWithCaptures sharedCaptureList
+                else
+                    let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+                    let res = rewriteClosureWithCaptures sharedCaptureList
+                    match sw with | Some s -> timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds | None -> ()
+                    res
 
-            let body' = rewriteTerm contCtx body
+            let body' =
+                let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+                let res = rewriteTerm contCtx body
+                match sw with | Some s -> timeBody <- timeBody + s.ElapsedMilliseconds | None -> ()
+                res
 
             // Emit AllocBox for each newly boxed variable
             let boxAllocStmts =
@@ -1628,11 +1934,27 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 if allBoxAllocStmts.IsEmpty then result
                 else C.TSeq(allBoxAllocStmts, result)
 
+            let swValidate = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
             validateNoStaleBoxedAccess allBoxedVars withBoxAllocs
+            match swValidate with | Some s -> timeValidate <- timeValidate + s.ElapsedMilliseconds | None -> ()
 
             // Wrap with env-extract stmts (hoists env-captured vars into locals)
-            if envExtractStmts.IsEmpty then withBoxAllocs
-            else C.TSeq(envExtractStmts, withBoxAllocs)
+            let finalResult =
+                if envExtractStmts.IsEmpty then withBoxAllocs
+                else C.TSeq(envExtractStmts, withBoxAllocs)
+            match ccSw with
+            | Some sw when sw.ElapsedMilliseconds >= int64 ccTimingThresholdMs ->
+                let sampleNames =
+                    funs
+                    |> List.truncate 8
+                    |> List.map (fun f -> Ident.toLabel f.Name)
+                    |> String.concat ", "
+                eprintfn "[cc-timing] total=%dms funs=%d escaping=%d closure=%d other=%d caps=%d boxed=%d env=%d clos=%d sib=%d sample=[%s] free=%dms escape=%dms cross=%dms fix=%dms nested=%dms residual=%dms rwOther=%dms rwClosure=%dms body=%dms validate=%dms"
+                    sw.ElapsedMilliseconds funs.Length allEscaping.Count closureFuns.Length otherFuns.Length
+                    sharedCaptureList.Length newBoxedVars.Count ctx.EnvVars.Count ctx.ClosureVars.Count ctx.EscapingSiblingCaptures.Count sampleNames
+                    timeFree timeEscape timeCross timeFixpoint timeNested timeResidualProbe timeRwOther timeRwClosure timeBody timeValidate
+            | _ -> ()
+            finalResult
 
 and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : C.Term =
     convertLetRecWithForced Set.empty ctx funs body
@@ -1642,6 +1964,7 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
 // ============================================================================
 
 let convert (m: C.Module) : C.Module =
+    simpleEscapingSingletonCache.Clear()
     let gen = FreshGen()
     let ctx = {
         BoxedVars = Map.empty

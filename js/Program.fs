@@ -197,6 +197,7 @@ let runPageScript (code: string) : JsValue =
 /// Accepts a list of JS sections that are compiled independently for speed.
 let runBridgePrelude (sections: string list) : JsValue =
     let jit = ensureJitInitialized()
+    Js.Runtime.NetRuntime.syncGlobalStoreToGlobalThis()
     let funcs =
         match cachedBridgePrelude with
         | Some cached -> cached
@@ -335,6 +336,19 @@ let runTest (name: string) (code: string) (expected: string option) =
         printfn "[ERROR] %s" ex.Message
         printfn "         Stack: %s" (ex.StackTrace.Split('\n').[0])
         false
+
+let withEnvVars (vars: (string * string option) list) (f: unit -> 'T) : 'T =
+    let saved =
+        vars
+        |> List.map (fun (name, value) ->
+            let prev = Environment.GetEnvironmentVariable(name)
+            Environment.SetEnvironmentVariable(name, defaultArg value null)
+            (name, prev))
+    try
+        f()
+    finally
+        for (name, prev) in saved do
+            Environment.SetEnvironmentVariable(name, prev)
 
 /// Level 1: Literals and basic expressions
 let testLevel1() =
@@ -3456,6 +3470,8 @@ let testLevel58() =
     test "fn factory" "function makeAdder(n) { return function(x) { return x + n; }; } var add5 = makeAdder(5); var add10 = makeAdder(10); add5(3) + ',' + add10(3)" "8,13"
     // Immediately invoked arrow-like (via function expression)
     test "closure counter" "function counter() { var n = 0; return { next: function() { n++; return n; } }; } var c = counter(); c.next(); c.next(); c.next()" "3"
+    // Named function expressions must not reuse the outer var binder.
+    test "named function expr self-name distinct" "(function(){ var Map = function Map(entries) {}; Map.prototype = {}; Map.prototype.entries = function(){}; Map.prototype.x = function(){ return this.entries(); }; return typeof Map + ',' + typeof Map.prototype.x; })()" "function,function"
     // Branch-local boxing introduced by a dead closure branch must still rewrite
     // writes in the taken branch to the shared box.
     test "boxed branch write stays visible" "function M(e){return null!==e&&'object'==typeof e;} function rp(e,t,n){return e;} function rh2(e){ let t, n = e.type, {mixins:r, extends:i}=n, {mixins:l, optionsCache:s, config:{optionMergeStrategies:o}} = e.appContext, a = s.get(n); return a ? t = a : l.length || r || i ? (t = {}, l.length && l.forEach(function(e) { rp(t, e, o, true); }), rp(t, n, o)) : t = n, M(n) && s.set(n, t), t; } var type = { render: function(){} }; var cache = new WeakMap(); cache.set(type, type); var ctx = { mixins: [], optionsCache: cache, config: { optionMergeStrategies: {} } }; var result = rh2({ type: type, appContext: ctx }); (result === type) + ',' + (ctx.optionsCache.get(type) === type)" "true,true"
@@ -3528,6 +3544,66 @@ let testLevel60() =
     test "typeof" "typeof 42 + ',' + typeof 'hi' + ',' + typeof true + ',' + typeof undefined + ',' + typeof null + ',' + typeof {}" "number,string,boolean,undefined,object,object"
 
     printfn "  Level 60: %d/%d passed" passed total
+    (passed, total)
+
+/// Level 61: Lazy compilation reachability
+let testLevel61() =
+    printfn "\n=== Level 61: Lazy compilation reachability ==="
+    let mutable passed = 0
+    let mutable total = 0
+    let test name code expected =
+        total <- total + 1
+        let ok =
+            withEnvVars
+                [ "JS_LAZY_THRESHOLD", Some "0"
+                  "JS_LAZY_USE_LOW_SNAPSHOT", Some "0" ]
+                (fun () -> runTest name code (Some expected))
+        if ok then passed <- passed + 1
+
+    test "IIFE function ref stays lazy until call" """
+        var stats = (function() {
+          function leaf() { return 41; }
+          function exported() { return leaf() + 1; }
+          return { fn: exported };
+        })();
+        var c0 = __compiledCount();
+        var fn = stats.fn;
+        var c1 = __compiledCount();
+        var result = fn();
+        var c2 = __compiledCount();
+        ((c1 - c0) === 0) + "," + ((c2 - c1) > 0) + "," + result;
+    """ "true,true,42"
+
+    test "Prototype method ref stays lazy until call" """
+        var Box = (function() {
+          function Box(v) { this.v = v; }
+          Box.prototype.get = function() { return this.v; };
+          return Box;
+        })();
+        var c0 = __compiledCount();
+        var meth = Box.prototype.get;
+        var c1 = __compiledCount();
+        var out = meth.call({ v: 7 });
+        var c2 = __compiledCount();
+        ((c1 - c0) === 0) + "," + ((c2 - c1) > 0) + "," + out;
+    """ "true,true,7"
+
+    test "Function table refs stay cold until call" """
+        var tbl = (function() {
+          function a() { return "A"; }
+          function b() { return "B"; }
+          function c() { return "C"; }
+          return { a: a, b: b, c: c };
+        })();
+        var c0 = __compiledCount();
+        var refs = [tbl.a, tbl.b, tbl.c];
+        var c1 = __compiledCount();
+        var out = refs[1]();
+        var c2 = __compiledCount();
+        ((c1 - c0) === 0) + "," + ((c2 - c1) > 0) + "," + out;
+    """ "true,true,B"
+
+    printfn "  Level 61: %d/%d passed" passed total
     (passed, total)
 
 let runAllTests() =
@@ -3769,7 +3845,7 @@ let private mainInner (args: string[]) =
             46, testLevel46; 47, testLevel47; 48, testLevel48; 49, testLevel49
             50, testLevel50; 51, testLevel51; 52, testLevel52; 53, testLevel53
             54, testLevel54; 55, testLevel55; 56, testLevel56; 57, testLevel57
-            58, testLevel58; 59, testLevel59; 60, testLevel60
+            58, testLevel58; 59, testLevel59; 60, testLevel60; 61, testLevel61
         ]
         match levelFns.TryGetValue(level) with
         | true, fn ->

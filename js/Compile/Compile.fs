@@ -816,6 +816,45 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
                 linear <- false
     calls |> Seq.toList |> Set.ofList
 
+let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
+    let calls = System.Collections.Generic.HashSet<string>()
+    let work = System.Collections.Generic.Stack<Low.Expr>()
+    work.Push(expr)
+    while work.Count > 0 do
+        let mutable cur = work.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
+            | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
+            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
+            | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
+            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
+            | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
+            | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
+                cur <- b
+            | Low.Call(_, fn, _, b) | Low.JsCall(_, fn, _, _, b) ->
+                calls.Add(fn) |> ignore
+                cur <- b
+            | Low.Case(_, thn, els) ->
+                work.Push(els)
+                cur <- thn
+            | Low.MultiLabel blocks ->
+                for (_, _, b) in blocks do work.Push(b)
+                linear <- false
+            | Low.Loop(_, _, _, body, after) ->
+                work.Push(after)
+                cur <- body
+            | Low.PushCatchFrame(_, _, body, afterBody) ->
+                work.Push(afterBody)
+                cur <- body
+            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+                linear <- false
+    calls |> Seq.toList |> Set.ofList
+
 let private lowExprNodeCount (expr: Low.Expr) : int =
     let work = System.Collections.Generic.Stack<Low.Expr>()
     let mutable count = 0
@@ -941,14 +980,14 @@ let private collectDirectCallReachableFromMain (prog: Low.Program) : Set<string>
     let funcBodies = prog.Functions |> List.map (fun f -> (f.Name, f.Body)) |> Map.ofList
     let visited = System.Collections.Generic.HashSet<string>()
     let queue = System.Collections.Generic.Queue<string>()
-    for name in collectDirectCalleesInLowExpr prog.Main do
+    for name in collectActuallyCalledLowExpr prog.Main do
         queue.Enqueue(name)
     while queue.Count > 0 do
         let name = queue.Dequeue()
         if visited.Add(name) then
             match Map.tryFind name funcBodies with
             | Some body ->
-                for callee in collectDirectCalleesInLowExpr body do
+                for callee in collectActuallyCalledLowExpr body do
                     if not (visited.Contains(callee)) then
                         queue.Enqueue(callee)
             | None -> ()
@@ -1214,12 +1253,18 @@ let private compileLazyFunction (ftIdx: int32) =
             let nameHint =
                 match ftIdxToName.TryGetValue(idx) with
                 | true, n -> n
-                | _ -> "<unknown>"
+                | _ ->
+                    match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                    | true, n -> n
+                    | _ -> "<unknown>"
             eprintfn "[lazy-callback] call=%d ftIdx=%d name=%s" lazyCallCount idx nameHint
             let rootName =
                 match ftIdxToName.TryGetValue(idx) with
                 | true, name when deferredFunctionNames.Contains(name) && not (compiledFunctions.Contains(name)) -> Some name
-                | _ -> None
+                | _ ->
+                    match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                    | true, lowName when deferredFunctionNames.Contains(lowName) && not (compiledFunctions.Contains(lowName)) -> Some lowName
+                    | _ -> None
             match rootName with
             | None ->
                 // Avoid trampoline spin when FT entry is not owned by deferred compilation.
@@ -2699,9 +2744,12 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     savedDeferredLinearityFtIndices.Clear()
     deferredFunctionNames.Clear()
     lazyCallCount <- 0
+    if lazyCompileCounterAddr <> 0n then
+        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
 
     let ftIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
-    for KeyValue(name, idx) in ftIndices do
+    let ftIndexList = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    for (name, idx) in ftIndexList do
         funcNameToFtIdx.[name] <- idx
         ftIdxToName.[idx] <- name
 
@@ -2714,17 +2762,18 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         | _ -> []
     let allBindingNames = allBindings |> List.map (fun (name, _, _, _) -> Id.toLabel name) |> Set.ofList
     let totalIrFunctions = allBindings.Length
-    let lazyThreshold = getLazyThreshold ()
+    let largeSource = source.Length >= 500_000
+    let lazyThreshold = if largeSource then 0 else getLazyThreshold ()
     let lowSnapshotRequested = useLowSnapshotLazy ()
     let strictInitReachable = useStrictInitReachable ()
-    let preseedAll = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+    let preseedAll = ftIndexList
     let lowSnapshotLazy =
-        if totalIrFunctions = 0 then false
+        if totalIrFunctions = 0 then largeSource || lazyThreshold = 0 || ftIndexList.Length > 256
         elif lowSnapshotRequested then true
         else totalIrFunctions > 256
     if not lowSnapshotRequested && lowSnapshotLazy then
-        eprintfn "[lazy] forcing lowSnapshot for large module (bindings=%d)" totalIrFunctions
-    eprintfn "[lazy] config: threshold=%d lowSnapshot=%b totalBindings=%d" lazyThreshold lowSnapshotLazy totalIrFunctions
+        eprintfn "[lazy] forcing lowSnapshot for large module (bindings=%d ft=%d)" totalIrFunctions ftIndexList.Length
+    eprintfn "[lazy] config: threshold=%d lowSnapshot=%b totalBindings=%d ft=%d largeSource=%b" lazyThreshold lowSnapshotLazy totalIrFunctions ftIndexList.Length largeSource
     let bindingCallees =
         allBindings
         |> List.map (fun (name, _, _, body) -> (Id.toLabel name, collectDirectCalleesInHLExpr body))
@@ -2758,10 +2807,19 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         if strictInitReachable then Set.union directCallReachable hlMainReachable
         else directCallReachable
     let rawDeferrableNames =
-        ftIndices
-        |> Seq.map (fun kv -> kv.Key)
-        |> Seq.filter (fun name -> Set.contains name allBindingNames && not (Set.contains name initReachable))
-        |> Set.ofSeq
+        if totalIrFunctions > 0 then
+            ftIndexList
+            |> Seq.map fst
+            |> Seq.filter (fun name -> Set.contains name allBindingNames && not (Set.contains name initReachable))
+            |> Set.ofSeq
+        else
+            match deferredLinearityFtOpt with
+            | None -> Set.empty
+            | Some deferredLinearityFt ->
+                deferredLinearityFt
+                |> Seq.filter (fun (lowName, _) -> not (Set.contains lowName initReachable))
+                |> Seq.map fst
+                |> Set.ofSeq
     let deferrableNames =
         if totalIrFunctions > 0 && rawDeferrableNames.Count = totalIrFunctions then
             Set.empty
@@ -2784,12 +2842,12 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
             lazyDeferredModules <- 0
             Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
         else
-            LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-            let addr = compileProgramToMachineCode backend jit prog
-            lazyEagerBytes <- lastMainModuleCodeSize
-            lazyDeferredBytes <- 0
-            lazyDeferredModules <- 0
-            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+        LowerToLowIR.preseedIndices <- ftIndexList
+        let addr = compileProgramToMachineCode backend jit prog
+        lazyEagerBytes <- lastMainModuleCodeSize
+        lazyDeferredBytes <- 0
+        lazyDeferredModules <- 0
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
         for name in deferrableNames do deferredFunctionNames.Add(name) |> ignore
         match deferredLowSnapshotOpt, deferredLinearityFtOpt with
@@ -2873,16 +2931,42 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                 (nameLabel, callees))
             |> Map.ofSeq
 
-        LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        let addr = compileMainOnlyModule backend jit stubbedProg
-        lazyEagerBytes <- lastMainModuleCodeSize
+        let addr =
+            match totalIrFunctions, deferredLowSnapshotOpt, deferredLinearityFtOpt with
+            | 0, Some deferredLowSnapshot, Some deferredLinearityFt ->
+                let lowFtMap = deferredLinearityFt |> Map.ofList
+                let initLowFunctions =
+                    deferredLowSnapshot.Functions
+                    |> List.filter (fun f -> Set.contains f.Name initReachable)
+                let initLowProg =
+                    { deferredLowSnapshot with Functions = initLowFunctions }
+                let (codeBase, labelOffsets, codeSize) = compileLowProgramModule jit initLowProg
+                lazyEagerBytes <- codeSize
+                for (lowName, ftIdx) in deferredLinearityFt do
+                    if Set.contains lowName initReachable then
+                        match Map.tryFind lowName labelOffsets with
+                        | Some byteOffset -> patchFuncTable ftIdx (int64 codeBase + int64 byteOffset)
+                        | None -> ()
+                codeBase
+            | _ ->
+                LowerToLowIR.preseedIndices <- ftIndexList
+                let codeBase = compileMainOnlyModule backend jit stubbedProg
+                lazyEagerBytes <- lastMainModuleCodeSize
+                codeBase
 
         if savedDeferredBodies.Count > 0 then
             let deferrableIndices =
-                ftIndices
-                |> Seq.filter (fun kv -> Set.contains kv.Key deferrableNames)
-                |> Seq.map (fun kv -> (kv.Key, kv.Value))
+                ftIndexList
+                |> Seq.filter (fun (name, _) -> Set.contains name deferrableNames)
                 |> Seq.toList
+            compileLazyStubs jit deferrableIndices |> ignore
+        elif totalIrFunctions = 0 && not (Set.isEmpty deferrableNames) then
+            let deferrableIndices =
+                match deferredLinearityFtOpt with
+                | Some deferredLinearityFt ->
+                    deferredLinearityFt
+                    |> List.filter (fun (name, _) -> Set.contains name deferrableNames)
+                | None -> []
             compileLazyStubs jit deferrableIndices |> ignore
 
         lazyJit <- Some jit
@@ -3375,21 +3459,7 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
 /// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
 /// Uses compileWithFunctions for lazy compilation support (needed for large libraries like react-dom).
 let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    // Huge third-party page bundles (e.g. YouTube player_ias) are startup-dominated.
-    // Send them through the baseline compiler so the page can make progress quickly.
-    let forceBaseline =
-        source.Length >= 500_000 &&
-        System.Environment.GetEnvironmentVariable("FORCE_OPT_PAGE_SCRIPTS") = null
-    if useBaselineJIT || forceBaseline then
-        let compileShapes = createCompileShapeRegistry ()
-        let ast = parse source
-        let prog = compileProgramToIRWithRegistry compileShapes ast
-        if forceBaseline && not useBaselineJIT then
-            eprintfn "[compile-page] forcing baseline for large script (%d chars)" source.Length
-        let addr = compileBaselineToMachineCode jit prog
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
-    else
-        compileWithFunctions jit source
+    compileWithFunctions jit source
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
