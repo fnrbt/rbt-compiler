@@ -181,6 +181,25 @@ type ShapeRegistry() =
                 shapes.Remove(id) |> ignore
             | _ -> ()
 
+    /// Drop managed shape metadata with counter >= the checkpoint while keeping
+    /// nextCounter unchanged. The native shape table remains authoritative for
+    /// any already-synced/live runtime shapes that used these ids.
+    member _.ForgetShapesFrom(targetCount: int64) =
+        let toRemove = ResizeArray<int64>()
+        for kvp in shapes do
+            let counter = kvp.Key >>> 8
+            if counter >= targetCount then
+                toRemove.Add(kvp.Key)
+        for id in toRemove do
+            match shapes.TryGetValue(id) with
+            | true, shape ->
+                match shape.Parent, shape.PropertyName with
+                | Some parent, Some propName ->
+                    parent.Transitions.Remove(propName) |> ignore
+                | _ -> ()
+                shapes.Remove(id) |> ignore
+            | _ -> ()
+
     /// Get the current counter value (next table index that would be allocated).
     /// Used by syncShapeTable to set ShapeCount correctly.
     member _.NextCounter = nextCounter

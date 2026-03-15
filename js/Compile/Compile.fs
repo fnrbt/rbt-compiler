@@ -68,7 +68,10 @@ extern nativeint private shapeTableMmap(nativeint addr, unativeint length, int p
 [<DllImport("libc", EntryPoint = "munmap", SetLastError = true)>]
 extern int private shapeTableMunmap(nativeint addr, unativeint length)
 
-let private shapeTableReservationSize = 1024L * 1024L * 1024L  // 1GB
+// Large pages like YouTube can legitimately allocate well past 262k shape-table entries
+// once compile-time overflow blocks are included. Reserve more virtual address space up
+// front; mmap-backed reservation is cheap until pages are touched.
+let private shapeTableReservationSize = 4L * 1024L * 1024L * 1024L  // 4GB
 let private shapeTableMaxEntries = int (shapeTableReservationSize / int64 ShapeDescriptorSize)
 
 let mutable private shapeCapacity = shapeTableMaxEntries
@@ -101,10 +104,10 @@ let setPropNameStringCache (cache: System.Collections.Generic.Dictionary<string,
 /// Sync all registered shapes to the shape table
 /// Must be called after compilation (when all shapes are known) and before JIT execution
 /// Handles linked blocks for shapes with >30 properties.
-let syncShapeTable () =
-    let allShapes = Js.Object.Shape.registry.AllShapes()
+let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
+    let allShapes = shapeRegistry.AllShapes()
     let heap = Js.Runtime.Heap.get()
-    let nextCounter = int Js.Object.Shape.registry.NextCounter
+    let nextCounter = int shapeRegistry.NextCounter
     let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
     // Shape descriptors are indexed by shapeId >>> 8, not by registry cardinality.
     // Reserve shape-table space above the highest allocated/reserved shape index, then
@@ -179,7 +182,7 @@ let syncShapeTable () =
                     slotInBlock <- slotInBlock + 1
     // Patch ProtoCtorShape: make 'constructor' property non-enumerable
     // (writable=1, enumerable=0, configurable=1 → flags=5, raw=5|0x80=0x85)
-    let protoCtorId = Js.Object.Shape.registry.ProtoCtorShape.Id
+    let protoCtorId = shapeRegistry.ProtoCtorShape.Id
     let protoCtorDescAddr = nativeint (shapeTableBase + (protoCtorId >>> 8) * int64 ShapeDescriptorSize)
     // constructor is the only property (index 0); SlotIndex at header(16) + NameHash(8) = offset 24
     let ctorSlotAddr = protoCtorDescAddr + 24n
@@ -2658,19 +2661,23 @@ let private useStrictInitReachable () =
     | true, v -> v <> 0
     | _ -> true
 
+/// Each compilation gets its own scratch shape registry. Runtime shape evolution
+/// lives in the native shape table for the active context; compile-time shape
+/// collection should not share mutable registry state with it.
+let private createCompileShapeRegistry () =
+    let shapeRegistry = Js.Object.Shape.ShapeRegistry()
+    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    shapeRegistry.SyncCounter(jitShapeCount)
+    shapeRegistry
+
 /// Compile JS source with functions to executable
 /// Escaping functions are deferred (lazy stubs installed) when above threshold; otherwise compiled eagerly.
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    // Sync managed shape counter with JIT runtime to prevent ID collisions.
-    // JIT builtins allocate shapes at runtime using ShapeCount; managed registry
-    // must start beyond those to avoid overwriting JIT-created shapes.
-    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
-    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
-
+    let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let ast = parse source
-    let prog = compileProgramToIR ast
-    syncShapeTable()
+    let prog = compileProgramToIRWithRegistry compileShapes ast
+    syncShapeTable compileShapes
 
     funcNameToFtIdx.Clear()
     ftIdxToName.Clear()
@@ -2712,10 +2719,6 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     let strictInitReachable = useStrictInitReachable ()
     let preseedAll = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
     let lowSnapshotLazy =
-        // Keep per-function lazy compilation by default.
-        // Disabling this falls back to HL mini-module compilation.
-        // Never build a snapshot for trivial programs (0 bindings) — the snapshot
-        // lowering allocates orphan FuncTable slots that never get patched.
         if totalIrFunctions = 0 then false
         elif lowSnapshotRequested then true
         else totalIrFunctions > 256
@@ -2751,8 +2754,6 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
             (Some deferredLowSnapshot, Some deferredLinearityFt, collectDirectCallReachableFromMain deferredLowSnapshot)
         else
             (None, None, hlMainReachable)
-    // Keep top-level initialization safe by default: never defer bindings reachable
-    // from main through HL dependency edges. Can be relaxed for large stress modules.
     let initReachable =
         if strictInitReachable then Set.union directCallReachable hlMainReachable
         else directCallReachable
@@ -2761,10 +2762,6 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         |> Seq.map (fun kv -> kv.Key)
         |> Seq.filter (fun name -> Set.contains name allBindingNames && not (Set.contains name initReachable))
         |> Set.ofSeq
-    // Safety rail: never defer every IR function in a module.
-    // If we stub all bindings, top-level initialization can observe placeholder
-    // bodies before stubs patch in (e.g. IIFE-heavy bundles). In that case,
-    // compile eagerly and keep lazy for larger mixed modules.
     let deferrableNames =
         if totalIrFunctions > 0 && rawDeferrableNames.Count = totalIrFunctions then
             Set.empty
@@ -2781,69 +2778,63 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
     if deferrableCount < lazyThreshold then
         if useBaselineJIT then
-            // Baseline JIT: single-pass compilation
             let addr = compileBaselineToMachineCode jit prog
             lazyEagerBytes <- 0
             lazyDeferredBytes <- 0
             lazyDeferredModules <- 0
             Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
         else
-        // Small program: compile everything eagerly (no trampoline overhead)
-        LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        let addr = compileProgramToMachineCode backend jit prog
-        lazyEagerBytes <- lastMainModuleCodeSize
-        lazyDeferredBytes <- 0
-        lazyDeferredModules <- 0
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+            LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
+            let addr = compileProgramToMachineCode backend jit prog
+            lazyEagerBytes <- lastMainModuleCodeSize
+            lazyDeferredBytes <- 0
+            lazyDeferredModules <- 0
+            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
         for name in deferrableNames do deferredFunctionNames.Add(name) |> ignore
         match deferredLowSnapshotOpt, deferredLinearityFtOpt with
-        | Some deferredLowSnapshot, Some deferredLinearityFt ->
-            let deferredSnapshot = { deferredLowSnapshot with Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
-            savedDeferredLowProgram <- Some deferredSnapshot
-            let (funcsByName, calleesByName) = buildDeferredCallGraph deferredSnapshot
-            savedDeferredFunctionsByName <- funcsByName
-            savedDeferredDirectCallees <- calleesByName
-            savedDeferredLinearityFtIndices.Clear()
-            savedDeferredLowNameByFtIdx.Clear()
-            for (name, idx) in deferredLinearityFt do
-                savedDeferredLinearityFtIndices.[name] <- idx
-                savedDeferredLowNameByFtIdx.[idx] <- name
-            let ftIdxByLowName = deferredLinearityFt |> Map.ofList
-            savedDeferredFunctionsByFtIdx <-
-                funcsByName
-                |> Map.toList
-                |> List.choose (fun (name, f) ->
-                    match Map.tryFind name ftIdxByLowName with
-                    | Some ftIdx -> Some (ftIdx, f)
-                    | None -> None)
-                |> Map.ofList
-            savedDeferredDirectCalleesByFtIdx <-
-                calleesByName
-                |> Map.toList
-                |> List.choose (fun (name, callees) ->
-                    match Map.tryFind name ftIdxByLowName with
-                    | None -> None
-                    | Some ftIdx ->
-                        let calleeFt =
-                            callees
-                            |> Seq.choose (fun callee -> Map.tryFind callee ftIdxByLowName)
-                            |> Set.ofSeq
-                        Some (ftIdx, calleeFt))
-                |> Map.ofList
-        | _ ->
-            // No upfront lowered snapshot: keep startup latency bounded and compile deferred
-            // functions from HL bindings when first invoked.
-            savedDeferredLowProgram <- None
-            savedDeferredFunctionsByName <- Map.empty
-            savedDeferredLowNameByFtIdx.Clear()
-            savedDeferredFunctionsByFtIdx <- Map.empty
-            savedDeferredDirectCallees <- Map.empty
-            savedDeferredDirectCalleesByFtIdx <- Map.empty
-            savedDeferredLinearityFtIndices.Clear()
+            | Some deferredLowSnapshot, Some deferredLinearityFt ->
+                let deferredSnapshot = { deferredLowSnapshot with Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
+                savedDeferredLowProgram <- Some deferredSnapshot
+                let (funcsByName, calleesByName) = buildDeferredCallGraph deferredSnapshot
+                savedDeferredFunctionsByName <- funcsByName
+                savedDeferredDirectCallees <- calleesByName
+                savedDeferredLinearityFtIndices.Clear()
+                savedDeferredLowNameByFtIdx.Clear()
+                for (name, idx) in deferredLinearityFt do
+                    savedDeferredLinearityFtIndices.[name] <- idx
+                    savedDeferredLowNameByFtIdx.[idx] <- name
+                let ftIdxByLowName = deferredLinearityFt |> Map.ofList
+                savedDeferredFunctionsByFtIdx <-
+                    funcsByName
+                    |> Map.toList
+                    |> List.choose (fun (name, f) ->
+                        match Map.tryFind name ftIdxByLowName with
+                        | Some ftIdx -> Some (ftIdx, f)
+                        | None -> None)
+                    |> Map.ofList
+                savedDeferredDirectCalleesByFtIdx <-
+                    calleesByName
+                    |> Map.toList
+                    |> List.choose (fun (name, callees) ->
+                        match Map.tryFind name ftIdxByLowName with
+                        | None -> None
+                        | Some ftIdx ->
+                            let calleeFt =
+                                callees
+                                |> Seq.choose (fun callee -> Map.tryFind callee ftIdxByLowName)
+                                |> Set.ofSeq
+                            Some (ftIdx, calleeFt))
+                    |> Map.ofList
+            | _ ->
+                savedDeferredLowProgram <- None
+                savedDeferredFunctionsByName <- Map.empty
+                savedDeferredLowNameByFtIdx.Clear()
+                savedDeferredFunctionsByFtIdx <- Map.empty
+                savedDeferredDirectCallees <- Map.empty
+                savedDeferredDirectCalleesByFtIdx <- Map.empty
+                savedDeferredLinearityFtIndices.Clear()
 
-        // Large program: defer escaping functions via lazy stubs
-        // Walk the LetRec bindings: save deferred bodies, stub them out
         let stubbedProg =
             match prog.Main with
             | HL.LetRec(bindings, body) ->
@@ -2851,10 +2842,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                 let stubbedBindings = bindings |> List.map (fun ((name, parms, rest, expr) as binding) ->
                     let nameLabel = Id.toLabel name
                     if Set.contains nameLabel deferrableNames then
-                        // Save the real body for lazy compilation
                         savedDeferredBodies.[nameLabel] <- binding
-                        // Create stub that references same free vars as original body
-                        // so closure gets correct captures (body is never executed — trampoline redirects)
                         let bodyFreeVars = HL.freeVars expr
                         let paramSet = Set.ofList parms
                         let paramSet = match rest with Some r -> Set.add r paramSet | None -> paramSet
@@ -2863,7 +2851,6 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                             captureVars |> List.fold (fun acc v -> HL.Seq(HL.Var v, acc)) (HL.Lit(HL.LInt 3L))
                         (name, parms, rest, stubBody)
                     else
-                        // Non-escaping: save for mini-module (deferred functions may direct-call these)
                         savedNonEscapingBindings.Add(binding)
                         eagerCount <- eagerCount + 1
                         binding
@@ -2872,7 +2859,6 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                     (List.length bindings) eagerCount savedDeferredBodies.Count
                 { HL.Main = HL.LetRec(stubbedBindings, body) }
             | _ ->
-                // No LetRec — nothing to defer
                 prog
 
         let deferredNameSet = deferredFunctionNames |> Seq.toList |> Set.ofList
@@ -2887,15 +2873,10 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                 (nameLabel, callees))
             |> Map.ofSeq
 
-        // Pre-seed Linearity FuncTable indices with ALL JsToHL indices so that
-        // MakeClosure uses the same FuncTable entries (both eager + deferred)
         LowerToLowIR.preseedIndices <- ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-
-        // Compile the main module (deferred function bodies are stubs, fast to compile)
         let addr = compileMainOnlyModule backend jit stubbedProg
         lazyEagerBytes <- lastMainModuleCodeSize
 
-        // Install lazy stubs for deferrable functions
         if savedDeferredBodies.Count > 0 then
             let deferrableIndices =
                 ftIndices
@@ -3327,15 +3308,18 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // RAX already has the error value
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)          // RSP = handler frame
     buf.Emit(jmpReg Reg.R8)                           // jump to catch handler
-    // Abort path: no handler found — call managed abort callback to throw .NET exception
+    // Abort path: no handler found.
+    // In non-fatal mode, do not bounce back into managed code here: very large bundles
+    // like YouTube's player can hit this path often enough that reverse P/Invoke
+    // diagnostics become the failure instead of the underlying JS/runtime bug.
     let abortPos = buf.Position
     buf.PatchInt32(patchOffset, abortPos - (patchOffset + 4))
-    // Call managed abort function that throws .NET exception (unwinds to managed caller)
-    // RDI = dummy arg (0), then call abort callback
-    buf.Emit(X64.movImm64 Reg.RDI 0UL)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.IR.LowCodeGen.typeErrorAbortCallbackAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-    // If abort somehow returns (shouldn't), restore and return
+    if Js.IR.LowCodeGen.typeErrorAbortIsFatal then
+        // Call managed abort function that throws .NET exception (unwinds to managed caller)
+        buf.Emit(X64.movImm64 Reg.RDI 0UL)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.IR.LowCodeGen.typeErrorAbortCallbackAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+    // Non-fatal path: restore and return directly.
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
@@ -3352,11 +3336,12 @@ let initTypeErrorThrow (jit: JitCompiler) =
 /// The prelude is an IIFE(globalThis) — top-level var assigns to globalThis
 /// are part of the prelude's own setup, not suppressed.
 let compilePrelude (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let ast = parse source
     let ast = Js.Lang.Ast.rewriteBuiltins ast
-    let prog = compileProgramToIR ast
-    syncShapeTable()
+    let prog = compileProgramToIRWithRegistry compileShapes ast
+    syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
@@ -3371,15 +3356,11 @@ let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncW
 /// Compile source with builtin-call rewrite enabled ($name(...) -> EBuiltinCall("name", ...)).
 /// Intended for privileged runtime shims (e.g. DOM bridge adapters), not untrusted user code.
 let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    // Sync managed shape counter with JIT runtime to prevent ID collisions.
-    // Runtime builtins (obj_set_prop) allocate shapes dynamically; managed
-    // registry must start beyond those to avoid overwriting JIT-created shapes.
-    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
-    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+    let compileShapes = createCompileShapeRegistry ()
     let sw0 = System.Diagnostics.Stopwatch.StartNew()
     let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
     let tParse = sw0.ElapsedMilliseconds
-    let prog = compileProgramToIR ast
+    let prog = compileProgramToIRWithRegistry compileShapes ast
     let tIR = sw0.ElapsedMilliseconds
     eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
     if useBaselineJIT then
@@ -3387,18 +3368,24 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
         let backend = X64Backend() :> IBackend
-        syncShapeTable()
+        syncShapeTable compileShapes
         let addr = compileProgramToMachineCode backend jit prog
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
 /// Uses compileWithFunctions for lazy compilation support (needed for large libraries like react-dom).
 let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    if useBaselineJIT then
-        let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
-        Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+    // Huge third-party page bundles (e.g. YouTube player_ias) are startup-dominated.
+    // Send them through the baseline compiler so the page can make progress quickly.
+    let forceBaseline =
+        source.Length >= 500_000 &&
+        System.Environment.GetEnvironmentVariable("FORCE_OPT_PAGE_SCRIPTS") = null
+    if useBaselineJIT || forceBaseline then
+        let compileShapes = createCompileShapeRegistry ()
         let ast = parse source
-        let prog = compileProgramToIR ast
+        let prog = compileProgramToIRWithRegistry compileShapes ast
+        if forceBaseline && not useBaselineJIT then
+            eprintfn "[compile-page] forcing baseline for large script (%d chars)" source.Length
         let addr = compileBaselineToMachineCode jit prog
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
@@ -3406,23 +3393,20 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
-    // Sync managed shape counter with JIT runtime to prevent ID collisions.
-    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
-    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+    let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let modules = Js.Compile.ModuleLoader.resolveModules entryPath
-    let prog = Js.Compile.JsToHL.compileModuleGraph modules
-    syncShapeTable()
+    let prog = Js.Compile.JsToHL.compileModuleGraphWithRegistry compileShapes modules
+    syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 /// Compile a pre-resolved module graph (from URL-based resolution)
 let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
-    let jitShapeCount = readCtx64 (int ContextOffsets.ShapeCount)
-    Js.Object.Shape.registry.SyncCounter(jitShapeCount)
+    let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
-    let prog = Js.Compile.JsToHL.compileModuleGraph modules
-    syncShapeTable()
+    let prog = Js.Compile.JsToHL.compileModuleGraphWithRegistry compileShapes modules
+    syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 

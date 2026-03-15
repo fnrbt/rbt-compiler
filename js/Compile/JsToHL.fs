@@ -136,16 +136,16 @@ let rec private collectDirectLetOnly (stmts: Stmt list) : string list =
 // Shape Registry (for IC pre-registration)
 // ============================================================================
 
-type ShapeRegistryAdapter() =
+type ShapeRegistryAdapter(registry: Js.Object.Shape.ShapeRegistry) =
     member _.GetOrCreate(slots: Map<string, int>) =
         let propNames =
             slots |> Map.toList |> List.sortBy snd |> List.map fst
-        Js.Object.Shape.registry.GetOrCreateShape(propNames) |> ignore
+        registry.GetOrCreateShape(propNames) |> ignore
 
     member _.GetOrCreateWithProto(slots: Map<string, int>) =
         let propNames =
             slots |> Map.toList |> List.sortBy snd |> List.map fst
-        Js.Object.Shape.registry.GetOrCreateShapeWithProto(propNames) |> ignore
+        registry.GetOrCreateShapeWithProto(propNames) |> ignore
 
 // ============================================================================
 // IC Data Allocator (for inline cache property gets)
@@ -269,7 +269,7 @@ let private resolveName (ctx: CompileCtx) (name: string) : Ident =
 let private getPreludeGlobals () : Map<string, int64> =
     Js.Runtime.NetRuntime.getGlobalStore()
 
-let private makeCtx () =
+let private makeCtx (shapes: ShapeRegistryAdapter) =
     { FreshCounter = ref 0
       DeclaredVars = Set.empty
       Renames = Map.empty
@@ -282,7 +282,7 @@ let private makeCtx () =
       GlobalVarNames = Set.empty
       Globals = getPreludeGlobals()
       FuncTableIndices = System.Collections.Generic.Dictionary()
-      Shapes = ShapeRegistryAdapter()
+      Shapes = shapes
       AsyncPromiseVar = None
       GeneratorStateVar = None
       FunctionParamCounts = System.Collections.Generic.Dictionary()
@@ -483,6 +483,7 @@ let private emitFollowFwd (ctx: CompileCtx) (obj: HL.Expr) : HL.Expr * HL.Expr l
 /// Emit property GET using inline cache (ICGet)
 /// Returns (resultExpr, prefixStmts) where resultExpr is the property value
 let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Expr * HL.Expr list =
+    Js.Runtime.StructuredClone.registerPropertyName prop
     let propHash = Builtins.hashPropertyName prop
     let icAddr = int64 (icDataAllocator.Allocate())
     // Store property name string at IC data offset 72 (for proxy get trap)
@@ -501,6 +502,7 @@ let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Exp
 /// Returns prefixStmts (no result value needed — sets are side effects)
 /// Checks for setter sentinel (0x7) and invokes accessor setter if detected
 let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: HL.Expr) : HL.Expr list =
+    Js.Runtime.StructuredClone.registerPropertyName prop
     let nameOffset = getPermanentPropString prop
     let tmp = fresh ctx "ps"
     let setterTmp = fresh ctx "pss"
@@ -3127,14 +3129,14 @@ let getFuncExprJsName (label: string) : string option =
     | false, _ -> None
 
 /// Compile JS program to IR Module (functions + main)
-let compileProgramToIR (program: Program) : HL.Module =
-    let ctx = makeCtx ()
+let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry) (program: Program) : HL.Module =
+    let shapes = ShapeRegistryAdapter(shapeRegistry)
+    let ctx = makeCtx shapes
 
     // Clear private symbol idents from previous compilations
     privateSymbolIdents.Clear()
 
     // Pre-register shapes from all object literals
-    let shapes = ShapeRegistryAdapter()
     program |> List.iter (preRegisterShapesStmt shapes)
 
     // Flatten top-level SBlocks/SSeqs that start with SFunction
@@ -3278,7 +3280,7 @@ let compileProgramToIR (program: Program) : HL.Module =
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
 let compileProgram (program: Program) : HL.Expr =
     privateSymbolIdents.Clear()
-    let ctx = makeCtx ()
+    let ctx = makeCtx (ShapeRegistryAdapter(Js.Object.Shape.ShapeRegistry()))
     let declaredVars = collectAllDeclaredNames program
     let topLetConst = collectDirectLetConst program |> Set.ofList
     let ctx = { ctx with DeclaredVars = Set.union declaredVars topLetConst }
@@ -3304,7 +3306,7 @@ let compileToExpr (program: Program) : HL.Expr =
 
 /// Compile to full Module
 let compileToModule (program: Program) : HL.Module =
-    compileProgramToIR program
+    compileProgramToIRWithRegistry (Js.Object.Shape.ShapeRegistry()) program
 
 // ============================================================================
 // Module Graph Compilation
@@ -3326,7 +3328,7 @@ let private exportedDeclNames (decl: Stmt) : string list =
 /// Compile a module graph (from ModuleLoader) to a single HL.Module.
 /// Each non-entry module is wrapped in an IIFE for proper scope isolation.
 /// Exports are returned as an object; imports destructure from that object.
-let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : HL.Module =
+let compileModuleGraphWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : HL.Module =
     let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList
 
     // Variable name for each module's exports object: __mod0, __mod1, etc.
@@ -3459,4 +3461,12 @@ let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : 
                 let cacheWrite = EAssign(EIndex(EVar "__esmCache", cacheKey), iife)
                 [SVar(modVar idx, Some (EBinary(Or, cacheRead, cacheWrite)))])
 
-    compileProgramToIR allStmts
+    compileProgramToIRWithRegistry shapeRegistry allStmts
+
+/// Compile JS program to IR Module with an isolated scratch shape registry.
+let compileProgramToIR (program: Program) : HL.Module =
+    compileProgramToIRWithRegistry (Js.Object.Shape.ShapeRegistry()) program
+
+/// Compile a module graph using an isolated scratch shape registry.
+let compileModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : HL.Module =
+    compileModuleGraphWithRegistry (Js.Object.Shape.ShapeRegistry()) modules
