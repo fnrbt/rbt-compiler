@@ -789,7 +789,7 @@ let mutable private installDeferredBaselineFunctionsImpl : (JitCompiler -> Js.Co
 
 /// Delegate type for the lazy compile callback from JIT stubs
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type LazyCompileDelegate = delegate of int32 -> unit
+type LazyCompileDelegate = delegate of int32 * nativeint -> unit
 
 /// JIT reference for lazy compilation callback
 let mutable private lazyJit: JitCompiler option = None
@@ -1469,7 +1469,30 @@ let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
 /// Lazy compilation callback — called from JIT stub when a deferred function is first invoked
 let mutable private lazyCallCount = 0
 
-let private compileLazyFunction (ftIdx: int32) =
+let private refreshJsCallFrameHeapPointers (framePtr: nativeint) =
+    let heapBase = nativeint (readCtx64 (int ContextOffsets.HeapBase))
+    let refreshSlot (slotPtr: nativeint) =
+        let mutable v = Marshal.ReadInt64(slotPtr)
+        if v <> 0L && (v &&& 7L) = 0L then
+            let mutable abs = heapBase + nativeint v
+            let mutable keepGoing = true
+            while keepGoing do
+                let tag = Marshal.ReadByte(abs)
+                if tag = 7uy then
+                    let moved = int64 (Marshal.ReadInt32(abs + 4n))
+                    Marshal.WriteInt64(slotPtr, moved)
+                    v <- moved
+                    abs <- heapBase + nativeint moved
+                else
+                    keepGoing <- false
+    // JsCall frame layout at framePtr:
+    // [0] retaddr, [8] thisArg, [16] argCount, [24] env, [32] arg0 ...
+    refreshSlot (framePtr + 8n)
+    let argCount = Marshal.ReadInt64(framePtr + 16n)
+    for i in 0L .. argCount - 1L do
+        refreshSlot (framePtr + 24n + nativeint (i * 8L))
+
+let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
     try
         lazyCallCount <- lazyCallCount + 1
         let idx = int ftIdx
@@ -1778,6 +1801,8 @@ let private compileLazyFunction (ftIdx: int32) =
                     let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
                     writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
 
+                    refreshJsCallFrameHeapPointers framePtr
+
                     // Update native counter
                     Marshal.WriteInt64(lazyCompileCounterAddr, int64 (max compiledFunctions.Count compiledFtIndices.Count))
     with ex ->
@@ -1833,10 +1858,14 @@ let private compileLazyStubs (jit: JitCompiler) (deferrableIndices: (string * in
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
     buf.Emit(andImm32 Reg.RAX 15)
     buf.Emit(subRegReg Reg.RSP Reg.RAX)
+    // Pass original JsCall frame pointer as second arg in RSI.
+    // RBX holds RSP after six pushes, so the original call frame starts at RBX + 48.
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addImm32 Reg.RSI 48)
     // movabs rax, <callback_addr>
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(lazyCallbackDelegate)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    // call rax                 — compileLazyFunction(ftIdx in edi)
+    // call rax                 — compileLazyFunction(ftIdx in edi, framePtr in rsi)
     buf.Emit(X64.callReg Reg.RAX)
     // mov rsp, rbx             — restore stack
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
@@ -2735,18 +2764,6 @@ let registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryD
     domTernaryDelegates <- callback :: domTernaryDelegates
     registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
 
-let private followForwardingValForArrayBuiltin (bits: int32) : int32 =
-    if bits = 0 || (bits &&& 7) <> 0 then bits
-    else
-        let heapBase = Js.Runtime.Heap.get().FromSpaceBase()
-        let mutable absPtr = heapBase + nativeint bits
-        let mutable tag = Marshal.ReadByte(absPtr)
-        while tag = 7uy do
-            let nextOff = Marshal.ReadInt32(absPtr + 4n)
-            absPtr <- heapBase + nativeint nextOff
-            tag <- Marshal.ReadByte(absPtr)
-        int32 (absPtr - heapBase)
-
 let private tryDecodeArrayIndexForBuiltin (bits: int32) : int option =
     if Js.Value.Tagged.isSmi bits then
         Some (Js.Value.Tagged.smiValue bits)
@@ -2757,23 +2774,23 @@ let private tryDecodeArrayIndexForBuiltin (bits: int32) : int option =
         None
 
 let private getArrayAbsAndLenForBuiltin (arrBits: int32) : nativeint * int =
-    let arrBits = followForwardingValForArrayBuiltin arrBits
     if not (Js.Value.Tagged.isHeap arrBits) || Js.Value.Tagged.readHeapTagVal arrBits <> Js.Value.Tagged.HeapTag.Array then
         0n, 0
     else
         let absPtr = nativeint (Js.Value.Tagged.heapAbsolute arrBits)
-        let packed = Marshal.ReadInt32(absPtr)
-        let len = int (uint32 packed >>> 16)
+        let header = Marshal.ReadInt32(absPtr)
+        let len = (header >>> 16) &&& 0xFFFF
         absPtr, len
 
 let private allocExtendedArrayForBuiltin (oldAbs: nativeint) (oldLen: int) (newIndex: int) (valueBits: int32) : unit =
     let newLen = newIndex + 1
     let newCap = max 8 (newLen * 2)
     let newAbs = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
-    let packed = int (0x04u ||| (0x42u <<< 8) ||| (uint32 newLen <<< 16))
-    Marshal.WriteInt32(newAbs, packed)
-    let companion = if oldAbs <> 0n then Marshal.ReadInt32(oldAbs + 4n) else 0
-    Marshal.WriteInt32(newAbs + 4n, companion)
+    let header = int32 (4L ||| (0x42L <<< 8) ||| (int64 newLen <<< 16))
+    Marshal.WriteInt32(newAbs, header)
+    let oldCompanion =
+        if oldAbs <> 0n then Marshal.ReadInt32(oldAbs + 4n) else 0
+    Marshal.WriteInt32(newAbs + 4n, oldCompanion)
     for i in 0 .. newCap - 1 do
         Marshal.WriteInt32(newAbs + nativeint (8 + i * 4), Js.Value.Tagged.jsUndefined)
     for i in 0 .. oldLen - 1 do
@@ -2799,7 +2816,7 @@ let registerArrayAccessBuiltins (jit: JitCompiler) =
             | Some idx when idx >= 0 ->
                 let absPtr, len = getArrayAbsAndLenForBuiltin arrBits
                 if absPtr <> 0n && idx < len then
-                    int64 (Marshal.ReadInt32(absPtr + nativeint (8 + idx * 4)))
+                    uint64 (uint32 (Marshal.ReadInt32(absPtr + nativeint (8 + idx * 4)))) |> int64
                 else
                     int64 Js.Value.Tagged.jsUndefined
             | _ ->
@@ -2817,9 +2834,9 @@ let registerArrayAccessBuiltins (jit: JitCompiler) =
                         Marshal.WriteInt32(absPtr + nativeint (8 + idx * 4), valueBits)
                     else
                         allocExtendedArrayForBuiltin absPtr len idx valueBits
-                int64 valueBits
+                uint64 (uint32 valueBits) |> int64
             | _ ->
-                int64 valueBits))
+                uint64 (uint32 valueBits) |> int64))
 
 // ============================================================================
 // Float-to-String Managed Trampoline (ECMA-262 Number::toString)
@@ -3246,6 +3263,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     let allBindingNames = allBindings |> List.map (fun (name, _, _, _) -> Id.toLabel name) |> Set.ofList
     let totalIrFunctions = allBindings.Length
     let largeSource = source.Length >= 500_000
+    let useBaselineForThisSource = useBaselineJIT || largeSource
     let lazyThreshold = if largeSource then 0 else getLazyThreshold ()
     let lowSnapshotRequested = useLowSnapshotLazy ()
     let strictInitReachable = useStrictInitReachable ()
@@ -3256,6 +3274,8 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         else totalIrFunctions > 256
     if not lowSnapshotRequested && lowSnapshotLazy then
         eprintfn "[lazy] forcing lowSnapshot for large module (bindings=%d ft=%d)" totalIrFunctions ftIndexList.Length
+    if largeSource && not useBaselineJIT then
+        eprintfn "[lazy] forcing baseline mode for large source (%d chars)" source.Length
     eprintfn "[lazy] config: threshold=%d lowSnapshot=%b totalBindings=%d ft=%d largeSource=%b" lazyThreshold lowSnapshotLazy totalIrFunctions ftIndexList.Length largeSource
     let bindingCallees =
         allBindings
@@ -3277,9 +3297,9 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     savedAllHlDirectCallees <- bindingCallees
     savedAllHlDeps <- bindingDeps
     let hlMainReachable = collectHLReachableFromMain prog.Main bindingDeps allBindingNames
-    let baselineNeedsSmallReachability = useBaselineJIT && lowSnapshotLazy && not largeSource
+    let baselineNeedsSmallReachability = useBaselineForThisSource && lowSnapshotLazy && not largeSource
     let deferredLowSnapshotOpt, deferredLinearityFtOpt, deferredCfgSnapshotOpt, deferredCfgFtOpt, directCallReachable =
-        if lowSnapshotLazy && (not useBaselineJIT || baselineNeedsSmallReachability) then
+        if lowSnapshotLazy && (not useBaselineForThisSource || baselineNeedsSmallReachability) then
             let swSnapshot = System.Diagnostics.Stopwatch.StartNew()
             if totalIrFunctions = 0 then
                 eprintfn "[lazy] building cfg snapshot..."
@@ -3342,7 +3362,8 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
     eprintfn "[lazy] threshold=%d total=%d eager=%d deferrable=%d lowReachable=%d hlReachable=%d initReachable=%d strictInit=%b (funcTable=%d)"
         lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count hlMainReachable.Count initReachable.Count strictInitReachable ftIndices.Count
 
-    if useBaselineJIT && lowSnapshotLazy then
+    if useBaselineForThisSource && lowSnapshotLazy then
+        registerArrayAccessBuiltins jit
         let (codeBase, pending) = compileBaselineMainOnlyToMachineCode jit prog
         lazyEagerBytes <- 0
         lazyDeferredBytes <- 0
@@ -3387,7 +3408,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         lazyJit <- Some jit
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(codeBase)
     elif deferrableCount < lazyThreshold then
-        if useBaselineJIT then
+        if useBaselineForThisSource then
             let addr = compileBaselineToMachineCode jit prog
             lazyEagerBytes <- 0
             lazyDeferredBytes <- 0

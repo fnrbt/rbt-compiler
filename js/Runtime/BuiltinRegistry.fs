@@ -43,7 +43,6 @@ let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
 
-
 // ============================================================================
 // MethodInfo Extraction
 // ============================================================================
@@ -145,6 +144,8 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi }
         builtinsByName <- Map.add name builtin builtinsByName
         mi |> Option.iter (fun m -> builtinsByMethod.[m] <- builtin)
+        if System.Environment.GetEnvironmentVariable("JS_DEBUG_BUILTIN_ADDRS") <> null then
+            eprintfn "[builtins] %s(%d) @ 0x%X" name pars.Length addr
     eprintfn "[builtins] compiled %d builtins in %dms" deduped.Length sw.ElapsedMilliseconds
     pendingBuiltins.Clear()
 

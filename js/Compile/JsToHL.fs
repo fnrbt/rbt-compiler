@@ -535,6 +535,17 @@ let private emitKeyToString (ctx: CompileCtx) (key: HL.Expr) : HL.Expr * HL.Expr
     let strKey = fresh ctx "skey"
     (HL.Var strKey, [HL.Set(strKey, HL.Builtin("to_string", [key]))])
 
+let private tryLiteralIndexKey (key: HL.Expr) : int64 option =
+    match key with
+    | HL.Lit(HL.LInt n) when n >= 0L -> Some n
+    | HL.Lit(HL.LFloat f) when System.Double.IsFinite(f) && f >= 0.0 && f = System.Math.Truncate(f) -> Some(int64 f)
+    | _ -> None
+
+let private tryLiteralIndexExpr (expr: Expr) : int64 option =
+    match expr with
+    | ENumber n when canBeSmi n && n >= 0.0 && n = System.Math.Truncate(n) -> Some(int64 n)
+    | _ -> None
+
 /// Emit dynamic property GET using obj_get_by_name builtin
 /// Checks for proxy/accessor sentinel (0x7) and dispatches via invoke_accessor_getter
 /// Throws TypeError if obj is null or undefined (matching spec behavior)
@@ -549,17 +560,26 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
-    let (strKey, keyPre) = emitKeyToString ctx key
-    (HL.Var valTmp, keyPre @
-     [HL.Set(objTmp, obj)
-      // Throw TypeError if null or undefined
-      HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
-      // Normal path
-      HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; strKey]))
-      HL.Set(valTmp,
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
-              HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
-              HL.Var tmp))])
+    match tryLiteralIndexKey key with
+    | Some n ->
+        let propKey = HL.Lit(HL.LInt n)
+        (HL.Var valTmp,
+         [HL.Set(objTmp, obj)
+          HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
+          HL.Set(tmp, HL.JsPropGetDyn(HL.Var objTmp, propKey))
+          HL.Set(valTmp, HL.Var tmp)])
+    | None ->
+        let (strKey, keyPre) = emitKeyToString ctx key
+        (HL.Var valTmp, keyPre @
+         [HL.Set(objTmp, obj)
+          // Throw TypeError if null or undefined
+          HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
+          // Normal path
+          HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; strKey]))
+          HL.Set(valTmp,
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
+                  HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
+                  HL.Var tmp))])
 
 /// Emit dynamic property SET using obj_set_prop builtin
 /// Checks for setter sentinel (0x7) and invokes accessor setter if detected
@@ -573,14 +593,22 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
-    let (strKey, keyPre) = emitKeyToString ctx key
-    keyPre @ [HL.Set(objTmp, obj)
-              HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
-              HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value]))
-              HL.Set(setterTmp,
-                HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
-                      HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
-                      HL.Const 3L))]
+    match tryLiteralIndexKey key with
+    | Some n ->
+        let propKey = HL.Lit(HL.LInt n)
+        [HL.Set(objTmp, obj)
+         HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
+         HL.Set(tmp, HL.JsPropSetDyn(HL.Var objTmp, propKey, value))
+         HL.Set(setterTmp, HL.Const 3L)]
+    | None ->
+        let (strKey, keyPre) = emitKeyToString ctx key
+        keyPre @ [HL.Set(objTmp, obj)
+                  HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
+                  HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value]))
+                  HL.Set(setterTmp,
+                    HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
+                          HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
+                          HL.Const 3L))]
 
 /// Read a global variable from globalThis via IC
 let private emitGlobalVarRead (ctx: CompileCtx) (name: string) : HL.Expr * HL.Expr list =
@@ -686,10 +714,15 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             let (v, vpre) = emitPropGet ctx (HL.Var aTmp) s
             (v, pre1 @ [HL.Set(aTmp, a)] @ vpre)
         | _ ->
-            let (i, pre2) = compileExpr ctx idx
-            let iTmp = fresh ctx "ii"
-            let (v, vpre) = emitPropGetDyn ctx (HL.Var aTmp) (HL.Var iTmp)
-            (v, pre1 @ pre2 @ [HL.Set(aTmp, a); HL.Set(iTmp, i)] @ vpre)
+            match tryLiteralIndexExpr idx with
+            | Some n ->
+                let (v, vpre) = emitPropGetDyn ctx (HL.Var aTmp) (HL.Lit(HL.LInt n))
+                (v, pre1 @ [HL.Set(aTmp, a)] @ vpre)
+            | None ->
+                let (i, pre2) = compileExpr ctx idx
+                let iTmp = fresh ctx "ii"
+                let (v, vpre) = emitPropGetDyn ctx (HL.Var aTmp) (HL.Var iTmp)
+                (v, pre1 @ pre2 @ [HL.Set(aTmp, a); HL.Set(iTmp, i)] @ vpre)
 
     // --- Assignment ---
     | EAssign(target, value) -> compileAssign ctx target value
@@ -1765,17 +1798,37 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
     // Index call: obj[expr](args)
     | EIndex(obj, idx) ->
         let (o, opre) = compileExpr ctx obj
-        let objTmp = fresh ctx "obj"
-        let methodTmp = fresh ctx "method"
-        let (argExprs, argsPre) = compileArgsSequential ctx args
-        let resultTmp = fresh ctx "call"
         let (i, ipre) = compileExpr ctx idx
-        let (mExpr, mPre) = emitPropGetDyn ctx (HL.Var objTmp) i
-        (HL.Var resultTmp, opre @ ipre @ [
-            HL.Set(objTmp, o)
-        ] @ mPre @ [
-            HL.Set(methodTmp, mExpr)
-        ] @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
+        let objTmp = fresh ctx "obj"
+        let idxTmp = fresh ctx "idx"
+        let methodTmp = fresh ctx "method"
+        let thisTmp = fresh ctx "thisv"
+        let resultTmp = fresh ctx "call"
+        let (mExpr, mPre) = emitPropGetDyn ctx (HL.Var objTmp) (HL.Var idxTmp)
+        if hasSpread then
+            let (argsArr, argsPre) = buildSpreadArgs ctx args
+            (HL.Var resultTmp,
+                opre @ ipre @ [
+                    HL.Set(objTmp, o)
+                    HL.Set(idxTmp, i)
+                ] @ mPre @ [
+                    HL.Set(methodTmp, mExpr)
+                    HL.Set(thisTmp, HL.Var objTmp)
+                ] @ argsPre @ [
+                    HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var thisTmp; argsArr]))
+                ])
+        else
+            let (argExprs, argsPre) = compileArgsSequential ctx args
+            (HL.Var resultTmp,
+                opre @ ipre @ [
+                    HL.Set(objTmp, o)
+                    HL.Set(idxTmp, i)
+                ] @ mPre @ [
+                    HL.Set(methodTmp, mExpr)
+                    HL.Set(thisTmp, HL.Var objTmp)
+                ] @ argsPre @ [
+                    HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var thisTmp] @ argExprs))
+                ])
 
     // General call: expr(args) → call with globalThis as __this (sloppy mode)
     | _ ->

@@ -63,6 +63,9 @@ type CompileCtx = {
 
 let emptyCtx = { TypeEnv = Map.empty; LocalFuncs = Set.empty; FuncFreeVars = Map.empty }
 
+let private zext32To64 (expr: HL.Expr) =
+    HL.Op(IAnd W64, [expr; HL.Lit (HL.LInt 0xFFFFFFFFL)])
+
 // ============================================================================
 // JsVal/HeapVal Pattern Matching Helpers
 // ============================================================================
@@ -1042,10 +1045,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Op(IShr W64, [signExt; HL.Lit (HL.LInt 3L)]), retTy, env')
 
     // toAbsolute: (offset: int32) -> int64 = offset + heapBase
-    // 32-bit value zero-extends in register, then 64-bit add with HeapBase
+    // Offsets are logically 32-bit even if a spilled vreg carries stale high bits.
     | Call(None, mi, [arg]) when mi.Name = "toAbsolute" ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
+        (HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // toOffset: (absPtr: int64) -> int32 = absPtr - heapBase
     | Call(None, mi, [arg]) when mi.Name = "toOffset" ->
@@ -1075,7 +1078,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Str.open_: int64 → int64 (heap offset → absolute pointer)
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Str" ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
+        (HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // Str.length: int64 → int64 (upper 16 bits of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Str" ->
@@ -1391,14 +1394,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Arr" ->
         let (argImp, _, env') = compileExpr env arg
         let absVar = "__ao_a"
-        let absExpr = HL.Op(IAdd W64, [argImp; HL.Builtin("HeapBase", [])])
+        let absExpr = HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])])
         // Loop to follow forwarding chain: while tag==7, read forwarding offset at +4
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Eq), [HL.Load(W8, HL.Var (Ident.gen absVar)); HL.Lit(HL.LInt 7L)]),
                 HL.Seq(
                     HL.Set(Ident.gen absVar,
                         HL.Op(IAdd W64, [
-                            HL.Load(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen absVar); HL.Lit(HL.LInt 4L)]));
+                            zext32To64 (HL.Load(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen absVar); HL.Lit(HL.LInt 4L)])));
                             HL.Builtin("HeapBase", [])])),
                     HL.Continue 0),
                 HL.Break(0, []))

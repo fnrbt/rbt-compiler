@@ -232,14 +232,13 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
         addr <- addr - 8L
     gcLog "[GC] Phase1: scanned %d stack slots, forwarded %d compressed + %d absolute" stackSlotCount stackForwardCount stackAbsCount
 
-    // --- Phase 1b: Log stale pointers on stack (diagnostic only) ---
-    // NOTE: We do NOT sanitize (overwrite) stale-looking values. Conservative stack
-    // scanning cannot distinguish real pointers from integers that happen to look like
-    // heap offsets. Overwriting them corrupts non-pointer locals (e.g. loop counters,
-    // return values) and causes incorrect program behavior. The forwarding pointers
-    // installed in Phase 1 are sufficient — any real pointer that Phase 1 missed is
-    // likely a false positive (header validation rejected it).
+    // --- Phase 1b: Finish stack rewrites for definite forwarding-pointer matches ---
+    // Conservative stack scanning cannot safely rewrite arbitrary "pointer-looking"
+    // integers. But if a slot points at an object base whose header is the explicit
+    // forwarding marker for the current collection, that slot is definitely stale and
+    // can be rewritten precisely.
     let mutable staleStackCount = 0
+    let mutable staleStackAbsCount = 0
     let mutable checkAddr = stackTop - 8L
     while checkAddr >= stackBottom do
         let slot = Marshal.ReadInt64(nativeint checkAddr)
@@ -250,15 +249,35 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
             let absPtr = heapBase + lower
             if absPtr >= youngFromBase && absPtr < allocPtr then
                 let hdr = Marshal.ReadInt32(nativeint absPtr)
-                let magic = (hdr >>> 8) &&& 0xFF
-                if magic = 0x42 || hdr = ForwardingMarker then
+                if hdr = ForwardingMarker then
+                    let newVal = int64 (Marshal.ReadInt32(nativeint absPtr + 4n))
+                    Marshal.WriteInt64(nativeint checkAddr, newVal &&& 0xFFFFFFFFL)
                     staleStackCount <- staleStackCount + 1
                     if staleStackCount <= 10 then
                         let stackOff = stackTop - checkAddr
-                        gcLog "[GC] STALE STACK at offset %d (addr=0x%X): val=0x%X (hdr=0x%08X)" stackOff checkAddr lower hdr
+                        gcLog "[GC] REWRITE STACK at offset %d (addr=0x%X): 0x%X -> 0x%X" stackOff checkAddr lower newVal
+        elif upper <> 0L && slot >= youngFromBase && slot < allocPtr then
+            let offset = slot - heapBase
+            let mutable probeOffset = offset &&& ~~~7L
+            let mutable foundBase = -1L
+            let mutable probeCount = 0
+            while foundBase < 0L && probeCount < 64 && probeOffset >= 0L do
+                let probeAbs = heapBase + probeOffset
+                let probeHeader = Marshal.ReadInt32(nativeint probeAbs)
+                if probeHeader = ForwardingMarker then
+                    foundBase <- probeOffset
+                else
+                    probeOffset <- probeOffset - 8L
+                    probeCount <- probeCount + 1
+            if foundBase >= 0L then
+                let fieldOffset = offset - foundBase
+                let newCompressed = int64 (Marshal.ReadInt32(nativeint (heapBase + foundBase) + 4n))
+                let newAbsAddr = heapBase + newCompressed + fieldOffset
+                Marshal.WriteInt64(nativeint checkAddr, newAbsAddr)
+                staleStackAbsCount <- staleStackAbsCount + 1
         checkAddr <- checkAddr - 8L
-    if staleStackCount > 0 then
-        gcLog "[GC] Phase1b: %d stale compressed pointers on stack (not sanitized)" staleStackCount
+    if staleStackCount > 0 || staleStackAbsCount > 0 then
+        gcLog "[GC] Phase1b: rewrote %d compressed + %d absolute stale stack pointers" staleStackCount staleStackAbsCount
 
     // --- Phase 2: Scan context roots ---
     // globalThis (32-bit tagged Val at offset 136)
@@ -468,27 +487,6 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
     gcLog "[GC #%d] done: survived=%d bytes" gcCount survived
 
     survived
-
-/// Forward a compressed pointer using forwarding pointers in old from-space (now to-space).
-/// After GC flip, old from-space becomes to-space; forwarding pointers are still there.
-/// Returns the forwarded compressed pointer, or the original if not forwarded.
-let forwardCompressedPtr (compressed: int64) : int64 =
-    if compressed = 0L || (compressed &&& 7L) <> 0L then compressed  // null or non-heap
-    else
-        let heapBase = readCtx64 (int ContextOffsets.HeapBase)
-        let absPtr = heapBase + compressed
-        // Check if this object is in the current to-space (= old from-space where forwarding ptrs live)
-        let toBase = readCtx64 (int ContextOffsets.YoungToBase)
-        let toSize = readCtx64 (int ContextOffsets.YoungSize)
-        if absPtr >= toBase && absPtr < toBase + toSize then
-            // Read header — if it's a forwarding marker, read the new compressed pointer
-            let header = Marshal.ReadInt32(nativeint absPtr)
-            if header = ForwardingMarker then
-                int64 (Marshal.ReadInt32(nativeint absPtr + 4n))
-            else
-                compressed  // Not forwarded
-        else
-            compressed  // Not in old from-space, no forwarding needed
 
 /// Address of the managed GC entry point (set during init)
 let mutable gcEntryPointAddr : int64 = 0L

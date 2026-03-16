@@ -81,8 +81,6 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initDynImport jit
         // Register minimal DOM bridge builtin(s) used by browser script execution.
         Js.Compile.Compile.initDomBridge jit
-        if Js.Compile.Compile.useBaselineJIT then
-            Js.Compile.Compile.registerArrayAccessBuiltins jit
         // Register real Date.now() — overrides the placeholder from BuiltinRegistry
         Js.Compile.Compile.registerDomBuiltin1 jit "date_now"
             (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->
@@ -3878,6 +3876,14 @@ let private mainInner (args: string[]) =
         eprintfn "Parsed %d statements" (List.length ast)
         let ir = Js.Compile.JsToHL.compileProgramToIR ast
         eprintfn "IR compiled (functions in LetRec within Main)"
+        0
+    elif args.Length > 1 && args.[0] = "--print-hl" then
+        // Parse file and print full HighLang IR for frontend debugging.
+        let filePath = args.[1]
+        let code = System.IO.File.ReadAllText(filePath)
+        let ast = Js.Lang.Parser.parse code
+        let ir = Js.Compile.JsToHL.compileProgramToIR ast
+        printfn "%s" (Js.IR.HighLang.prettyPrint ir.Main)
         0
     elif args.Length > 1 && args.[0] = "--compile" then
         // Compile-only mode: initialize JIT + compile file but don't run it
