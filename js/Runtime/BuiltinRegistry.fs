@@ -694,7 +694,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else 0L
                 else 0L
             if index < 0L then 3
-            else Arr.get (Arr.open_ arr) index
+            else
+                let a = Arr.open_ arr
+                load32i (a + 8L + index * 4L)
         @>
 
         // Set element in array (idx is Smi-encoded)
@@ -728,7 +730,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let len = Arr.length a
                 if i < len then
                     // In-bounds write: safe, slot is already allocated
-                    Arr.set a i value
+                    store32i (a + 8L + i * 4L) value |> ignore
                 else
                     // Extension write: check for collision like method_arr_push
                     let writePos = a + 8L + i * 4L
@@ -741,13 +743,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
                         let mutable ci = 0L
                         while ci < len do
-                            Arr.set newArr ci (Arr.get a ci)
+                            store32i (newArr + 8L + ci * 4L) (load32i (a + 8L + ci * 4L)) |> ignore
                             ci <- ci + 1L
                         // Zero gap between old length and new index (undefined sentinel = 3)
                         while ci < i do
                             store32i (newArr + 8L + ci * 4L) 3 |> ignore
                             ci <- ci + 1L
-                        Arr.set newArr i value
+                        store32i (newArr + 8L + i * 4L) value |> ignore
                         Arr.setLength newArr newLen
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
@@ -762,7 +764,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         while zi < i do
                             store32i (a + 8L + zi * 4L) 3 |> ignore
                             zi <- zi + 1L
-                        Arr.set a i value
+                        store32i (a + 8L + i * 4L) value |> ignore
                         Arr.setLength a (i + 1L)
                         Arr.finish a |> ignore
             value

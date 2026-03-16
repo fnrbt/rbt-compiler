@@ -79,6 +79,7 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
         Js.Runtime.Gc.initGcFields (heap.FromSpaceBase()) heap.SpaceSize
         Js.Runtime.Context.initConsoleOutput()
+        Js.Compile.Compile.registerArrayAccessBuiltins jit
         // Run prelude (already compiled, just execute on this heap)
         Js.Runtime.NetRuntime.initGlobalThis() |> ignore
         Js.Runtime.Prelude.load jit

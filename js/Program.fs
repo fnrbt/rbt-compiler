@@ -81,6 +81,7 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initDynImport jit
         // Register minimal DOM bridge builtin(s) used by browser script execution.
         Js.Compile.Compile.initDomBridge jit
+        Js.Compile.Compile.registerArrayAccessBuiltins jit
         // Register real Date.now() — overrides the placeholder from BuiltinRegistry
         Js.Compile.Compile.registerDomBuiltin1 jit "date_now"
             (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->
@@ -3034,6 +3035,8 @@ let testLevel47() =
     // Error constructor tests
     test "Error name" "new Error('x').name" "Error"
     test "Error message" "new Error('x').message" "x"
+    test "Error call message" "Error('x').message" "x"
+    test "TypeError call name" "TypeError('y').name" "TypeError"
     test "TypeError name" "new TypeError('y').name" "TypeError"
     test "TypeError message" "new TypeError('y').message" "y"
     test "RangeError name" "new RangeError('z').name" "RangeError"
@@ -3602,6 +3605,16 @@ let testLevel61() =
         var c2 = __compiledCount();
         ((c1 - c0) === 0) + "," + ((c2 - c1) > 0) + "," + out;
     """ "true,true,B"
+
+    test "Immediate IIFE call stays eager" """
+        var c0 = __compiledCount();
+        var out = (function() {
+          function leaf() { return 6; }
+          return leaf() * 7;
+        })();
+        var c1 = __compiledCount();
+        ((c1 - c0) === 0) + "," + out;
+    """ "true,42"
 
     printfn "  Level 61: %d/%d passed" passed total
     (passed, total)
