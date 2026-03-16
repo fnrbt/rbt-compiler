@@ -118,6 +118,20 @@ let rec private collectDirectLetConst (stmts: Stmt list) : string list =
             | _ -> []
         | _ -> [])
 
+/// Collect names that become visible immediately within the current block scope.
+/// This includes let/const plus direct function declarations inside the block/try body.
+let rec private collectDirectScopedNames (stmts: Stmt list) : string list =
+    stmts |> List.collect (function
+        | SLet(name, _) | SConst(name, _) -> [name]
+        | SFunction(name, _, _) | SAsyncFunction(name, _, _) | SGeneratorFunction(name, _, _) -> [name]
+        | SSeq inner -> collectDirectScopedNames inner
+        | SFor(Some init, _, _, _) ->
+            match init with
+            | SLet(name, _) | SConst(name, _) -> [name]
+            | SSeq inner -> collectDirectScopedNames inner
+            | _ -> []
+        | _ -> [])
+
 /// Collect only `let` names (not `const`). Used to determine which names need
 /// HL.Let(undefined) pre-declaration. Const names are initialized via HL.Let(value)
 /// at their declaration site, so pre-declaring them creates a spurious SSet mutation.
@@ -293,14 +307,16 @@ let private makeCtx (shapes: ShapeRegistryAdapter) =
 /// alpha-renaming them. HLUniquify assigns binder identity later.
 let private enterDirectLetConstScope (stmts: Stmt list) (ctx: CompileCtx) =
     let letConstNames = collectDirectLetConst stmts |> List.distinct
-    if letConstNames.IsEmpty then
+    let scopedNames = collectDirectScopedNames stmts |> List.distinct
+    if scopedNames.IsEmpty then
         ctx, id
     else
-        let scopedNames = letConstNames |> Set.ofList
+        let scopedNameSet = scopedNames |> Set.ofList
         let ctx' =
             { ctx with
-                DeclaredVars = Set.union ctx.DeclaredVars scopedNames
-                FunctionScopeVars = Set.union ctx.FunctionScopeVars scopedNames }
+                DeclaredVars = Set.union ctx.DeclaredVars scopedNameSet
+                FunctionScopeVars = Set.union ctx.FunctionScopeVars scopedNameSet
+                GlobalVarNames = Set.difference ctx.GlobalVarNames scopedNameSet }
         let wrap code =
             List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) letConstNames code
         ctx', wrap
@@ -523,7 +539,6 @@ let private emitKeyToString (ctx: CompileCtx) (key: HL.Expr) : HL.Expr * HL.Expr
 /// Checks for proxy/accessor sentinel (0x7) and dispatches via invoke_accessor_getter
 /// Throws TypeError if obj is null or undefined (matching spec behavior)
 let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.Expr * HL.Expr list =
-    let (strKey, keyPre) = emitKeyToString ctx key
     let objTmp = fresh ctx "dgpo"
     let tmp = fresh ctx "dgp"
     let valTmp = fresh ctx "dgpv"
@@ -534,6 +549,7 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
+    let (strKey, keyPre) = emitKeyToString ctx key
     (HL.Var valTmp, keyPre @
      [HL.Set(objTmp, obj)
       // Throw TypeError if null or undefined
@@ -549,7 +565,6 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
 /// Checks for setter sentinel (0x7) and invokes accessor setter if detected
 /// Throws TypeError if obj is null or undefined (matching spec behavior)
 let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (value: HL.Expr) : HL.Expr list =
-    let (strKey, keyPre) = emitKeyToString ctx key
     let objTmp = fresh ctx "dpso"
     let tmp = fresh ctx "dps"
     let setterTmp = fresh ctx "dpss"
@@ -558,6 +573,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
+    let (strKey, keyPre) = emitKeyToString ctx key
     keyPre @ [HL.Set(objTmp, obj)
               HL.If(isNullish, HL.Throw(0, [typeErrorObj]), HL.Const 0L)
               HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value]))
@@ -632,18 +648,21 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         match Map.tryFind name ctx.Renames with
         | Some freshName -> (HL.Var freshName, [])
         | None ->
-            match Map.tryFind name ctx.Globals with
-            | Some value when not (Set.contains name ctx.DeclaredVars) && isGcStableGlobalConst value ->
-                (HL.Const value, [])
-            | _ ->
-                if Set.contains name ctx.GlobalVarNames then
-                    // Global variable: read from globalThis
-                    emitGlobalVarRead ctx name
-                elif Set.contains name ctx.DeclaredVars then
-                    (HL.Var (Id.src name), [])
-                else
-                    // Free variable: read from globalThis
-                    emitGlobalVarRead ctx name
+            if name = "globalThis" || name = "window" then
+                (HL.Var (Id.gen "globalThis"), [])
+            else
+                match Map.tryFind name ctx.Globals with
+                | Some value when not (Set.contains name ctx.DeclaredVars) && isGcStableGlobalConst value ->
+                    (HL.Const value, [])
+                | _ ->
+                    if Set.contains name ctx.GlobalVarNames then
+                        // Global variable: read from globalThis
+                        emitGlobalVarRead ctx name
+                    elif Set.contains name ctx.DeclaredVars then
+                        (HL.Var (Id.src name), [])
+                    else
+                        // Free variable: read from globalThis
+                        emitGlobalVarRead ctx name
 
     // --- Binary operators ---
     | EBinary(op, left, right) -> compileBinaryOp ctx op left right
@@ -661,11 +680,16 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     // --- Index access ---
     | EIndex(arr, idx) ->
         let (a, pre1) = compileExpr ctx arr
-        let (i, pre2) = compileExpr ctx idx
         let aTmp = fresh ctx "ia"
-        let iTmp = fresh ctx "ii"
-        let (v, vpre) = emitPropGetDyn ctx (HL.Var aTmp) (HL.Var iTmp)
-        (v, pre1 @ pre2 @ [HL.Set(aTmp, a); HL.Set(iTmp, i)] @ vpre)
+        match idx with
+        | EString s ->
+            let (v, vpre) = emitPropGet ctx (HL.Var aTmp) s
+            (v, pre1 @ [HL.Set(aTmp, a)] @ vpre)
+        | _ ->
+            let (i, pre2) = compileExpr ctx idx
+            let iTmp = fresh ctx "ii"
+            let (v, vpre) = emitPropGetDyn ctx (HL.Var aTmp) (HL.Var iTmp)
+            (v, pre1 @ pre2 @ [HL.Set(aTmp, a); HL.Set(iTmp, i)] @ vpre)
 
     // --- Assignment ---
     | EAssign(target, value) -> compileAssign ctx target value
@@ -849,6 +873,66 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     | EBuiltinCall("this_arg", []) ->
         // $this_arg() → read __this from calling convention
         (HL.Var (Id.gen "this"), [])
+
+    | EBuiltinCall("obj_get_by_name", [obj; key]) ->
+        let (o, opre) = compileExpr ctx obj
+        let (k, kpre) = compileExpr ctx key
+        let objTmp = fresh ctx "bgo"
+        let keyTmp = fresh ctx "bgk"
+        let (vExpr, vPre) = emitPropGetDyn ctx (HL.Var objTmp) (HL.Var keyTmp)
+        let valTmp = fresh ctx "bgv"
+        (HL.Var valTmp, opre @ kpre @ [
+            HL.Set(objTmp, o)
+            HL.Set(keyTmp, k)
+        ] @ vPre @ [
+            HL.Set(valTmp, vExpr)
+        ])
+
+    | EBuiltinCall("obj_set_prop", [obj; key; value]) ->
+        let (o, opre) = compileExpr ctx obj
+        let (k, kpre) = compileExpr ctx key
+        let (v, vpre) = compileExpr ctx value
+        let objTmp = fresh ctx "bso"
+        let keyTmp = fresh ctx "bsk"
+        let valTmp = fresh ctx "bsv"
+        let setPre = emitPropSetDyn ctx (HL.Var objTmp) (HL.Var keyTmp) (HL.Var valTmp)
+        (HL.Var valTmp, opre @ kpre @ vpre @ [
+            HL.Set(objTmp, o)
+            HL.Set(keyTmp, k)
+            HL.Set(valTmp, v)
+        ] @ setPre)
+
+    | EBuiltinCall("obj_get_prop_flags", [obj; key]) ->
+        let (o, opre) = compileExpr ctx obj
+        let (k, kpre) = compileExpr ctx key
+        let objTmp = fresh ctx "bgfo"
+        let keyTmp = fresh ctx "bgfk"
+        let flagsTmp = fresh ctx "bgff"
+        let (strKey, keyStrPre) = emitKeyToString ctx (HL.Var keyTmp)
+        let flagsExpr = HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; strKey])
+        (HL.Var flagsTmp, opre @ kpre @ [
+            HL.Set(objTmp, o)
+            HL.Set(keyTmp, k)
+        ] @ keyStrPre @ [
+            HL.Set(flagsTmp, flagsExpr)
+        ])
+
+    | EBuiltinCall("obj_set_prop_flags", [obj; key; flags]) ->
+        let (o, opre) = compileExpr ctx obj
+        let (k, kpre) = compileExpr ctx key
+        let (f, fpre) = compileExpr ctx flags
+        let objTmp = fresh ctx "bsfo"
+        let keyTmp = fresh ctx "bsfk"
+        let flagsTmp = fresh ctx "bsff"
+        let trashTmp = fresh ctx "bsfr"
+        let (strKey, keyStrPre) = emitKeyToString ctx (HL.Var keyTmp)
+        (HL.Var trashTmp, opre @ kpre @ fpre @ [
+            HL.Set(objTmp, o)
+            HL.Set(keyTmp, k)
+            HL.Set(flagsTmp, f)
+        ] @ keyStrPre @ [
+            HL.Set(trashTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; strKey; HL.Var flagsTmp]))
+        ])
 
     | EBuiltinCall(name, args) ->
         let compiledArgs = args |> List.map (compileExpr ctx)
@@ -1521,6 +1605,88 @@ and private compileArgsSequential (ctx: CompileCtx) (args: Expr list) : HL.Expr 
             exprs <- exprs @ [HL.Var tmp]
         (exprs, pre)
 
+and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key: Expr) (descProps: (PropKey * Expr) list) : HL.Expr * HL.Expr list =
+    let findProp name =
+        descProps
+        |> List.tryPick (function
+            | PropName k, v when k = name -> Some v
+            | _ -> None)
+    let compileOpt exprOpt defaultExpr =
+        match exprOpt with
+        | Some e ->
+            let (v, pre) = compileExpr ctx e
+            let tmp = fresh ctx "dp"
+            (HL.Var tmp, pre @ [HL.Set(tmp, v)])
+        | None -> (defaultExpr, [])
+    let (objExpr, objPre) = compileExpr ctx obj
+    let (keyExpr, keyPre) = compileExpr ctx key
+    let objTmp = fresh ctx "dp_obj"
+    let keyTmp = fresh ctx "dp_key"
+    let flagsTmp = fresh ctx "dp_flags"
+    let mainKeyStrTmp = fresh ctx "dp_keystr"
+    let getterPrefixTmp = fresh ctx "dp_getprefix"
+    let setterPrefixTmp = fresh ctx "dp_setprefix"
+    let (getterExpr, getterPre) = compileOpt (findProp "get") (HL.Lit HL.LUndefined)
+    let (setterExpr, setterPre) = compileOpt (findProp "set") (HL.Lit HL.LUndefined)
+    let (valueExpr, valuePre) = compileOpt (findProp "value") (HL.Lit HL.LUndefined)
+    let (enumExpr, enumPre) = compileOpt (findProp "enumerable") (HL.Const(SpecialValues.falseValue()))
+    let (confExpr, confPre) = compileOpt (findProp "configurable") (HL.Const(SpecialValues.falseValue()))
+    let (writExpr, writPre) = compileOpt (findProp "writable") (HL.Const(SpecialValues.falseValue()))
+    let (getterPrefixExpr, getterPrefixPre) = emitStringAlloc ctx "__get_"
+    let (setterPrefixExpr, setterPrefixPre) = emitStringAlloc ctx "__set_"
+    let hasValue = findProp "value" |> Option.isSome
+    let getterDefined = HL.JsOp(JsStrictNe, [getterExpr; HL.Const(SpecialValues.undefinedValue())])
+    let setterDefined = HL.JsOp(JsStrictNe, [setterExpr; HL.Const(SpecialValues.undefinedValue())])
+    let isAccessor = HL.JsOp(JsOr, [getterDefined; setterDefined])
+    let (mainKeyStrExpr, mainKeyStrPre) = emitKeyToString ctx (HL.Var keyTmp)
+    let getterKeyExpr = HL.JsOp(JsAdd, [HL.Var getterPrefixTmp; HL.Var keyTmp])
+    let setterKeyExpr = HL.JsOp(JsAdd, [HL.Var setterPrefixTmp; HL.Var keyTmp])
+    let setMainGetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; getterExpr]))]
+    let setMainUndef = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; HL.Lit HL.LUndefined]))]
+    let setGetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; getterKeyExpr; getterExpr]))]
+    let setSetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; setterKeyExpr; setterExpr]))]
+    let setValue = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; valueExpr]))]
+    let setFlags bitsExpr =
+        [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Var mainKeyStrTmp; bitsExpr]))]
+    let addFlag (bit: int64) (condAst: Expr option) (condExpr: HL.Expr) =
+        let cond =
+            match condAst with
+            | Some ast -> ensureBoolCond ast condExpr
+            | None -> condExpr
+        HL.If(cond,
+              HL.Set(flagsTmp, HL.JsOp(JsAdd, [HL.Var flagsTmp; HL.Const((bit <<< 3) ||| 1L)])),
+              HL.seqList [])
+    let accessorBody =
+        [HL.Set(flagsTmp, HL.Const 1L)] @
+        [addFlag 2L (findProp "enumerable") enumExpr] @
+        [addFlag 4L (findProp "configurable") confExpr] @
+        [HL.If(getterDefined,
+               HL.seqList (setMainGetter @
+                           setGetter @
+                           [HL.Set(flagsTmp, HL.JsOp(JsAdd, [HL.Var flagsTmp; HL.Const((8L <<< 3) ||| 1L)]))]),
+               HL.seqList setMainUndef)] @
+        [HL.If(setterDefined,
+               HL.seqList (setSetter @
+                           [HL.Set(flagsTmp, HL.JsOp(JsAdd, [HL.Var flagsTmp; HL.Const((16L <<< 3) ||| 1L)]))]),
+               HL.seqList [])] @
+        setFlags (HL.Var flagsTmp)
+    let valueBody =
+        (if hasValue then setValue else []) @
+        [HL.Set(flagsTmp, HL.Const 1L)] @
+        [addFlag 1L (findProp "writable") writExpr] @
+        [addFlag 2L (findProp "enumerable") enumExpr] @
+        [addFlag 4L (findProp "configurable") confExpr] @
+        setFlags (HL.Var flagsTmp)
+    (HL.Var objTmp,
+        objPre @ keyPre @ getterPre @ setterPre @ valuePre @ enumPre @ confPre @ writPre @ getterPrefixPre @ setterPrefixPre @ mainKeyStrPre @ [
+            HL.Set(objTmp, objExpr)
+            HL.Set(keyTmp, keyExpr)
+            HL.Set(getterPrefixTmp, getterPrefixExpr)
+            HL.Set(setterPrefixTmp, setterPrefixExpr)
+            HL.Set(mainKeyStrTmp, mainKeyStrExpr)
+            HL.If(isAccessor, HL.seqList accessorBody, HL.seqList valueBody)
+        ])
+
 and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.Expr * HL.Expr list =
     let hasSpread = args |> List.exists (function ESpread _ -> true | _ -> false)
     match callee with
@@ -1558,6 +1724,29 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
                 (HL.Var resultTmp, fPre @ [HL.Set(iifeId, fExpr)]
                     @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var iifeId, [globalThisObj] @ argExprs))])
     // Method call: obj.method(args) → get method, call with obj as __this
+    | EProperty(EVar "Object", "defineProperty") ->
+        match args with
+        | [objArg; keyArg; EObject descProps]
+            when not hasSpread &&
+                 (match objArg with | EVar "window" | EVar "globalThis" -> true | _ -> false) ->
+            compileDirectWindowDefineProperty ctx objArg keyArg descProps
+        | _ ->
+            let objTmp = fresh ctx "obj"
+            let methodTmp = fresh ctx "method"
+            let resultTmp = fresh ctx "call"
+            let (o, opre) = compileExpr ctx (EVar "Object")
+            let (mExpr, mPre) = emitPropGet ctx (HL.Var objTmp) "defineProperty"
+            if hasSpread then
+                let (argsArr, argsPre) = buildSpreadArgs ctx args
+                (HL.Var resultTmp,
+                    opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
+                    @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var objTmp; argsArr]))])
+            else
+                let (argExprs, argsPre) = compileArgsSequential ctx args
+                (HL.Var resultTmp,
+                    opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
+                    @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
+
     | EProperty(obj, methodName) ->
         let (o, opre) = compileExpr ctx obj
         let objTmp = fresh ctx "obj"
@@ -1576,11 +1765,11 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
     // Index call: obj[expr](args)
     | EIndex(obj, idx) ->
         let (o, opre) = compileExpr ctx obj
-        let (i, ipre) = compileExpr ctx idx
         let objTmp = fresh ctx "obj"
         let methodTmp = fresh ctx "method"
         let (argExprs, argsPre) = compileArgsSequential ctx args
         let resultTmp = fresh ctx "call"
+        let (i, ipre) = compileExpr ctx idx
         let (mExpr, mPre) = emitPropGetDyn ctx (HL.Var objTmp) i
         (HL.Var resultTmp, opre @ ipre @ [
             HL.Set(objTmp, o)

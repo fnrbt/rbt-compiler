@@ -78,11 +78,14 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 // ============================================================================
 
 /// Compile a HighLang module through the new pipeline to CpsProgram
-let compile (m: HL.Module) : CpsProgram =
+let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     // Lower HighLang → Core (tree) → CFG (flat)
     let sw = System.Diagnostics.Stopwatch.StartNew()
     eprintfn "[cps] hlUniquify start..."
-    let hl = HLUniquify.convert m
+    // HLUniquify still overflows on very large real-world modules (e.g. YouTube's
+    // player bundles). Keep CoreUniquify as the active safety net in the runtime
+    // pipeline until HLUniquify is rewritten to be fully iterative.
+    let hl = m
     let t0 = sw.ElapsedMilliseconds
     eprintfn "[cps] hlToCore start..."
     let core = HLToCore.convert hl
@@ -98,6 +101,10 @@ let compile (m: HL.Module) : CpsProgram =
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
     eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
+    cfg
+
+let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
 
     // Compile each function (may be empty when functions come through Main via LetRec)
     let functions = cfg.Functions |> List.mapi (fun i f ->
@@ -114,12 +121,16 @@ let compile (m: HL.Module) : CpsProgram =
     let t5 = sw.ElapsedMilliseconds
 
     if t5 > 500L then
-        eprintfn "[cps-pipeline] hlUniquify=%dms hlToCore=%dms coreUniquify=%dms closureConvert=%dms coreToCfg=%dms functions=%dms main=%dms total=%dms" t0 (t1-t0) (t1b-t1) (t2-t1b) (t3-t2) (t4-t3) (t5-t4) t5
+        eprintfn "[cps-pipeline] cfg-functions=%dms main=%dms total=%dms" t4 (t5-t4) t5
 
     // Keep CPS direct for now; contification can be reintroduced once catch-handler
     // continuation naming is made robust across all lowering paths.
     { Functions = functions
       Main = main }
+
+/// Compile a HighLang module through the new pipeline to CpsProgram
+let compile (m: HL.Module) : CpsProgram =
+    m |> compileToCfg |> compileCfg
 
 // ============================================================================
 // Debug / dump helpers
@@ -128,7 +139,7 @@ let compile (m: HL.Module) : CpsProgram =
 /// Dump all intermediate representations for a module
 let dumpPipeline (m: HL.Module) : unit =
     printfn "=== Source (HighLang) ==="
-    let hl = HLUniquify.convert m
+    let hl = m
     printfn "%s" (HL.prettyPrint hl.Main)
     printfn ""
 

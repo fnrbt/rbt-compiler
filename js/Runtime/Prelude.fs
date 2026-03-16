@@ -287,6 +287,47 @@ __ArrayProto.reduceRight = function(fn, init) {
     while (rri >= 0) { acc = fn(acc, self[rri], rri, self); rri = rri - 1; }
     return acc;
 };
+// Bootstrap Symbol before any iterator helpers reference Symbol.iterator.
+var __symbolRegistry = {};
+var __SymbolProto = {
+    toString: function() {
+        var d = $this_arg().description;
+        if (d === undefined) return "Symbol()";
+        return "Symbol(" + d + ")";
+    },
+    valueOf: function() { return $this_arg(); }
+};
+var __symbolKeyMap = {};
+var Symbol = function Symbol(description) {
+    var sym = $symbol_alloc(0);
+    if (description !== undefined) sym.description = "" + description;
+    else sym.description = undefined;
+    sym.__proto__ = __SymbolProto;
+    __symbolKeyMap[$symbol_to_key(sym)] = sym;
+    return sym;
+};
+Symbol.iterator = $symbol_wellknown(1);
+Symbol.toPrimitive = $symbol_wellknown(2);
+Symbol.toStringTag = $symbol_wellknown(3);
+Symbol.hasInstance = $symbol_wellknown(4);
+__symbolKeyMap[$symbol_to_key(Symbol.iterator)] = Symbol.iterator;
+__symbolKeyMap[$symbol_to_key(Symbol.toPrimitive)] = Symbol.toPrimitive;
+__symbolKeyMap[$symbol_to_key(Symbol.toStringTag)] = Symbol.toStringTag;
+__symbolKeyMap[$symbol_to_key(Symbol.hasInstance)] = Symbol.hasInstance;
+Symbol.for = function(key) {
+    key = "" + key;
+    if (__symbolRegistry[key] !== undefined) return __symbolRegistry[key];
+    var s = Symbol(key);
+    __symbolRegistry[key] = s;
+    return s;
+};
+Symbol.keyFor = function(sym) {
+    var keys = Object.keys(__symbolRegistry);
+    for (var ski = 0; ski < keys.length; ski++) {
+        if (__symbolRegistry[keys[ski]] === sym) return keys[ski];
+    }
+    return undefined;
+};
 __ArrayProto.keys = function() {
     var self = $this_arg();
     var idx = 0;
@@ -1378,6 +1419,12 @@ Object.defineProperties = function(obj, props) {
         }
         return obj;
     };
+// Normalize the Object.defineProperty slot metadata on the built-in Object function
+// after the full Object static surface has been installed. Earlier Object.* writes
+// can replace the companion shape and clobber a premature repair.
+var __definePropertyAlias = Object.defineProperty;
+$obj_set_prop_flags(Object, "defineProperty", 7);
+Object.defineProperty = __definePropertyAlias;
 Object.prototype = __ObjectProto;
 
 var __FunctionProto = {
@@ -1803,46 +1850,7 @@ Date.parse = function(s) { return $date_now(0); };
 Date.UTC = function(y, m, d, h, mn, s, ms) { return new Date(y, m, d || 1, h || 0, mn || 0, s || 0, ms || 0).getTime(); };
 Date.prototype = __DateProto;
 
-var __symbolRegistry = {};
-var __SymbolProto = {
-    toString: function() {
-        var d = $this_arg().description;
-        if (d === undefined) return "Symbol()";
-        return "Symbol(" + d + ")";
-    },
-    valueOf: function() { return $this_arg(); }
-};
-var __symbolKeyMap = {};
-var Symbol = function Symbol(description) {
-    var sym = $symbol_alloc(0);
-    if (description !== undefined) sym.description = "" + description;
-    else sym.description = undefined;
-    sym.__proto__ = __SymbolProto;
-    __symbolKeyMap[$symbol_to_key(sym)] = sym;
-    return sym;
-};
-Symbol.iterator = $symbol_wellknown(1);
-Symbol.toPrimitive = $symbol_wellknown(2);
-Symbol.toStringTag = $symbol_wellknown(3);
-Symbol.hasInstance = $symbol_wellknown(4);
-__symbolKeyMap[$symbol_to_key(Symbol.iterator)] = Symbol.iterator;
-__symbolKeyMap[$symbol_to_key(Symbol.toPrimitive)] = Symbol.toPrimitive;
-__symbolKeyMap[$symbol_to_key(Symbol.toStringTag)] = Symbol.toStringTag;
-__symbolKeyMap[$symbol_to_key(Symbol.hasInstance)] = Symbol.hasInstance;
-Symbol.for = function(key) {
-    key = "" + key;
-    if (__symbolRegistry[key] !== undefined) return __symbolRegistry[key];
-    var s = Symbol(key);
-    __symbolRegistry[key] = s;
-    return s;
-};
-Symbol.keyFor = function(sym) {
-    var keys = Object.keys(__symbolRegistry);
-    for (var ski = 0; ski < keys.length; ski++) {
-        if (__symbolRegistry[keys[ski]] === sym) return keys[ski];
-    }
-    return undefined;
-};
+// Symbol bootstrap is defined earlier so iterator helpers can use it.
 
 // __forOf: materialize any iterable into an array for for-of loops
 var __forOf = function(iterable) {
@@ -2221,23 +2229,65 @@ Object.getPrototypeOf = function(obj) {
     return p;
 };
 
-function Error(msg) { this.name = "Error"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
-function TypeError(msg) { this.name = "TypeError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
+function Error(msg) {
+    var self = (this instanceof Error) ? this : Object.create(Error.prototype);
+    self.name = "Error";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+}
+function TypeError(msg) {
+    var self = (this instanceof TypeError) ? this : Object.create(TypeError.prototype);
+    self.name = "TypeError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+}
 TypeError.prototype = Object.create(Error.prototype);
 TypeError.prototype.constructor = TypeError;
-function RangeError(msg) { this.name = "RangeError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
+function RangeError(msg) {
+    var self = (this instanceof RangeError) ? this : Object.create(RangeError.prototype);
+    self.name = "RangeError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+}
 RangeError.prototype = Object.create(Error.prototype);
 RangeError.prototype.constructor = RangeError;
-function SyntaxError(msg) { this.name = "SyntaxError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
+function SyntaxError(msg) {
+    var self = (this instanceof SyntaxError) ? this : Object.create(SyntaxError.prototype);
+    self.name = "SyntaxError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+}
 SyntaxError.prototype = Object.create(Error.prototype);
 SyntaxError.prototype.constructor = SyntaxError;
-function ReferenceError(msg) { this.name = "ReferenceError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
+function ReferenceError(msg) {
+    var self = (this instanceof ReferenceError) ? this : Object.create(ReferenceError.prototype);
+    self.name = "ReferenceError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+}
 ReferenceError.prototype = Object.create(Error.prototype);
 ReferenceError.prototype.constructor = ReferenceError;
-function URIError(msg) { this.name = "URIError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; }
+function URIError(msg) {
+    var self = (this instanceof URIError) ? this : Object.create(URIError.prototype);
+    self.name = "URIError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+}
 URIError.prototype = Object.create(Error.prototype);
 URIError.prototype.constructor = URIError;
-var EvalError = function(msg) { this.name = "EvalError"; this.message = msg !== undefined ? msg : ""; this.stack = ""; };
+var EvalError = function(msg) {
+    var self = (this instanceof EvalError) ? this : Object.create(EvalError.prototype);
+    self.name = "EvalError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+};
 EvalError.prototype = Object.create(Error.prototype);
 EvalError.prototype.constructor = EvalError;
 Error.prototype.toString = function() {

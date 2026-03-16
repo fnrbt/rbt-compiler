@@ -4,6 +4,7 @@
 module Js.IR.HLUniquify
 
 open Js.IR.Ident
+open System.Threading
 
 module HL = Js.IR.HighLang
 
@@ -35,6 +36,16 @@ let private bindFresh (gen: FreshGen) (env: Env) (oldId: Ident) : Ident * Env =
         else oldId
     fresh, push env oldId fresh
 
+let private collectSeq (e: HL.Expr) : HL.Expr list * HL.Expr =
+    let rec loop acc cur =
+        match cur with
+        | HL.Seq(a, b) -> loop (a :: acc) b
+        | _ -> List.rev acc, cur
+    loop [] e
+
+let private rebuildSeq (prefix: HL.Expr list) (tail: HL.Expr) : HL.Expr =
+    (tail, List.rev prefix) ||> List.fold (fun acc part -> HL.Seq(part, acc))
+
 let rec private maxNs (e: HL.Expr) : int =
     let maxExprs xs = xs |> List.fold (fun acc x -> max acc (maxNs x)) 0
     match e with
@@ -55,7 +66,9 @@ let rec private maxNs (e: HL.Expr) : int =
         let psMax = parms |> List.fold (fun acc p -> max acc (Ident.ns p)) 0
         let restMax = rest |> Option.map Ident.ns |> Option.defaultValue 0
         max (max psMax restMax) (maxNs body)
-    | HL.Seq(a, b) -> max (maxNs a) (maxNs b)
+    | HL.Seq _ ->
+        let prefix, tail = collectSeq e
+        prefix |> List.fold (fun acc part -> max acc (maxNs part)) (maxNs tail)
     | HL.If(c, t, e2) -> max (maxNs c) (max (maxNs t) (maxNs e2))
     | HL.Block body | HL.Loop body -> maxNs body
     | HL.Break(_, vs) | HL.Return vs -> maxExprs vs
@@ -132,7 +145,11 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
                 Some r', envNext
             | None -> None, envBody
         HL.Lambda(List.rev freshParams, freshRest, rewrite gen envBody body)
-    | HL.Seq(a, b) -> HL.Seq(rewrite gen env a, rewrite gen env b)
+    | HL.Seq _ ->
+        let prefix, tail = collectSeq e
+        let prefix' = prefix |> List.map (rewrite gen env)
+        let tail' = rewrite gen env tail
+        rebuildSeq prefix' tail'
     | HL.If(c, t, e2) -> HL.If(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
     | HL.Block body -> HL.Block(rewrite gen env body)
     | HL.Loop body -> HL.Loop(rewrite gen env body)
@@ -170,6 +187,22 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.Await(promise, asyncPromise) -> HL.Await(rewrite gen env promise, lookup env asyncPromise)
     | HL.Yield(value, genState) -> HL.Yield(rewrite gen env value, lookup env genState)
 
-let convert (m: HL.Module) : HL.Module =
+let private convertDirect (m: HL.Module) : HL.Module =
     let gen = FreshGen(maxNs m.Main + 1)
     { HL.Module.Main = rewrite gen Map.empty m.Main }
+
+let convert (m: HL.Module) : HL.Module =
+    let mutable result = Unchecked.defaultof<HL.Module>
+    let mutable error: exn option = None
+    let worker =
+        Thread(ThreadStart(fun () ->
+            try
+                result <- convertDirect m
+            with ex ->
+                error <- Some ex
+        ), 64 * 1024 * 1024)
+    worker.Start()
+    worker.Join()
+    match error with
+    | Some ex -> raise ex
+    | None -> result

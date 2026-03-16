@@ -320,6 +320,37 @@ let prependUninitInits (ctx: LowerCtx) (body: Low.Expr) : Low.Expr =
     ctx.UninitVRegs |> Seq.fold (fun acc vreg ->
         Low.LetAtom(vreg, Low.Lit 3L, acc)) body
 
+let private containsEnvGetL (expr: LExpr) : bool =
+    let work = System.Collections.Generic.Stack<LExpr>()
+    work.Push(expr)
+    let mutable found = false
+    while not found && work.Count > 0 do
+        match work.Pop() with
+        | LLetEnvGet _ -> found <- true
+        | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+        | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body) | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body) | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body) | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body) | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body) | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body) | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body) | LClosureCall(_, _, _, body) ->
+            work.Push(body)
+        | LLetCont(_, _, _, contBody, body) ->
+            work.Push(body)
+            work.Push(contBody)
+        | LIf(_, thn, els) ->
+            work.Push(thn)
+            work.Push(els)
+        | LTry(body, catches, catchAll) ->
+            work.Push(body)
+            for (_, _, h) in catches do work.Push(h)
+            match catchAll with Some h -> work.Push(h) | None -> ()
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    found
+
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let applyFrames (result: Low.Expr) (frames: ResizeArray<Low.Expr -> Low.Expr>) =
         let mutable r = result
@@ -602,6 +633,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         push ctx body (fun lowBody ->
                             deliver itemCont (applyFrames (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)])) frames)))
                 | Linearity.AwaitResume | Linearity.Escaping ->
+                    let contHasEnvParam =
+                        match pars with
+                        | first :: _ -> first = Ident.gen "env"
+                        | [] -> false
                     let contCtx = {
                         FuncName = ctx.FuncName + "/" + nameLabel
                         Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -612,7 +647,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         LiftedConts = ctx.LiftedConts
                         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
                         JsCallConvention = ctx.JsCallConvention
-                        HasEnvParam = false
+                        HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
                         UninitVRegs = ResizeArray<Low.VReg>()
                         CatchHandlerConts = System.Collections.Generic.HashSet<string>()
@@ -625,7 +660,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Name = nameLabel
                             Params = List.length pars
                             ThisParam = false
-                            EnvParam = false
+                            EnvParam = contHasEnvParam
                             Body = prependUninitInits contCtx lowContBody
                         }
                         ctx.LiftedConts.Add(contFun)
@@ -728,8 +763,9 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     // Build function name map for function.name support
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     for f in prog.Functions do
-        let hasThis = not (List.isEmpty f.Params) && Ident.isGen f.Params.Head
-        let hasEnv = hasThis && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
+        let hasThis, hasEnv = f.HasThisParam, f.HasEnvParam
+        if containsEnvGetL f.Body && not hasEnv then
+            eprintfn "[lower-diag] envget-without-env func=%s params=%A hasThis=%b hasEnv=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) hasThis hasEnv
         let fLabel = Ident.toLabel f.Name
         let captureCount = match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
@@ -764,11 +800,8 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             CatchHandlerConts = scanCatchHandlers f.Body
             ForceOneShotLabels = forceOneShotLabels
         }
-        // When JsCallConvention: first param is always the implicit __this arg
-        // (gen "this" for normal functions, a throwaway name for arrow functions).
-        // param 0 (this) comes from [RBP+16], params 1+ from [RBP+32+]
-        let hasThisParam = jsCallConvention && not (List.isEmpty f.Params)
-        let hasEnvParam = hasThisParam && f.Params.Length >= 2 && f.Params.[1] = Ident.gen "env"
+        let hasThisParam = jsCallConvention && f.HasThisParam
+        let hasEnvParam = jsCallConvention && f.HasEnvParam
         ctx.HasEnvParam <- hasEnvParam
         let captureCount =
             match CoreToCFG.captureParamCounts.TryGetValue(fNameLabel) with

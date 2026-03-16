@@ -8,6 +8,11 @@ open Js.Runtime.Context
 let private traceGc = false
 let private gcLog fmt = Printf.kprintf (fun s -> if traceGc then eprintfn "%s" s) fmt
 
+let private shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+let private propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+let private descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+let private descSlotsPerShapeBlock = MaxPropsPerBlock + 1
+
 // ============================================================================
 // GC TypedPtr structs for safe heap object access
 // ============================================================================
@@ -296,7 +301,31 @@ let managedCheneyCollect (stackTop: int64) (stackBottom: int64) : int64 =
             if newVal <> accVal then
                 writeCtx64 (int accessorOffset) newVal
 
-    // --- Phase 2b: Scan managed roots (F# caches holding heap pointers) ---
+    // Shape descriptors store NameStr pointers for property enumeration/debugging.
+    // These can point at young heap strings created at runtime, so they must be
+    // forwarded just like normal heap slots or long-lived objects (notably
+    // globalThis/window) will retain stale property-name pointers after GC.
+    let shapeTableBase = readCtx64 (int ContextOffsets.ShapeTableBase)
+    let shapeCount = readCtx64 (int ContextOffsets.ShapeCount)
+    let mutable shapeNameRootCount = 0
+    if shapeTableBase <> 0L && shapeCount > 0L then
+        let mutable shapeIdx = 0L
+        while shapeIdx < shapeCount do
+            let blockBase = shapeTableBase + shapeIdx * int64 ShapeDescriptorSize
+            let mutable descIdx = 0
+            while descIdx < descSlotsPerShapeBlock do
+                let descAddr = nativeint (blockBase + shapeHeaderSize + int64 descIdx * propDescSize)
+                let nameVal = int64 (Marshal.ReadInt32(descAddr + nativeint descNameStrOffset))
+                if nameVal <> 0L && (nameVal &&& 7L) = 0L then
+                    let newVal = copyOrForward nameVal
+                    if newVal <> nameVal then
+                        Marshal.WriteInt32(descAddr + nativeint descNameStrOffset, int32 newVal)
+                        shapeNameRootCount <- shapeNameRootCount + 1
+                descIdx <- descIdx + 1
+            shapeIdx <- shapeIdx + 1L
+    gcLog "[GC] Phase2b: forwarded %d shape descriptor NameStr roots" shapeNameRootCount
+
+    // --- Phase 2c: Scan managed roots (F# caches holding heap pointers) ---
     let mutable managedRootsCount = 0
     match getRootsCallback with
     | Some getR ->

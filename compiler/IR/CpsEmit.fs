@@ -25,13 +25,15 @@ type private CpsGen() =
 // Atom → CpsValue conversion
 // ============================================================================
 
+let mutable allocPermanentString: (string -> int64) = fun _ -> Tag.Undefined
+
 let private atomToValue (a: Atom) : CpsValue =
     match a with
     | AVar v -> CpsVar v
     | AInt n -> CpsConst n
     | AFloat _ -> failwith "Float not yet supported in CPS readoff"
     | ABool b -> CpsConst(if b then Tag.True else Tag.False)
-    | AString _ -> failwith "String not yet supported in CPS readoff"
+    | AString s -> CpsConst (allocPermanentString s)
     | ANull -> CpsConst Tag.Null
     | AUndefined -> CpsConst Tag.Undefined
 

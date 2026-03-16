@@ -256,8 +256,13 @@ let mutable findLabelForAddressHook : (int64 -> (string * int64 * int * int) opt
 let mutable findFuncLabelForAddressHook : (int64 -> (string * int64 * int * int) option) option = None
 
 let mutable typeErrorAbortCount = 0
+let private typeErrorAbortCountBuf = Marshal.AllocHGlobal(8)
+do Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
+let getTypeErrorAbortCountRaw () = Marshal.ReadInt64(typeErrorAbortCountBuf)
 let private abortCallbackImpl (_dummy: int64) =
     try
+        let rawCount = Marshal.ReadInt64(typeErrorAbortCountBuf) + 1L
+        Marshal.WriteInt64(typeErrorAbortCountBuf, rawCount)
         typeErrorAbortCount <- typeErrorAbortCount + 1
         let retAddr = Marshal.ReadInt64(typeErrorDiagBuf)
         let propHash = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
@@ -265,22 +270,7 @@ let private abortCallbackImpl (_dummy: int64) =
             raise (System.InvalidOperationException(
                 sprintf "Uncaught TypeError: Cannot read properties of null/undefined (retAddr=0x%X, propHash=0x%X)" (uint64 retAddr) (uint64 propHash)))
         else
-            let labelInfo =
-                match findLabelForAddressHook with
-                | Some hook -> hook retAddr
-                | None -> None
-            let funcInfo =
-                match findFuncLabelForAddressHook with
-                | Some hook -> hook retAddr
-                | None -> None
-            match labelInfo, funcInfo with
-            | Some (label, _, _, delta), Some (func, _, _, _) ->
-                eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X in='%s' ic='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) func label delta
-            | Some (label, _, _, delta), None ->
-                eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X func='%s'+%d (non-fatal)" (uint64 retAddr) (uint64 propHash) label delta
-            | _ ->
-                eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X (non-fatal)" (uint64 retAddr) (uint64 propHash)
-            eprintfn "[TypeError-ABORT] returning to trampoline (non-fatal)"
+            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X count=%d (non-fatal)" (uint64 retAddr) (uint64 propHash) rawCount
     with ex ->
         eprintfn "[TypeError-ABORT] diagnostics callback failed: %s" ex.Message
 let private abortCallback = TypeErrorAbortCallback(abortCallbackImpl)
@@ -330,6 +320,7 @@ let resetTypeErrorDiagnostics () =
     Marshal.WriteInt64(typeErrorDiagBuf, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
     Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
+    Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
     Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
     for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 8), 0L)
 

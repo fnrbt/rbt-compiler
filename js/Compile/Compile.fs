@@ -395,7 +395,9 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        let allocPermString s = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        LowerToLowIR.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentString <- allocPermString
         LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
         let gc0b = System.GC.CollectionCount(0)
         let gc1b = System.GC.CollectionCount(1)
@@ -833,7 +835,9 @@ let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (prese
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        let allocPermString s = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        LowerToLowIR.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentString <- allocPermString
         LowerToLowIR.preseedIndices <- preseed
         mark "start-cps"
         let cpsProg = compileModuleToCps prog
@@ -894,7 +898,9 @@ let private lowerCfgModuleToLow (jit: JitCompiler) (cfgProg: Cfg.CoreModule) (pr
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        let allocPermString s = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        LowerToLowIR.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentString <- allocPermString
         LowerToLowIR.preseedIndices <- preseed
         mark "start-cfg->cps"
         let cpsProg = Pipeline.compileCfg cfgProg
@@ -1412,7 +1418,9 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
         tierUpPreseed <- []
         LowerToLowIR.preseedIndices <- (funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList) @ extraPreseed
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        let allocPermString s = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        LowerToLowIR.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentString <- allocPermString
         let backend = X64Backend() :> IBackend
         let cpsProg = compileModuleToCps prog
         let tCps = mark()
@@ -3094,7 +3102,9 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-        LowerToLowIR.allocPermanentString <- fun s -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        let allocPermString s = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        LowerToLowIR.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentString <- allocPermString
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
@@ -4722,6 +4732,18 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.PatchInt32(jgeBadSetterPos + 2, setterReturnPos - (jgeBadSetterPos + 6))
     buf.PatchInt32(jmpToReturnPos + 1, setterReturnPos - (jmpToReturnPos + 5))
 
+    // Accessor/proxy dispatch context is scratch for a single property
+    // operation. Clear it on exit so later calls cannot observe stale state.
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 fnDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 thisDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 valDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
+    let propKeyDispClear = proxyPropKeyOff - ctxSize
+    let receiverDispClear = proxyReceiverOff - ctxSize
+    buf.Emit(movMemDisp32Reg Reg.R14 propKeyDispClear Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 receiverDispClear Reg.RAX)
+
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
 
@@ -4883,6 +4905,17 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.PatchInt32(jnzBadGetterPos + 2, getterReturnPos - (jnzBadGetterPos + 6))
     buf.PatchInt32(jgeBadGetterPos + 2, getterReturnPos - (jgeBadGetterPos + 6))
     buf.PatchInt32(jmpToReturnPos + 1, getterReturnPos - (jmpToReturnPos + 5))
+
+    // Accessor/proxy dispatch context is scratch for a single property
+    // operation. Clear it on exit so later calls cannot observe stale state.
+    buf.Emit(X64.movImm64 Reg.RDX 0UL)
+    buf.Emit(movMemDisp32Reg Reg.R14 fnDisp Reg.RDX)
+    buf.Emit(movMemDisp32Reg Reg.R14 thisDisp Reg.RDX)
+    buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RDX)
+    let propKeyDispClear = proxyPropKeyOff - ctxSize
+    let receiverDispClear = proxyReceiverOff - ctxSize
+    buf.Emit(movMemDisp32Reg Reg.R14 propKeyDispClear Reg.RDX)
+    buf.Emit(movMemDisp32Reg Reg.R14 receiverDispClear Reg.RDX)
 
     // Restore RSP
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
@@ -5150,6 +5183,16 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
 
     // Clear ExceptionHandlerChain to avoid stale stack pointers from previous thread
     writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
+    // Accessor/proxy dispatch state is scratch for the currently executing property
+    // operation. It must not leak across top-level script invocations.
+    writeCtx64 (int ContextOffsets.AccessorGetterFn) 0L
+    writeCtx64 (int ContextOffsets.AccessorThisObj) 0L
+    writeCtx64 (int ContextOffsets.AccessorSetterFn) 0L
+    writeCtx64 (int ContextOffsets.AccessorSetterThisObj) 0L
+    writeCtx64 (int ContextOffsets.AccessorSetterValue) 0L
+    writeCtx64 (int ContextOffsets.ProxyTarget) 0L
+    writeCtx64 (int ContextOffsets.ProxyPropKey) 0L
+    writeCtx64 (int ContextOffsets.ProxyReceiver) 0L
 
     // Run JIT code on a thread with a large stack to avoid stack overflow
     // from deeply nested closure calls (bridge prelude has 1MB+ frame)

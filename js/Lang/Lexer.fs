@@ -128,11 +128,11 @@ let private isDigit c = c >= '0' && c <= '9'
 
 /// Check if character is identifier start
 let private isIdentStart c =
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_' || c = '$'
+    Char.IsLetter(c) || c = '_' || c = '$'
 
 /// Check if character is identifier part
 let private isIdentPart c =
-    isIdentStart c || isDigit c
+    isIdentStart c || Char.IsDigit(c)
 
 /// Check if character is hex digit
 let private isHexDigit c =
@@ -319,8 +319,29 @@ let private readTemplateSegment state (isHead: bool) =
 /// Read an identifier or keyword
 let private readIdent state =
     let sb = StringBuilder()
-    while not (atEnd state) && isIdentPart (peek state) do
-        sb.Append(advance state) |> ignore
+    while not (atEnd state) && (isIdentPart (peek state) || (peek state = '\\' && peekNext state = 'u')) do
+        if peek state = '\\' && peekNext state = 'u' then
+            advance state |> ignore  // '\'
+            advance state |> ignore  // 'u'
+            if not (atEnd state) && peek state = '{' then
+                advance state |> ignore  // '{'
+                let mutable value = 0
+                let mutable digits = 0
+                while not (atEnd state) && peek state <> '}' do
+                    let c = advance state
+                    let d = hexVal c
+                    if d < 0 then failwithf "Invalid hex digit in identifier unicode escape: %c" c
+                    value <- value * 16 + d
+                    digits <- digits + 1
+                if atEnd state then failwith "Unterminated identifier unicode escape"
+                if digits = 0 then failwith "Empty identifier unicode escape"
+                advance state |> ignore  // '}'
+                appendCodePoint sb value
+            else
+                let value = readHexDigits state 4
+                sb.Append(char value) |> ignore
+        else
+            sb.Append(advance state) |> ignore
     let ident = sb.ToString()
     // Check for keywords
     match ident with
@@ -381,7 +402,7 @@ let nextToken state : TokenInfo =
         let token =
             match c with
             | c when isDigit c -> readNumber state
-            | c when isIdentStart c -> readIdent state
+            | c when isIdentStart c || (c = '\\' && peekNext state = 'u') -> readIdent state
             | '`' -> advance state |> ignore; readTemplateSegment state true
             | '"' | '\'' -> readString state c
             | '+' ->

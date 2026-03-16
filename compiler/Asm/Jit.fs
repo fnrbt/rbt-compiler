@@ -59,6 +59,23 @@ type JitCompiler(regionSize: int) =
         let (_, _, execAddr) = writeBlock code
         execAddr
 
+    /// Patch emitted code by executable address, writing through the segment's RW mapping.
+    member _.TryPatchExecAddress(execAddr: int64, bytes: byte[]) : bool =
+        lock syncRoot (fun () ->
+            let mutable patched = false
+            let mutable i = 0
+            while (not patched) && i < segments.Count do
+                let seg = segments.[i]
+                let startAddr = int64 seg.ExecPtr
+                let endAddr = startAddr + int64 seg.Position
+                let patchEnd = execAddr + int64 bytes.Length
+                if execAddr >= startAddr && patchEnd <= endAddr then
+                    let offset = int (execAddr - startAddr)
+                    seg.Patch(offset, bytes)
+                    patched <- true
+                i <- i + 1
+            patched)
+
     /// Write code bytes with address patches (for direct calls)
     /// Patches are applied after loading: rel32 = target - (rip_after_call)
     member this.WriteCodeWithPatches(code: byte[], patches: Js.Asm.StructuredAsm.AddrPatch list) : nativeint =

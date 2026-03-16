@@ -97,6 +97,8 @@ type LExpr =
 type LFunDef = {
     Name: Ident
     Params: Ident list
+    HasThisParam: bool
+    HasEnvParam: bool
     Body: LExpr
 }
 
@@ -105,6 +107,19 @@ type LProgram = {
     Functions: LFunDef list
     Main: LExpr
 }
+
+let private detectFunParams (ps: Ident list) : bool * bool =
+    let hasThis =
+        match ps with
+        | first :: _ ->
+            first = Ident.gen "this" || (Ident.name first).StartsWith("arrowThis")
+        | [] -> false
+    let hasEnv =
+        match ps with
+        | _ :: second :: _ when hasThis -> second = Ident.gen "env"
+        | first :: _ -> first = Ident.gen "env"
+        | [] -> false
+    hasThis, hasEnv
 
 // ============================================================================
 // Free variable collection for LExpr (syntactic - no analysis needed)
@@ -699,7 +714,8 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 | f :: rest ->
                     let funCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
                     push funCtx f.Body [] (fun lfunBody ->
-                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = f.Params; Body = lfunBody } : LFunDef))
+                        let hasThisParam, hasEnvParam = detectFunParams f.Params
+                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = f.Params; HasThisParam = hasThisParam; HasEnvParam = hasEnvParam; Body = lfunBody } : LFunDef))
                         scheduleFuns rest)
             scheduleFuns funs
         | _ ->
@@ -751,8 +767,11 @@ let private linearizeProgramDirect (prog: CpsProgram) : LProgram =
         let t = sw.ElapsedMilliseconds
         if t > 200L then
             eprintfn "[linearity-func] '%s' linearized in %dms" (Ident.toLabel f.Name) t
+        let hasThisParam, hasEnvParam = detectFunParams f.Params
         { Name = f.Name
           Params = f.Params
+          HasThisParam = hasThisParam
+          HasEnvParam = hasEnvParam
           Body = body }
 
     { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)

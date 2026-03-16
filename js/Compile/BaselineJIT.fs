@@ -21,6 +21,7 @@ let private x64Test = testRegReg
 
 // BL_TRACE flag — checked once at module init
 let private blTrace = System.Environment.GetEnvironmentVariable("BL_TRACE") <> null
+let private blDebugArrayFns = System.Environment.GetEnvironmentVariable("BL_DEBUG_ARRAY_FNS") <> null
 
 // ============================================================================
 // Native debug callback (SysV: arg in RDI, second arg in RSI)
@@ -236,6 +237,19 @@ let private emitMovRR (ctx: BaselineCtx) (block: int) (dst: Reg) (src: Reg) =
 let private emitCallAddr (ctx: BaselineCtx) (block: int) (addr: int64) =
     jitEmit ctx.Cfg block (CCallAddr addr)
 
+let private emitDebugValue (ctx: BaselineCtx) (block: int) (tag: int64) (reg: Reg) =
+    let dbg = getDebugPrintAddr()
+    emitPush ctx block Reg.RAX
+    emitPush ctx block Reg.RDI
+    emitPush ctx block Reg.RSI
+    emitMovImm64 ctx block Reg.RDI (uint64 tag)
+    emitMovRR ctx block Reg.RSI reg
+    emitMovImm64 ctx block Reg.RAX (uint64 dbg)
+    emit ctx block (X64.callReg Reg.RAX)
+    emitPop ctx block Reg.RSI
+    emitPop ctx block Reg.RDI
+    emitPop ctx block Reg.RAX
+
 /// NaN-box a small integer: (n << 3) | 1
 let private smiTag (n: int64) : uint64 =
     uint64 ((n <<< 3) ||| 1L)
@@ -365,6 +379,7 @@ let getTierUpStats () =
 
 /// Pending function bodies to compile
 let private pendingFunctions = ResizeArray<string * int * Ident list * Ident option * HL.Expr * string list>()
+type PendingFunctionInfo = string * int * Ident list * Ident option * HL.Expr * string list
 
 let private registerBaselineFunction (_ctx: BaselineCtx) (name: string) (ftIdx: int) (parms: Ident list) (rest: Ident option) (body: HL.Expr) (captureNames: string list) =
     pendingFunctions.Add((name, ftIdx, parms, rest, body, captureNames))
@@ -373,6 +388,9 @@ let private registerBaselineFunction (_ctx: BaselineCtx) (name: string) (ftIdx: 
 let clearPendingFunctions () =
     pendingFunctions.Clear()
     lambdaCounter <- 0
+
+let getPendingFunctionsSnapshot () : PendingFunctionInfo list =
+    pendingFunctions |> Seq.toList
 
 // ============================================================================
 // Native debug print emit helper
@@ -402,53 +420,84 @@ let private emitDebugPrint (ctx: BaselineCtx) (block: int) (label: string) =
 // would need to capture, so they can be boxed before a loop starts.
 // ============================================================================
 
-/// Recursively scan an HL expression tree and collect all variable names that
-/// would be captured by any LetRec or Lambda binding within it. This is used
-/// to pre-box variables before a loop body, preventing the bug where a variable
-/// is read unboxed in the loop condition but boxed later by a closure allocation.
-let rec private collectClosureCaptures (expr: HL.Expr) : Set<string> =
-    match expr with
-    | HL.LetRec(bindings, body) ->
-        let mutable caps = collectClosureCaptures body
-        for (_name, parms, rest, funcBody) in bindings do
-            let paramSet = parms |> List.map identName |> Set.ofList
-            let restSet = match rest with Some r -> Set.singleton (identName r) | None -> Set.empty
-            let boundInBody = Set.union paramSet restSet
-            let freeInBody = HL.freeVars funcBody |> Set.map identName
-            let funcCaps = Set.difference freeInBody boundInBody
-            caps <- Set.union caps funcCaps
-        caps
-    | HL.Lambda(parms, rest, lambdaBody) ->
+/// Scan an HL expression tree and collect all variable names that would be
+/// captured by any LetRec or Lambda binding within it. This needs to be
+/// iterative because large library bundles build very deep Seq/Let chains.
+let private collectClosureCaptures (expr: HL.Expr) : Set<string> =
+    let work = Stack<HL.Expr>()
+    let mutable caps = Set.empty
+    let addLambdaCaps (parms: Ident list) (rest: Ident option) (body: HL.Expr) =
         let paramSet = parms |> List.map identName |> Set.ofList
         let restSet = match rest with Some r -> Set.singleton (identName r) | None -> Set.empty
         let boundInBody = Set.union paramSet restSet
-        let freeInBody = HL.freeVars lambdaBody |> Set.map identName
-        Set.difference freeInBody boundInBody
-    | HL.Seq(a, b) ->
-        Set.union (collectClosureCaptures a) (collectClosureCaptures b)
-    | HL.If(cond, thenE, elseE) ->
-        Set.unionMany [collectClosureCaptures cond; collectClosureCaptures thenE; collectClosureCaptures elseE]
-    | HL.Let(_, value, body) ->
-        Set.union (collectClosureCaptures value) (collectClosureCaptures body)
-    | HL.Set(_, value) -> collectClosureCaptures value
-    | HL.Block(body) -> collectClosureCaptures body
-    | HL.Loop(body) -> collectClosureCaptures body
-    | HL.Try(body, catches, catchAll) ->
-        let mutable caps = collectClosureCaptures body
-        for (_, _, catchBody) in catches do
-            caps <- Set.union caps (collectClosureCaptures catchBody)
-        match catchAll with Some e -> Set.union caps (collectClosureCaptures e) | None -> caps
-    | HL.Call(func, args) ->
-        let mutable caps = collectClosureCaptures func
-        for arg in args do
-            caps <- Set.union caps (collectClosureCaptures arg)
-        caps
-    | HL.Op(_, args) ->
-        let mutable caps = Set.empty
-        for arg in args do
-            caps <- Set.union caps (collectClosureCaptures arg)
-        caps
-    | _ -> Set.empty
+        let freeInBody = HL.freeVars body |> Set.map identName
+        caps <- Set.union caps (Set.difference freeInBody boundInBody)
+    work.Push expr
+    while work.Count > 0 do
+        match work.Pop() with
+        | HL.Lit _ | HL.Var _ | HL.Break _ | HL.Continue _ | HL.Rethrow _ -> ()
+        | HL.Let(_, value, body)
+        | HL.Seq(value, body) ->
+            work.Push body
+            work.Push value
+        | HL.Set(_, value)
+        | HL.Block value
+        | HL.Loop value
+        | HL.Load(_, value)
+        | HL.Await(value, _)
+        | HL.Yield(value, _) ->
+            work.Push value
+        | HL.LetRec(bindings, body) ->
+            work.Push body
+            for (_name, parms, rest, funcBody) in bindings do
+                addLambdaCaps parms rest funcBody
+                work.Push funcBody
+        | HL.Lambda(parms, rest, lambdaBody) ->
+            addLambdaCaps parms rest lambdaBody
+            work.Push lambdaBody
+        | HL.If(cond, thenE, elseE) ->
+            work.Push elseE
+            work.Push thenE
+            work.Push cond
+        | HL.Return values
+        | HL.Op(_, values)
+        | HL.JsOp(_, values)
+        | HL.JsNewArray values
+        | HL.Throw(_, values) ->
+            for value in values do work.Push value
+        | HL.Store(_, ptr, value)
+        | HL.JsPropGetDyn(ptr, value)
+        | HL.JsArrayGet(ptr, value) ->
+            work.Push value
+            work.Push ptr
+        | HL.JsPropSet(obj, _, value) ->
+            work.Push value
+            work.Push obj
+        | HL.JsPropGet(obj, _) ->
+            work.Push obj
+        | HL.JsPropSetDyn(obj, key, value)
+        | HL.JsArraySet(obj, key, value) ->
+            work.Push value
+            work.Push key
+            work.Push obj
+        | HL.JsNewObject props ->
+            for (_, value) in props do work.Push value
+        | HL.Call(func, args)
+        | HL.Builtin(_, func :: args)
+        | HL.Intrinsic(_, func :: args) ->
+            for arg in args do work.Push arg
+            work.Push func
+        | HL.Builtin(_, [])
+        | HL.Intrinsic(_, []) -> ()
+        | HL.Try(body, catches, catchAll) ->
+            match catchAll with
+            | Some e -> work.Push e
+            | None -> ()
+            for (_, _, catchBody) in catches do work.Push catchBody
+            work.Push body
+        | HL.ICGet(obj, _, _) ->
+            work.Push obj
+    caps
 
 // ============================================================================
 // Variable boxing helpers — for captured variables shared between scopes
@@ -2094,26 +2143,10 @@ and emitNullUndefinedCheck (ctx: BaselineCtx) (block: int) : int =
 and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64) (icDataAddr: int64) : int =
     let b1 = compileExpr ctx block obj
     let b1 = emitNullUndefinedCheck ctx b1
-    // Call ic_slow_get(obj, propHash, icDataAddr) — always use slow path in baseline
-    // This is simpler and still uses IC caching
-    emitPush ctx b1 Reg.RAX  // save obj for potential sentinel check
-
-    // Push args: icDataAddr, propHash, obj (right-to-left)
-    emitMovImm64 ctx b1 Reg.RCX (uint64 icDataAddr)
-    emitPush ctx b1 Reg.RCX
-    emitMovImm64 ctx b1 Reg.RCX (uint64 propHash)
-    emitPush ctx b1 Reg.RCX
-    // obj is already on stack, need to push it again (3rd from top)
-    emitLoadSlot ctx b1 Reg.RAX (-8)  // hack - load from where we saved it
-    // Actually, let's redo this more carefully
-    emit ctx b1 (X64.addImm32 Reg.RSP 16) // undo the pushes
-    emitPop ctx b1 Reg.RAX  // get obj back
-
-    // Now do it properly: save obj to temp slot
     let objSlot = allocSlot ctx
     emitStoreSlot ctx b1 objSlot Reg.RAX
 
-    // Push args right-to-left: icDataAddr, propHash, obj
+    // Push args right-to-left: icDataAddr, propHash, obj.
     emitMovImm64 ctx b1 Reg.RAX (uint64 icDataAddr)
     emitPush ctx b1 Reg.RAX
     emitMovImm64 ctx b1 Reg.RAX (uint64 propHash)
@@ -2127,10 +2160,11 @@ and compileICGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (propHash: int64
     match Js.IR.LowCodeGen.getICSlowPath() with
     | 0L ->
         emitMovImm64 ctx b1 Reg.RAX tagUndefined
+        emit ctx b1 (X64.addImm32 Reg.RSP 24)
     | addr ->
         emitMovImm64 ctx b1 Reg.RAX (uint64 addr)
         emit ctx b1 (X64.callReg Reg.RAX)
-        emit ctx b1 (X64.addImm32 Reg.RSP 24) // 3 args
+        emit ctx b1 (X64.addImm32 Reg.RSP 24)
         emitSignExtendResult ctx b1
 
     // Reload R12 from context (IC slow path may allocate)
@@ -2261,57 +2295,439 @@ and compilePropSet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (prop: string)
 // ============================================================================
 
 and compileDynPropGet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (key: HL.Expr) : int =
-    // Call obj_get_by_val(obj, key) builtin
-    let b1 = compileExpr ctx block obj
-    let b1 = emitNullUndefinedCheck ctx b1
-    let objSlot = allocSlot ctx
-    emitStoreSlot ctx b1 objSlot Reg.RAX
-    let b2 = compileExpr ctx b1 key
-    emitStoreCtx ctx b2 allocPtrOffset Reg.R12
-    // Push: key, obj
-    emitPush ctx b2 Reg.RAX
-    emitLoadSlot ctx b2 Reg.RAX objSlot
-    emitPush ctx b2 Reg.RAX
-    match ctx.Builtins.TryGetAddress "obj_get_by_val" with
-    | Some addr ->
-        emitMovImm64 ctx b2 Reg.RAX (uint64 addr)
-        emit ctx b2 (X64.callReg Reg.RAX)
-        emit ctx b2 (X64.addImm32 Reg.RSP 16)
-    | None ->
-        emit ctx b2 (X64.addImm32 Reg.RSP 16)
-        emitMovImm64 ctx b2 Reg.RAX tagUndefined
-    emitLoadCtx ctx b2 Reg.R12 allocPtrOffset
-    b2
+    let numericKey =
+        match key with
+        | HL.Lit(HL.LInt n) when n >= 0L -> Some n
+        | HL.Lit(HL.LFloat f) when System.Double.IsFinite(f) && f >= 0.0 && f = System.Math.Truncate(f) -> Some(int64 f)
+        | _ -> None
+    let staticKey =
+        match key with
+        | HL.Lit(HL.LString s) -> Some s
+        | _ -> None
+    match numericKey, staticKey with
+    | Some n, _ ->
+        let b1 = compileExpr ctx block obj
+        let b1 = emitNullUndefinedCheck ctx b1
+        let objSlot = allocSlot ctx
+        emitStoreSlot ctx b1 objSlot Reg.RAX
+        let arrayFastBlock = jitNewBlock ctx.Cfg
+        let genericBlock = jitNewBlock ctx.Cfg
+        let doneBlock = jitNewBlock ctx.Cfg
+        let heapObjBlock = jitNewBlock ctx.Cfg
+        let propHash = Js.Runtime.Builtins.hashPropertyName (string n)
+        let icAddr = int64 (Js.Compile.JsToHL.allocICSlot())
+        let propNameVal = Js.Runtime.Heap.get().AllocPermanentStringValue(string n).Bits
+        System.Runtime.InteropServices.Marshal.WriteInt32(nativeint icAddr + 72n, propNameVal)
+
+        emitLoadSlot ctx b1 Reg.RDX objSlot
+        emitMovRR ctx b1 Reg.RCX Reg.RDX
+        emit ctx b1 (andImm32 Reg.RCX 7)
+        jitTerm ctx.Cfg b1 (CJcc(Cond.CZero(Reg.RCX), heapObjBlock, genericBlock))
+
+        emitMovRR ctx heapObjBlock Reg.RCX Reg.RDX
+        emit ctx heapObjBlock (X64.movImm64 Reg.RAX (uint64 -8L))
+        emit ctx heapObjBlock (x64And Reg.RCX Reg.RAX)
+        emit ctx heapObjBlock (X64.addRegReg Reg.RCX Reg.R14)
+        emit ctx heapObjBlock (movzxRegMemByte Reg.RCX Reg.RCX)
+        emit ctx heapObjBlock (X64.subImm32 Reg.RCX 4)
+        jitTerm ctx.Cfg heapObjBlock (CJcc(Cond.CZero(Reg.RCX), arrayFastBlock, genericBlock))
+
+        match ctx.Builtins.TryGetAddress "arr_get" with
+        | Some addr ->
+            emitStoreCtx ctx arrayFastBlock allocPtrOffset Reg.R12
+            if blDebugArrayFns then
+                emitLoadSlot ctx arrayFastBlock Reg.RAX objSlot
+                emitDebugValue ctx arrayFastBlock 101L Reg.RAX
+                emitMovImm64 ctx arrayFastBlock Reg.RAX (uint64 ((n <<< 3) ||| 1L))
+                emitDebugValue ctx arrayFastBlock 102L Reg.RAX
+            emitMovImm64 ctx arrayFastBlock Reg.RAX (uint64 ((n <<< 3) ||| 1L))
+            emitPush ctx arrayFastBlock Reg.RAX
+            emitLoadSlot ctx arrayFastBlock Reg.RAX objSlot
+            emitPush ctx arrayFastBlock Reg.RAX
+            emit ctx arrayFastBlock (X64.subImm32 Reg.RSP 8)
+            emitMovImm64 ctx arrayFastBlock Reg.RAX (uint64 addr)
+            emit ctx arrayFastBlock (X64.callReg Reg.RAX)
+            emit ctx arrayFastBlock (X64.addImm32 Reg.RSP 8)
+            emit ctx arrayFastBlock (X64.addImm32 Reg.RSP 16)
+            emitSignExtendResult ctx arrayFastBlock
+            emitLoadCtx ctx arrayFastBlock Reg.R12 allocPtrOffset
+            jitTerm ctx.Cfg arrayFastBlock (CJmp doneBlock)
+        | None ->
+            jitTerm ctx.Cfg arrayFastBlock (CJmp genericBlock)
+
+        let callBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg genericBlock (CJmp callBlock)
+        emitStoreSlot ctx callBlock objSlot Reg.RAX
+        emitMovImm64 ctx callBlock Reg.RAX (uint64 icAddr)
+        emitPush ctx callBlock Reg.RAX
+        emitMovImm64 ctx callBlock Reg.RAX (uint64 propHash)
+        emitPush ctx callBlock Reg.RAX
+        emitLoadSlot ctx callBlock Reg.RAX objSlot
+        emitPush ctx callBlock Reg.RAX
+        emitStoreCtx ctx callBlock allocPtrOffset Reg.R12
+        match Js.IR.LowCodeGen.getICSlowPath() with
+        | 0L ->
+            emitMovImm64 ctx callBlock Reg.RAX tagUndefined
+        | addr ->
+            emitMovImm64 ctx callBlock Reg.RAX (uint64 addr)
+            emit ctx callBlock (X64.callReg Reg.RAX)
+            emit ctx callBlock (X64.addImm32 Reg.RSP 24)
+            emitSignExtendResult ctx callBlock
+        emitLoadCtx ctx callBlock Reg.R12 allocPtrOffset
+
+        let accessorBlock = jitNewBlock ctx.Cfg
+        emit ctx callBlock (X64.movRegReg Reg.RDX Reg.RAX)
+        emit ctx callBlock (andImm32 Reg.RDX 7)
+        emit ctx callBlock (X64.subImm32 Reg.RDX 7)
+        jitTerm ctx.Cfg callBlock (CJcc(Cond.CZero Reg.RDX, accessorBlock, doneBlock))
+
+        let fnApplyAddr = Js.IR.LowCodeGen.getFnApply()
+        let proxyGetBlock = jitNewBlock ctx.Cfg
+        let normalAccessorBlock = jitNewBlock ctx.Cfg
+        emitLoadCtx ctx accessorBlock Reg.RDX proxyTargetCtxOffset
+        emit ctx accessorBlock (X64.testRegReg Reg.RDX Reg.RDX)
+        jitTerm ctx.Cfg accessorBlock (CJcc(Cond.CNotZero Reg.RDX, proxyGetBlock, normalAccessorBlock))
+
+        if fnApplyAddr <> 0L then
+            emitMovRR ctx proxyGetBlock Reg.RAX Reg.R12
+            let arrHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
+            emit ctx proxyGetBlock (X64.movImm32 Reg.RCX (uint32 arrHeader))
+            emit ctx proxyGetBlock (movMemReg32 Reg.RAX Reg.RCX)
+            emit ctx proxyGetBlock (X64.movImm32 Reg.RCX 0u)
+            emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)
+            emitLoadCtx ctx proxyGetBlock Reg.RCX proxyTargetCtxOffset
+            emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
+            emitLoadCtx ctx proxyGetBlock Reg.RCX proxyPropKeyCtxOffset
+            emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+            emitLoadCtx ctx proxyGetBlock Reg.RCX proxyReceiverCtxOffset
+            emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
+            emit ctx proxyGetBlock (subRegReg Reg.RAX Reg.R14)
+            emitMovRR ctx proxyGetBlock Reg.RDX Reg.RAX
+            emit ctx proxyGetBlock (X64.addImm32 Reg.R12 24)
+            emitStoreCtx ctx proxyGetBlock allocPtrOffset Reg.R12
+            emitMovImm64 ctx proxyGetBlock Reg.RCX 0UL
+            emitStoreCtx ctx proxyGetBlock proxyTargetCtxOffset Reg.RCX
+            emitPush ctx proxyGetBlock Reg.RDX
+            emitLoadCtx ctx proxyGetBlock Reg.RAX accessorThisObjCtxOffset
+            emitPush ctx proxyGetBlock Reg.RAX
+            emitLoadCtx ctx proxyGetBlock Reg.RAX accessorGetterFnCtxOffset
+            emitPush ctx proxyGetBlock Reg.RAX
+            emitMovImm64 ctx proxyGetBlock Reg.RAX (uint64 fnApplyAddr)
+            emit ctx proxyGetBlock (X64.callReg Reg.RAX)
+            emit ctx proxyGetBlock (X64.addImm32 Reg.RSP 24)
+            emitSignExtendResult ctx proxyGetBlock
+            emitLoadCtx ctx proxyGetBlock Reg.R12 allocPtrOffset
+        else
+            emitMovImm64 ctx proxyGetBlock Reg.RAX tagUndefined
+        jitTerm ctx.Cfg proxyGetBlock (CJmp doneBlock)
+
+        if fnApplyAddr <> 0L then
+            emitMovImm64 ctx normalAccessorBlock Reg.RAX tagUndefined
+            emitPush ctx normalAccessorBlock Reg.RAX
+            emitLoadCtx ctx normalAccessorBlock Reg.RAX accessorThisObjCtxOffset
+            emitPush ctx normalAccessorBlock Reg.RAX
+            emitLoadCtx ctx normalAccessorBlock Reg.RAX accessorGetterFnCtxOffset
+            emitPush ctx normalAccessorBlock Reg.RAX
+            emitStoreCtx ctx normalAccessorBlock allocPtrOffset Reg.R12
+            emitMovImm64 ctx normalAccessorBlock Reg.RAX (uint64 fnApplyAddr)
+            emit ctx normalAccessorBlock (X64.callReg Reg.RAX)
+            emit ctx normalAccessorBlock (X64.addImm32 Reg.RSP 24)
+            emitSignExtendResult ctx normalAccessorBlock
+            emitLoadCtx ctx normalAccessorBlock Reg.R12 allocPtrOffset
+        else
+            emitMovImm64 ctx normalAccessorBlock Reg.RAX tagUndefined
+        jitTerm ctx.Cfg normalAccessorBlock (CJmp doneBlock)
+        doneBlock
+    | None, Some prop ->
+        let useGlobalDynGet =
+            match obj with
+            | HL.Builtin("load_global_this", []) -> true
+            | HL.Var id ->
+                let name = identName id
+                name = "globalThis" || name = "window"
+            | _ -> false
+        if useGlobalDynGet then
+            let b1 = compileExpr ctx block obj
+            let b1 = emitNullUndefinedCheck ctx b1
+            let objSlot = allocSlot ctx
+            emitStoreSlot ctx b1 objSlot Reg.RAX
+            let keyVal =
+                Js.Runtime.Heap.get().AllocPermanentStringValue(prop).Bits
+                |> uint32
+                |> uint64
+                |> int64
+            emitMovImm64 ctx b1 Reg.RAX (uint64 keyVal)
+            emitPush ctx b1 Reg.RAX
+            emitLoadSlot ctx b1 Reg.RAX objSlot
+            emitPush ctx b1 Reg.RAX
+            emitStoreCtx ctx b1 allocPtrOffset Reg.R12
+            match ctx.Builtins.TryGetAddress "obj_get_by_val" with
+            | Some addr ->
+                emit ctx b1 (X64.subImm32 Reg.RSP 8)
+                emitMovImm64 ctx b1 Reg.RAX (uint64 addr)
+                emit ctx b1 (X64.callReg Reg.RAX)
+                emit ctx b1 (X64.addImm32 Reg.RSP 8)
+                emit ctx b1 (X64.addImm32 Reg.RSP 16)
+                emitSignExtendResult ctx b1
+            | None ->
+                emit ctx b1 (X64.addImm32 Reg.RSP 16)
+                emitMovImm64 ctx b1 Reg.RAX tagUndefined
+            emitLoadCtx ctx b1 Reg.R12 allocPtrOffset
+
+            let doneBlock = jitNewBlock ctx.Cfg
+            let accessorBlock = jitNewBlock ctx.Cfg
+            emit ctx b1 (X64.movRegReg Reg.RDX Reg.RAX)
+            emit ctx b1 (andImm32 Reg.RDX 7)
+            emit ctx b1 (X64.subImm32 Reg.RDX 7)
+            jitTerm ctx.Cfg b1 (CJcc(Cond.CZero Reg.RDX, accessorBlock, doneBlock))
+
+            let fnApplyAddr = Js.IR.LowCodeGen.getFnApply()
+            let proxyGetBlock = jitNewBlock ctx.Cfg
+            let normalAccessorBlock = jitNewBlock ctx.Cfg
+            emitLoadCtx ctx accessorBlock Reg.RDX proxyTargetCtxOffset
+            emit ctx accessorBlock (X64.testRegReg Reg.RDX Reg.RDX)
+            jitTerm ctx.Cfg accessorBlock (CJcc(Cond.CNotZero Reg.RDX, proxyGetBlock, normalAccessorBlock))
+
+            if fnApplyAddr <> 0L then
+                emitMovRR ctx proxyGetBlock Reg.RAX Reg.R12
+                let arrHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
+                emit ctx proxyGetBlock (X64.movImm32 Reg.RCX (uint32 arrHeader))
+                emit ctx proxyGetBlock (movMemReg32 Reg.RAX Reg.RCX)
+                emit ctx proxyGetBlock (X64.movImm32 Reg.RCX 0u)
+                emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)
+                emitLoadCtx ctx proxyGetBlock Reg.RCX proxyTargetCtxOffset
+                emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
+                emitLoadCtx ctx proxyGetBlock Reg.RCX proxyPropKeyCtxOffset
+                emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+                emitLoadCtx ctx proxyGetBlock Reg.RCX proxyReceiverCtxOffset
+                emit ctx proxyGetBlock (movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
+                emit ctx proxyGetBlock (subRegReg Reg.RAX Reg.R14)
+                emitMovRR ctx proxyGetBlock Reg.RDX Reg.RAX
+                emit ctx proxyGetBlock (X64.addImm32 Reg.R12 24)
+                emitStoreCtx ctx proxyGetBlock allocPtrOffset Reg.R12
+                emitMovImm64 ctx proxyGetBlock Reg.RCX 0UL
+                emitStoreCtx ctx proxyGetBlock proxyTargetCtxOffset Reg.RCX
+                emitPush ctx proxyGetBlock Reg.RDX
+                emitLoadCtx ctx proxyGetBlock Reg.RAX accessorThisObjCtxOffset
+                emitPush ctx proxyGetBlock Reg.RAX
+                emitLoadCtx ctx proxyGetBlock Reg.RAX accessorGetterFnCtxOffset
+                emitPush ctx proxyGetBlock Reg.RAX
+                emitMovImm64 ctx proxyGetBlock Reg.RAX (uint64 fnApplyAddr)
+                emit ctx proxyGetBlock (X64.callReg Reg.RAX)
+                emit ctx proxyGetBlock (X64.addImm32 Reg.RSP 24)
+                emitSignExtendResult ctx proxyGetBlock
+                emitLoadCtx ctx proxyGetBlock Reg.R12 allocPtrOffset
+            else
+                emitMovImm64 ctx proxyGetBlock Reg.RAX tagUndefined
+            jitTerm ctx.Cfg proxyGetBlock (CJmp doneBlock)
+
+            if fnApplyAddr <> 0L then
+                emitMovImm64 ctx normalAccessorBlock Reg.RAX tagUndefined
+                emitPush ctx normalAccessorBlock Reg.RAX
+                emitLoadCtx ctx normalAccessorBlock Reg.RAX accessorThisObjCtxOffset
+                emitPush ctx normalAccessorBlock Reg.RAX
+                emitLoadCtx ctx normalAccessorBlock Reg.RAX accessorGetterFnCtxOffset
+                emitPush ctx normalAccessorBlock Reg.RAX
+                emitStoreCtx ctx normalAccessorBlock allocPtrOffset Reg.R12
+                emitMovImm64 ctx normalAccessorBlock Reg.RAX (uint64 fnApplyAddr)
+                emit ctx normalAccessorBlock (X64.callReg Reg.RAX)
+                emit ctx normalAccessorBlock (X64.addImm32 Reg.RSP 24)
+                emitSignExtendResult ctx normalAccessorBlock
+                emitLoadCtx ctx normalAccessorBlock Reg.R12 allocPtrOffset
+            else
+                emitMovImm64 ctx normalAccessorBlock Reg.RAX tagUndefined
+            jitTerm ctx.Cfg normalAccessorBlock (CJmp doneBlock)
+            doneBlock
+        else
+            let propHash = Js.Runtime.Builtins.hashPropertyName prop
+            let icAddr = int64 (Js.Compile.JsToHL.allocICSlot())
+            let propNameVal = Js.Runtime.Heap.get().AllocPermanentStringValue(prop).Bits
+            System.Runtime.InteropServices.Marshal.WriteInt32(nativeint icAddr + 72n, propNameVal)
+            compileICGet ctx block obj propHash icAddr
+    | None, None ->
+        let b1 = compileExpr ctx block obj
+        let b1 = emitNullUndefinedCheck ctx b1
+        let objSlot = allocSlot ctx
+        emitStoreSlot ctx b1 objSlot Reg.RAX
+        let b2 = compileExpr ctx b1 key
+        let keySlot = allocSlot ctx
+        emitStoreSlot ctx b2 keySlot Reg.RAX
+        let arrayKeyBlock = jitNewBlock ctx.Cfg
+        let genericBlock = jitNewBlock ctx.Cfg
+        let arrayFastBlock = jitNewBlock ctx.Cfg
+        let doneBlock = jitNewBlock ctx.Cfg
+
+        // Fast path for baseline array indexing: if key is a Smi and receiver is an
+        // actual array, use arr_get directly. Generic obj_get_by_val was returning
+        // undefined for lazy deferred arr[0] calls.
+        emitLoadSlot ctx b2 Reg.RCX keySlot
+        emit ctx b2 (andImm32 Reg.RCX 7)
+        emit ctx b2 (X64.subImm32 Reg.RCX 1)
+        jitTerm ctx.Cfg b2 (CJcc(Cond.CZero(Reg.RCX), arrayKeyBlock, genericBlock))
+
+        emitLoadSlot ctx arrayKeyBlock Reg.RDX objSlot
+        emitMovRR ctx arrayKeyBlock Reg.RCX Reg.RDX
+        emit ctx arrayKeyBlock (andImm32 Reg.RCX 7)
+        let heapObjBlock = jitNewBlock ctx.Cfg
+        jitTerm ctx.Cfg arrayKeyBlock (CJcc(Cond.CZero(Reg.RCX), heapObjBlock, genericBlock))
+
+        emitMovRR ctx heapObjBlock Reg.RCX Reg.RDX
+        emit ctx heapObjBlock (X64.movImm64 Reg.RAX (uint64 -8L))
+        emit ctx heapObjBlock (x64And Reg.RCX Reg.RAX)
+        emit ctx heapObjBlock (X64.addRegReg Reg.RCX Reg.R14)
+        emit ctx heapObjBlock (movzxRegMemByte Reg.RCX Reg.RCX)
+        emit ctx heapObjBlock (X64.subImm32 Reg.RCX 4)
+        jitTerm ctx.Cfg heapObjBlock (CJcc(Cond.CZero(Reg.RCX), arrayFastBlock, genericBlock))
+
+        match ctx.Builtins.TryGetAddress "arr_get" with
+        | Some addr ->
+            emitStoreCtx ctx arrayFastBlock allocPtrOffset Reg.R12
+            if blDebugArrayFns then
+                emitLoadSlot ctx arrayFastBlock Reg.RAX objSlot
+                emitDebugValue ctx arrayFastBlock 103L Reg.RAX
+                emitLoadSlot ctx arrayFastBlock Reg.RAX keySlot
+                emitDebugValue ctx arrayFastBlock 104L Reg.RAX
+            emitLoadSlot ctx arrayFastBlock Reg.RAX keySlot
+            emitPush ctx arrayFastBlock Reg.RAX
+            emitLoadSlot ctx arrayFastBlock Reg.RAX objSlot
+            emitPush ctx arrayFastBlock Reg.RAX
+            emit ctx arrayFastBlock (X64.subImm32 Reg.RSP 8)
+            emitMovImm64 ctx arrayFastBlock Reg.RAX (uint64 addr)
+            emit ctx arrayFastBlock (X64.callReg Reg.RAX)
+            emit ctx arrayFastBlock (X64.addImm32 Reg.RSP 8)
+            emit ctx arrayFastBlock (X64.addImm32 Reg.RSP 16)
+            emitSignExtendResult ctx arrayFastBlock
+            emitLoadCtx ctx arrayFastBlock Reg.R12 allocPtrOffset
+            jitTerm ctx.Cfg arrayFastBlock (CJmp doneBlock)
+        | None ->
+            jitTerm ctx.Cfg arrayFastBlock (CJmp genericBlock)
+
+        // Generic fallback: obj_get_by_val(obj, key)
+        emitLoadSlot ctx genericBlock Reg.RAX keySlot
+        emitPush ctx genericBlock Reg.RAX
+        emitLoadSlot ctx genericBlock Reg.RAX objSlot
+        emitPush ctx genericBlock Reg.RAX
+        match ctx.Builtins.TryGetAddress "obj_get_by_val" with
+        | Some addr ->
+            // Keep external builtin calls on the same stack discipline as the generic path.
+            emitStoreCtx ctx genericBlock allocPtrOffset Reg.R12
+            emit ctx genericBlock (X64.subImm32 Reg.RSP 8)
+            emitMovImm64 ctx genericBlock Reg.RAX (uint64 addr)
+            emit ctx genericBlock (X64.callReg Reg.RAX)
+            emit ctx genericBlock (X64.addImm32 Reg.RSP 8)
+            emit ctx genericBlock (X64.addImm32 Reg.RSP 16)
+            emitSignExtendResult ctx genericBlock
+        | None ->
+            emit ctx genericBlock (X64.addImm32 Reg.RSP 16)
+            emitMovImm64 ctx genericBlock Reg.RAX tagUndefined
+        emitLoadCtx ctx genericBlock Reg.R12 allocPtrOffset
+        jitTerm ctx.Cfg genericBlock (CJmp doneBlock)
+        doneBlock
 
 and compileDynPropSet (ctx: BaselineCtx) (block: int) (obj: HL.Expr) (key: HL.Expr) (value: HL.Expr) : int =
-    let b1 = compileExpr ctx block obj
-    let objSlot = allocSlot ctx
-    emitStoreSlot ctx b1 objSlot Reg.RAX
-    let b2 = compileExpr ctx b1 key
-    let keySlot = allocSlot ctx
-    emitStoreSlot ctx b2 keySlot Reg.RAX
-    let b3 = compileExpr ctx b2 value
-    let valSlot = allocSlot ctx
-    emitStoreSlot ctx b3 valSlot Reg.RAX
+    let numericKey =
+        match key with
+        | HL.Lit(HL.LInt n) when n >= 0L -> Some n
+        | HL.Lit(HL.LFloat f) when System.Double.IsFinite(f) && f >= 0.0 && f = System.Math.Truncate(f) -> Some(int64 f)
+        | _ -> None
+    let staticKey =
+        match key with
+        | HL.Lit(HL.LString s) -> Some s
+        | _ -> None
+    match numericKey, staticKey with
+    | Some n, _ ->
+        let b1 = compileExpr ctx block obj
+        let objSlot = allocSlot ctx
+        emitStoreSlot ctx b1 objSlot Reg.RAX
+        let b2 = compileExpr ctx b1 value
+        let valSlot = allocSlot ctx
+        emitStoreSlot ctx b2 valSlot Reg.RAX
+        let arrayFastBlock = jitNewBlock ctx.Cfg
+        let genericBlock = jitNewBlock ctx.Cfg
+        let doneBlock = jitNewBlock ctx.Cfg
+        let heapObjBlock = jitNewBlock ctx.Cfg
 
-    emitStoreCtx ctx b3 allocPtrOffset Reg.R12
-    // Call obj_set_by_val(obj, key, value)
-    emitLoadSlot ctx b3 Reg.RAX valSlot
-    emitPush ctx b3 Reg.RAX
-    emitLoadSlot ctx b3 Reg.RAX keySlot
-    emitPush ctx b3 Reg.RAX
-    emitLoadSlot ctx b3 Reg.RAX objSlot
-    emitPush ctx b3 Reg.RAX
-    match ctx.Builtins.TryGetAddress "obj_set_by_val" with
-    | Some addr ->
-        emitMovImm64 ctx b3 Reg.RAX (uint64 addr)
-        emit ctx b3 (X64.callReg Reg.RAX)
-        emit ctx b3 (X64.addImm32 Reg.RSP 24) // 3 args
-    | None ->
-        emit ctx b3 (X64.addImm32 Reg.RSP 24)
-    emitLoadCtx ctx b3 Reg.R12 allocPtrOffset
-    emitLoadSlot ctx b3 Reg.RAX valSlot
-    b3
+        emitLoadSlot ctx b2 Reg.RDX objSlot
+        emitMovRR ctx b2 Reg.RCX Reg.RDX
+        emit ctx b2 (andImm32 Reg.RCX 7)
+        jitTerm ctx.Cfg b2 (CJcc(Cond.CZero(Reg.RCX), heapObjBlock, genericBlock))
+
+        emitMovRR ctx heapObjBlock Reg.RCX Reg.RDX
+        emit ctx heapObjBlock (X64.movImm64 Reg.RAX (uint64 -8L))
+        emit ctx heapObjBlock (x64And Reg.RCX Reg.RAX)
+        emit ctx heapObjBlock (X64.addRegReg Reg.RCX Reg.R14)
+        emit ctx heapObjBlock (movzxRegMemByte Reg.RCX Reg.RCX)
+        emit ctx heapObjBlock (X64.subImm32 Reg.RCX 4)
+        jitTerm ctx.Cfg heapObjBlock (CJcc(Cond.CZero(Reg.RCX), arrayFastBlock, genericBlock))
+
+        match ctx.Builtins.TryGetAddress "arr_set" with
+        | Some addr ->
+            emitStoreCtx ctx arrayFastBlock allocPtrOffset Reg.R12
+            emitLoadSlot ctx arrayFastBlock Reg.RAX valSlot
+            emitPush ctx arrayFastBlock Reg.RAX
+            emitMovImm64 ctx arrayFastBlock Reg.RAX (uint64 ((n <<< 3) ||| 1L))
+            emitPush ctx arrayFastBlock Reg.RAX
+            emitLoadSlot ctx arrayFastBlock Reg.RAX objSlot
+            emitPush ctx arrayFastBlock Reg.RAX
+            emitMovImm64 ctx arrayFastBlock Reg.RAX (uint64 addr)
+            emit ctx arrayFastBlock (X64.callReg Reg.RAX)
+            emit ctx arrayFastBlock (X64.addImm32 Reg.RSP 24)
+            emitLoadCtx ctx arrayFastBlock Reg.R12 allocPtrOffset
+            emitLoadSlot ctx arrayFastBlock Reg.RAX valSlot
+            jitTerm ctx.Cfg arrayFastBlock (CJmp doneBlock)
+        | None ->
+            jitTerm ctx.Cfg arrayFastBlock (CJmp genericBlock)
+
+        let nameStr = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(string n).Bits)
+        emitStoreCtx ctx genericBlock allocPtrOffset Reg.R12
+        emitLoadSlot ctx genericBlock Reg.RAX valSlot
+        emitPush ctx genericBlock Reg.RAX
+        emitMovImm64 ctx genericBlock Reg.RAX (uint64 nameStr)
+        emitPush ctx genericBlock Reg.RAX
+        emitLoadSlot ctx genericBlock Reg.RAX objSlot
+        emitPush ctx genericBlock Reg.RAX
+        match ctx.Builtins.TryGetAddress "obj_set_prop" with
+        | Some addr ->
+            emitMovImm64 ctx genericBlock Reg.RAX (uint64 addr)
+            emit ctx genericBlock (X64.callReg Reg.RAX)
+            emit ctx genericBlock (X64.addImm32 Reg.RSP 24)
+        | None ->
+            emit ctx genericBlock (X64.addImm32 Reg.RSP 24)
+        emitLoadCtx ctx genericBlock Reg.R12 allocPtrOffset
+        emitLoadSlot ctx genericBlock Reg.RAX valSlot
+        jitTerm ctx.Cfg genericBlock (CJmp doneBlock)
+        doneBlock
+    | None, Some prop ->
+        compilePropSet ctx block obj prop value
+    | None, None ->
+        let b1 = compileExpr ctx block obj
+        let objSlot = allocSlot ctx
+        emitStoreSlot ctx b1 objSlot Reg.RAX
+        let b2 = compileExpr ctx b1 key
+        let keySlot = allocSlot ctx
+        emitStoreSlot ctx b2 keySlot Reg.RAX
+        let b3 = compileExpr ctx b2 value
+        let valSlot = allocSlot ctx
+        emitStoreSlot ctx b3 valSlot Reg.RAX
+
+        emitStoreCtx ctx b3 allocPtrOffset Reg.R12
+        // Call obj_set_by_val(obj, key, value)
+        emitLoadSlot ctx b3 Reg.RAX valSlot
+        emitPush ctx b3 Reg.RAX
+        emitLoadSlot ctx b3 Reg.RAX keySlot
+        emitPush ctx b3 Reg.RAX
+        emitLoadSlot ctx b3 Reg.RAX objSlot
+        emitPush ctx b3 Reg.RAX
+        match ctx.Builtins.TryGetAddress "obj_set_by_val" with
+        | Some addr ->
+            emitMovImm64 ctx b3 Reg.RAX (uint64 addr)
+            emit ctx b3 (X64.callReg Reg.RAX)
+            emit ctx b3 (X64.addImm32 Reg.RSP 24) // 3 args
+        | None ->
+            emit ctx b3 (X64.addImm32 Reg.RSP 24)
+        emitLoadCtx ctx b3 Reg.R12 allocPtrOffset
+        emitLoadSlot ctx b3 Reg.RAX valSlot
+        b3
 
 // ============================================================================
 // Array/Object creation
@@ -2334,20 +2750,28 @@ and compileNewArray (ctx: BaselineCtx) (block: int) (elems: HL.Expr list) : int 
         let arrSlot = allocSlot ctx
         emitStoreSlot ctx curBlock arrSlot Reg.RAX
 
-        // Set each element via obj_set_by_val
+        // Set each element via arr_set so baseline array literals don't depend on
+        // the generic by-value property write path for numeric indices.
         for i in 0..elems.Length-1 do
             curBlock <- compileExpr ctx curBlock elems.[i]
             let valSlot = allocSlot ctx
             emitStoreSlot ctx curBlock valSlot Reg.RAX
             emitStoreCtx ctx curBlock allocPtrOffset Reg.R12
-            // obj_set_by_val(arr, smiTag(i), val)
+            if blDebugArrayFns then
+                emitLoadSlot ctx curBlock Reg.RAX arrSlot
+                emitDebugValue ctx curBlock 105L Reg.RAX
+                emitMovImm64 ctx curBlock Reg.RAX (smiTag (int64 i))
+                emitDebugValue ctx curBlock 106L Reg.RAX
+                emitLoadSlot ctx curBlock Reg.RAX valSlot
+                emitDebugValue ctx curBlock 107L Reg.RAX
+            // arr_set(arr, smiTag(i), val)
             emitLoadSlot ctx curBlock Reg.RAX valSlot
             emitPush ctx curBlock Reg.RAX
             emitMovImm64 ctx curBlock Reg.RAX (smiTag (int64 i))
             emitPush ctx curBlock Reg.RAX
             emitLoadSlot ctx curBlock Reg.RAX arrSlot
             emitPush ctx curBlock Reg.RAX
-            match ctx.Builtins.TryGetAddress "obj_set_by_val" with
+            match ctx.Builtins.TryGetAddress "arr_set" with
             | Some addr ->
                 emitMovImm64 ctx curBlock Reg.RAX (uint64 addr)
                 emit ctx curBlock (X64.callReg Reg.RAX)
@@ -2413,8 +2837,9 @@ and compileNewObject (ctx: BaselineCtx) (block: int) (props: (string * HL.Expr) 
 and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr list) : int =
     let mutable curBlock = block
 
-    // In HL.Call, args[0] is always 'this', args[1..] are actual arguments
-    // Evaluate all arguments first, save to temp slots
+    // In HL.Call, args[0] is always 'this', args[1..] are actual arguments.
+    // JS-callable values always receive the function object as the first logical arg
+    // slot in the JsCall frame, even when they don't capture user variables.
     let argSlots = ResizeArray<int>()
     for arg in args do
         curBlock <- compileExpr ctx curBlock arg
@@ -2427,41 +2852,10 @@ and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr l
     let funcSlot = allocSlot ctx
     emitStoreSlot ctx curBlock funcSlot Reg.RAX
 
-    // Build JsCall frame: push actual args reversed, then argCount, then thisArg
-    // args[0] = thisArg, args[1..] = actual parameters
     let actualArgCount = max 0 (args.Length - 1)
 
-    // Push actual args in reverse (skip args[0] which is thisArg)
-    for i = argSlots.Count - 1 downto 1 do
-        emitLoadSlot ctx curBlock Reg.RAX argSlots.[i]
-        emitPush ctx curBlock Reg.RAX
-
-    // Push closure env (the function object itself) as arg[0]
-    // All JsCall functions expect env at [RBP+32], matching optimizing pipeline convention
+    // Load function and classify it before building the call frame.
     emitLoadSlot ctx curBlock Reg.RAX funcSlot
-    emitPush ctx curBlock Reg.RAX
-
-    // Push argCount + 1 (includes env arg)
-    emitMovImm64 ctx curBlock Reg.RAX (uint64 (actualArgCount + 1))
-    emitPush ctx curBlock Reg.RAX
-
-    // Push thisArg (args[0])
-    if argSlots.Count > 0 then
-        emitLoadSlot ctx curBlock Reg.RAX argSlots.[0]
-        emitPush ctx curBlock Reg.RAX
-    else
-        emitMovImm64 ctx curBlock Reg.RAX tagUndefined
-        emitPush ctx curBlock Reg.RAX
-
-    // Total pushes: actualArgCount + 3 (args + env + argCount + thisArg)
-    let totalPushes = actualArgCount + 3
-
-    // Save R12 to context before call (callee uses R12 for allocation)
-    emitStoreCtx ctx curBlock allocPtrOffset Reg.R12
-
-    // Load function, extract code address from FuncTable
-    emitLoadSlot ctx curBlock Reg.RAX funcSlot
-    // Guard: if tag != 0 (not a heap pointer), skip call and return undefined
     let callBlock = jitNewBlock ctx.Cfg
     let skipBlock = jitNewBlock ctx.Cfg
     let joinBlock = jitNewBlock ctx.Cfg
@@ -2469,11 +2863,7 @@ and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr l
     emit ctx curBlock (andImm32 Reg.RCX 7)
     jitTerm ctx.Cfg curBlock (CJcc(Cond.CNotZero(Reg.RCX), skipBlock, callBlock))
 
-    // Skip block: function is not callable — throw TypeError
-    // Clean up the pushed args first
-    let cleanup = totalPushes * 8
-    if cleanup > 0 then
-        emit ctx skipBlock (X64.addImm32 Reg.RSP cleanup)
+    // Skip block: function is not callable — throw TypeError.
     let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     if teAddr <> 0L then
         emitStoreCtx ctx skipBlock allocPtrOffset Reg.R12
@@ -2488,45 +2878,57 @@ and compileCall (ctx: BaselineCtx) (block: int) (func: HL.Expr) (args: HL.Expr l
 
     // Call block: function IS a heap pointer, proceed with call
     emitLoadSlot ctx callBlock Reg.RAX funcSlot
-    // Deref: absolute addr = (RAX & ~7) + R14
     emitMovRR ctx callBlock Reg.RCX Reg.RAX
     emit ctx callBlock (X64.movImm64 Reg.RDX (uint64 -8L))
     emit ctx callBlock (x64And Reg.RCX Reg.RDX)
     emit ctx callBlock (X64.addRegReg Reg.RCX Reg.R14)
-    // Guard: check HeapTag at byte [RCX+0] == 3 (Function)
-    // Non-function heap objects (Object, Array, etc.) don't have funcIdx at +4
     let funcOkBlock = jitNewBlock ctx.Cfg
     emit ctx callBlock (movzxRegMemByte Reg.RDX Reg.RCX)  // RDX = HeapTag byte
     emit ctx callBlock (X64.subImm32 Reg.RDX 3)     // HeapTag.Function = 3
     jitTerm ctx.Cfg callBlock (CJcc(Cond.CNotZero(Reg.RDX), skipBlock, funcOkBlock))
-    let callBlock = funcOkBlock
-    // Re-derive heap address (RCX was clobbered by the check above)
-    emitLoadSlot ctx callBlock Reg.RAX funcSlot
-    emitMovRR ctx callBlock Reg.RCX Reg.RAX
-    emit ctx callBlock (X64.movImm64 Reg.RDX (uint64 -8L))
-    emit ctx callBlock (x64And Reg.RCX Reg.RDX)
-    emit ctx callBlock (X64.addRegReg Reg.RCX Reg.R14)
-    // Read funcIdx at offset 4: mov eax, [rcx+4] (32-bit load)
-    emit ctx callBlock (mov32RegMemDisp32 Reg.RAX Reg.RCX 4)
-    // funcIdx is Smi: idx*8 = funcIdx & ~7
-    emit ctx callBlock (X64.movImm64 Reg.RDX (uint64 -8L))
-    emit ctx callBlock (x64And Reg.RAX Reg.RDX) // RAX = idx * 8
-    // Load FuncTable base
-    emitMovImm64 ctx callBlock Reg.RDX (uint64 (int64 (Js.Runtime.FuncTable.baseAddress())))
-    emit ctx callBlock (X64.addRegReg Reg.RAX Reg.RDX) // RAX = &FuncTable[idx]
-    emit ctx callBlock (movRegMem Reg.RAX Reg.RAX)     // RAX = FuncTable[idx] = code addr
-    emit ctx callBlock (X64.callReg Reg.RAX)
+    let needsEnvBlock = jitNewBlock ctx.Cfg
+    let codePtrSlot = allocSlot ctx
+    let callClassBlock = funcOkBlock
+    // Re-derive heap address and compute code pointer.
+    emitLoadSlot ctx callClassBlock Reg.RAX funcSlot
+    emitMovRR ctx callClassBlock Reg.RCX Reg.RAX
+    emit ctx callClassBlock (X64.movImm64 Reg.RDX (uint64 -8L))
+    emit ctx callClassBlock (x64And Reg.RCX Reg.RDX)
+    emit ctx callClassBlock (X64.addRegReg Reg.RCX Reg.R14)
+    emit ctx callClassBlock (mov32RegMemDisp32 Reg.RAX Reg.RCX 4)
+    emit ctx callClassBlock (X64.movImm64 Reg.RDX (uint64 -8L))
+    emit ctx callClassBlock (x64And Reg.RAX Reg.RDX)
+    emitMovImm64 ctx callClassBlock Reg.RDX (uint64 (int64 (Js.Runtime.FuncTable.baseAddress())))
+    emit ctx callClassBlock (X64.addRegReg Reg.RAX Reg.RDX)
+    emit ctx callClassBlock (movRegMem Reg.RAX Reg.RAX)
+    emitStoreSlot ctx callClassBlock codePtrSlot Reg.RAX
+    let emitCallFrame (blockId: int) =
+        // Push actual args in reverse (skip args[0] which is thisArg)
+        for i = argSlots.Count - 1 downto 1 do
+            emitLoadSlot ctx blockId Reg.RAX argSlots.[i]
+            emitPush ctx blockId Reg.RAX
+        emitLoadSlot ctx blockId Reg.RAX funcSlot
+        emitPush ctx blockId Reg.RAX
+        let argCount = actualArgCount + 1
+        emitMovImm64 ctx blockId Reg.RAX (uint64 argCount)
+        emitPush ctx blockId Reg.RAX
+        if argSlots.Count > 0 then
+            emitLoadSlot ctx blockId Reg.RAX argSlots.[0]
+            emitPush ctx blockId Reg.RAX
+        else
+            emitMovImm64 ctx blockId Reg.RAX tagUndefined
+            emitPush ctx blockId Reg.RAX
+        emitStoreCtx ctx blockId allocPtrOffset Reg.R12
+        emitLoadSlot ctx blockId Reg.RAX codePtrSlot
+        emit ctx blockId (X64.callReg Reg.RAX)
+        let cleanup = (actualArgCount + 3) * 8
+        if cleanup > 0 then
+            emit ctx blockId (X64.addImm32 Reg.RSP cleanup)
+        emitStoreCtx ctx blockId allocPtrOffset Reg.R12
+        jitTerm ctx.Cfg blockId (CJmp joinBlock)
 
-    // Clean up
-    if cleanup > 0 then
-        emit ctx callBlock (X64.addImm32 Reg.RSP cleanup)
-    // R12 is already correct — the callee (compiled by the optimizing pipeline)
-    // uses R12 as a pinned register and leaves it advanced past its allocations.
-    // It does NOT save R12 back to context (only the main entry point does).
-    // We must NOT reload R12 from context here, as context has the stale pre-call value.
-    // Instead, save the callee's updated R12 to context for subsequent builtin calls.
-    emitStoreCtx ctx callBlock allocPtrOffset Reg.R12
-    jitTerm ctx.Cfg callBlock (CJmp joinBlock)
+    jitTerm ctx.Cfg callClassBlock (CJmp needsEnvBlock)
+    emitCallFrame needsEnvBlock
 
     // Join: result in RAX
     let curBlock = joinBlock
@@ -2651,6 +3053,13 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
         // Save R12 to context before call
         emitStoreCtx ctx curBlock allocPtrOffset Reg.R12
 
+        if blDebugArrayFns && name = "arr_set" && argSlots.Count = 3 then
+            emitLoadSlot ctx curBlock Reg.RAX argSlots.[0]
+            emitDebugValue ctx curBlock 108L Reg.RAX
+            emitLoadSlot ctx curBlock Reg.RAX argSlots.[1]
+            emitDebugValue ctx curBlock 109L Reg.RAX
+            emitLoadSlot ctx curBlock Reg.RAX argSlots.[2]
+            emitDebugValue ctx curBlock 110L Reg.RAX
         // Push args right-to-left
         for i = argSlots.Count - 1 downto 0 do
             emitLoadSlot ctx curBlock Reg.RAX argSlots.[i]
@@ -2658,10 +3067,18 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
 
         match ctx.Builtins.TryGetAddress name with
         | Some addr ->
+            // Builtins allocate through context[0], so sync the live alloc pointer first.
+            emitStoreCtx ctx curBlock allocPtrOffset Reg.R12
+            // SysV requires the stack to be 16-byte aligned at the call site.
+            let needPad = (argSlots.Count % 2) = 0
+            if needPad then
+                emit ctx curBlock (X64.subImm32 Reg.RSP 8)
             if blTrace then
                 eprintfn "[bl-builtin] CALL %s addr=0x%X args=%d" name addr argSlots.Count
             emitMovImm64 ctx curBlock Reg.RAX (uint64 addr)
             emit ctx curBlock (X64.callReg Reg.RAX)
+            if needPad then
+                emit ctx curBlock (X64.addImm32 Reg.RSP 8)
         | None ->
             eprintfn "[baseline] WARNING: unknown builtin '%s'" name
             emitMovImm64 ctx curBlock Reg.RAX tagUndefined
@@ -3131,6 +3548,9 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     // Pre-allocate param slots
     for pName in paramNames do
         getOrAllocLocal ctx pName |> ignore
+    match rest with
+    | Some restName -> getOrAllocLocal ctx (identName restName) |> ignore
+    | None -> ()
 
     // Upfront closure capture analysis: find all variables that any closure in the
     // body will capture, so we can box them at definition time instead of lazily.
@@ -3161,6 +3581,15 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
         emitMovRR ctx bodyEnd Reg.RSP Reg.RBP
         emitPop ctx bodyEnd Reg.RBP
         jitTerm ctx.Cfg bodyEnd CRet
+
+    let restSlotOpt =
+        rest
+        |> Option.map identName
+        |> Option.bind (fun restName -> ctx.Locals.TryGetValue(restName) |> function | true, slot -> Some slot | _ -> None)
+    let restCountSlotOpt =
+        restSlotOpt |> Option.map (fun _ -> allocSlot ctx)
+    let restIndexSlotOpt =
+        restSlotOpt |> Option.map (fun _ -> allocSlot ctx)
 
     // Now build prologue
     let frameSize = computeFrameSize ctx
@@ -3216,6 +3645,97 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
             // Join: store to local
             emitStoreSlot ctx argJoinBlock slot Reg.RAX
             curPrologueBlock <- argJoinBlock
+
+    match restSlotOpt, restCountSlotOpt, restIndexSlotOpt with
+    | Some restSlot, Some restCountSlot, Some restIndexSlot ->
+        let initRestBlock = jitNewBlock cfg
+        let restReadyBlock = jitNewBlock cfg
+        let loopCheckBlock = jitNewBlock cfg
+        let loopBodyBlock = jitNewBlock cfg
+        let loopDoneBlock = jitNewBlock cfg
+
+        jitTerm cfg curPrologueBlock (CJmp initRestBlock)
+
+        // restArgCount = max(userArgCount - namedParamCount, 0)
+        let namedUserParamCount = max 0 (paramNames.Length - 1)
+        emitLoadSlot ctx initRestBlock Reg.RCX 24
+        emit ctx initRestBlock (X64.subImm32 Reg.RCX 1)
+        if namedUserParamCount > 0 then
+            emit ctx initRestBlock (X64.subImm32 Reg.RCX namedUserParamCount)
+        let countReadyBlock = jitNewBlock cfg
+        let noRestArgsBlock = jitNewBlock cfg
+        emit ctx initRestBlock (x64Test Reg.RCX Reg.RCX)
+        emitMovImm64 ctx initRestBlock Reg.RDX 0UL
+        jitTerm cfg initRestBlock (CJcc(Cond.CLess(Reg.RCX, Reg.RDX), noRestArgsBlock, countReadyBlock))
+
+        emitMovImm64 ctx noRestArgsBlock Reg.RCX 0UL
+        jitTerm cfg noRestArgsBlock (CJmp countReadyBlock)
+
+        emitStoreSlot ctx countReadyBlock restCountSlot Reg.RCX
+        emitMovImm64 ctx countReadyBlock Reg.RDX 0UL
+        emitStoreSlot ctx countReadyBlock restIndexSlot Reg.RDX
+
+        match ctx.Builtins.TryGetAddress "array_create" with
+        | Some createAddr ->
+            emitStoreCtx ctx countReadyBlock allocPtrOffset Reg.R12
+            emitMovRR ctx countReadyBlock Reg.RAX Reg.RCX
+            emit ctx countReadyBlock [| 0x48uy; 0xC1uy; 0xE0uy; 0x03uy |] // shl rax, 3
+            emit ctx countReadyBlock (X64.addImm32 Reg.RAX 1)             // smi-tag
+            emitPush ctx countReadyBlock Reg.RAX
+            emitMovImm64 ctx countReadyBlock Reg.RAX (uint64 createAddr)
+            emit ctx countReadyBlock (X64.callReg Reg.RAX)
+            emit ctx countReadyBlock (X64.addImm32 Reg.RSP 8)
+            emitLoadCtx ctx countReadyBlock Reg.R12 allocPtrOffset
+            emitStoreSlot ctx countReadyBlock restSlot Reg.RAX
+            jitTerm cfg countReadyBlock (CJmp loopCheckBlock)
+        | None ->
+            emitMovImm64 ctx countReadyBlock Reg.RAX tagUndefined
+            emitStoreSlot ctx countReadyBlock restSlot Reg.RAX
+            jitTerm cfg countReadyBlock (CJmp restReadyBlock)
+
+        // Populate rest[i] from the JsCall frame's remaining user args.
+        emitLoadSlot ctx loopCheckBlock Reg.RDX restIndexSlot
+        emitLoadSlot ctx loopCheckBlock Reg.RCX restCountSlot
+        jitTerm cfg loopCheckBlock (CJcc(Cond.CBelow(Reg.RDX, Reg.RCX), loopBodyBlock, loopDoneBlock))
+
+        // value = *(RBP + 40 + (namedUserParamCount + i)*8)
+        emitLoadSlot ctx loopBodyBlock Reg.RDX restIndexSlot
+        emitMovRR ctx loopBodyBlock Reg.RAX Reg.RDX
+        emit ctx loopBodyBlock [| 0x48uy; 0xC1uy; 0xE0uy; 0x03uy |] // shl rax, 3
+        emit ctx loopBodyBlock (X64.addImm32 Reg.RAX (40 + namedUserParamCount * 8))
+        emit ctx loopBodyBlock (X64.addRegReg Reg.RAX Reg.RBP)
+        emit ctx loopBodyBlock (movRegMem Reg.RAX Reg.RAX)
+        emitPush ctx loopBodyBlock Reg.RAX
+
+        // key = smiTag(i)
+        emitLoadSlot ctx loopBodyBlock Reg.RDX restIndexSlot
+        emitMovRR ctx loopBodyBlock Reg.RAX Reg.RDX
+        emit ctx loopBodyBlock [| 0x48uy; 0xC1uy; 0xE0uy; 0x03uy |] // shl rax, 3
+        emit ctx loopBodyBlock (X64.addImm32 Reg.RAX 1)
+        emitPush ctx loopBodyBlock Reg.RAX
+
+        // obj = rest array
+        emitLoadSlot ctx loopBodyBlock Reg.RAX restSlot
+        emitPush ctx loopBodyBlock Reg.RAX
+        emitStoreCtx ctx loopBodyBlock allocPtrOffset Reg.R12
+        match ctx.Builtins.TryGetAddress "arr_set" with
+        | Some setAddr ->
+            emitMovImm64 ctx loopBodyBlock Reg.RAX (uint64 setAddr)
+            emit ctx loopBodyBlock (X64.callReg Reg.RAX)
+        | None ->
+            ()
+        emit ctx loopBodyBlock (X64.addImm32 Reg.RSP 24)
+        emitLoadCtx ctx loopBodyBlock Reg.R12 allocPtrOffset
+
+        // i++
+        emitLoadSlot ctx loopBodyBlock Reg.RDX restIndexSlot
+        emit ctx loopBodyBlock (X64.addImm32 Reg.RDX 1)
+        emitStoreSlot ctx loopBodyBlock restIndexSlot Reg.RDX
+        jitTerm cfg loopBodyBlock (CJmp loopCheckBlock)
+
+        jitTerm cfg loopDoneBlock (CJmp restReadyBlock)
+        curPrologueBlock <- restReadyBlock
+    | _ -> ()
 
     // Eagerly box any parameters that will be captured by closures.
     // BoxedVars was pre-populated for these params so the body reads through boxes,
@@ -3379,6 +3899,135 @@ let compileProgram (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<
     // The code will be written to JIT memory by the caller, who will provide codeBase
 
     (code, labelOffsets)
+
+/// Compile only the main body, leaving discovered functions in pendingFunctions for lazy compilation.
+let compileProgramMainOnly (builtins: BuiltinRegistry) (prog: HL.Module) : byte[] * Map<string, int> * PendingFunctionInfo list =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    clearPendingFunctions()
+
+    let cfg : BLJitCfg = { Blocks = ResizeArray<CBlock>(); Labels = Dictionary<string, int>() }
+    let _ = jitLabel cfg "<main>"
+
+    let mainInitialStackOffset = -40
+    let mainCtx = createCtx cfg builtins "<main>" true mainInitialStackOffset (Dictionary()) [] None
+
+    let mainCaptures = collectClosureCaptures prog.Main
+    for capName in mainCaptures do
+        mainCtx.NeedsBoxing.Add(capName) |> ignore
+
+    let mainBodyStartBlock = jitNewBlock cfg
+    let mainBodyEnd = compileExpr mainCtx mainBodyStartBlock prog.Main
+
+    if cfg.Blocks.[mainBodyEnd].Term.IsNone then
+        emitMovRR mainCtx mainBodyEnd Reg.RCX Reg.RAX
+        let exnSlot = mainInitialStackOffset
+        emitLoadSlot mainCtx mainBodyEnd Reg.RDX exnSlot
+        emitStoreCtx mainCtx mainBodyEnd exnChainOffset Reg.RDX
+        emitStoreCtx mainCtx mainBodyEnd allocPtrOffset Reg.R12
+        emitMovRR mainCtx mainBodyEnd Reg.RAX Reg.RCX
+        emitLoadSlot mainCtx mainBodyEnd Reg.R15 -32
+        emitLoadSlot mainCtx mainBodyEnd Reg.R14 -24
+        emitLoadSlot mainCtx mainBodyEnd Reg.R13 -16
+        emitLoadSlot mainCtx mainBodyEnd Reg.R12 -8
+        emitMovRR mainCtx mainBodyEnd Reg.RSP Reg.RBP
+        emitPop mainCtx mainBodyEnd Reg.RBP
+        jitTerm cfg mainBodyEnd CRet
+
+    let mainFrameSize = computeFrameSize mainCtx
+    let mainEntryBlock = cfg.Labels.["<main>"]
+    let argReg = Reg.RDI
+
+    emit mainCtx mainEntryBlock (X64.push Reg.RBP)
+    emitMovRR mainCtx mainEntryBlock Reg.RBP Reg.RSP
+    emitPush mainCtx mainEntryBlock Reg.R12
+    emitPush mainCtx mainEntryBlock Reg.R13
+    emitPush mainCtx mainEntryBlock Reg.R14
+    emitPush mainCtx mainEntryBlock Reg.R15
+    emitStackAlloc mainCtx mainEntryBlock mainFrameSize
+    emit mainCtx mainEntryBlock (movRegMemDisp8 Reg.R14 argReg 48y)
+    emit mainCtx mainEntryBlock (movRegMemDisp8 Reg.R12 argReg 0y)
+    emitLoadCtx mainCtx mainEntryBlock Reg.RAX entryRBPOffset
+    emit mainCtx mainEntryBlock (X64.cmpImm32 Reg.RAX 0)
+    emit mainCtx mainEntryBlock (X64.cmove Reg.RAX Reg.RBP)
+    emitStoreCtx mainCtx mainEntryBlock entryRBPOffset Reg.RAX
+    let mainSlotCount = mainFrameSize / 8
+    if mainSlotCount > 0 then
+        emit mainCtx mainEntryBlock (X64.xorRegReg Reg.RAX Reg.RAX)
+        for off in [mainInitialStackOffset .. -8 .. mainCtx.NextSlot + 8] do
+            emitStoreSlot mainCtx mainEntryBlock off Reg.RAX
+    emitLoadCtx mainCtx mainEntryBlock Reg.RDX exnChainOffset
+    emitStoreSlot mainCtx mainEntryBlock mainInitialStackOffset Reg.RDX
+    jitTerm cfg mainEntryBlock (CJmp mainBodyStartBlock)
+
+    for i = 0 to cfg.Blocks.Count - 1 do
+        if cfg.Blocks.[i].Term.IsNone then
+            if cfg.Blocks.[i].Insns.Count = 0 then
+                cfg.Blocks.[i].Insns.Add(CRaw (X64.movImm64 Reg.RAX (uint64 tagUndefined)))
+                cfg.Blocks.[i].Term <- Some CRet
+            elif i + 1 < cfg.Blocks.Count then
+                cfg.Blocks.[i].Term <- Some (CJmp (i + 1))
+            else
+                cfg.Blocks.[i].Term <- Some CRet
+
+    let labelMap = cfg.Labels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    let cfunc = { Blocks = cfg.Blocks.ToArray(); Entry = mainEntryBlock; LabelMap = labelMap }
+    let backend = Js.Asm.Backend.X64Backend() :> IBackend
+    let (code, _, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
+    let tTotal = sw.ElapsedMilliseconds
+    eprintfn "[baseline-jit-main-only] compiled in %dms: pending=%d blocks=%d bytes=%d"
+        tTotal pendingFunctions.Count cfg.Blocks.Count code.Length
+    (code, labelOffsets, getPendingFunctionsSnapshot())
+
+/// Compile one or more previously discovered baseline functions with exact preassigned ftIdxs.
+let compilePendingFunctionsOnly (builtins: BuiltinRegistry) (funcs: PendingFunctionInfo list) : byte[] * Map<string, int> * PendingFunctionInfo list =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    clearPendingFunctions()
+    for f in funcs do
+        pendingFunctions.Add(f)
+        let (name, ftIdx, parms, rest, body, captures) = f
+        storeBodyForTierUp ftIdx name parms rest body captures
+    let rootCount = pendingFunctions.Count
+
+    let cfg : BLJitCfg = { Blocks = ResizeArray<CBlock>(); Labels = Dictionary<string, int>() }
+    let mainEntry = jitLabel cfg "<main>"
+    let undefBlock = jitNewBlock cfg
+    let mainCtx = createCtx cfg builtins "<main>" true -40 (Dictionary()) [] None
+    emit mainCtx mainEntry (X64.push Reg.RBP)
+    emitMovRR mainCtx mainEntry Reg.RBP Reg.RSP
+    emit mainCtx mainEntry (X64.movImm64 Reg.RAX (uint64 tagUndefined))
+    emit mainCtx mainEntry (X64.movRegReg Reg.RSP Reg.RBP)
+    emitPop mainCtx mainEntry Reg.RBP
+    jitTerm cfg mainEntry CRet
+    jitTerm cfg undefBlock CRet
+
+    let mutable compiled = 0
+    while compiled < rootCount do
+        let (name, ftIdx, parms, rest, body, captures) = pendingFunctions.[compiled]
+        compileFunction cfg builtins name ftIdx parms rest body captures
+        compiled <- compiled + 1
+
+    for i = 0 to cfg.Blocks.Count - 1 do
+        if cfg.Blocks.[i].Term.IsNone then
+            if cfg.Blocks.[i].Insns.Count = 0 then
+                cfg.Blocks.[i].Insns.Add(CRaw (X64.movImm64 Reg.RAX (uint64 tagUndefined)))
+                cfg.Blocks.[i].Term <- Some CRet
+            elif i + 1 < cfg.Blocks.Count then
+                cfg.Blocks.[i].Term <- Some (CJmp (i + 1))
+            else
+                cfg.Blocks.[i].Term <- Some CRet
+
+    let labelMap = cfg.Labels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    let cfunc = { Blocks = cfg.Blocks.ToArray(); Entry = mainEntry; LabelMap = labelMap }
+    let backend = Js.Asm.Backend.X64Backend() :> IBackend
+    let (code, _, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
+    let tTotal = sw.ElapsedMilliseconds
+    let discovered =
+        pendingFunctions
+        |> Seq.skip rootCount
+        |> Seq.toList
+    eprintfn "[baseline-jit-deferred] compiled in %dms: roots=%d total=%d blocks=%d bytes=%d"
+        tTotal funcs.Length pendingFunctions.Count cfg.Blocks.Count code.Length
+    (code, labelOffsets, discovered)
 
 /// After code is written to JIT memory, patch FuncTable entries
 let patchFuncTable (codeBase: int64) (labelOffsets: Map<string, int>) =

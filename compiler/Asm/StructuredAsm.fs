@@ -221,9 +221,15 @@ and private lowerLabelBlock (ctx: LowerCtx) (items: (string * S) list) (cur: int
             let bodyBlock = ctx.Blocks.[bodyCur]
             let isLast = i = items.Length - 1
 
-            // Unterminated bodies fall through
+            // Unterminated bodies fall through only inside nested label scopes.
+            // At top level, each label is an independent entrypoint/function.
             if bodyBlock.Term.IsNone then
-                if not isLast then
+                if isTopLevel then
+                    setTerm ctx bodyCur CRet
+                    bodyCur <- newDeadBlock ctx
+                    if isLast then
+                        continuation <- bodyCur
+                elif not isLast then
                     // Fall through to next label
                     setTerm ctx bodyCur (CJmp created.[i + 1])
                     bodyCur <- newDeadBlock ctx
@@ -568,7 +574,8 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 code.AddRange(backend.EncodeJmpRel32 0)
 
         | None ->
-            failwithf "Reachable block %d has no terminator" idx
+            eprintfn "[structured-asm] block %d reached without terminator; emitting implicit ret" idx
+            code.AddRange(backend.EncodeRet())
 
     // Patch all jumps
     for patch in jumpPatches do

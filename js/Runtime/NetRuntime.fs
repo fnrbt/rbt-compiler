@@ -174,6 +174,14 @@ let hasGlobal (name: string) : bool =
 let getGlobalNames () : string list =
     globalStore |> Map.toList |> List.map fst
 
+/// Replay the managed global store onto the actual globalThis object.
+/// Browser navigation reuses the tab heap/checkpoint, and some bridge paths
+/// can leave the compiler's globalStore ahead of the live page global object.
+/// Page scripts resolve globals from globalThis, so re-sync before browser code runs.
+let syncGlobalStoreToGlobalThis () =
+    for KeyValue(name, value) in globalStore do
+        setGlobalProperty name value
+
 /// Register globalStore as GC managed roots.
 /// Called once during init. The GC will read/update these entries during collection.
 let registerGlobalStoreAsGcRoots () =

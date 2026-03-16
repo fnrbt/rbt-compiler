@@ -9,6 +9,7 @@ module Js.IR.HLToCore
 
 open Js.IR.Types
 open Js.IR.Ident
+open System.Threading
 module HL = Js.IR.HighLang
 module C = Js.IR.Core
 
@@ -118,6 +119,16 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     // These are terminal — don't touch them
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
 
+let private collectSeq (e: HL.Expr) : HL.Expr list * HL.Expr =
+    let rec loop acc cur =
+        match cur with
+        | HL.Seq(a, b) -> loop (a :: acc) b
+        | _ -> List.rev acc, cur
+    loop [] e
+
+let private rebuildSeq (prefix: HL.Expr list) (tail: HL.Expr) : HL.Expr =
+    (tail, List.rev prefix) ||> List.fold (fun acc part -> HL.Seq(part, acc))
+
 // ============================================================================
 // Pre-pass: lift control flow from sub-expression positions into Let bindings
 // ============================================================================
@@ -195,8 +206,11 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         HL.Let(names, liftCF gen rhs, liftCF gen body)
     | HL.Set(name, value) ->
         HL.Set(name, liftCF gen value)
-    | HL.Seq(e1, e2) ->
-        HL.Seq(liftCF gen e1, liftCF gen e2)
+    | HL.Seq _ ->
+        let prefix, tail = collectSeq e
+        let prefix' = prefix |> List.map (liftCF gen)
+        let tail' = liftCF gen tail
+        rebuildSeq prefix' tail'
     | HL.If(cond, thn, els) ->
         let cond', binds = liftArg gen cond
         wrapBinds binds (HL.If(cond', liftCF gen thn, liftCF gen els))
@@ -718,7 +732,23 @@ and convertCatchChain (gen: FreshGen) (catches: (int * Ident list * HL.Expr) lis
 // Entry points
 // ============================================================================
 
-let convert (m: HL.Module) : C.Module =
+let private convertDirect (m: HL.Module) : C.Module =
     let gen = FreshGen()
     let mainTerm = convertTerm gen (liftCF gen m.Main)
     { C.Module.Main = mainTerm }
+
+let convert (m: HL.Module) : C.Module =
+    let mutable result = Unchecked.defaultof<C.Module>
+    let mutable error: exn option = None
+    let worker =
+        Thread(ThreadStart(fun () ->
+            try
+                result <- convertDirect m
+            with ex ->
+                error <- Some ex
+        ), 1024 * 1024 * 1024)
+    worker.Start()
+    worker.Join()
+    match error with
+    | Some ex -> raise ex
+    | None -> result

@@ -81,7 +81,8 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initDynImport jit
         // Register minimal DOM bridge builtin(s) used by browser script execution.
         Js.Compile.Compile.initDomBridge jit
-        Js.Compile.Compile.registerArrayAccessBuiltins jit
+        if Js.Compile.Compile.useBaselineJIT then
+            Js.Compile.Compile.registerArrayAccessBuiltins jit
         // Register real Date.now() — overrides the placeholder from BuiltinRegistry
         Js.Compile.Compile.registerDomBuiltin1 jit "date_now"
             (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->

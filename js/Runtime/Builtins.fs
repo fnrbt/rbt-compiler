@@ -185,9 +185,13 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let shapeCountOffset1 = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let objectSizeFieldOffset1 = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
     let descNameStrOffset1 = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
-    let transitionAreaOffsetL1 = int64 (ShapeDescriptorSize - 512)
-    let maxTransitionsL1 = 31L
-    let maxPropsForTransCacheL1 = int64 ((ShapeDescriptorSize - 512 - Marshal.SizeOf<ShapeHeader>()) / Marshal.SizeOf<PropDescriptor>())
+    // Runtime transition-cache entries used to live in the tail of the 4KB shape block.
+    // Now that descriptors can legitimately use the full block via overflow links, that
+    // cache overlaps real property descriptors on large shapes and corrupts them. Disable
+    // the runtime cache; shape sharing still works through the descriptor chain itself.
+    let transitionAreaOffsetL1 = int64 (ShapeDescriptorSize - 16)
+    let maxTransitionsL1 = 0L
+    let maxPropsForTransCacheL1 = -1L
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -698,9 +702,9 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let shapeCountOffset2 = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let objectSizeFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
     let descNameStrOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
-    let transitionAreaOffsetL2 = int64 (ShapeDescriptorSize - 512)
-    let maxTransitionsL2 = 31L
-    let maxPropsForTransCacheL2 = int64 ((ShapeDescriptorSize - 512 - Marshal.SizeOf<ShapeHeader>()) / Marshal.SizeOf<PropDescriptor>())
+    let transitionAreaOffsetL2 = int64 (ShapeDescriptorSize - 16)
+    let maxTransitionsL2 = 0L
+    let maxPropsForTransCacheL2 = -1L
 
     let quot = <@
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
@@ -1194,6 +1198,7 @@ let createAddPropDescBuiltin () : Builtin =
 let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
+    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
     let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
@@ -1218,17 +1223,26 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     // Shape transition cache: stored in tail of each 32KB shape descriptor
     // Layout at offset 32256: [TransitionCount:i32][pad:i32][Entry0:16B][Entry1:16B]...
     // Each entry: [NameHash:i64][ChildShapeTableIdx:i64]
-    let transitionAreaOffsetL = int64 (ShapeDescriptorSize - 512)
-    let maxTransitionsL = 31L
+    let transitionAreaOffsetL = int64 (ShapeDescriptorSize - 16)
+    let maxTransitionsL = 0L
     // Max propCount before property descriptors overlap the transition cache area
     // (transitionAreaOffset - headerSize) / propDescSize = (3584 - 16) / 16 = 223
-    let maxPropsForTransCacheL = int64 ((ShapeDescriptorSize - 512 - Marshal.SizeOf<ShapeHeader>()) / Marshal.SizeOf<PropDescriptor>())
+    let maxPropsForTransCacheL = -1L
 
     let allocPtrOffset = 0L  // ContextOffsets.AllocPtr
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
+            // Accessor/proxy dispatch scratch is per-operation state.
+            // Start clean so a later sentinel can only observe data written
+            // by this exact property set.
+            store64i(ctxAddr + accessorSetterFnOffset) 0L |> ignore
+            store64i(ctxAddr + accessorSetterThisObjOffset) 0L |> ignore
+            store64i(ctxAddr + accessorSetterValueOffset) 0L |> ignore
+            store64i(ctxAddr + proxyTargetOffset) 0L |> ignore
+            store64i(ctxAddr + proxyPropKeyOffset) 0L |> ignore
+            store64i(ctxAddr + proxyReceiverOffset) 0L |> ignore
             // Guard against non-heap receivers (undefined/null/booleans/smis).
             // Avoid crashing on invalid compressed pointers.
             if (obj >>> 32) <> 0L || (obj &&& 7L) <> 0L || obj = 0L || obj >= 0x20000000L then
@@ -1241,6 +1255,12 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                 rawAbsPtr <- fwd + QMarkers.heapBase()
                 headerTag <- int64 (load32i rawAbsPtr) &&& 0xFFL
+            let liveObj = rawAbsPtr - QMarkers.heapBase()
+            let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset))
+            let isGlobalThis =
+                currentGlobalOff <> 0L &&
+                (currentGlobalOff &&& 7L) = 0L &&
+                rawAbsPtr = currentGlobalOff + QMarkers.heapBase()
             // Check if target is an array (tag=4) — handle numeric index and length
             if headerTag = 4L then
                 let s = Str.open_ (int32 nameStr)
@@ -1392,7 +1412,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                             else int64 (load32i(compAbs + 8L + si * 4L))
                                         let setterFn2 = findSetterCompA compDescAddr 0L 0L
                                         store64i(ctxAddr + accessorSetterFnOffset) setterFn2 |> ignore
-                                        store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                        store64i(ctxAddr + accessorSetterThisObjOffset) liveObj |> ignore
                                         store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
                                         0x7L
                                     else
@@ -1732,7 +1752,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
                     store64i(ctxAddr + proxyTargetOffset) target |> ignore
                     store64i(ctxAddr + proxyPropKeyOffset) nameStr |> ignore
-                    store64i(ctxAddr + proxyReceiverOffset) obj |> ignore
+                    store64i(ctxAddr + proxyReceiverOffset) liveObj |> ignore
                     0x7L  // accessor sentinel → triggers setter trampoline
                 else
                     3L  // no set trap: undefined
@@ -1787,7 +1807,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                             int64 (load32i(absPtr + 8L + si * 4L))
                                     let setterFn = findSetter curDescAddr 0L 0L
                                     store64i(ctxAddr + accessorSetterFnOffset) setterFn |> ignore
-                                    store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                    store64i(ctxAddr + accessorSetterThisObjOffset) liveObj |> ignore
                                     store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
                                     0x7L  // accessor sentinel
                                 else
@@ -1868,7 +1888,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                                 else int64 (load32i(nextAbs + 8L + si3 * 4L))
                                             let setterFn3 = findSetterProto nextDescA 0L 0L
                                             store64i(ctxAddr + accessorSetterFnOffset) setterFn3 |> ignore
-                                            store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
+                                            store64i(ctxAddr + accessorSetterThisObjOffset) liveObj |> ignore
                                             store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
                                             setterFound <- 0x7L
                                     pj <- pj + 1L
@@ -1921,7 +1941,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             rci <- rci + 4L
                         store32i newAbsPtrC (int32 (2L ||| (0x42L <<< 8) ||| (newCapC <<< 16))) |> ignore
                         store32i absPtr 7 |> ignore
-                        store32i(absPtr + 4L) (int32 (newAbsPtrC - load64i(ctxAddr + heapBaseOffset))) |> ignore
+                        let newOffC = int32 (newAbsPtrC - load64i(ctxAddr + heapBaseOffset))
+                        store32i(absPtr + 4L) newOffC |> ignore
+                        if isGlobalThis then
+                            store32i(ctxAddr + globalThisOffset) newOffC |> ignore
                         store64i(ctxAddr + allocPtrOffset) (newAbsPtrC + newObjSizeC) |> ignore
                         absPtr <- newAbsPtrC
                     store32i(absPtr + 4L) (int32 childShapeId) |> ignore
@@ -2018,7 +2041,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         rci2 <- rci2 + 4L
                     store32i newAbsPtrN (int32 (2L ||| (0x42L <<< 8) ||| (newCapN <<< 16))) |> ignore
                     store32i absPtr 7 |> ignore
-                    store32i(absPtr + 4L) (int32 (newAbsPtrN - load64i(ctxAddr + heapBaseOffset))) |> ignore
+                    let newOffN = int32 (newAbsPtrN - load64i(ctxAddr + heapBaseOffset))
+                    store32i(absPtr + 4L) newOffN |> ignore
+                    if isGlobalThis then
+                        store32i(ctxAddr + globalThisOffset) newOffN |> ignore
                     store64i(ctxAddr + allocPtrOffset) (newAbsPtrN + newObjSizeN) |> ignore
                     absPtr <- newAbsPtrN
 
@@ -2072,12 +2098,20 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let objectSizeFieldOffset3 = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
     let descNameStrOffset3 = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let validityCellIdxFieldOffset3 = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
-    let transitionAreaOffsetL3 = int64 (ShapeDescriptorSize - 512)
-    let maxTransitionsL3 = 31L
-    let maxPropsForTransCacheL3 = int64 ((ShapeDescriptorSize - 512 - Marshal.SizeOf<ShapeHeader>()) / Marshal.SizeOf<PropDescriptor>())
+    let transitionAreaOffsetL3 = int64 (ShapeDescriptorSize - 16)
+    let maxTransitionsL3 = 0L
+    let maxPropsForTransCacheL3 = -1L
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
+            // Accessor/proxy dispatch scratch is per-operation state.
+            // Start clean so any accessor sentinel returned from this lookup
+            // always pairs with live getter/proxy context from this exact get.
+            store64i(ctxAddr + accessorGetterFnOffset) 0L |> ignore
+            store64i(ctxAddr + accessorThisObjOffset) 0L |> ignore
+            store64i(ctxAddr + proxyTargetOffset) 0L |> ignore
+            store64i(ctxAddr + proxyPropKeyOffset) 0L |> ignore
+            store64i(ctxAddr + proxyReceiverOffset) 0L |> ignore
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 // Follow forwarding pointers (tag=7) for relocated arrays
@@ -2087,6 +2121,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     let fwd = int64 (load32i(absPtr + 4L))
                     absPtr <- fwd + QMarkers.heapBase()
                     heapTag <- load8i absPtr
+                let liveObj = absPtr - QMarkers.heapBase()
                 if heapTag = 1L then
                     // String: check for "length" or numeric index
                     let s = Str.open_ (int32 nameStr)
@@ -2168,8 +2203,13 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                 else chainResultS
                             else 3L
                 elif heapTag = 4L then
-                    // Array: check for "length" or numeric index
-                    let arrLen = (int64 (load32i absPtr)) >>> 16
+                    // Array: check for "length" or numeric index.
+                    // Use the canonical Arr helpers here rather than hard-coding
+                    // inline element layout; baseline-lazy deferred functions were
+                    // crashing on arr[0] because this builtin had drifted from the
+                    // actual runtime array representation.
+                    let arrObj = Arr.open_ (int32 obj)
+                    let arrLen = Arr.length arrObj
                     let s = Str.open_ (int32 nameStr)
                     let strLen = Str.length s
                     if strLen = 6L && Str.get s 0L = 108L && Str.get s 1L = 101L && Str.get s 2L = 110L && Str.get s 3L = 103L && Str.get s 4L = 116L && Str.get s 5L = 104L then
@@ -2186,8 +2226,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             else valid <- 0L
                             pi <- pi + 1L
                         if valid = 1L && idx < arrLen then
-                            // Return element (32-bit value at offset 8 + idx*4)
-                            let elemVal = int64 (load32i(absPtr + 8L + idx * 4L))
+                            let elemVal = int64 (Arr.get arrObj idx)
                             // Check for deleted sentinel (7 = Reserved2 tag from delete operator)
                             if elemVal = 7L then 3L else elemVal
                         else
@@ -2291,7 +2330,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                 store64i(ctxAddr + accessorThisObjOffset) handler |> ignore
                                 store64i(ctxAddr + proxyTargetOffset) proxyTarget |> ignore
                                 store64i(ctxAddr + proxyPropKeyOffset) nameStr |> ignore
-                                store64i(ctxAddr + proxyReceiverOffset) obj |> ignore
+                                store64i(ctxAddr + proxyReceiverOffset) liveObj |> ignore
                                 0x7L
                             else 3L
                         else
@@ -2328,7 +2367,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                         if found >= 0L then
                             if isGetterOwn <> 0L then
                                 store64i(ctxAddr + accessorGetterFnOffset) found |> ignore
-                                store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                store64i(ctxAddr + accessorThisObjOffset) liveObj |> ignore
                                 0x7L  // accessor sentinel
                             else found
                         else
@@ -2384,7 +2423,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             if protoResult <> 3L then
                                 if isGetterProto <> 0L then
                                     store64i(ctxAddr + accessorGetterFnOffset) protoResult |> ignore
-                                    store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
+                                    store64i(ctxAddr + accessorThisObjOffset) liveObj |> ignore
                                     0x7L  // accessor sentinel
                                 else protoResult
                             elif heapTag <> 3L || hash <> prototypeHash3 then protoResult
@@ -3082,7 +3121,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 i0 <- i0 + 1L
 
             if found = 0L then
-                0L
+                3L
             else
                 // Clone the shape and patch only this property's descriptor flags.
                 // Flags are shape-level metadata, so mutating in-place contaminates
@@ -3139,7 +3178,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                     i <- i + 1L
 
                 store32i(absPtr + 4L) (int32 newShapeId) |> ignore
-                0L
+                3L
     @>
     defineBuiltin "obj_set_prop_flags" quot.Raw
 
