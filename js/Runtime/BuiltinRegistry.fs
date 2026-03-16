@@ -4015,10 +4015,34 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             bpos <- bpos + 1L
 
+            // Determine whether the compiled bytecode stays in the regular subset
+            // handled by the linear Pike VM fast path.
+            let mutable linearCapable = 1L
+            let mutable scanPc = 16L
+            while scanPc < bpos && linearCapable = 1L do
+                let scanOp = load8i (regexpAddr + scanPc)
+                let scanInst = scanOp / 4L
+                if scanInst = 9L || scanInst = 11L || scanInst = 12L || scanInst = 13L then
+                    linearCapable <- 0L
+                elif scanInst = 0L then
+                    let scanDecoded = Utf8.decode regexpAddr (scanPc + 1L)
+                    let scanWidth = scanDecoded &&& 7L
+                    scanPc <- scanPc + 1L + scanWidth
+                elif scanInst = 1L || scanInst = 3L then
+                    scanPc <- scanPc + 3L
+                elif scanInst = 2L then
+                    scanPc <- scanPc + 5L
+                elif scanInst = 8L then
+                    let scanCount = load8i (regexpAddr + scanPc + 1L) * 256L + load8i (regexpAddr + scanPc + 2L)
+                    scanPc <- scanPc + 3L + scanCount * 2L
+                else
+                    scanPc <- scanPc + 1L
+
             // Fill in header
             let bcLen = bpos - 16L
             store8i regexpAddr 6L |> ignore            // tag = 6 (RegExp)
-            store8i (regexpAddr + 1L) flagBits |> ignore // flags
+            let storedFlags = if linearCapable = 1L then flagBits ||| 128L else flagBits
+            store8i (regexpAddr + 1L) storedFlags |> ignore // flags (+ regular-subset bit)
             store8i (regexpAddr + 2L) (groupCount &&& 0xFFL) |> ignore  // numGroups lo
             store8i (regexpAddr + 3L) (groupCount >>> 8) |> ignore      // numGroups hi
             store32i (regexpAddr + 4L) 0 |> ignore     // lastIndex = 0
@@ -4032,8 +4056,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             toOffset regexpAddr  // return as heap offset
         @>
 
-        // Register regexVmRun marker so callers' quotations compile it as HL.Builtin
+        // Register regex markers so callers' quotations compile them as HL.Builtin
         QLang.registerBuiltinMethod (getMethodInfo <@ regexVmRun @>)
+        QLang.registerBuiltinMethod (getMethodInfo <@ regex_linear_exec @>)
+        let regexStepLimit =
+            match System.Environment.GetEnvironmentVariable("JS_REGEX_STEP_LIMIT") with
+            | null
+            | "" -> 100000L
+            | raw ->
+                match Int64.TryParse(raw) with
+                | true, n when n >= 0L -> n
+                | _ -> 100000L
 
         // Shared regex VM: runs bytecode, returns 1L on match, 0L on no-match.
         // On match, capsBase[0] = group 0 start, capsBase[4] = group 0 end, etc.
@@ -4048,8 +4081,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable matched = 0L
             let mutable running = 1L
             let mutable stackTop = 0L
+            let mutable steps = 0L
 
             while running = 1L do
+                if regexStepLimit > 0L then
+                    steps <- steps + 1L
+                    if steps > regexStepLimit then
+                        running <- 0L
                 if pc >= bcLen then
                     if pc &&& 0x7FFE0000L = 0x7FFE0000L then
                         let assertIsNeg = (pc >>> 16) &&& 1L
@@ -4439,53 +4477,56 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length s
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-            let bcLen = int64 (load32i (re + 8L))
-            let bcBase = re + 16L
-            let numSlots = (numGroups + 1L) * 2L
-            let entrySize = 8L + numSlots * 4L
+            if flags &&& 128L <> 0L then
+                regex_linear_exec reOff strOff fromPos
+            else
+                let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
+                let bcLen = int64 (load32i (re + 8L))
+                let bcBase = re + 16L
+                let numSlots = (numGroups + 1L) * 2L
+                let entrySize = 8L + numSlots * 4L
 
-            let mutable resultVal = 2  // null
-            let mutable tryPos = int64 (fromPos >>> 3)  // untag SMI
-            let mutable searching = 1L
+                let mutable resultVal = 2  // null
+                let mutable tryPos = int64 (fromPos >>> 3)  // untag SMI
+                let mutable searching = 1L
 
-            while searching = 1L && tryPos <= sLen do
-                let scratch = allocPtr()
-                let stackBase = scratch
-                let maxDepth = 1024L
-                let capsBase = stackBase + maxDepth * entrySize
-                allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
-                let mutable ci = 0L
-                while ci < numSlots do
-                    store32i (capsBase + ci * 4L) (-1) |> ignore
-                    ci <- ci + 1L
-                store32i capsBase (int32 tryPos) |> ignore
+                while searching = 1L && tryPos <= sLen do
+                    let scratch = allocPtr()
+                    let stackBase = scratch
+                    let maxDepth = 1024L
+                    let capsBase = stackBase + maxDepth * entrySize
+                    allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
+                    let mutable ci = 0L
+                    while ci < numSlots do
+                        store32i (capsBase + ci * 4L) (-1) |> ignore
+                        ci <- ci + 1L
+                    store32i capsBase (int32 tryPos) |> ignore
 
-                let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
+                    let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
 
-                if matched = 1L then
-                    let resultArr = Arr.create (numGroups + 1L)
-                    let arrSlots = numGroups + 1L
-                    allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
-                    let mutable gi = 0L
-                    while gi <= numGroups do
-                        let gs = int64 (load32i (capsBase + gi * 2L * 4L))
-                        let ge = int64 (load32i (capsBase + (gi * 2L + 1L) * 4L))
-                        if gs >= 0L && ge >= 0L && ge >= gs then
-                            Arr.set resultArr gi (Str.sub s gs (ge - gs))
-                        else
-                            Arr.set resultArr gi 3  // undefined
-                        gi <- gi + 1L
-                    if flags &&& 1L <> 0L then
-                        let endPos = load32i (capsBase + 4L)
-                        store32i (re + 4L) endPos |> ignore
-                    resultVal <- toOffset resultArr
-                    searching <- 0L
-                else
-                    allocPtrSet scratch |> ignore
-                    tryPos <- tryPos + 1L
+                    if matched = 1L then
+                        let resultArr = Arr.create (numGroups + 1L)
+                        let arrSlots = numGroups + 1L
+                        allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
+                        let mutable gi = 0L
+                        while gi <= numGroups do
+                            let gs = int64 (load32i (capsBase + gi * 2L * 4L))
+                            let ge = int64 (load32i (capsBase + (gi * 2L + 1L) * 4L))
+                            if gs >= 0L && ge >= 0L && ge >= gs then
+                                Arr.set resultArr gi (Str.sub s gs (ge - gs))
+                            else
+                                Arr.set resultArr gi 3  // undefined
+                            gi <- gi + 1L
+                        if flags &&& 1L <> 0L then
+                            let endPos = load32i (capsBase + 4L)
+                            store32i (re + 4L) endPos |> ignore
+                        resultVal <- toOffset resultArr
+                        searching <- 0L
+                    else
+                        allocPtrSet scratch |> ignore
+                        tryPos <- tryPos + 1L
 
-            resultVal
+                resultVal
         @>
 
         // __regex_test: RegExp offset -> string offset -> tagged bool (5=true, 4=false)
@@ -4493,44 +4534,52 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length (Str.open_ strOff)
             let re = toAbsolute reOff
             let flags = load8i (re + 1L)
-            let bcLen = int64 (load32i (re + 8L))
-            let bcBase = re + 16L
-            let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
-            let numSlots = (numGroups + 1L) * 2L
-            let entrySize = 8L + numSlots * 4L
+            if flags &&& 128L <> 0L then
+                let startPos =
+                    if flags &&& 1L <> 0L then load32i (re + 4L) else 0
+                let result = regex_linear_exec reOff strOff ((int32 startPos <<< 3) ||| 1)
+                if result = 2 && flags &&& 1L <> 0L then
+                    store32i (re + 4L) 0 |> ignore
+                if result = 2 then 4 else 5
+            else
+                let bcLen = int64 (load32i (re + 8L))
+                let bcBase = re + 16L
+                let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
+                let numSlots = (numGroups + 1L) * 2L
+                let entrySize = 8L + numSlots * 4L
 
-            let mutable startPos = 0L
-            if flags &&& 1L <> 0L then
-                startPos <- int64 (load32i (re + 4L))
+                let mutable startPos = 0L
+                if flags &&& 1L <> 0L then
+                    startPos <- int64 (load32i (re + 4L))
 
-            let mutable found = 0L
-            let mutable tryPos = startPos
+                let mutable found = 0L
+                let mutable tryPos = startPos
 
-            while found = 0L && tryPos <= sLen do
-                let scratch = allocPtr()
-                let stackBase = scratch
-                let maxDepth = 1024L
-                let capsBase = stackBase + maxDepth * entrySize
-                allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
-                let mutable ci = 0L
-                while ci < numSlots do
-                    store32i (capsBase + ci * 4L) (-1) |> ignore
-                    ci <- ci + 1L
-                store32i capsBase (int32 tryPos) |> ignore
+                while found = 0L && tryPos <= sLen do
+                    let scratch = allocPtr()
+                    let stackBase = scratch
+                    let maxDepth = 1024L
+                    let capsBase = stackBase + maxDepth * entrySize
+                    allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
+                    let mutable ci = 0L
+                    while ci < numSlots do
+                        store32i (capsBase + ci * 4L) (-1) |> ignore
+                        ci <- ci + 1L
+                    store32i capsBase (int32 tryPos) |> ignore
 
-                let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
+                    let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
 
-                if matched = 1L then
-                    found <- 1L
-                    if flags &&& 1L <> 0L then
-                        let endPos = load32i (capsBase + 4L)
-                        store32i (re + 4L) endPos |> ignore
-                allocPtrSet scratch |> ignore
-                if found = 0L then tryPos <- tryPos + 1L
+                    if matched = 1L then
+                        found <- 1L
+                        if flags &&& 1L <> 0L then
+                            let endPos = load32i (capsBase + 4L)
+                            store32i (re + 4L) endPos |> ignore
+                    allocPtrSet scratch |> ignore
+                    if found = 0L then tryPos <- tryPos + 1L
 
-            if found = 0L && flags &&& 1L <> 0L then
-                store32i (re + 4L) 0 |> ignore
-            if found = 1L then 5 else 4
+                if found = 0L && flags &&& 1L <> 0L then
+                    store32i (re + 4L) 0 |> ignore
+                if found = 1L then 5 else 4
         @>
 
         // __str_search_re: string offset -> RegExp offset -> Smi index of match or Smi(-1)

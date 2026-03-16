@@ -61,6 +61,9 @@ let ensureJitInitialized() =
         let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
         let t0 = sw.ElapsedMilliseconds
 
+        Js.Compile.Compile.registerDomBuiltin3 jit "regex_linear_exec"
+            (Js.Compile.Compile.DomTernaryDelegate(Js.Compile.Compile.regexLinearExecCallback))
+
         // Initialize builtin registry (all builtins compiled in one batch)
         Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
         let t1 = sw.ElapsedMilliseconds

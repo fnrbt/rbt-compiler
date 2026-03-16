@@ -58,6 +58,9 @@ let numToStr (absPtr: int64) : int64 = 0L
 /// On match, captures are written to capsBase; group 0 end is at capsBase+4.
 let regexVmRun (bcBase: int64) (bcLen: int64) (strOff: int32) (flags: int64) (sp: int64) (numSlots: int64) (capsBase: int64) (stackBase: int64) : int64 = 0L
 
+/// Managed linear regex fast path for regular-subset patterns.
+let regex_linear_exec (reOff: int32) (strOff: int32) (fromPos: int32) : Val = 0
+
 /// Read allocation pointer
 let allocPtr () : int64 = 0L
 

@@ -2163,6 +2163,221 @@ let domNull () = int64 Js.Value.Tagged.jsNull
 let private domDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1")
 let private domDebug (msg: string) =
     if domDebugEnabled.Value then eprintfn "[js-bridge] %s" msg
+let private microtaskDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_MICROTASK_DEBUG") = "1")
+let private regexLinearFlagBit = 0x80
+
+type private LinearRegexState = { Pc: int; Caps: int[] }
+
+let private regexDecodeUtf8 (bc: byte[]) (pc: int) : int * int =
+    let b0 = int bc.[pc]
+    if b0 < 0x80 then b0, 1
+    elif b0 < 0xE0 then
+        (((b0 &&& 0x1F) <<< 6) ||| (int bc.[pc + 1] &&& 0x3F)), 2
+    elif b0 < 0xF0 then
+        (((b0 &&& 0x0F) <<< 12) ||| ((int bc.[pc + 1] &&& 0x3F) <<< 6) ||| (int bc.[pc + 2] &&& 0x3F)), 3
+    else
+        (((b0 &&& 0x07) <<< 18) ||| ((int bc.[pc + 1] &&& 0x3F) <<< 12) ||| ((int bc.[pc + 2] &&& 0x3F) <<< 6) ||| (int bc.[pc + 3] &&& 0x3F)), 4
+
+let private regexLowerAscii (cp: int) =
+    if cp >= int 'A' && cp <= int 'Z' then cp + 32 else cp
+
+let private regexIsWordChar (cp: int) =
+    (cp >= int '0' && cp <= int '9')
+    || (cp >= int 'A' && cp <= int 'Z')
+    || (cp >= int 'a' && cp <= int 'z')
+    || cp = int '_'
+
+let private regexReadCodeUnit (text: string) (pos: int) =
+    int text.[pos]
+
+let private regexReadBytecode (reAbs: nativeint) =
+    let bcLen = Marshal.ReadInt32(reAbs + 8n)
+    let bc = Array.zeroCreate<byte> bcLen
+    Marshal.Copy(reAbs + 16n, bc, 0, bcLen)
+    bc
+
+let private allocRegexResultArray (elements: int32[]) : int64 =
+    let len = elements.Length
+    let cap = max 8 len
+    let newAbs = Js.Runtime.Context.readCtx (int ContextOffsets.AllocPtr)
+    let header = int32 (4L ||| (0x42L <<< 8) ||| (int64 len <<< 16))
+    Marshal.WriteInt32(newAbs, header)
+    Marshal.WriteInt32(newAbs + 4n, 0)
+    for i in 0 .. cap - 1 do
+        let v = if i < len then elements.[i] else Js.Value.Tagged.jsUndefined
+        Marshal.WriteInt32(newAbs + nativeint (8 + i * 4), v)
+    let sizeBytes = ((8 + cap * 4 + 7) / 8) * 8
+    let newAlloc = newAbs + nativeint sizeBytes
+    Js.Runtime.Context.writeCtx (int ContextOffsets.AllocPtr) newAlloc
+    Js.Runtime.Heap.syncWithJitAllocPtr newAlloc
+    let heapBase = Js.Runtime.Heap.get().FromSpaceBase()
+    int64 (int32 (newAbs - heapBase))
+
+let private tryRunLinearRegex (reAbs: nativeint) (text: string) (startPos: int) : int[] option =
+    let flags = Marshal.ReadByte(reAbs + 1n) |> int
+    let groupCount = (int (Marshal.ReadByte(reAbs + 2n))) ||| ((int (Marshal.ReadByte(reAbs + 3n))) <<< 8)
+    let numSlots = (groupCount + 1) * 2
+    let bc = regexReadBytecode reAbs
+    let bcLen = bc.Length
+    let caseInsensitive = (flags &&& 2) <> 0
+    let textLen = text.Length
+
+    let addState (states: ResizeArray<LinearRegexState>) (seen: bool[]) =
+        let rec go (pc: int) (pos: int) (caps: int[]) =
+            if pc < 0 || pc >= bcLen || seen.[pc] then ()
+            else
+                seen.[pc] <- true
+                let op = int bc.[pc]
+                let inst = op / 4
+                let opFlags = op &&& 3
+                match inst with
+                | 1 ->
+                    let target = ((int bc.[pc + 1]) <<< 8) ||| int bc.[pc + 2]
+                    go target pos caps
+                | 2 ->
+                    let t1 = ((int bc.[pc + 1]) <<< 8) ||| int bc.[pc + 2]
+                    let t2 = ((int bc.[pc + 3]) <<< 8) ||| int bc.[pc + 4]
+                    go t1 pos caps
+                    go t2 pos (Array.copy caps)
+                | 3 ->
+                    let slot = ((int bc.[pc + 1]) <<< 8) ||| int bc.[pc + 2]
+                    let caps' = Array.copy caps
+                    if slot >= 0 && slot < caps'.Length then caps'.[slot] <- pos
+                    go (pc + 3) pos caps'
+                | 5 ->
+                    let ok = pos = textLen || (((flags &&& 4) <> 0) && pos < textLen && regexReadCodeUnit text pos = 10)
+                    if ok then go (pc + 1) pos caps
+                | 6 ->
+                    let ok = pos = 0 || (((flags &&& 4) <> 0) && pos > 0 && regexReadCodeUnit text (pos - 1) = 10)
+                    if ok then go (pc + 1) pos caps
+                | 7 ->
+                    states.Add({ Pc = pc; Caps = caps })
+                | 8 ->
+                    states.Add({ Pc = pc; Caps = caps })
+                | 10 ->
+                    let leftWord = pos > 0 && regexIsWordChar (regexReadCodeUnit text (pos - 1))
+                    let rightWord = pos < textLen && regexIsWordChar (regexReadCodeUnit text pos)
+                    let isBound = leftWord <> rightWord
+                    let wanted = opFlags = 0
+                    if isBound = wanted then go (pc + 1) pos caps
+                | 0
+                | 4 ->
+                    states.Add({ Pc = pc; Caps = caps })
+                | _ -> ()
+        go
+
+    let consumeStates (cur: ResizeArray<LinearRegexState>) (pos: int) =
+        let next = ResizeArray<LinearRegexState>()
+        let seenNext = Array.zeroCreate<bool> bcLen
+        let addNext = addState next seenNext
+        let mutable matchedCaps: int[] option = None
+        for st in cur do
+            if matchedCaps.IsNone then
+                let op = int bc.[st.Pc]
+                let inst = op / 4
+                let opFlags = op &&& 3
+                match inst with
+                | 7 ->
+                    let caps = Array.copy st.Caps
+                    if caps.Length > 1 then caps.[1] <- pos
+                    matchedCaps <- Some caps
+                | 0 when pos < textLen ->
+                    let ch = regexReadCodeUnit text pos
+                    let lit, width = regexDecodeUtf8 bc (st.Pc + 1)
+                    let left = if caseInsensitive then regexLowerAscii ch else ch
+                    let right = if caseInsensitive then regexLowerAscii lit else lit
+                    if left = right then addNext (st.Pc + 1 + width) (pos + 1) st.Caps
+                | 4 when pos < textLen ->
+                    let ch = regexReadCodeUnit text pos
+                    if ((flags &&& 8) <> 0) || ch <> 10 then addNext (st.Pc + 1) (pos + 1) st.Caps
+                | 8 when pos < textLen ->
+                    let count = ((int bc.[st.Pc + 1]) <<< 8) ||| int bc.[st.Pc + 2]
+                    let mutable found = false
+                    let mutable cp = regexReadCodeUnit text pos
+                    if caseInsensitive then cp <- regexLowerAscii cp
+                    let mutable ri = 0
+                    let rangeStart = st.Pc + 3
+                    while ri < count && not found do
+                        let mutable lo = int bc.[rangeStart + ri * 2]
+                        let mutable hi = int bc.[rangeStart + ri * 2 + 1]
+                        if caseInsensitive then
+                            lo <- regexLowerAscii lo
+                            hi <- regexLowerAscii hi
+                        if cp >= lo && cp <= hi then found <- true
+                        ri <- ri + 1
+                    let matched = if (opFlags &&& 1) <> 0 then not found else found
+                    if matched then addNext (rangeStart + count * 2) (pos + 1) st.Caps
+                | _ -> ()
+        matchedCaps, next
+
+    let runFromPos (pos0: int) =
+        let initCaps = Array.create numSlots -1
+        if initCaps.Length > 0 then initCaps.[0] <- pos0
+        let current = ResizeArray<LinearRegexState>()
+        let seen = Array.zeroCreate<bool> bcLen
+        let addCurrent = addState current seen
+        addCurrent 0 pos0 initCaps
+        let mutable pos = pos0
+        let mutable cur = current
+        let mutable result: int[] option = None
+        let mutable done_ = false
+        while not done_ do
+            let matched, next = consumeStates cur pos
+            match matched with
+            | Some caps ->
+                result <- Some caps
+                done_ <- true
+            | None when next.Count = 0 -> done_ <- true
+            | None ->
+                pos <- pos + 1
+                cur <- next
+        result
+
+    let mutable found: int[] option = None
+    let mutable pos = startPos
+    while found.IsNone && pos <= textLen do
+        found <- runFromPos pos
+        if found.IsNone then pos <- pos + 1
+    found
+
+let regexLinearExecCallback (reBits: int64) (strBits: int64) (fromPosBits: int64) : int64 =
+    try
+        let reVal = int32 reBits
+        let strVal = int32 strBits
+        let fromPos =
+            if Js.Value.Tagged.isSmi (int32 fromPosBits) then
+                Js.Value.Tagged.smiValue (int32 fromPosBits)
+            else 0
+        if not (Js.Value.Tagged.isHeap reVal) || Js.Value.Tagged.readHeapTagVal reVal <> Js.Value.Tagged.HeapTag.RegExp then
+            int64 Js.Value.Tagged.jsNull
+        elif not (Js.Value.Tagged.isHeap strVal) || Js.Value.Tagged.readHeapTagVal strVal <> Js.Value.Tagged.HeapTag.String then
+            int64 Js.Value.Tagged.jsNull
+        else
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx (int ContextOffsets.AllocPtr))
+            let reAbs = nativeint (Js.Value.Tagged.heapAbsolute reVal)
+            let text = domValueToString strBits
+            let flags = int (Marshal.ReadByte(reAbs + 1n))
+            match tryRunLinearRegex reAbs text (max 0 fromPos) with
+            | None ->
+                writeCtx (int ContextOffsets.AllocPtr) (Js.Runtime.Heap.get().FreePtr())
+                int64 Js.Value.Tagged.jsNull
+            | Some caps ->
+                if (flags &&& 1) <> 0 && caps.Length > 1 then
+                    Marshal.WriteInt32(reAbs + 4n, caps.[1])
+                let groupCount = ((int (Marshal.ReadByte(reAbs + 2n))) ||| ((int (Marshal.ReadByte(reAbs + 3n))) <<< 8))
+                let elems = Array.create (groupCount + 1) Js.Value.Tagged.jsUndefined
+                let heap = Js.Runtime.Heap.get()
+                for gi in 0 .. groupCount do
+                    let si = gi * 2
+                    let ei = si + 1
+                    if ei < caps.Length && caps.[si] >= 0 && caps.[ei] >= caps.[si] && caps.[ei] <= text.Length then
+                        let piece = text.Substring(caps.[si], caps.[ei] - caps.[si])
+                        elems.[gi] <- heap.AllocStringValue(piece).Bits
+                writeCtx (int ContextOffsets.AllocPtr) (heap.FreePtr())
+                let arrBits = allocRegexResultArray elems
+                int64 arrBits
+    with _ ->
+        int64 Js.Value.Tagged.jsNull
 
 let private domSetAttrByIdCallback (idVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
     try
@@ -5248,6 +5463,8 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
         let nodePtr = readCtx(int ContextOffsets.MicrotaskQueueHead)
         let callback = Marshal.ReadInt64(nodePtr, 0)  // closure heap offset (Val)
         let next = Marshal.ReadInt64(nodePtr, 16)
+        if microtaskDebugEnabled.Value && (iterations <= 50 || iterations % 100 = 0) then
+            eprintfn "[microtask] iter=%d node=0x%X callback=0x%X next=0x%X" iterations (int64 nodePtr) (uint64 callback) (uint64 next)
 
         // Update queue head
         writeCtx(int ContextOffsets.MicrotaskQueueHead) (nativeint next)
@@ -5268,6 +5485,10 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
                 thread.Start()
                 thread.Join()
             | None -> ()
+    if microtaskDebugEnabled.Value && iterations > 0 then
+        eprintfn "[microtask] drained=%d remainingHead=0x%X" iterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
+    if iterations >= maxIterations then
+        eprintfn "[microtask] hit iteration cap=%d remainingHead=0x%X" maxIterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
     // Sync heap after microtask callbacks may have allocated
     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
 
