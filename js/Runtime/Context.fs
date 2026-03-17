@@ -127,6 +127,24 @@ type RuntimeContext =
     val mutable ProxyTarget: int64             // [304:8] Proxy target object (0 = not in proxy dispatch)
     val mutable ProxyPropKey: int64            // [312:8] Property name string for proxy trap call
     val mutable ProxyReceiver: int64           // [320:8] Proxy receiver (the proxy itself)
+    // Unicode Character Database (pinned pointer to ucd.dat bytes)
+    val mutable UcdBaseAddr: int64             // [328:8] Base address of pinned UCD blob
+    // Managed float-to-string helper entry
+    val mutable NumToStrFuncPtr: int64         // [336:8] Native entry for number-to-string helper
+    // UCD trie table offsets (relative to UcdBaseAddr)
+    val mutable UcdCoreOff: int64              // [344:8] CORE table offset
+    val mutable UcdBprpOff: int64              // [352:8] BPRP table offset
+    // Native GC root table (64-bit tagged values)
+    val mutable NativeRootTableBase: int64     // [360:8] Base address of native root table
+    val mutable NativeRootCount: int64         // [368:8] Number of live native roots
+    // Dirty-card bounds for exact old-to-young remembered-set scans (-1 = none dirty)
+    val mutable DirtyCardMin: int64            // [376:8] Lowest dirty card index
+    val mutable DirtyCardMax: int64            // [384:8] Highest dirty card index
+    // Exact GC root spill buffer for current safepoint
+    val mutable GcRootSpillBase: int64         // [392:8] Base address of exact root spill buffer
+    val mutable GcRootSpillCount: int64        // [400:8] Number of 64-bit root entries in spill buffer
+    val mutable RegexScratchBase: int64        // [408:8] Base address of regex scratch buffer
+    val mutable RegexScratchSize: int64        // [416:8] Size of regex scratch buffer in bytes
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -189,6 +207,18 @@ module ContextOffsets =
     // UCD trie table offsets (relative to UcdBaseAddr)
     let UcdCoreOff = 344L   // CORE table offset (GeneralCategory in low 5 bits)
     let UcdBprpOff = 352L   // BPRP table offset (binary property flags, 16 bits)
+    // Native GC root table (64-bit tagged values)
+    let NativeRootTableBase = 360L
+    let NativeRootCount = 368L
+    // Dirty-card bounds for exact old-to-young remembered-set scans (-1 = none dirty)
+    let DirtyCardMin = 376L
+    let DirtyCardMax = 384L
+    // Exact GC root spill buffer for current safepoint
+    let GcRootSpillBase = 392L
+    let GcRootSpillCount = 400L
+    // Regex VM scratch buffer (native, not GC-managed)
+    let RegexScratchBase = 408L
+    let RegexScratchSize = 416L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -205,7 +235,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 360
+let ContextSize = 424
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.
@@ -277,10 +307,22 @@ let consoleOutputPtr =
     for i in 0..consoleOutputSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
     p
 
+// Regex scratch buffer (8 MB native buffer for regex VM backtracking/capture state)
+let private regexScratchSize = 8 * 1024 * 1024
+let regexScratchPtr =
+    let p = Marshal.AllocHGlobal(regexScratchSize)
+    for i in 0..regexScratchSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    p
+
 /// Initialize console output buffer fields in context
 let initConsoleOutput () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputBase), int64 consoleOutputPtr)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos), 0L)
+
+/// Initialize regex scratch buffer fields in context
+let initRegexScratch () =
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.RegexScratchBase), int64 regexScratchPtr)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.RegexScratchSize), int64 regexScratchSize)
 
 /// Flush console output buffer: returns output string and resets position
 let flushConsoleOutput () : string option =

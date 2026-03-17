@@ -365,20 +365,22 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
     let bindParamsIter (ctx: LowerCtx) (pars: Ident list) (args: LValue list) (tail: Low.Expr) : Low.Expr =
         let pairs = List.zip pars args
+        let argAtoms = pairs |> List.map (fun (_, a) -> lowerValue ctx a)
         let mutable res = tail
         for i = pairs.Length - 1 downto 0 do
-            let (p, a) = pairs.[i]
+            let (p, _) = pairs.[i]
             let vreg = bindVar ctx p
-            let atom = lowerValue ctx a
+            let atom = argAtoms.[i]
             res <- Low.LetAtom(vreg, atom, res)
         res
 
     let assignParamsIter (ctx: LowerCtx) (labelName: string) (paramVregs: Low.VReg list) (args: LValue list) : Low.Expr =
         let pairs = List.zip paramVregs args
+        let argAtoms = pairs |> List.map (fun (_, a) -> lowerValue ctx a)
         let mutable res = Low.Goto labelName
         for i = pairs.Length - 1 downto 0 do
-            let (v, a) = pairs.[i]
-            let atom = lowerValue ctx a
+            let (v, _) = pairs.[i]
+            let atom = argAtoms.[i]
             res <- Low.LetAtom(v, atom, res)
         res
 
@@ -429,6 +431,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
                     let _ = bindVar ctx var
                     frames.Add(fun b -> Low.PopCatch(b))
+                    cur <- body
+                | LLetPrim(var, LBuiltin "AllocPtr", [], body) ->
+                    let vreg = bindVar ctx var
+                    frames.Add(fun b -> Low.LetAllocPtr(vreg, b))
                     cur <- body
                 | LLetPrim(var, prim, args, body) ->
                     let vreg = bindVar ctx var

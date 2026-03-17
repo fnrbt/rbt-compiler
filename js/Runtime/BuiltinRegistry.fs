@@ -5,13 +5,16 @@ module Js.Runtime.BuiltinRegistry
 open System
 open System.Reflection
 open System.Collections.Generic
+open System.Runtime.InteropServices
 open Microsoft.FSharp.Quotations
 open Microsoft.FSharp.Quotations.Patterns
 open Js.Asm.Jit
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
+open Js.Object.JsObject
 open Js.QuoteLang.TypedPtr
 open Js.QuoteLang.QuoteLang  // For allocPtr, allocPtrSet, load32i, load8i
+open Js.Runtime.Context
 open Js.Runtime.Promise
 open Js.Runtime.Microtask
 
@@ -42,6 +45,13 @@ let mutable private builtinsByName: Map<string, CompiledBuiltin> = Map.empty
 let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
+
+let private hashPropertyName (name: string) : int64 =
+    let mutable hash = 0xcbf29ce484222325UL
+    for c in name do
+        hash <- hash ^^^ uint64 c
+        hash <- hash * 0x100000001b3UL
+    int64 hash
 
 // ============================================================================
 // MethodInfo Extraction
@@ -137,6 +147,13 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
     let codeBase = jitCompiler.WriteCode(code)
+    if System.Environment.GetEnvironmentVariable("JS_DEBUG_BUILTIN_LABELS") <> null then
+        eprintfn "[builtins-batch] base=0x%X size=%d labels=%d" (int64 codeBase) code.Length labelOffsets.Count
+        labelOffsets
+        |> Map.toSeq
+        |> Seq.sortBy snd
+        |> Seq.iter (fun (label, offset) ->
+            eprintfn "[builtins-label] +0x%X %s" offset label)
     for (name, pars, _, mi) in deduped do
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
         let offset = Map.tryFind labelName labelOffsets |> Option.defaultValue 0
@@ -700,6 +717,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 load32i (a + 8L + index * 4L)
         @>
 
+        let allocEndOffset = Js.Runtime.Context.ContextOffsets.AllocEnd
+
         // Set element in array (idx is Smi-encoded)
         // If idx extends past current length, update length to idx+1.
         define "arr_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
@@ -736,15 +755,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     // Extension write: check for collision like method_arr_push
                     let writePos = a + 8L + i * 4L
                     let cur = allocPtr()
-                    if writePos < cur then
-                        // Collision: relocate array to allocation frontier
+                    let newLen = i + 1L
+                    let pastEnd = a + 8L + newLen * 4L
+                    let aligned = (pastEnd + 7L) &&& -8L
+                    let allocEnd = load64i(contextBase() + allocEndOffset)
+                    if writePos < cur || aligned > allocEnd then
+                        // Collision or nursery-end growth: relocate array through Arr.create.
                         let newLen = i + 1L
                         let newCap = if newLen < 4L then 8L else newLen * 2L
                         let newArr = Arr.create newCap
-                        store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
+                        // Arr.create can trigger GC, so reopen the old array from its tagged
+                        // root before reading or forwarding old contents.
+                        let oldArr = Arr.open_ arr
+                        store32i (newArr + 4L) (load32i(oldArr + 4L)) |> ignore
                         let mutable ci = 0L
                         while ci < len do
-                            store32i (newArr + 8L + ci * 4L) (load32i (a + 8L + ci * 4L)) |> ignore
+                            store32i (newArr + 8L + ci * 4L) (load32i (oldArr + 8L + ci * 4L)) |> ignore
                             ci <- ci + 1L
                         // Zero gap between old length and new index (undefined sentinel = 3)
                         while ci < i do
@@ -755,9 +781,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i a (int32 7L) |> ignore
+                        store32i oldArr (int32 7L) |> ignore
                         let newOffset = int32 (newArr - heapBase())
-                        store32i (a + 4L) newOffset |> ignore
+                        store32i (oldArr + 4L) newOffset |> ignore
                     else
                         // No collision: write in place
                         // Zero gap between old length and new index (undefined sentinel = 3)
@@ -783,31 +809,34 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let oldLen = Arr.length a
             let writePos = a + 8L + oldLen * 4L
             let cur = allocPtr()
-            if writePos < cur then
-                // Collision: relocate array
+            let newLen = oldLen + 1L
+            let pastEnd = a + 8L + newLen * 4L
+            let aligned = (pastEnd + 7L) &&& -8L
+            let allocEnd = load64i(contextBase() + allocEndOffset)
+            if writePos < cur || aligned > allocEnd then
+                // Collision or nursery-end growth: relocate array.
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
                 let newArr = Arr.create newCap
-                store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
+                // Arr.create can trigger GC, so reopen the old array from its tagged
+                // root before reading/copying any old contents.
+                let oldArr = Arr.open_ arr
+                store32i (newArr + 4L) (load32i(oldArr + 4L)) |> ignore
                 let mutable ci = 0L
                 while ci < oldLen do
-                    Arr.set newArr ci (Arr.get a ci)
+                    Arr.set newArr ci (Arr.get oldArr ci)
                     ci <- ci + 1L
                 Arr.set newArr oldLen value
-                let newLen = oldLen + 1L
                 Arr.setLength newArr newLen
                 let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
-                store32i a (int32 7L) |> ignore
+                store32i oldArr (int32 7L) |> ignore
                 let newOffset = int32 (newArr - heapBase())
-                store32i (a + 4L) newOffset |> ignore
+                store32i (oldArr + 4L) newOffset |> ignore
             else
                 // No collision: write in place
                 Arr.set a oldLen value
-                let newLen = oldLen + 1L
                 Arr.setLength a newLen
-                let pastEnd = a + 8L + newLen * 4L
-                let aligned = (pastEnd + 7L) &&& -8L
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
             value
@@ -887,37 +916,39 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let oldLen = Arr.length a
             let writePos = a + 8L + oldLen * 4L
             let cur = allocPtr()
-            if writePos < cur then
-                // Collision: another object was allocated after this array.
-                // Relocate to a new array at the allocation frontier.
+            let newLen = oldLen + 1L
+            let pastEnd = a + 8L + newLen * 4L
+            let aligned = (pastEnd + 7L) &&& -8L
+            let allocEnd = load64i(contextBase() + allocEndOffset)
+            if writePos < cur || aligned > allocEnd then
+                // Collision or nursery-end growth: relocate to a fresh array.
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
                 let newArr = Arr.create newCap
-                store32i (newArr + 4L) (load32i(a + 4L)) |> ignore
+                // Arr.create can trigger GC, so reopen the old array from its tagged
+                // root before reading/copying any old contents.
+                let oldArr = Arr.open_ arr
+                store32i (newArr + 4L) (load32i(oldArr + 4L)) |> ignore
                 // Copy existing elements
                 let mutable ci = 0L
                 while ci < oldLen do
-                    Arr.set newArr ci (Arr.get a ci)
+                    Arr.set newArr ci (Arr.get oldArr ci)
                     ci <- ci + 1L
                 // Write new element
                 Arr.set newArr oldLen value
-                let newLen = oldLen + 1L
                 Arr.setLength newArr newLen
                 // Bump alloc pointer past the new array's full capacity
                 let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 // Write forwarding marker at old location: tag=7 at byte 0, new heap offset at +4
-                store32i a (int32 7L) |> ignore
+                store32i oldArr (int32 7L) |> ignore
                 let newOffset = int32 (newArr - heapBase())
-                store32i (a + 4L) newOffset |> ignore
+                store32i (oldArr + 4L) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
                 // No collision: write in place (array is at allocation frontier)
                 Arr.set a oldLen value
-                let newLen = oldLen + 1L
                 Arr.setLength a newLen
-                let pastEnd = a + 8L + newLen * 4L
-                let aligned = (pastEnd + 7L) &&& -8L
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
                 mkSmi (int32 newLen)
@@ -3095,11 +3126,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         //   Inst 8 (BRACKET): [count: u16][ranges...] flags bit0=invert
         //   Inst 9 (BACKREF): [group: u16]
         //   Inst 10 (WBOUND): flags bit0=inverted (\B)
+        let regexCompileScratchBaseOffset = Js.Runtime.Context.ContextOffsets.RegexScratchBase
+        let regexCompileScratchSizeOffset = Js.Runtime.Context.ContextOffsets.RegexScratchSize
         define "regex_compile" <@ fun (patternOff: int32) (flagsOff: int32) ->
             let patStr = Str.open_ patternOff
             let patLen = Str.length patStr
             let flagStr = Str.open_ flagsOff
             let flagLen = Str.length flagStr
+            let ctx = contextBase()
+            let scratchBase = load64i (ctx + regexCompileScratchBaseOffset)
+            let scratchSize = load64i (ctx + regexCompileScratchSizeOffset)
 
             // Parse flags
             let mutable flagBits = 0L
@@ -3128,8 +3164,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Approach: single-pass, handle alternation/concat/quantifiers/atoms inline.
             // Use a fixup stack for alternation patches.
 
-            // Fixup stack for alternation: stores positions to patch
-            let fixupBase = regexpAddr + 65536L  // temp scratch area
+            // Use dedicated native regex scratch, not heap-adjacent fake scratch.
+            // This avoids writes past regexpAddr under small heaps and keeps the
+            // compiler workspace out of the GC-managed heap.
+            let scratchNeeded = 2048L
+            let fixupBase = if scratchBase <> 0L && scratchSize >= scratchNeeded then scratchBase else regexpAddr + 65536L
             let mutable fixupTop = 0L
 
             // Group start stack: tracks bpos where each '(' group begins (for quantifiers on groups)
@@ -3852,7 +3891,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     if finst = 1L then  // GOTO: 3 bytes
                                         let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
                                         let oldAbs = oldT + 16L
-                                        if oldAbs >= atomStart && oldAbs < atomStart + atomLen then
+                                        if oldAbs >= atomStart && oldAbs <= atomStart + atomLen then
                                             let newT = oldT + 5L
                                             store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
                                             store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
@@ -3860,13 +3899,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     elif finst = 2L then  // SPLIT: 5 bytes
                                         let oldT1 = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
                                         let oldA1 = oldT1 + 16L
-                                        if oldA1 >= atomStart && oldA1 < atomStart + atomLen then
+                                        if oldA1 >= atomStart && oldA1 <= atomStart + atomLen then
                                             let newT1 = oldT1 + 5L
                                             store8i (regexpAddr + fp + 1L) (newT1 / 256L) |> ignore
                                             store8i (regexpAddr + fp + 2L) (newT1 &&& 0xFFL) |> ignore
                                         let oldT2 = load8i (regexpAddr + fp + 3L) * 256L + load8i (regexpAddr + fp + 4L)
                                         let oldA2 = oldT2 + 16L
-                                        if oldA2 >= atomStart && oldA2 < atomStart + atomLen then
+                                        if oldA2 >= atomStart && oldA2 <= atomStart + atomLen then
                                             let newT2 = oldT2 + 5L
                                             store8i (regexpAddr + fp + 3L) (newT2 / 256L) |> ignore
                                             store8i (regexpAddr + fp + 4L) (newT2 &&& 0xFFL) |> ignore
@@ -4067,6 +4106,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 match Int64.TryParse(raw) with
                 | true, n when n >= 0L -> n
                 | _ -> 100000L
+        let regexScratchBaseOffset = Js.Runtime.Context.ContextOffsets.RegexScratchBase
+        let regexScratchSizeOffset = Js.Runtime.Context.ContextOffsets.RegexScratchSize
 
         // Shared regex VM: runs bytecode, returns 1L on match, 0L on no-match.
         // On match, capsBase[0] = group 0 start, capsBase[4] = group 0 end, etc.
@@ -4075,15 +4116,29 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sLen = Str.length s
             let entrySize = 8L + numSlots * 4L
             let maxDepth = 1024L
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let scratchEnd = scratchBase + scratchSize
+            let stackEnd = stackBase + maxDepth * entrySize
+            let capsEnd = capsBase + numSlots * 4L
 
             let mutable pc = 0L
             let mutable sp = startSp
             let mutable matched = 0L
-            let mutable running = 1L
+            let mutable running =
+                if scratchBase = 0L
+                    || scratchSize = 0L
+                    || stackBase < scratchBase
+                    || capsBase < scratchBase
+                    || stackEnd > scratchEnd
+                    || capsEnd > scratchEnd
+                    || capsBase < stackEnd then 0L
+                else 1L
             let mutable stackTop = 0L
             let mutable steps = 0L
 
             while running = 1L do
+                let mutable needBacktrack = 0L
                 if regexStepLimit > 0L then
                     steps <- steps + 1L
                     if steps > regexStepLimit then
@@ -4095,25 +4150,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if assertIsNeg = 1L then
                             pc <- assertAfterPC
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
-                    elif stackTop > 0L then
-                        stackTop <- stackTop - 1L
-                        let entry = stackBase + stackTop * entrySize
-                        pc <- int64 (load32i entry)
-                        sp <- int64 (load32i (entry + 4L))
-                        let mutable ri = 0L
-                        while ri < numSlots do
-                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                            ri <- ri + 1L
-                    else running <- 0L
+                            needBacktrack <- 1L
+                    else
+                        needBacktrack <- 1L
                 else
                     let op = load8i (bcBase + pc)
                     let inst = op / 4L
@@ -4191,25 +4230,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 pc <- pc + 1L + bcWidth
                                 sp <- sp + 1L
                             else
-                                if stackTop > 0L then
-                                    stackTop <- stackTop - 1L
-                                    let entry = stackBase + stackTop * entrySize
-                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                    let mutable ri = 0L
-                                    while ri < numSlots do
-                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                        ri <- ri + 1L
-                                else running <- 0L
+                                needBacktrack <- 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 1L then  // GOTO
                         pc <- load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
@@ -4239,53 +4262,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if flags &&& 8L <> 0L || cp <> 10L then
                                 sp <- sp + 1L; pc <- pc + 1L
                             else
-                                if stackTop > 0L then
-                                    stackTop <- stackTop - 1L
-                                    let entry = stackBase + stackTop * entrySize
-                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                    let mutable ri = 0L
-                                    while ri < numSlots do
-                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                        ri <- ri + 1L
-                                else running <- 0L
+                                needBacktrack <- 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 5L then  // END ($)
                         if sp = sLen || (flags &&& 4L <> 0L && sp < sLen && Str.get s sp = 10L) then
                             pc <- pc + 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 6L then  // START (^)
                         if sp = 0L || (flags &&& 4L <> 0L && sp > 0L && Str.get s (sp - 1L) = 10L) then
                             pc <- pc + 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 7L then  // MATCH
                         store32i (capsBase + 4L) (int32 sp) |> ignore
@@ -4317,25 +4308,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 sp <- sp + 1L
                                 pc <- rangeStart + count * 2L
                             else
-                                if stackTop > 0L then
-                                    stackTop <- stackTop - 1L
-                                    let entry = stackBase + stackTop * entrySize
-                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                    let mutable xi = 0L
-                                    while xi < numSlots do
-                                        store32i (capsBase + xi * 4L) (load32i (entry + 8L + xi * 4L)) |> ignore
-                                        xi <- xi + 1L
-                                else running <- 0L
+                                needBacktrack <- 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 9L then  // BACKREF
                         let grp = load8i (bcBase + pc + 1L) * 256L + load8i (bcBase + pc + 2L)
@@ -4352,25 +4327,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if ok = 1L then
                                 sp <- sp + refLen; pc <- pc + 3L
                             else
-                                if stackTop > 0L then
-                                    stackTop <- stackTop - 1L
-                                    let entry = stackBase + stackTop * entrySize
-                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                    let mutable ri = 0L
-                                    while ri < numSlots do
-                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                        ri <- ri + 1L
-                                else running <- 0L
+                                needBacktrack <- 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 10L then  // WBOUND
                         let mutable leftWord = 0L
@@ -4388,15 +4347,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if isBound = wanted then
                             pc <- pc + 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     elif inst = 13L then  // UCD_PROP
                         if sp < sLen then
@@ -4443,28 +4394,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 sp <- sp + 1L
                                 pc <- pc + 4L
                             else
-                                if stackTop > 0L then
-                                    stackTop <- stackTop - 1L
-                                    let entry = stackBase + stackTop * entrySize
-                                    pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                    let mutable ri = 0L
-                                    while ri < numSlots do
-                                        store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                        ri <- ri + 1L
-                                else running <- 0L
+                                needBacktrack <- 1L
                         else
-                            if stackTop > 0L then
-                                stackTop <- stackTop - 1L
-                                let entry = stackBase + stackTop * entrySize
-                                pc <- int64 (load32i entry); sp <- int64 (load32i (entry + 4L))
-                                let mutable ri = 0L
-                                while ri < numSlots do
-                                    store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
-                                    ri <- ri + 1L
-                            else running <- 0L
+                            needBacktrack <- 1L
 
                     else  // Unknown
                         pc <- pc + 1L
+
+                if running = 1L && needBacktrack = 1L then
+                    if stackTop > 0L then
+                        stackTop <- stackTop - 1L
+                        let entry = stackBase + stackTop * entrySize
+                        pc <- int64 (load32i entry)
+                        sp <- int64 (load32i (entry + 4L))
+                        let mutable ri = 0L
+                        while ri < numSlots do
+                            store32i (capsBase + ri * 4L) (load32i (entry + 8L + ri * 4L)) |> ignore
+                            ri <- ri + 1L
+                    else
+                        running <- 0L
 
             matched
         @>
@@ -4489,13 +4437,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable resultVal = 2  // null
                 let mutable tryPos = int64 (fromPos >>> 3)  // untag SMI
                 let mutable searching = 1L
+                let maxDepth = 1024L
+                let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+                let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+                let neededScratch = maxDepth * entrySize + numSlots * 4L
 
-                while searching = 1L && tryPos <= sLen do
-                    let scratch = allocPtr()
+                while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
+                    let scratch = scratchBase
                     let stackBase = scratch
-                    let maxDepth = 1024L
                     let capsBase = stackBase + maxDepth * entrySize
-                    allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
                     let mutable ci = 0L
                     while ci < numSlots do
                         store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4523,10 +4473,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         resultVal <- toOffset resultArr
                         searching <- 0L
                     else
-                        allocPtrSet scratch |> ignore
                         tryPos <- tryPos + 1L
 
-                resultVal
+                if neededScratch > scratchSize then 2 else resultVal
         @>
 
         // __regex_test: RegExp offset -> string offset -> tagged bool (5=true, 4=false)
@@ -4554,13 +4503,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
                 let mutable found = 0L
                 let mutable tryPos = startPos
+                let maxDepth = 1024L
+                let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+                let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+                let neededScratch = maxDepth * entrySize + numSlots * 4L
 
-                while found = 0L && tryPos <= sLen do
-                    let scratch = allocPtr()
+                while found = 0L && tryPos <= sLen && neededScratch <= scratchSize do
+                    let scratch = scratchBase
                     let stackBase = scratch
-                    let maxDepth = 1024L
                     let capsBase = stackBase + maxDepth * entrySize
-                    allocPtrSet (scratch + maxDepth * entrySize + numSlots * 4L) |> ignore
                     let mutable ci = 0L
                     while ci < numSlots do
                         store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4574,7 +4525,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if flags &&& 1L <> 0L then
                             let endPos = load32i (capsBase + 4L)
                             store32i (re + 4L) endPos |> ignore
-                    allocPtrSet scratch |> ignore
                     if found = 0L then tryPos <- tryPos + 1L
 
                 if found = 0L && flags &&& 1L <> 0L then
@@ -4592,15 +4542,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
+            let maxDepth = 1024L
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             let mutable foundAt = -1L
             let mutable tryPos = 0L
 
-            while foundAt = -1L && tryPos <= sLen do
-                let scratch = allocPtr()
+            while foundAt = -1L && tryPos <= sLen && neededScratch <= scratchSize do
+                let scratch = scratchBase
                 let stackBase = scratch
-                let capsBase = stackBase + 1024L * entrySize
-                allocPtrSet (scratch + 1024L * entrySize + numSlots * 4L) |> ignore
+                let capsBase = stackBase + maxDepth * entrySize
                 let mutable ci = 0L
                 while ci < numSlots do
                     store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4610,7 +4563,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
 
                 if matched = 1L then foundAt <- tryPos
-                allocPtrSet scratch |> ignore
                 if foundAt = -1L then tryPos <- tryPos + 1L
 
             mkSmi (int32 foundAt)
@@ -4629,16 +4581,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
             let isGlobal = flags &&& 1L
+            let maxDepth = 1024L
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             if isGlobal = 0L then
                 let mutable resultVal = 2  // null
                 let mutable tryPos = 0L
                 let mutable searching = 1L
-                while searching = 1L && tryPos <= sLen do
-                    let scratch = allocPtr()
+                while searching = 1L && tryPos <= sLen && neededScratch <= scratchSize do
+                    let scratch = scratchBase
                     let stackBase = scratch
-                    let capsBase = stackBase + 1024L * entrySize
-                    allocPtrSet (scratch + 1024L * entrySize + numSlots * 4L) |> ignore
+                    let capsBase = stackBase + maxDepth * entrySize
                     let mutable ci = 0L
                     while ci < numSlots do
                         store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4660,21 +4615,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         resultVal <- toOffset resultArr
                         searching <- 0L
                     else
-                        allocPtrSet scratch |> ignore
                         tryPos <- tryPos + 1L
                 resultVal
             else
                 // Global: collect all group-0 match strings into result array
                 let mutable matchCount = 0L
                 let mutable tryPos = 0L
-                let posBase = allocPtr()
                 let maxMatches = 1024L
+                let posBase = scratchBase
+                let scratch = posBase + maxMatches * 8L
+                let neededGlobalScratch = maxMatches * 8L + neededScratch
 
-                while tryPos <= sLen && matchCount < maxMatches do
-                    let scratch = allocPtr()
+                while tryPos <= sLen && matchCount < maxMatches && neededGlobalScratch <= scratchSize do
                     let stackBase = scratch
-                    let capsBase = stackBase + 1024L * entrySize
-                    allocPtrSet (scratch + 1024L * entrySize + numSlots * 4L) |> ignore
+                    let capsBase = stackBase + maxDepth * entrySize
                     let mutable ci = 0L
                     while ci < numSlots do
                         store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4691,7 +4645,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if me > ms then tryPos <- me
                         else tryPos <- me + 1L
                     else tryPos <- tryPos + 1L
-                    allocPtrSet (posBase + maxMatches * 8L) |> ignore
 
                 if matchCount = 0L then 2  // null
                 else
@@ -4719,21 +4672,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
             let isGlobal = flags &&& 1L
+            let maxDepth = 1024L
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             let replStr = Str.open_ replOff
             let replLen = Str.length replStr
 
             // Collect match positions first (start, end pairs)
-            let posBase = allocPtr()
             let maxMatches = if isGlobal = 1L then 1024L else 1L
+            let posBase = scratchBase
+            let scratch = posBase + maxMatches * 8L
+            let neededReplaceScratch = maxMatches * 8L + neededScratch
             let mutable matchCount = 0L
             let mutable tryPos = 0L
 
-            while tryPos <= sLen && matchCount < maxMatches do
-                let scratch = allocPtr()
+            while tryPos <= sLen && matchCount < maxMatches && neededReplaceScratch <= scratchSize do
                 let stackBase = scratch
-                let capsBase = stackBase + 1024L * entrySize
-                allocPtrSet (scratch + 1024L * entrySize + numSlots * 4L) |> ignore
+                let capsBase = stackBase + maxDepth * entrySize
                 let mutable ci = 0L
                 while ci < numSlots do
                     store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4750,7 +4707,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     elif me > ms then tryPos <- me
                     else tryPos <- me + 1L
                 else tryPos <- tryPos + 1L
-                allocPtrSet (posBase + maxMatches * 8L) |> ignore
 
             if matchCount = 0L then
                 // No matches, return original string
@@ -4804,18 +4760,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let numSlots = (numGroups + 1L) * 2L
             let entrySize = 8L + numSlots * 4L
             let isGlobal = flags &&& 1L
+            let maxDepth = 1024L
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let neededScratch = maxDepth * entrySize + numSlots * 4L
 
             // Collect match positions
-            let posBase = allocPtr()
             let maxMatches = if isGlobal = 1L then 1024L else 1L
+            let posBase = scratchBase
+            let scratch = posBase + maxMatches * 8L
+            let neededPosScratch = maxMatches * 8L + neededScratch
             let mutable matchCount = 0L
             let mutable tryPos = 0L
 
-            while tryPos <= sLen && matchCount < maxMatches do
-                let scratch = allocPtr()
+            while tryPos <= sLen && matchCount < maxMatches && neededPosScratch <= scratchSize do
                 let stackBase = scratch
-                let capsBase = stackBase + 1024L * entrySize
-                allocPtrSet (scratch + 1024L * entrySize + numSlots * 4L) |> ignore
+                let capsBase = stackBase + maxDepth * entrySize
                 let mutable ci = 0L
                 while ci < numSlots do
                     store32i (capsBase + ci * 4L) (-1) |> ignore
@@ -4832,7 +4792,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     elif me > ms then tryPos <- me
                     else tryPos <- me + 1L
                 else tryPos <- tryPos + 1L
-                allocPtrSet (posBase + maxMatches * 8L) |> ignore
 
             // Build result array of Smi pairs: [Smi(start0), Smi(end0), Smi(start1), Smi(end1), ...]
             let arrLen = matchCount * 2L
@@ -5721,13 +5680,24 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Object.create / Object.getPrototypeOf builtins
         // =========================================================================
 
+        let allocEndOffset = Js.Runtime.Context.ContextOffsets.AllocEnd
+
         // obj_create: create a new object with prototype set
         // proto is a Val (heap offset to prototype object, or null/undefined)
         let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
         define "obj_create" <@ fun (proto: Val) ->
             // Allocate a fresh object with inline slot capacity.
             // [header:4][shapeId:4][slots:14*4] = 64 bytes, slotCount=14
-            let objAddr = allocPtr()
+            let objAddr0 = allocPtr()
+            let objEnd0 = objAddr0 + 512L
+            let allocEnd0 = load64i(contextBase() + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    allocPtrSet objEnd0 |> ignore
+                    allocPtr()
+                else
+                    objAddr0
+            let objEnd = objAddr + 512L
             store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore  // slotCount=126 for 512-byte alloc
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
             // Zero-initialize all property slots (offsets 8-511)
@@ -5743,7 +5713,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (objAddr + 8L) 2 |> ignore  // null prototype
             else
                 store32i (objAddr + 8L) 2 |> ignore  // default to null
-            allocPtrSet (objAddr + 512L) |> ignore
+            allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>
 
@@ -5751,7 +5721,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Used for {} literals where no explicit prototype is specified
         let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
         define "obj_create_default" <@ fun (dummy: Val) ->
-            let objAddr = allocPtr()
+            let objAddr0 = allocPtr()
+            let objEnd0 = objAddr0 + 512L
+            let allocEnd0 = load64i(contextBase() + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    allocPtrSet objEnd0 |> ignore
+                    allocPtr()
+                else
+                    objAddr0
+            let objEnd = objAddr + 512L
             store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore  // slotCount=126 for 512-byte alloc
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape (HAS_PROTO)
             // Zero-initialize all property slots (offsets 8-63)
@@ -5765,13 +5744,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (objAddr + 8L) (int32 objProto) |> ignore
             else
                 store32i (objAddr + 8L) 2 |> ignore  // null until prelude sets it up
-            allocPtrSet (objAddr + 512L) |> ignore
+            allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>
 
         // symbol_alloc: allocate a Symbol object (heapTag=5, same shape system as objects)
         define "symbol_alloc" <@ fun (dummy: Val) ->
-            let objAddr = allocPtr()
+            let objAddr0 = allocPtr()
+            let objEnd0 = objAddr0 + 512L
+            let allocEnd0 = load64i(contextBase() + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    allocPtrSet objEnd0 |> ignore
+                    allocPtr()
+                else
+                    objAddr0
+            let objEnd = objAddr + 512L
             // Header: heapTag=5 (Symbol), magic=0x42, slotCount=126 (512-byte alloc)
             store32i objAddr (int32 (5L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
             store32i (objAddr + 4L) protoBaseShapeId |> ignore  // proto base shape
@@ -5782,7 +5770,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 zi <- zi + 8L
             // Slot 0 = null (no prototype for symbols)
             store32i (objAddr + 8L) 2 |> ignore  // null
-            allocPtrSet (objAddr + 512L) |> ignore
+            allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>
 
@@ -5790,7 +5778,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap, [6]=deleteTrap
         let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
         define "proxy_create" <@ fun (target: Val) (handler: Val) (getTrap: Val) (setTrap: Val) (hasTrap: Val) ->
-            let objAddr = allocPtr()
+            let objAddr0 = allocPtr()
+            let objEnd0 = objAddr0 + 512L
+            let allocEnd0 = load64i(contextBase() + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    allocPtrSet objEnd0 |> ignore
+                    allocPtr()
+                else
+                    objAddr0
+            let objEnd = objAddr + 512L
             // Header: heapTag=2 (Object), magic=0x42, slotCount=126 (512-byte alloc)
             store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
             store32i (objAddr + 4L) proxyShapeId |> ignore  // proxy shape (PROXY flag)
@@ -5807,7 +5804,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store32i (objAddr + 24L) setTrap |> ignore // slot 4: handler.set trap
             store32i (objAddr + 28L) hasTrap |> ignore // slot 5: handler.has trap
             // slot 6 (deleteTrap) set separately via proxy_set_delete_trap
-            allocPtrSet (objAddr + 512L) |> ignore
+            allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>
 
@@ -5907,18 +5904,66 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // obj_get_prototype: read __proto__ from slot 0
         // For objects created with Object.create(proto), slot 0 holds the prototype
+        let objectProtoOffset2 = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
+        let functionProtoOffset2 = Js.Runtime.Context.ContextOffsets.FunctionProtoAddr
+        let arrayProtoOffset2 = Js.Runtime.Context.ContextOffsets.ArrayProtoAddr
+        let shapeTableOffset2 = Js.Runtime.Context.ContextOffsets.ShapeTableBase
+        let propCountFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+        let shapeDescSize2 = int64 ShapeDescriptorSize
+        let shapeHeaderSize2 = int64 (Marshal.SizeOf<ShapeHeader>())
+        let propDescSize2 = int64 (Marshal.SizeOf<PropDescriptor>())
+        let descNameHashOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+        let descSlotIndexOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+        let maxPB2 = int64 MaxPropsPerBlock
+        let protoShadowHash2 = hashPropertyName "__proto_shadow__"
+        let protoHash2 = hashPropertyName "__proto__"
         define "obj_get_prototype" <@ fun (obj: Val) ->
             let tag = obj &&& 7
             if tag = 0 && obj <> 0 then
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
-                if heapTag = 2L || heapTag = 3L || heapTag = 4L || heapTag = 5L then
-                    // Read slotCount from uniform header (byte 2-3, little-endian)
-                    let slotCountLow = load8i (absObj + 2L)
-                    if slotCountLow > 0L then
-                        load32i (absObj + 8L)  // slot 0 = __proto__
+                if heapTag = 2L then
+                    // Plain object: prefer explicit prototype properties used by the
+                    // browser bridge / class lowering, then fall back to slot 0 /
+                    // Object.prototype.
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let shapeId = int64 (load32i (absObj + 4L))
+                    let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                    let propCount = int64 (load32i (descAddr + propCountFieldOffset2))
+                    let mutable foundProto = 3L
+                    let mutable blk = descAddr
+                    let mutable bj = 0L
+                    let mutable pi = 0L
+                    while pi < propCount && foundProto = 3L do
+                        if bj >= maxPB2 then
+                            blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                            bj <- 0L
+                        let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                        let nameHash = load64i(pd + descNameHashOffset2)
+                        if nameHash = protoShadowHash2 || nameHash = protoHash2 then
+                            let rawSI = int64 (load32i(pd + descSlotIndexOffset2))
+                            let si = rawSI &&& 0xFFFFL
+                            foundProto <- int64 (load32i(absObj + 8L + si * 4L))
+                        bj <- bj + 1L
+                        pi <- pi + 1L
+                    if foundProto <> 3L && foundProto <> 0L then
+                        int32 foundProto
                     else
-                        2  // null (no slots)
+                        let slotCountLow = load8i (absObj + 2L)
+                        if slotCountLow > 0L then
+                            let proto = load32i (absObj + 8L)
+                            if proto <> 0 then proto else int32 (load64i(contextBase() + objectProtoOffset2))
+                        else
+                            int32 (load64i(contextBase() + objectProtoOffset2))
+                elif heapTag = 3L then
+                    // Functions use companion/prototype metadata, not slot 0.
+                    int32 (load64i(contextBase() + functionProtoOffset2))
+                elif heapTag = 4L then
+                    // Arrays store length/companion inline, not slot 0.
+                    int32 (load64i(contextBase() + arrayProtoOffset2))
+                elif heapTag = 5L then
+                    // Symbols currently expose no dedicated prototype slot here.
+                    3
                 else
                     3  // undefined for non-objects
             else
@@ -6543,10 +6588,9 @@ let registerByAddress (name: string) (address: int64) (paramCount: int) =
 
 /// Get address of a builtin by name (legacy API)
 let getAddress (name: string) : int64 =
-    if not initialized then
-        failwith "BuiltinRegistry not initialized - call initialize first"
     match Map.tryFind name builtinsByName with
     | Some b -> b.Address
+    | None when not initialized -> failwithf "Builtin not registered yet: %s" name
     | None -> failwithf "Unknown builtin: %s" name
 
 /// Try to get a builtin by name (legacy API)

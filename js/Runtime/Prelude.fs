@@ -1261,8 +1261,42 @@ Object.defineProperty = function(obj, key, desc) {
         $obj_set_prop_flags(obj, key, flags2);
         return obj;
     };
-Object.getPrototypeOf = function(obj) { return obj.__proto__; };
-Object.setPrototypeOf = function(obj, proto) { obj.__proto__ = proto; return obj; };
+var __protoShadowKey = "__proto_shadow__";
+Object.getPrototypeOf = function(obj) {
+        if (obj === null || obj === undefined) return undefined;
+        var p = obj.__proto__;
+        if (p !== undefined) return p;
+        var shadow = obj[__protoShadowKey];
+        if (shadow !== undefined) return shadow;
+        if (typeof obj === "function") return __FunctionProto;
+        if (Array.isArray(obj)) return __ArrayProto;
+        if (typeof obj === "string") return __StringProto;
+        if (typeof obj === "number") return __NumberProto;
+        if (typeof obj === "boolean") return __BooleanProto;
+        if (typeof obj === "object") return __ObjectProto;
+        return undefined;
+    };
+Object.setPrototypeOf = function(obj, proto) {
+        obj.__proto__ = proto;
+        obj[__protoShadowKey] = proto;
+        try { $obj_set_prop_flags(obj, __protoShadowKey, 5); } catch (_e_proto_flags) {}
+        return obj;
+    };
+var __js_instanceof = function(obj, ctor) {
+        if (obj === null || obj === undefined) return false;
+        var objType = typeof obj;
+        if (objType !== "object" && objType !== "function") return false;
+        if (ctor === null || ctor === undefined) return false;
+        var ctorProto = ctor.prototype;
+        if (ctorProto === null || ctorProto === undefined) return false;
+        var cur = Object.getPrototypeOf(obj);
+        while (cur !== null && cur !== undefined) {
+            if (cur === ctorProto) return true;
+            cur = Object.getPrototypeOf(cur);
+        }
+        return false;
+    };
+globalThis.__js_instanceof = __js_instanceof;
 Object.getOwnPropertyDescriptor = function(obj, key) {
         var handler = $proxy_get_handler(obj);
         if (handler !== undefined) {
@@ -1322,8 +1356,7 @@ Object.getOwnPropertyNames = function(obj) {
         return $obj_keys(obj);
     };
 Object.create = function(proto, props) {
-        var obj = {};
-        obj.__proto__ = proto;
+        var obj = $obj_create(proto);
         if (props !== undefined) {
             Object.defineProperties(obj, props);
         }
@@ -1456,6 +1489,7 @@ var __FunctionProto = {
         return "function " + n + "() { [native code] }";
     }
 };
+__FunctionProto.__proto__ = __ObjectProto;
 
 var __RegExpProto = {};
 __RegExpProto.toString = function() {
@@ -2039,19 +2073,17 @@ _PromProto.finally = function(onFinally) {
     );
 };
 
-// Global temp for Promise constructor — avoids inner closures
+// Promise executors are allowed to retain resolve/reject and call them later,
+// so they must close over the specific promise rather than a shared temp.
 var _pendingPromise = undefined;
-var _promResolveCb = function(v) { _promRes(_pendingPromise, v); };
-var _promRejectCb = function(r) { _promRej(_pendingPromise, r); };
+var _makePromResolveCb = function(p) { return function(v) { _promRes(p, v); }; };
+var _makePromRejectCb = function(p) { return function(r) { _promRej(p, r); }; };
 
 var Promise = function Promise(executor) {
     var p = {__state: 1, __value: undefined, __children: undefined, __onFulfilled: undefined, __onRejected: undefined};
     p.__proto__ = _PromProto;
     if (typeof executor === 'function') {
-        var saved = _pendingPromise;
-        _pendingPromise = p;
-        executor(_promResolveCb, _promRejectCb);
-        _pendingPromise = saved;
+        executor(_makePromResolveCb(p), _makePromRejectCb(p));
     }
     return p;
 };
@@ -2964,6 +2996,7 @@ let load (jit: Js.Asm.Jit.JitCompiler) : unit =
          "queueMicrotask"; "__compiledCount";
          "_PromProto"; "_promRes"; "_promRej"; "__awaitSync";
          "_pendingPromise"; "_promResolveCb"; "_promRejectCb";
+         "__js_instanceof";
          "__ArrayProto"; "__StringProto"; "__NumberProto"; "__BooleanProto";
          "__ObjectProto"; "__FunctionProto"; "__RegExpProto";
          "__TypeErrorNullObj"; "__TypeErrorUndefinedObj"]

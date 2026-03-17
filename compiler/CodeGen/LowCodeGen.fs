@@ -61,6 +61,11 @@ type Location =
 type AllocCtx = {
     mutable FreeRegs: Reg list
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
+    RootKinds: System.Collections.Generic.Dictionary<VReg, bool>
+    AllocSafepointRoots: VReg array array
+    mutable NextAllocSafepoint: int
+    JsCallSafepointRoots: VReg array array
+    mutable NextJsCallSafepoint: int
     mutable StackOffset: int
     ExnChainSlot: int option
     /// True for main entry point (saves R12 to heapState on return)
@@ -103,7 +108,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 360
+let contextSize = 424
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -122,7 +127,14 @@ let mutable private diagJsCallIndirect = 0
 let mutable private diagFlattenSFallback = 0
 let mutable private diagFlattenSCalls = 0
 let mutable private diagBlocksBefore = 0
+let mutable private currentCompileFuncName = ""
+let mutable private currentRootTraceFilter : string option = None
 let private heapOffsetGuardMax = 0x20000000L
+
+let private shouldTraceGcRoots () =
+    match currentRootTraceFilter with
+    | Some s when s <> "" -> currentCompileFuncName.Contains(s)
+    | _ -> false
 
 let configureIndirectCallGuard (startAddr: int64) (endAddr: int64) =
     indirectCallGuardStart <- startAddr
@@ -185,6 +197,8 @@ let mutable private gcTrampolineAddr : int64 = 0L
 let mutable gcCheckCount = 0
 let setGcTrampoline (addr: int64) =
     gcTrampolineAddr <- addr
+
+let getGcTrampoline () = gcTrampolineAddr
 
 /// IC slow path function address (compiled native code) - monomorphic
 /// Set by calling setICSlowPath after compiling the slow path intrinsic
@@ -313,6 +327,9 @@ let getThrowWithUnwindLastSiteId () = Marshal.ReadInt64(throwWithUnwindCountBuf 
 let getThrowWithUnwindLastChain () = Marshal.ReadInt64(throwWithUnwindCountBuf + 32n)
 let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
 let mutable private twuSiteCounter = 0
+
+let private smiLit (n: int) : Atom =
+    Lit (int64 ((n <<< 3) ||| 1))
 
 let resetTypeErrorDiagnostics () =
     typeErrorDiagCount <- 0
@@ -479,6 +496,38 @@ let private storeRegToStackSlot (offset: int) (src: Reg) : S =
     else
         Instr(movMemDisp32Reg Reg.RBP offset src)
 
+let private loadLocToReg (loc: Location) (dst: Reg) : S =
+    match loc with
+    | InReg reg ->
+        if reg = dst then Nil
+        else Instr(X64.movRegReg dst reg)
+    | Stack offset -> loadStackSlotToReg offset dst
+
+let private storeRegToLoc (loc: Location) (src: Reg) : S =
+    match loc with
+    | InReg reg ->
+        if reg = src then Nil
+        else Instr(X64.movRegReg reg src)
+    | Stack offset -> storeRegToStackSlot offset src
+
+let private atomIsRoot (ctx: AllocCtx) (atom: Atom) : bool =
+    match atom with
+    | Lit _ -> false
+    | Vreg vr ->
+        match ctx.RootKinds.TryGetValue(vr) with
+        | true, isRoot -> isRoot
+        | _ -> false
+
+let private classifyPrimResult (ctx: AllocCtx) (primop: Primop) : bool =
+    match primop with
+    | LowBuiltin "AllocPtr"
+    | LowBuiltin "HeapBase"
+    | LowBuiltin "CtxPtr" -> false
+    | LowIntrinsic _ -> false
+    | LowOp _ -> false
+    | LowBuiltin _ -> true
+    | LowJsOp _ -> true
+
 let private saveEntryExnChain (ctx: AllocCtx) : S =
     match ctx.ExnChainSlot with
     | Some slot ->
@@ -527,6 +576,320 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
         collectLabelsInExpr b
     | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ ->
         Set.empty
+
+let private atomUses (atom: Atom) : Set<VReg> =
+    match atom with
+    | Lit _ -> Set.empty
+    | Vreg vr -> Set.singleton vr
+
+let private atomsUse (atoms: Atom list) : Set<VReg> =
+    atoms |> List.fold (fun acc atom -> Set.union acc (atomUses atom)) Set.empty
+
+let rec private freeVRegs (expr: Expr) : Set<VReg> =
+    match expr with
+    | LetAtom(v, a, b) ->
+        Set.union (atomUses a) (Set.remove v (freeVRegs b))
+    | LetPrim(v, _, args, b) ->
+        Set.union (atomsUse args) (Set.remove v (freeVRegs b))
+    | Case(cond, thn, els) ->
+        Set.union (atomUses cond) (Set.union (freeVRegs thn) (freeVRegs els))
+    | Js.IR.LowIR.Return a ->
+        atomUses a
+    | Label(_, body) ->
+        freeVRegs body
+    | Js.IR.LowIR.Goto _ ->
+        Set.empty
+    | MultiLabel blocks ->
+        blocks
+        |> List.fold (fun acc (_, pars, body) ->
+            Set.union acc (Set.difference (freeVRegs body) (Set.ofList pars))) Set.empty
+    | Loop(loopVars, initValues, condition, body, after) ->
+        let loopBound = Set.ofList loopVars
+        Set.unionMany [
+            atomsUse initValues
+            atomUses condition
+            Set.difference (freeVRegs body) loopBound
+            freeVRegs after
+        ]
+    | Call(v, _, args, b)
+    | CallIndirect(v, _, args, b)
+    | CallDirect(v, _, args, b) ->
+        Set.union (atomsUse args) (Set.remove v (freeVRegs b))
+    | JsCall(v, _, thisArg, args, b)
+    | JsCallIndirect(v, _, thisArg, args, b) ->
+        Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v (freeVRegs b)]
+    | LetAllocPtr(v, b) ->
+        Set.remove v (freeVRegs b)
+    | SetAllocPtr(a, b) ->
+        Set.union (atomUses a) (freeVRegs b)
+    | LetLoad(v, _, ptr, b) ->
+        Set.union (atomUses ptr) (Set.remove v (freeVRegs b))
+    | Store(_, ptr, value, b) ->
+        Set.unionMany [atomUses ptr; atomUses value; freeVRegs b]
+    | LetPtrAdd(v, ptr, offset, b) ->
+        Set.unionMany [atomUses ptr; atomUses offset; Set.remove v (freeVRegs b)]
+    | LetHeapLoad(v, _, ptr, _, b) ->
+        Set.union (atomUses ptr) (Set.remove v (freeVRegs b))
+    | HeapStore(_, ptr, _, value, b) ->
+        Set.unionMany [atomUses ptr; atomUses value; freeVRegs b]
+    | LetICGet(v, obj, _, _, b) ->
+        Set.union (atomUses obj) (Set.remove v (freeVRegs b))
+    | LetFuncAddr(v, _, b)
+    | LetJsArgCount(v, b)
+    | LetJsArgsBase(v, b) ->
+        Set.remove v (freeVRegs b)
+    | Throw(_, value) ->
+        atomUses value
+    | PushCatchFrame(ctxAddr, _, body, afterBody) ->
+        Set.unionMany [atomUses ctxAddr; freeVRegs body; freeVRegs afterBody]
+    | PushCatch(_, b)
+    | PopCatch(b) ->
+        freeVRegs b
+    | ThrowWithUnwind(ctxAddr, value) ->
+        Set.union (atomUses ctxAddr) (atomUses value)
+    | LetJsPropGet(v, obj, _, b) ->
+        Set.union (atomUses obj) (Set.remove v (freeVRegs b))
+    | LetJsPropGetDyn(v, obj, key, b)
+    | LetJsArrayGet(v, obj, key, b) ->
+        Set.unionMany [atomUses obj; atomUses key; Set.remove v (freeVRegs b)]
+    | JsPropSet(obj, _, value, b) ->
+        Set.unionMany [atomUses obj; atomUses value; freeVRegs b]
+    | JsPropSetDyn(obj, key, value, b)
+    | JsArraySet(obj, key, value, b) ->
+        Set.unionMany [atomUses obj; atomUses key; atomUses value; freeVRegs b]
+    | LetJsNewArray(v, elems, b) ->
+        Set.union (atomsUse elems) (Set.remove v (freeVRegs b))
+    | LetJsNewObject(v, props, b) ->
+        let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
+        Set.union propFree (Set.remove v (freeVRegs b))
+
+let computeAllocSafepointRoots (expr: Expr) : VReg array array =
+    let rec go (expr: Expr) : Set<VReg> * (VReg array list) =
+        match expr with
+        | LetAtom(v, a, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomUses a) (Set.remove v bodyFree), allocs)
+        | LetPrim(v, _, args, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomsUse args) (Set.remove v bodyFree), allocs)
+        | Case(cond, thn, els) ->
+            let (thnFree, thnAllocs) = go thn
+            let (elsFree, elsAllocs) = go els
+            (Set.union (atomUses cond) (Set.union thnFree elsFree), thnAllocs @ elsAllocs)
+        | Js.IR.LowIR.Return a ->
+            (atomUses a, [])
+        | Label(_, body) ->
+            go body
+        | Js.IR.LowIR.Goto _ ->
+            (Set.empty, [])
+        | MultiLabel blocks ->
+            let mutable free = Set.empty
+            let mutable allocs = []
+            for (_, pars, body) in blocks do
+                let (bodyFree, bodyAllocs) = go body
+                free <- Set.union free (Set.difference bodyFree (Set.ofList pars))
+                allocs <- allocs @ bodyAllocs
+            (free, allocs)
+        | Loop(loopVars, initValues, condition, body, after) ->
+            let (bodyFree, bodyAllocs) = go body
+            let (afterFree, afterAllocs) = go after
+            let loopBound = Set.ofList loopVars
+            let free =
+                Set.unionMany [
+                    atomsUse initValues
+                    atomUses condition
+                    Set.difference bodyFree loopBound
+                    afterFree
+                ]
+            (free, bodyAllocs @ afterAllocs)
+        | Call(v, _, args, b)
+        | CallIndirect(v, _, args, b)
+        | CallDirect(v, _, args, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomsUse args) (Set.remove v bodyFree), allocs)
+        | JsCall(v, _, thisArg, args, b)
+        | JsCallIndirect(v, _, thisArg, args, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v bodyFree], allocs)
+        | LetAllocPtr(v, b) ->
+            let (bodyFree, bodyAllocs) = go b
+            let liveAfter = Set.remove v bodyFree |> Set.toArray
+            (Set.remove v bodyFree, liveAfter :: bodyAllocs)
+        | SetAllocPtr(a, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomUses a) bodyFree, allocs)
+        | LetLoad(v, _, ptr, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomUses ptr) (Set.remove v bodyFree), allocs)
+        | Store(_, ptr, value, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], allocs)
+        | LetPtrAdd(v, ptr, offset, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses ptr; atomUses offset; Set.remove v bodyFree], allocs)
+        | LetHeapLoad(v, _, ptr, _, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomUses ptr) (Set.remove v bodyFree), allocs)
+        | HeapStore(_, ptr, _, value, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], allocs)
+        | LetICGet(v, obj, _, _, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomUses obj) (Set.remove v bodyFree), allocs)
+        | LetFuncAddr(v, _, b)
+        | LetJsArgCount(v, b)
+        | LetJsArgsBase(v, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.remove v bodyFree, allocs)
+        | Throw(_, value) ->
+            (atomUses value, [])
+        | PushCatchFrame(ctxAddr, _, body, afterBody) ->
+            let (bodyFree, bodyAllocs) = go body
+            let (afterFree, afterAllocs) = go afterBody
+            (Set.unionMany [atomUses ctxAddr; bodyFree; afterFree], bodyAllocs @ afterAllocs)
+        | PushCatch(_, b)
+        | PopCatch(b) ->
+            go b
+        | ThrowWithUnwind(ctxAddr, value) ->
+            (Set.union (atomUses ctxAddr) (atomUses value), [])
+        | LetJsPropGet(v, obj, _, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomUses obj) (Set.remove v bodyFree), allocs)
+        | LetJsPropGetDyn(v, obj, key, b)
+        | LetJsArrayGet(v, obj, key, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses obj; atomUses key; Set.remove v bodyFree], allocs)
+        | JsPropSet(obj, _, value, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses obj; atomUses value; bodyFree], allocs)
+        | JsPropSetDyn(obj, key, value, b)
+        | JsArraySet(obj, key, value, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.unionMany [atomUses obj; atomUses key; atomUses value; bodyFree], allocs)
+        | LetJsNewArray(v, elems, b) ->
+            let (bodyFree, allocs) = go b
+            (Set.union (atomsUse elems) (Set.remove v bodyFree), allocs)
+        | LetJsNewObject(v, props, b) ->
+            let (bodyFree, allocs) = go b
+            let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
+            (Set.union propFree (Set.remove v bodyFree), allocs)
+
+    let (_, allocs) = go expr
+    allocs |> List.toArray
+
+let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
+    let rec go (expr: Expr) : Set<VReg> * (VReg array list) =
+        match expr with
+        | LetAtom(v, a, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomUses a) (Set.remove v bodyFree), calls)
+        | LetPrim(v, _, args, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomsUse args) (Set.remove v bodyFree), calls)
+        | Case(cond, thn, els) ->
+            let (thnFree, thnCalls) = go thn
+            let (elsFree, elsCalls) = go els
+            (Set.union (atomUses cond) (Set.union thnFree elsFree), thnCalls @ elsCalls)
+        | Js.IR.LowIR.Return a ->
+            (atomUses a, [])
+        | Label(_, body) ->
+            go body
+        | Js.IR.LowIR.Goto _ ->
+            (Set.empty, [])
+        | MultiLabel blocks ->
+            let mutable free = Set.empty
+            let mutable calls = []
+            for (_, pars, body) in blocks do
+                let (bodyFree, bodyCalls) = go body
+                free <- Set.union free (Set.difference bodyFree (Set.ofList pars))
+                calls <- calls @ bodyCalls
+            (free, calls)
+        | Loop(loopVars, initValues, condition, body, after) ->
+            let (bodyFree, bodyCalls) = go body
+            let (afterFree, afterCalls) = go after
+            let loopBound = Set.ofList loopVars
+            let free =
+                Set.unionMany [
+                    atomsUse initValues
+                    atomUses condition
+                    Set.difference bodyFree loopBound
+                    afterFree
+                ]
+            (free, bodyCalls @ afterCalls)
+        | Call(v, _, args, b)
+        | CallIndirect(v, _, args, b)
+        | CallDirect(v, _, args, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomsUse args) (Set.remove v bodyFree), calls)
+        | JsCall(v, _, thisArg, args, b)
+        | JsCallIndirect(v, _, thisArg, args, b) ->
+            let (bodyFree, bodyCalls) = go b
+            let liveAfter = Set.remove v bodyFree |> Set.toArray
+            (Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v bodyFree], liveAfter :: bodyCalls)
+        | LetAllocPtr(v, b) ->
+            let (bodyFree, calls) = go b
+            (Set.remove v bodyFree, calls)
+        | SetAllocPtr(a, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomUses a) bodyFree, calls)
+        | LetLoad(v, _, ptr, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomUses ptr) (Set.remove v bodyFree), calls)
+        | Store(_, ptr, value, b) ->
+            let (bodyFree, calls) = go b
+            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], calls)
+        | LetPtrAdd(v, ptr, offset, b) ->
+            let (bodyFree, calls) = go b
+            (Set.unionMany [atomUses ptr; atomUses offset; Set.remove v bodyFree], calls)
+        | LetHeapLoad(v, _, ptr, _, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomUses ptr) (Set.remove v bodyFree), calls)
+        | HeapStore(_, ptr, _, value, b) ->
+            let (bodyFree, calls) = go b
+            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], calls)
+        | LetICGet(v, obj, _, _, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomUses obj) (Set.remove v bodyFree), calls)
+        | LetFuncAddr(v, _, b)
+        | LetJsArgCount(v, b)
+        | LetJsArgsBase(v, b) ->
+            let (bodyFree, calls) = go b
+            (Set.remove v bodyFree, calls)
+        | Throw(_, value) ->
+            (atomUses value, [])
+        | PushCatchFrame(ctxAddr, _, body, afterBody) ->
+            let (bodyFree, bodyCalls) = go body
+            let (afterFree, afterCalls) = go afterBody
+            (Set.unionMany [atomUses ctxAddr; bodyFree; afterFree], bodyCalls @ afterCalls)
+        | PushCatch(_, b)
+        | PopCatch(b) ->
+            go b
+        | ThrowWithUnwind(ctxAddr, value) ->
+            (Set.union (atomUses ctxAddr) (atomUses value), [])
+        | LetJsPropGet(v, obj, _, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomUses obj) (Set.remove v bodyFree), calls)
+        | LetJsPropGetDyn(v, obj, key, b)
+        | LetJsArrayGet(v, obj, key, b) ->
+            let (bodyFree, calls) = go b
+            (Set.unionMany [atomUses obj; atomUses key; Set.remove v bodyFree], calls)
+        | JsPropSet(obj, _, value, b) ->
+            let (bodyFree, calls) = go b
+            (Set.unionMany [atomUses obj; atomUses value; bodyFree], calls)
+        | JsPropSetDyn(obj, key, value, b)
+        | JsArraySet(obj, key, value, b) ->
+            let (bodyFree, calls) = go b
+            (Set.unionMany [atomUses obj; atomUses key; atomUses value; bodyFree], calls)
+        | LetJsNewArray(v, elems, b) ->
+            let (bodyFree, calls) = go b
+            (Set.union (atomsUse elems) (Set.remove v bodyFree), calls)
+        | LetJsNewObject(v, props, b) ->
+            let (bodyFree, calls) = go b
+            let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
+            (Set.union propFree (Set.remove v bodyFree), calls)
+
+    let (_, calls) = go expr
+    calls |> List.toArray
 
 let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Expr) : Expr =
     match expr with
@@ -1952,9 +2315,26 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         // GC pre-check: if R12 >= AllocEnd, collect before allocating
         if gcTrampolineAddr <> 0L then
             gcCheckCount <- gcCheckCount + 1
-            // Push RAX as alignment padding + 7 allocatable regs = 8 pushes (64 bytes, preserves 16-byte alignment)
-            let saves = Instr(X64.push Reg.RAX) :: (allocatableRegs |> List.map (fun r -> Instr(X64.push r)))
-            let restores = (allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r))) @ [Instr(X64.pop Reg.RAX)]
+            let rootLocs =
+                ctx.RootKinds
+                |> Seq.choose (fun kv ->
+                    if kv.Value then
+                        match ctx.VRegLoc.TryGetValue(kv.Key) with
+                        | true, loc -> Some loc
+                        | _ -> None
+                    else None)
+                |> Seq.distinct
+                |> Seq.toArray
+            let rootCount = rootLocs.Length
+            let rootBytes = rootCount * 8
+            let rootFrameBytes = 16 + rootBytes
+            // Save caller-saved regs plus RBX, then realign RSP before the reverse P/Invoke.
+            let saves =
+                [ Instr(X64.push Reg.RBX); Instr(X64.push Reg.RAX) ] @
+                (allocatableRegs |> List.map (fun r -> Instr(X64.push r)))
+            let restores =
+                (allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r))) @
+                [ Instr(X64.pop Reg.RAX); Instr(X64.pop Reg.RBX) ]
             seqList [
                 loadContextField Reg.RCX 8  // AllocEnd at ctx offset 8
                 LabelBlock [
@@ -1962,10 +2342,52 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     ("gc_trig", seqList [
                         storeContextField 0 allocPtrReg  // Write R12 to ctx.AllocPtr so GC sees real frontier
                         yield! saves
-                        loadContextField Reg.RDI 168  // EntryRBP from context
-                        Instr(X64.movRegReg Reg.RSI Reg.RSP)
+                        Instr(X64.subImm32 Reg.RSP rootFrameBytes)
+                        loadContextField Reg.RDX 392
+                        Instr(movMemReg Reg.RSP Reg.RDX)
+                        Instr(X64.movImm64 Reg.RDX (uint64 rootCount))
+                        Instr(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
+                        if rootCount > 0 then
+                            seqList [
+                                for i = 0 to rootCount - 1 do
+                                    yield loadLocToReg rootLocs.[i] Reg.RDX
+                                    let off = 16 + i * 8
+                                    if off >= -128 && off <= 127 then
+                                        yield Instr(movMemDisp8Reg Reg.RSP (int8 off) Reg.RDX)
+                                    else
+                                        yield Instr(movMemDisp32Reg Reg.RSP off Reg.RDX)
+                            ]
+                        else Nil
+                        Instr(X64.movRegReg Reg.RDX Reg.RSP)
+                        storeContextField 392 Reg.RDX
+                        Instr(X64.movImm64 Reg.RDX (uint64 rootCount))
+                        storeContextField 400 Reg.RDX
+                        Instr(X64.movRegReg Reg.RBX Reg.RSP)
+                        Instr(X64.movRegReg Reg.RDI Reg.RBP)
+                        Instr(X64.movRegReg Reg.RSI Reg.RBX)
+                        Instr(andImm32 Reg.RSP -16)
                         CallAddr gcTrampolineAddr
-                        yield! restores
+                        Instr(X64.movRegReg Reg.RSP Reg.RBX)
+                        Instr(X64.movRegReg Reg.R15 Reg.RSP)
+                        Instr(movRegMem Reg.RDX Reg.R15)
+                        storeContextField 392 Reg.RDX
+                        if rootFrameBytes > 0 then Instr(X64.addImm32 Reg.RSP rootFrameBytes) else Nil
+                        yield! (allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r)))
+                        Instr(X64.pop Reg.RAX)
+                        if rootCount > 0 then
+                            seqList [
+                                for i = 0 to rootCount - 1 do
+                                    let off = 16 + i * 8
+                                    if off >= -128 && off <= 127 then
+                                        yield Instr(movRegMemDisp8 Reg.RDX Reg.R15 (int8 off))
+                                    else
+                                        yield Instr(movRegMemDisp32 Reg.RDX Reg.R15 off)
+                                    yield storeRegToLoc rootLocs.[i] Reg.RDX
+                            ]
+                        else Nil
+                        Instr(X64.pop Reg.RBX)
+                        Instr(X64.xorRegReg Reg.RDX Reg.RDX)
+                        storeContextField 400 Reg.RDX
                         loadContextField allocPtrReg 0  // Reload R12 after GC
                         Goto "gc_ok"
                     ])
@@ -3518,35 +3940,92 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 Instr(X64.push Reg.RCX)
             ])
         let argBytes = List.length args * 8
-        let totalPushes = allocatedCallerSaved.Length + List.length args
-        let alignPad = if totalPushes % 2 = 1 then 8 else 0
-        seqList [
-            // Sync R12→context[0] before call. Use MAX(R12, context[0]) because
-            // CPS builtins may advance context[0] via store64i without updating R12.
-            loadContextField Reg.RCX 0
-            Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-            Instr(X64.jleRel32 3)
-            Instr(X64.movRegReg allocPtrReg Reg.RCX)
-            storeContextField 0 allocPtrReg
-            // Save caller-saved registers
-            yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
-            // Align stack to 16 bytes before call
-            if alignPad > 0 then Instr(X64.subImm32 Reg.RSP alignPad) else Nil
-            // Push arguments
-            yield! pushArgs
-            // Load function address and call
-            Instr(X64.movImm64 Reg.RAX (uint64 addr))
-            Instr(X64.callReg Reg.RAX)
-            // Clean up stack (caller cleanup)
-            if argBytes + alignPad > 0 then
-                Instr(X64.addImm32 Reg.RSP (argBytes + alignPad))
-            // Restore caller-saved registers (reverse order)
-            yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-            // Reload R12 from context after call. Builtins that allocate via context
-            // memory (obj_set_prop) bump context.AllocPtr; AllocPtrSet now also writes
-            // to context. Either way context has the authoritative post-call value.
-            loadContextField allocPtrReg 0
-        ]
+        let useRootChain =
+            match name with
+            | "arr_push" | "method_arr_push" | "arr_set" | "arr_alloc" -> true
+            | _ -> false
+        if useRootChain then
+            let rootLocs =
+                ctx.RootKinds
+                |> Seq.choose (fun kv ->
+                    if kv.Value then
+                        match ctx.VRegLoc.TryGetValue(kv.Key) with
+                        | true, loc -> Some loc
+                        | _ -> None
+                    else None)
+                |> Seq.distinct
+                |> Seq.toArray
+            let rootCount = rootLocs.Length
+            let rootBytes = rootCount * 8
+            let rootFrameBytes = 16 + rootBytes
+            let totalPushes = allocatedCallerSaved.Length + List.length args + (rootFrameBytes / 8)
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            seqList [
+                yield loadContextField Reg.RCX 0
+                yield Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                yield Instr(X64.jleRel32 3)
+                yield Instr(X64.movRegReg allocPtrReg Reg.RCX)
+                yield storeContextField 0 allocPtrReg
+                yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
+                yield Instr(X64.subImm32 Reg.RSP rootFrameBytes)
+                yield loadContextField Reg.RDX 392
+                yield Instr(movMemReg Reg.RSP Reg.RDX)
+                yield Instr(X64.movImm64 Reg.RDX (uint64 rootCount))
+                yield Instr(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
+                for i = 0 to rootCount - 1 do
+                    yield loadLocToReg rootLocs.[i] Reg.RDX
+                    let off = 16 + i * 8
+                    if off >= -128 && off <= 127 then
+                        yield Instr(movMemDisp8Reg Reg.RSP (int8 off) Reg.RDX)
+                    else
+                        yield Instr(movMemDisp32Reg Reg.RSP off Reg.RDX)
+                yield Instr(X64.movRegReg Reg.RDX Reg.RSP)
+                yield storeContextField 392 Reg.RDX
+                yield Instr(X64.movImm64 Reg.RDX (uint64 rootCount))
+                yield storeContextField 400 Reg.RDX
+                yield (if alignPad > 0 then Instr(X64.subImm32 Reg.RSP alignPad) else Nil)
+                yield! pushArgs
+                yield Instr(X64.movImm64 Reg.RAX (uint64 addr))
+                yield Instr(X64.callReg Reg.RAX)
+                if argBytes + alignPad > 0 then
+                    yield Instr(X64.addImm32 Reg.RSP (argBytes + alignPad))
+                yield Instr(X64.movRegReg Reg.R15 Reg.RSP)
+                yield Instr(movRegMem Reg.RDX Reg.R15)
+                yield storeContextField 392 Reg.RDX
+                yield Instr(X64.addImm32 Reg.RSP rootFrameBytes)
+                yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                for i = 0 to rootCount - 1 do
+                    let off = 16 + i * 8
+                    if off >= -128 && off <= 127 then
+                        yield Instr(movRegMemDisp8 Reg.RDX Reg.R15 (int8 off))
+                    else
+                        yield Instr(movRegMemDisp32 Reg.RDX Reg.R15 off)
+                    yield storeRegToLoc rootLocs.[i] Reg.RDX
+                yield Instr(X64.xorRegReg Reg.RDX Reg.RDX)
+                yield storeContextField 400 Reg.RDX
+                yield loadContextField allocPtrReg 0
+            ]
+        else
+            let totalPushes = allocatedCallerSaved.Length + List.length args
+            let alignPad = if totalPushes % 2 = 1 then 8 else 0
+            seqList [
+                // Sync R12→context[0] before call. Use MAX(R12, context[0]) because
+                // CPS builtins may advance context[0] via store64i without updating R12.
+                yield loadContextField Reg.RCX 0
+                yield Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                yield Instr(X64.jleRel32 3)
+                yield Instr(X64.movRegReg allocPtrReg Reg.RCX)
+                yield storeContextField 0 allocPtrReg
+                yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
+                yield (if alignPad > 0 then Instr(X64.subImm32 Reg.RSP alignPad) else Nil)
+                yield! pushArgs
+                yield Instr(X64.movImm64 Reg.RAX (uint64 addr))
+                yield Instr(X64.callReg Reg.RAX)
+                if argBytes + alignPad > 0 then
+                    yield Instr(X64.addImm32 Reg.RSP (argBytes + alignPad))
+                yield! allocatedCallerSaved |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+                yield loadContextField allocPtrReg 0
+            ]
 
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
 
@@ -3558,16 +4037,21 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
         match current with
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- atomIsRoot ctx atom
             acc.Add(loadAtom ctx atom)
             acc.Add(storeTo ctx loc)
             current <- body
+        | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
+            current <- LetAllocPtr(vr, body)
         | LetPrim(vr, primop, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
             acc.Add(genPrimop ctx builtins primop args)
             acc.Add(storeTo ctx loc)
             current <- body
         | LetLoad(vr, width, ptr, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- (width <> W64)
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
             acc.Add(match width with
                     | W8 -> Instr(movzxRegMemByte Reg.RAX Reg.RAX)
@@ -3587,6 +4071,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LetPtrAdd(vr, ptr, offset, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
             acc.Add(loadAtomTo ctx offset Reg.RCX)
             acc.Add(Instr(X64.addRegReg Reg.RAX Reg.RCX))
@@ -3594,6 +4079,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- (width <> W64)
             // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
             let lblChk = freshGuardLabel "heap_ld_chk"
             let lblBad = freshGuardLabel "heap_ld_bad"
@@ -3651,26 +4137,100 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             ])
             current <- body
         | LetAllocPtr(vr, body) ->
+            ctx.RootKinds.[vr] <- false
             // GC pre-check: if R12 >= AllocEnd, collect before allocating
             if gcTrampolineAddr <> 0L then
                 gcCheckCount <- gcCheckCount + 1
-                // Push RAX as alignment padding + 7 allocatable regs = 8 pushes (64 bytes, preserves 16-byte alignment)
-                let saves = Instr(X64.push Reg.RAX) :: (allocatableRegs |> List.map (fun r -> Instr(X64.push r)))
-                let restores = (allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r))) @ [Instr(X64.pop Reg.RAX)]
+                let lblGcCheck = freshGuardLabel "gc_c"
+                let lblGcTrig = freshGuardLabel "gc_trig"
+                let lblGcOk = freshGuardLabel "gc_ok"
+                let liveRoots =
+                    if ctx.NextAllocSafepoint < ctx.AllocSafepointRoots.Length then
+                        let roots = ctx.AllocSafepointRoots.[ctx.NextAllocSafepoint]
+                        ctx.NextAllocSafepoint <- ctx.NextAllocSafepoint + 1
+                        roots
+                    else
+                        [||]
+                let rootLocs =
+                    liveRoots
+                    |> Array.choose (fun vr ->
+                        match ctx.RootKinds.TryGetValue(vr), ctx.VRegLoc.TryGetValue(vr) with
+                        | (true, true), (true, loc) -> Some loc
+                        | _ -> None)
+                    |> Seq.distinct
+                    |> Seq.toArray
+                if shouldTraceGcRoots () then
+                    let fmtLoc = function | InReg r -> sprintf "reg:%A" r | Stack off -> sprintf "stack:%d" off
+                    eprintfn "[gc-root-trace] func=%s ap=%d liveRoots=%A rootLocs=%A"
+                        currentCompileFuncName ctx.NextAllocSafepoint liveRoots (rootLocs |> Array.map fmtLoc)
+                let rootCount = rootLocs.Length
+                let rootBytes = rootCount * 8
+                let rootFrameBytes = 16 + rootBytes
+                let rootFrameBytes = 16 + rootBytes
+                let rootFrameBytes = 16 + rootBytes
+                // Save caller-saved regs plus RBX, then realign RSP before the reverse P/Invoke.
+                let saves =
+                    [ Instr(X64.push Reg.RBX); Instr(X64.push Reg.RAX) ] @
+                    (allocatableRegs |> List.map (fun r -> Instr(X64.push r)))
+                let restores =
+                    (allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r))) @
+                    [ Instr(X64.pop Reg.RAX); Instr(X64.pop Reg.RBX) ]
                 acc.Add(loadContextField Reg.RCX 8)  // AllocEnd at ctx offset 8
                 acc.Add(LabelBlock [
-                    ("gc_c", Br(Cond.CLess(allocPtrReg, Reg.RCX), "gc_ok", "gc_trig"))
-                    ("gc_trig", seqList [
-                        storeContextField 0 allocPtrReg  // Write R12 to ctx.AllocPtr so GC sees real frontier
+                    (lblGcCheck, Br(Cond.CLess(allocPtrReg, Reg.RCX), lblGcOk, lblGcTrig))
+                    (lblGcTrig, seqList [
+                        yield storeContextField 0 allocPtrReg  // Write R12 to ctx.AllocPtr so GC sees real frontier
                         yield! saves
-                        loadContextField Reg.RDI 168  // EntryRBP from context
-                        Instr(X64.movRegReg Reg.RSI Reg.RSP)
-                        CallAddr gcTrampolineAddr
-                        yield! restores
-                        loadContextField allocPtrReg 0  // Reload R12 after GC
-                        Goto "gc_ok"
+                        yield Instr(X64.subImm32 Reg.RSP rootFrameBytes)
+                        yield loadContextField Reg.RDX 392
+                        yield Instr(movMemReg Reg.RSP Reg.RDX)
+                        yield Instr(X64.movImm64 Reg.RDX (uint64 rootCount))
+                        yield Instr(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
+                        if rootCount > 0 then
+                            yield seqList [
+                                for i = 0 to rootCount - 1 do
+                                    yield loadLocToReg rootLocs.[i] Reg.RDX
+                                    let off = 16 + i * 8
+                                    if off >= -128 && off <= 127 then
+                                        yield Instr(movMemDisp8Reg Reg.RSP (int8 off) Reg.RDX)
+                                    else
+                                        yield Instr(movMemDisp32Reg Reg.RSP off Reg.RDX)
+                            ]
+                        else yield Nil
+                        yield Instr(X64.movRegReg Reg.RDX Reg.RSP)
+                        yield storeContextField 392 Reg.RDX
+                        yield Instr(X64.movImm64 Reg.RDX (uint64 rootCount))
+                        yield storeContextField 400 Reg.RDX
+                        yield Instr(X64.movRegReg Reg.RBX Reg.RSP)
+                        yield Instr(X64.movRegReg Reg.RDI Reg.RBP)
+                        yield Instr(X64.movRegReg Reg.RSI Reg.RBX)
+                        yield Instr(andImm32 Reg.RSP -16)
+                        yield CallAddr gcTrampolineAddr
+                        yield Instr(X64.movRegReg Reg.RSP Reg.RBX)
+                        yield Instr(X64.movRegReg Reg.R15 Reg.RSP)
+                        yield Instr(movRegMem Reg.RDX Reg.R15)
+                        yield storeContextField 392 Reg.RDX
+                        yield Instr(X64.addImm32 Reg.RSP rootFrameBytes)
+                        yield! (allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r)))
+                        yield Instr(X64.pop Reg.RAX)
+                        if rootCount > 0 then
+                            yield seqList [
+                                for i = 0 to rootCount - 1 do
+                                    let off = 16 + i * 8
+                                    if off >= -128 && off <= 127 then
+                                        yield Instr(movRegMemDisp8 Reg.RDX Reg.R15 (int8 off))
+                                    else
+                                        yield Instr(movRegMemDisp32 Reg.RDX Reg.R15 off)
+                                    yield storeRegToLoc rootLocs.[i] Reg.RDX
+                            ]
+                        else yield Nil
+                        yield Instr(X64.pop Reg.RBX)
+                        yield Instr(X64.xorRegReg Reg.RDX Reg.RDX)
+                        yield storeContextField 400 Reg.RDX
+                        yield loadContextField allocPtrReg 0  // Reload R12 after GC
+                        yield Goto lblGcOk
                     ])
-                    ("gc_ok", Nil)
+                    (lblGcOk, Nil)
                 ])
             // CRITICAL: Do NOT leave vr as InReg allocPtrReg (R12).
             // R12 is the bump allocator pointer and changes with every subsequent
@@ -3690,16 +4250,19 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LetFuncAddr(vr, funcName, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             acc.Add(Js.Asm.StructuredAsm.LeaLabel(Reg.RAX, funcName))
             acc.Add(storeTo ctx loc)
             current <- body
         | LetJsArgCount(vr, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             acc.Add(Instr(movRegMemDisp8 Reg.RAX Reg.RBP 24y))
             acc.Add(storeTo ctx loc)
             current <- body
         | LetJsArgsBase(vr, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             // lea RAX, [RBP+32]
             acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RBP))
             acc.Add(Instr(X64.addImm32 Reg.RAX 32))
@@ -3707,11 +4270,13 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LetJsPropGet(vr, _, _, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
         | LetJsPropGetDyn(vr, _, _, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
@@ -3719,25 +4284,33 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LowIR.JsPropSetDyn(_, _, _, body) ->
             current <- body
-        | LetJsArrayGet(vr, _, _, body) ->
+        | LetJsArrayGet(vr, arr, idx, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
+            ctx.RootKinds.[vr] <- true
+            acc.Add(genPrimop ctx builtins (LowBuiltin "arr_get") [arr; idx])
             acc.Add(storeTo ctx loc)
             current <- body
-        | LowIR.JsArraySet(_, _, _, body) ->
+        | LowIR.JsArraySet(arr, idx, value, body) ->
+            acc.Add(genPrimop ctx builtins (LowBuiltin "arr_set") [arr; idx; value])
             current <- body
-        | LetJsNewArray(vr, _, body) ->
+        | LetJsNewArray(vr, elems, body) ->
             let loc = allocate ctx vr
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
+            ctx.RootKinds.[vr] <- true
+            acc.Add(genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
             acc.Add(storeTo ctx loc)
+            let arrAtom = Vreg vr
+            for i = 0 to elems.Length - 1 do
+                acc.Add(genPrimop ctx builtins (LowBuiltin "arr_set") [arrAtom; smiLit i; elems.[i]])
             current <- body
         | LetJsNewObject(vr, _, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
             acc.Add(storeTo ctx loc)
             current <- body
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let totalPushes = allocatedCallerSaved.Length + args.Length
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -3756,6 +4329,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | CallIndirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let totalPushes = allocatedCallerSaved.Length + args.Length
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -3826,6 +4400,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | CallDirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let argRegs = [Reg.RCX; Reg.RDX; Reg.R8; Reg.R9]
             let stackArgs = if args.Length > 4 then args |> List.skip 4 else []
             for arg in List.rev stackArgs do
@@ -3841,6 +4416,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let argCount = List.length args
             // Total pushes: saved regs + args + argCount + thisArg
@@ -3865,6 +4441,7 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let argCount = List.length args
             let totalPushes = allocatedCallerSaved.Length + argCount + 2
@@ -4114,7 +4691,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
         | ThrowWithUnwind(ctxAddr, value) ->
             twuSiteCounter <- twuSiteCounter + 1
             let siteId = twuSiteCounter
-            eprintfn "[TWU-compile-S#%d] value=%A" siteId value
             let exnChainOffset = 112  // RuntimeContext.ExceptionHandlerChain offset
             let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
             let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
@@ -4564,7 +5140,7 @@ let computeFrameSize (ctx: AllocCtx) (initialStackOffset: int) : int =
 /// For frames > 4KB, we need to touch each page sequentially so the OS can
 /// grow the stack and the guard page is never skipped over.
 /// For small frames, a single SUB RSP is fine.
-let genStackAlloc (frameSize: int) : S =
+let genStackAlloc (ownerName: string) (frameSize: int) : S =
     if frameSize <= 0 then Nil
     elif frameSize <= 4096 then
         Instr(X64.subImm32 Reg.RSP frameSize)
@@ -4582,29 +5158,29 @@ let genStackAlloc (frameSize: int) : S =
             items.Add(Instr(X64.subImm32 Reg.RSP remainder))
             items.Add(Instr([| 0x48uy; 0x85uy; 0x24uy; 0x24uy |]))
         if frameSize > 70000 then
-            eprintfn "[genStackAlloc] frameSize=%d pages=%d items=%d" frameSize pages items.Count
+            eprintfn "[genStackAlloc] func='%s' frameSize=%d pages=%d items=%d" ownerName frameSize pages items.Count
         seqList (items |> Seq.toList)
 
 /// Generate zero-init instructions for all stack slots.
 /// Zeroes from initialStackOffset down to (ctx.StackOffset + 8).
-let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) : S =
+let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) (frameSize: int) : S =
     let firstSlot = initialStackOffset
     let lastSlot = ctx.StackOffset + 8
     if lastSlot >= firstSlot then Nil
     else
         let slotCount = (firstSlot - lastSlot) / 8 + 1
         if slotCount > 128 then
-            // Use rep stosq for large frames: zero RCX qwords starting at RDI
+            let qwordCount = frameSize / 8
+            // Use rep stosq for large frames: zero RCX qwords starting at RDI.
+            // Zeroing from RSP covers the exact probed frame and avoids large
+            // negative-RBP offset math on giant functions.
             seqList [
                 Instr(X64.xorRegReg Reg.RAX Reg.RAX)         // rax = 0 (value to store)
-                // lea rdi, [rbp + lastSlot]
-                Instr([| 0x48uy; 0x8Duy; 0xBDuy;
-                         byte (lastSlot &&& 0xFF); byte ((lastSlot >>> 8) &&& 0xFF);
-                         byte ((lastSlot >>> 16) &&& 0xFF); byte ((lastSlot >>> 24) &&& 0xFF) |])
-                // mov ecx, slotCount
+                Instr(X64.movRegReg Reg.RDI Reg.RSP)
+                // mov ecx, qwordCount
                 Instr([| 0xB9uy;
-                         byte (slotCount &&& 0xFF); byte ((slotCount >>> 8) &&& 0xFF);
-                         byte ((slotCount >>> 16) &&& 0xFF); byte ((slotCount >>> 24) &&& 0xFF) |])
+                         byte (qwordCount &&& 0xFF); byte ((qwordCount >>> 8) &&& 0xFF);
+                         byte ((qwordCount >>> 16) &&& 0xFF); byte ((qwordCount >>> 24) &&& 0xFF) |])
                 // rep stosq
                 Instr([| 0xF3uy; 0x48uy; 0xABuy |])
             ]
@@ -4622,11 +5198,18 @@ let genZeroInit (ctx: AllocCtx) (initialStackOffset: int) : S =
 /// Generated function signature: nativeint (contextPtr) -> int64
 /// contextPtr points to RuntimeContext (immediately before heap base)
 let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
+    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
+    currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let exnChainSlot = initialStackOffset
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
+        RootKinds = System.Collections.Generic.Dictionary()
+        AllocSafepointRoots = computeAllocSafepointRoots expr
+        NextAllocSafepoint = 0
+        JsCallSafepointRoots = computeJsCallSafepointRoots expr
+        NextJsCallSafepoint = 0
         StackOffset = initialStackOffset - 8
         ExnChainSlot = Some exnChainSlot
         IsMainEntry = true
@@ -4634,6 +5217,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
     }
 
     let body = compile ctx builtins expr
+    currentCompileFuncName <- ""
     let argReg = entryContextReg
     let frameSize = computeFrameSize ctx initialStackOffset
     eprintfn "[codegen-main] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
@@ -4645,12 +5229,12 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        genStackAlloc frameSize
+        genStackAlloc "<main>" frameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         // Store entry RBP in context for GC stack scanning
         conditionalSetEntryRBP
-        genZeroInit ctx initialStackOffset
+        genZeroInit ctx initialStackOffset frameSize
         saveEntryExnChain ctx
         body
     ]
@@ -4660,11 +5244,18 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
 /// Compile to executable bytes with patches for direct calls
 /// Generated function signature: nativeint (contextPtr) -> int64
 let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
+    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
+    currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let exnChainSlot = initialStackOffset
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
+        RootKinds = System.Collections.Generic.Dictionary()
+        AllocSafepointRoots = computeAllocSafepointRoots expr
+        NextAllocSafepoint = 0
+        JsCallSafepointRoots = computeJsCallSafepointRoots expr
+        NextJsCallSafepoint = 0
         StackOffset = initialStackOffset - 8
         ExnChainSlot = Some exnChainSlot
         IsMainEntry = true
@@ -4672,6 +5263,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
     }
 
     let body = compile ctx builtins expr
+    currentCompileFuncName <- ""
     let argReg = entryContextReg
     let frameSize = computeFrameSize ctx initialStackOffset
     eprintfn "[codegen-main-p] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
@@ -4683,11 +5275,11 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        genStackAlloc frameSize
+        genStackAlloc "<main>" frameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
-        genZeroInit ctx initialStackOffset
+        genZeroInit ctx initialStackOffset frameSize
         saveEntryExnChain ctx
         body
     ]
@@ -4698,11 +5290,18 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
 /// Used for builtins - no main wrapper, just the function itself
 /// Args passed on stack at [rbp+16], [rbp+24], ...
 let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func: FunDef) : byte[] =
+    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
+    currentCompileFuncName <- func.Name
     let initialStackOffset = -8
     let exnChainSlot = initialStackOffset
     let ctx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
+        RootKinds = System.Collections.Generic.Dictionary()
+        AllocSafepointRoots = computeAllocSafepointRoots func.Body
+        NextAllocSafepoint = 0
+        JsCallSafepointRoots = computeJsCallSafepointRoots func.Body
+        NextJsCallSafepoint = 0
         StackOffset = initialStackOffset - 8
         ExnChainSlot = Some exnChainSlot
         IsMainEntry = false
@@ -4731,14 +5330,15 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ) |> seqList
 
     let body = compile ctx builtins func.Body
+    currentCompileFuncName <- ""
 
     // Compute exact frame size after compilation
     let frameSize = computeFrameSize ctx initialStackOffset
     let prologue = seqList [
         Instr(X64.push Reg.RBP)
         Instr(X64.movRegReg Reg.RBP Reg.RSP)
-        genStackAlloc frameSize
-        genZeroInit ctx initialStackOffset
+        genStackAlloc func.Name frameSize
+        genZeroInit ctx initialStackOffset frameSize
         saveEntryExnChain ctx
     ]
 
@@ -4909,6 +5509,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let ctx = {
                 FreeRegs = allocatableRegs
                 VRegLoc = System.Collections.Generic.Dictionary()
+                RootKinds = System.Collections.Generic.Dictionary()
+                AllocSafepointRoots = computeAllocSafepointRoots func.Body
+                NextAllocSafepoint = 0
+                JsCallSafepointRoots = computeJsCallSafepointRoots func.Body
+                NextJsCallSafepoint = 0
                 StackOffset = initialStackOffset - 8
                 ExnChainSlot = Some exnChainSlot
                 IsMainEntry = false
@@ -4952,8 +5557,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let prologue = seqList [
                 Instr(X64.push Reg.RBP)
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
-                genStackAlloc frameSize
-                genZeroInit ctx initialStackOffset
+                genStackAlloc func.Name frameSize
+                genZeroInit ctx initialStackOffset frameSize
                 saveEntryExnChain ctx
             ]
             out.Add((func.Name, seqList [prologue; loadParams; body]))
@@ -4965,13 +5570,21 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
+        RootKinds = System.Collections.Generic.Dictionary()
+        AllocSafepointRoots = computeAllocSafepointRoots prog.Main
+        NextAllocSafepoint = 0
+        JsCallSafepointRoots = computeJsCallSafepointRoots prog.Main
+        NextJsCallSafepoint = 0
         StackOffset = mainInitialStackOffset2 - 8
         ExnChainSlot = Some mainExnChainSlot2
         IsMainEntry = true
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
     }
     let argReg = entryContextReg
+    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
+    currentCompileFuncName <- "<main>"
     let mainBody = compile mainCtx builtins prog.Main
+    currentCompileFuncName <- ""
     let mainFrameSize2 = computeFrameSize mainCtx mainInitialStackOffset2
     let mainPrologue = seqList [
         Instr(X64.push Reg.RBP)
@@ -4980,11 +5593,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         Instr(X64.push Reg.R13)   // .NET expects this preserved across calls
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)   // .NET expects this preserved across calls
-        genStackAlloc mainFrameSize2
+        genStackAlloc "<main>" mainFrameSize2
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
-        genZeroInit mainCtx mainInitialStackOffset2
+        genZeroInit mainCtx mainInitialStackOffset2 mainFrameSize2
         saveEntryExnChain mainCtx
     ]
 
@@ -5081,6 +5694,10 @@ let private jitNewBlock (cfg: JitCfg) : int =
     cfg.Blocks.Add({ Insns = ResizeArray(); Term = None })
     idx
 
+let private jitScopedLabelKey (name: string) =
+    if System.String.IsNullOrEmpty(currentCompileFuncName) then name
+    else currentCompileFuncName + "::" + name
+
 let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     cfg.Blocks.[block].Insns.Add(instr)
 
@@ -5111,7 +5728,11 @@ let private jitResolveLabelScoped (cfg: JitCfg) (scopes: ResizeArray<System.Coll
             | true, idx -> result <- idx
             | false, _ -> ()
     if result >= 0 then result
-    else jitLabel cfg name  // fallback to global
+    else
+        let scopedKey = jitScopedLabelKey name
+        match cfg.Labels.TryGetValue(scopedKey) with
+        | true, idx -> idx
+        | false, _ -> jitLabel cfg name  // fallback to global function labels only
 
 let rec private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
     diagFlattenSCalls <- diagFlattenSCalls + 1
@@ -5178,7 +5799,7 @@ and private jitLowerLabelBlockScoped (cfg: JitCfg) (scopes: ResizeArray<System.C
         for (label, _) in items do
             let blockIdx = jitNewBlock cfg
             scope.[label] <- blockIdx
-            cfg.Labels.[label] <- blockIdx
+            cfg.Labels.[jitScopedLabelKey label] <- blockIdx
         scopes.Add(scope)
         // If current block not terminated, jump to first label
         if cfg.Blocks.[cur].Term.IsNone then
@@ -5213,16 +5834,21 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         match current with
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- atomIsRoot ctx atom
             block <- jitFlattenS cfg block (loadAtom ctx atom)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
+        | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
+            current <- LetAllocPtr(vr, body)
         | LetPrim(vr, primop, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
             block <- jitFlattenS cfg block (genPrimop ctx builtins primop args)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | LetLoad(vr, width, ptr, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- (width <> W64)
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
             jitEmit cfg block (CRaw widthInstr)
@@ -5236,6 +5862,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | LetPtrAdd(vr, ptr, offset, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             block <- jitFlattenS cfg block (loadAtomTo ctx offset Reg.RCX)
             jitEmit cfg block (CRaw (X64.addRegReg Reg.RAX Reg.RCX))
@@ -5244,6 +5871,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             diagLetHeapLoad <- diagLetHeapLoad + 1
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- (width <> W64)
             // Inline guard: emit tag check + heap load as single CRaw with forward jumps
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             // Build the inline guard bytes:
@@ -5291,25 +5919,80 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | LetAllocPtr(vr, body) ->
             diagLetAllocPtr <- diagLetAllocPtr + 1
+            ctx.RootKinds.[vr] <- false
             // GC pre-check — direct block emission
             if gcTrampolineAddr <> 0L then
                 gcCheckCount <- gcCheckCount + 1
+                let lblGcTrig = jitNewBlock cfg
+                let lblGcOk = jitNewBlock cfg
+                let liveRoots =
+                    if ctx.NextAllocSafepoint < ctx.AllocSafepointRoots.Length then
+                        let roots = ctx.AllocSafepointRoots.[ctx.NextAllocSafepoint]
+                        ctx.NextAllocSafepoint <- ctx.NextAllocSafepoint + 1
+                        roots
+                    else
+                        [||]
+                let rootLocs =
+                    liveRoots
+                    |> Array.choose (fun vr ->
+                        match ctx.RootKinds.TryGetValue(vr), ctx.VRegLoc.TryGetValue(vr) with
+                        | (true, true), (true, loc) -> Some loc
+                        | _ -> None)
+                    |> Seq.distinct
+                    |> Seq.toArray
+                let rootCount = rootLocs.Length
+                let rootBytes = rootCount * 8
+                let rootFrameBytes = 16 + rootBytes
                 block <- jitFlattenS cfg block (loadContextField Reg.RCX 8)  // AllocEnd
-                let trigBlock = jitNewBlock cfg
-                let okBlock = jitNewBlock cfg
-                jitTerm cfg block (CJcc(Cond.CLess(allocPtrReg, Reg.RCX), okBlock, trigBlock))
+                jitTerm cfg block (CJcc(Cond.CLess(allocPtrReg, Reg.RCX), lblGcOk, lblGcTrig))
                 // Trig: save, GC call, restore
-                jitFlattenS cfg trigBlock (storeContextField 0 allocPtrReg) |> ignore
-                jitEmit cfg trigBlock (CRaw (X64.push Reg.RAX))
-                for r in allocatableRegs do jitEmit cfg trigBlock (CRaw (X64.push r))
-                jitFlattenS cfg trigBlock (loadContextField Reg.RDI 168) |> ignore
-                jitEmit cfg trigBlock (CRaw (X64.movRegReg Reg.RSI Reg.RSP))
-                jitEmit cfg trigBlock (CCallAddr gcTrampolineAddr)
-                for r in List.rev allocatableRegs do jitEmit cfg trigBlock (CRaw (X64.pop r))
-                jitEmit cfg trigBlock (CRaw (X64.pop Reg.RAX))
-                jitFlattenS cfg trigBlock (loadContextField allocPtrReg 0) |> ignore
-                jitTerm cfg trigBlock (CJmp okBlock)
-                block <- okBlock
+                jitFlattenS cfg lblGcTrig (storeContextField 0 allocPtrReg) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (X64.push Reg.RBX))
+                jitEmit cfg lblGcTrig (CRaw (X64.push Reg.RAX))
+                for r in allocatableRegs do jitEmit cfg lblGcTrig (CRaw (X64.push r))
+                jitEmit cfg lblGcTrig (CRaw (X64.subImm32 Reg.RSP rootFrameBytes))
+                jitFlattenS cfg lblGcTrig (loadContextField Reg.RDX 392) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (movMemReg Reg.RSP Reg.RDX))
+                jitEmit cfg lblGcTrig (CRaw (X64.movImm64 Reg.RDX (uint64 rootCount)))
+                jitEmit cfg lblGcTrig (CRaw (movMemDisp8Reg Reg.RSP 8y Reg.RDX))
+                if rootCount > 0 then
+                    for i = 0 to rootCount - 1 do
+                        jitFlattenS cfg lblGcTrig (loadLocToReg rootLocs.[i] Reg.RDX) |> ignore
+                        let off = 16 + i * 8
+                        if off >= -128 && off <= 127 then
+                            jitEmit cfg lblGcTrig (CRaw (movMemDisp8Reg Reg.RSP (int8 off) Reg.RDX))
+                        else
+                            jitEmit cfg lblGcTrig (CRaw (movMemDisp32Reg Reg.RSP off Reg.RDX))
+                jitEmit cfg lblGcTrig (CRaw (X64.movRegReg Reg.RDX Reg.RSP))
+                jitFlattenS cfg lblGcTrig (storeContextField 392 Reg.RDX) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (X64.movImm64 Reg.RDX (uint64 rootCount)))
+                jitFlattenS cfg lblGcTrig (storeContextField 400 Reg.RDX) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (X64.movRegReg Reg.RBX Reg.RSP))
+                jitFlattenS cfg lblGcTrig (loadContextField Reg.RDI 168) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (X64.movRegReg Reg.RSI Reg.RBX))
+                jitEmit cfg lblGcTrig (CRaw (andImm32 Reg.RSP -16))
+                jitEmit cfg lblGcTrig (CCallAddr gcTrampolineAddr)
+                jitEmit cfg lblGcTrig (CRaw (X64.movRegReg Reg.RSP Reg.RBX))
+                jitEmit cfg lblGcTrig (CRaw (X64.movRegReg Reg.R15 Reg.RSP))
+                jitEmit cfg lblGcTrig (CRaw (movRegMem Reg.RDX Reg.R15))
+                jitFlattenS cfg lblGcTrig (storeContextField 392 Reg.RDX) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (X64.addImm32 Reg.RSP rootFrameBytes))
+                for r in List.rev allocatableRegs do jitEmit cfg lblGcTrig (CRaw (X64.pop r))
+                jitEmit cfg lblGcTrig (CRaw (X64.pop Reg.RAX))
+                if rootCount > 0 then
+                    for i = 0 to rootCount - 1 do
+                        let off = 16 + i * 8
+                        if off >= -128 && off <= 127 then
+                            jitEmit cfg lblGcTrig (CRaw (movRegMemDisp8 Reg.RDX Reg.R15 (int8 off)))
+                        else
+                            jitEmit cfg lblGcTrig (CRaw (movRegMemDisp32 Reg.RDX Reg.R15 off))
+                        jitFlattenS cfg lblGcTrig (storeRegToLoc rootLocs.[i] Reg.RDX) |> ignore
+                jitEmit cfg lblGcTrig (CRaw (X64.pop Reg.RBX))
+                jitEmit cfg lblGcTrig (CRaw (X64.xorRegReg Reg.RDX Reg.RDX))
+                jitFlattenS cfg lblGcTrig (storeContextField 400 Reg.RDX) |> ignore
+                jitFlattenS cfg lblGcTrig (loadContextField allocPtrReg 0) |> ignore
+                jitTerm cfg lblGcTrig (CJmp lblGcOk)
+                block <- lblGcOk
             // CRITICAL: Copy R12 to a properly allocated location. R12 changes
             // with every subsequent allocation; leaving vr mapped to R12 causes
             // stale reads when vr is used after another allocation (nested new).
@@ -5329,28 +6012,33 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | LetFuncAddr(vr, funcName, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             let idx = jitLabel cfg funcName
             jitEmit cfg block (CLeaLabel(Reg.RAX, idx))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | LetJsArgCount(vr, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             jitEmit cfg block (CRaw (movRegMemDisp8 Reg.RAX Reg.RBP 24y))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | LetJsArgsBase(vr, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- false
             jitEmit cfg block (CRaw (X64.movRegReg Reg.RAX Reg.RBP))
             jitEmit cfg block (CRaw (X64.addImm32 Reg.RAX 32))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | LetJsPropGet(vr, _, _, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | LetJsPropGetDyn(vr, _, _, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
@@ -5358,25 +6046,33 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | LowIR.JsPropSetDyn(_, _, _, body) ->
             current <- body
-        | LetJsArrayGet(vr, _, _, body) ->
+        | LetJsArrayGet(vr, arr, idx, body) ->
             let loc = allocate ctx vr
-            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            ctx.RootKinds.[vr] <- true
+            block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_get") [arr; idx])
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
-        | LowIR.JsArraySet(_, _, _, body) ->
+        | LowIR.JsArraySet(arr, idx, value, body) ->
+            block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_set") [arr; idx; value])
             current <- body
-        | LetJsNewArray(vr, _, body) ->
+        | LetJsNewArray(vr, elems, body) ->
             let loc = allocate ctx vr
-            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
+            ctx.RootKinds.[vr] <- true
+            block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
             block <- jitFlattenS cfg block (storeTo ctx loc)
+            let arrAtom = Vreg vr
+            for i = 0 to elems.Length - 1 do
+                block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_set") [arrAtom; smiLit i; elems.[i]])
             current <- body
         | LetJsNewObject(vr, _, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let totalPushes = allocatedCallerSaved.Length + args.Length
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -5397,6 +6093,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | CallIndirect(vr, addr, args, body) ->
             diagCallIndirect <- diagCallIndirect + 1
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let totalPushes = allocatedCallerSaved.Length + args.Length
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
@@ -5449,6 +6146,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | CallDirect(vr, addr, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let argRegs = [Reg.RCX; Reg.RDX; Reg.R8; Reg.R9]
             let stackArgs = if args.Length > 4 then args |> List.skip 4 else []
             for arg in List.rev stackArgs do
@@ -5464,6 +6162,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let argCount = List.length args
             let totalPushes = allocatedCallerSaved.Length + argCount + 2
@@ -5489,6 +6188,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             diagJsCallIndirect <- diagJsCallIndirect + 1
             let loc = allocate ctx vr
+            ctx.RootKinds.[vr] <- true
             let allocatedCallerSaved = allocatableRegs
             let argCount = List.length args
             let totalPushes = allocatedCallerSaved.Length + argCount + 2
@@ -6097,7 +6797,6 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                 | ThrowWithUnwind(ctxAddr, value) ->
                     twuSiteCounter <- twuSiteCounter + 1
                     let siteId = twuSiteCounter
-                    eprintfn "[TWU-compile#%d] value=%A" siteId value
                     let exnChainOffset = 112
                     let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
                     let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
@@ -6196,12 +6895,19 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         if fi > 0 && fi % 100 = 0 then
             eprintfn "[jit-codegen-funcs] %d/%d (%dms)" fi totalFuncs swFuncs.ElapsedMilliseconds
         let func = dedupedFuncs.[fi]
+        currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
+        currentCompileFuncName <- func.Name
         let twuBefore = twuSiteCounter
         let initialStackOffset = -8
         let exnChainSlot = initialStackOffset
         let ctx = {
             FreeRegs = allocatableRegs
             VRegLoc = System.Collections.Generic.Dictionary()
+            RootKinds = System.Collections.Generic.Dictionary()
+            AllocSafepointRoots = computeAllocSafepointRoots func.Body
+            NextAllocSafepoint = 0
+            JsCallSafepointRoots = computeJsCallSafepointRoots func.Body
+            NextJsCallSafepoint = 0
             StackOffset = initialStackOffset - 8
             ExnChainSlot = Some exnChainSlot
             IsMainEntry = false
@@ -6244,24 +6950,40 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         let jcBefore = diagJsCallIndirect
         try jitCompile ctx builtins cfg bodyStartBlock func.Body |> ignore
         with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
+        currentCompileFuncName <- ""
         let twuAfter = twuSiteCounter
-        if twuAfter > twuBefore then
-            eprintfn "[jit-twu-range] func='%s' twuSites=%d..%d" func.Name (twuBefore+1) twuAfter
         let tFunc = swFunc.ElapsedMilliseconds
         let icCount = icGetCounter - icBefore
         let blocksCreated = cfg.Blocks.Count - blocksBefore
+        match System.Environment.GetEnvironmentVariable("JS_DEBUG_TWU_FUNC_RANGES") with
+        | null | "" -> ()
+        | _ when twuAfter > twuBefore ->
+            eprintfn "[twu-range] func=%s sites=%d..%d frame=%d blocks=%d" func.Name (twuBefore + 1) twuAfter (computeFrameSize ctx initialStackOffset) blocksCreated
+        | _ -> ()
         if tFunc > 500L then
             eprintfn "[jit-codegen-func] '%s' compiled in %dms (frame=%d blocks=%d)" func.Name tFunc (computeFrameSize ctx initialStackOffset) blocksCreated
             eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (diagLetHeapLoad-hlBefore) (diagHeapStore-hsBefore) (diagLetAllocPtr-apBefore) (diagCallIndirect-ciBefore) (diagJsCallIndirect-jcBefore)
             eprintfn "  flattenS calls=%d fallbacks=%d" (diagFlattenSCalls-flatBefore) (diagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
+        match System.Environment.GetEnvironmentVariable("JS_DEBUG_VREG_MAP_FUNC") with
+        | null | "" -> ()
+        | target when target = func.Name ->
+            let entries =
+                ctx.VRegLoc
+                |> Seq.map (fun kv -> kv.Key, kv.Value)
+                |> Seq.sortBy fst
+                |> Seq.toList
+            eprintfn "[vreg-map] func=%s frame=%d" func.Name frameSize
+            for (vr, loc) in entries do
+                eprintfn "  v%d -> %A" vr loc
+        | _ -> ()
         // Step 4: build prologue S tree
         let prologue = seqList [
             Instr(X64.push Reg.RBP)
             Instr(X64.movRegReg Reg.RBP Reg.RSP)
-            genStackAlloc frameSize
-            genZeroInit ctx initialStackOffset
+            genStackAlloc func.Name frameSize
+            genZeroInit ctx initialStackOffset frameSize
             saveEntryExnChain ctx
         ]
         // Step 5: emit prologue + loadParams to entry block, connect to body
@@ -6281,6 +7003,11 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let mainCtx = {
         FreeRegs = allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
+        RootKinds = System.Collections.Generic.Dictionary()
+        AllocSafepointRoots = computeAllocSafepointRoots prog.Main
+        NextAllocSafepoint = 0
+        JsCallSafepointRoots = computeJsCallSafepointRoots prog.Main
+        NextJsCallSafepoint = 0
         StackOffset = mainInitialStackOffset - 8
         ExnChainSlot = Some mainExnChainSlot
         IsMainEntry = true
@@ -6289,9 +7016,23 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let argReg = entryContextReg
     let mainBodyStartBlock = jitNewBlock cfg
     let swMain = System.Diagnostics.Stopwatch.StartNew()
+    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
+    currentCompileFuncName <- "<main>"
     jitCompile mainCtx builtins cfg mainBodyStartBlock prog.Main |> ignore
+    currentCompileFuncName <- ""
     let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset
+    match System.Environment.GetEnvironmentVariable("JS_DEBUG_VREG_MAP_FUNC") with
+    | "<main>" ->
+        let entries =
+            mainCtx.VRegLoc
+            |> Seq.map (fun kv -> kv.Key, kv.Value)
+            |> Seq.sortBy fst
+            |> Seq.toList
+        eprintfn "[vreg-map] func=<main> frame=%d" mainFrameSize
+        for (vr, loc) in entries do
+            eprintfn "  v%d -> %A" vr loc
+    | _ -> ()
     if tMainCompile > 100L then
         eprintfn "[jit-codegen] main body compiled in %dms" tMainCompile
     let mainPrologue = seqList [
@@ -6301,11 +7042,11 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         Instr(X64.push Reg.R13)
         Instr(X64.push Reg.R14)
         Instr(X64.push Reg.R15)
-        genStackAlloc mainFrameSize
+        genStackAlloc "<main>" mainFrameSize
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
-        genZeroInit mainCtx mainInitialStackOffset
+        genZeroInit mainCtx mainInitialStackOffset mainFrameSize
         saveEntryExnChain mainCtx
     ]
     let mainEntryBlock = cfg.Labels.["<main>"]

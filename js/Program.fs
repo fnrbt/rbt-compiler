@@ -16,6 +16,16 @@ open Js.Asm.Jit
 // Global JIT compiler for test runner
 let mutable private globalTestJit: JitCompiler option = None
 
+let private getConfiguredHeapSizeBytes () =
+    let defaultSize = 1024 * 1024 * 1024
+    match Environment.GetEnvironmentVariable("JS_HEAP_SIZE_MB") with
+    | null
+    | "" -> defaultSize
+    | raw ->
+        match Int32.TryParse(raw) with
+        | true, mb when mb > 0 -> mb * 1024 * 1024
+        | _ -> failwithf "Invalid JS_HEAP_SIZE_MB value: %s" raw
+
 // Checkpoint state — saved after prelude init, restored before each navigation.
 // This prevents shape table accumulation across page loads (32K+ shapes × 32KB = OOM).
 let mutable private checkpointAllocPtr: nativeint = 0n
@@ -50,20 +60,22 @@ let ensureJitInitialized() =
     | Some jit -> jit
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
+        let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
         if Js.Runtime.Heap.globalHeap.IsNone then
             // Larger default heap reduces GC pressure in large benchmark programs.
-            // (two-space collector: total/2 per semispace)
-            Js.Runtime.Heap.init(1024 * 1024 * 1024)  // 1GB heap (512MB per semispace)
+            // Override with JS_HEAP_SIZE_MB to force smaller heaps while debugging GC.
+            Js.Runtime.Heap.init(getConfiguredHeapSizeBytes ())
         initHeapState()
-        Js.Compile.Compile.initializeGC()
         // Browser-mode inline scripts can trigger many dynamic compiles in one process.
         // Keep a larger executable region to avoid JIT code-space exhaustion.
-        let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
         let t0 = sw.ElapsedMilliseconds
 
         Js.Compile.Compile.registerDomBuiltin3 jit "regex_linear_exec"
             (Js.Compile.Compile.DomTernaryDelegate(Js.Compile.Compile.regexLinearExecCallback))
 
+        // GC must be compiled before the builtin batch so allocPtr() sites inside
+        // builtins emit the real slow path instead of a raw R12 read.
+        Js.Compile.Compile.initializeGC(jit)
         // Initialize builtin registry (all builtins compiled in one batch)
         Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
         let t1 = sw.ElapsedMilliseconds
@@ -225,8 +237,23 @@ let runBridgePrelude (sections: string list) : JsValue =
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let mutable lastResult = 0L
-    for func in funcs do
+    for i, func in funcs |> List.indexed do
+        let twuBefore = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+        let abortBefore = Js.IR.LowCodeGen.typeErrorAbortCount
+        eprintfn "[bridge-prelude-run] section %d/%d start" (i + 1) funcs.Length
         lastResult <- runWithHeap func
+        let twuAfter = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+        let abortAfter = Js.IR.LowCodeGen.typeErrorAbortCount
+        eprintfn "[bridge-prelude-run] section %d/%d done result=0x%X twuDelta=%d abortDelta=%d"
+            (i + 1) funcs.Length (uint64 lastResult) (twuAfter - twuBefore) (abortAfter - abortBefore)
+        if twuAfter > twuBefore then
+            let lastValue = Js.IR.LowCodeGen.getThrowWithUnwindLastValue()
+            let lastIp = Js.IR.LowCodeGen.getThrowWithUnwindLastIP()
+            let lastSite = Js.IR.LowCodeGen.getThrowWithUnwindLastSiteId()
+            let lastChain = Js.IR.LowCodeGen.getThrowWithUnwindLastChain()
+            let tookAbort = Js.IR.LowCodeGen.getThrowWithUnwindTookAbort()
+            eprintfn "[bridge-prelude-run] section %d/%d twu lastValue=0x%X lastIP=0x%X lastSite=%d lastChain=0x%X tookAbort=%d"
+                (i + 1) funcs.Length (uint64 lastValue) (uint64 lastIp) lastSite (uint64 lastChain) tookAbort
     JsValue.FromBits(int32 lastResult)
 
 let private safeTopLevelDisplay (v: JsValue) : string option =
@@ -3939,6 +3966,9 @@ let private mainInner (args: string[]) =
                     if isModule then runModule (System.IO.Path.GetFullPath(filePath))
                     else run code
                 // Flush console.log output buffer to stdout
+                if System.Environment.GetEnvironmentVariable("JS_DEBUG_CONSOLE_POS") = "1" then
+                    let pos = System.Runtime.InteropServices.Marshal.ReadInt64(Js.Runtime.Context.contextPtr + nativeint (int Js.Runtime.Context.ContextOffsets.ConsoleOutputPos))
+                    eprintfn "[console-pos-run] %d" pos
                 match Js.Runtime.Context.flushConsoleOutput() with
                 | Some output -> printf "%s" output
                 | None -> ()

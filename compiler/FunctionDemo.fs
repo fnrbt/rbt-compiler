@@ -73,6 +73,11 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
     let ctx : LowCodeGen.AllocCtx = {
         FreeRegs = LowCodeGen.allocatableRegs
         VRegLoc = System.Collections.Generic.Dictionary()
+        RootKinds = System.Collections.Generic.Dictionary()
+        AllocSafepointRoots = LowCodeGen.computeAllocSafepointRoots expr
+        NextAllocSafepoint = 0
+        JsCallSafepointRoots = LowCodeGen.computeJsCallSafepointRoots expr
+        NextJsCallSafepoint = 0
         StackOffset = -8
         ExnChainSlot = None
         IsMainEntry = true  // For standalone function demo

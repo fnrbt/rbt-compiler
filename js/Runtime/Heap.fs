@@ -9,9 +9,12 @@ open Js.Object.JsObject
 
 module Tagged = Js.Value.Tagged
 
-/// Default heap size (128 MB total, 64MB per semispace)
+/// Default heap size (1 GB total).
+/// Large real-world pages like YouTube still put heavy pressure on the heap
+/// during bootstrap, and avoiding early collections makes browser bring-up
+/// materially more stable while GC repair continues.
 [<Literal>]
-let DEFAULT_HEAP_SIZE = 128 * 1024 * 1024
+let DEFAULT_HEAP_SIZE = 1024 * 1024 * 1024
 
 /// Size of RuntimeContext struct (must match Context.fs)
 /// Context is allocated immediately before heap memory so R14 can serve
@@ -24,8 +27,8 @@ let CONTEXT_SIZE = Js.Runtime.Context.ContextSize
 /// This lets JIT code access context fields at [R14 - CONTEXT_SIZE + fieldOffset]
 /// while R14 points to heap base.
 
-/// Two-space heap allocator
-/// Memory layout: [Context (200 bytes)][Heap space 0][Heap space 1][Permanent]
+/// Heap allocator with two young semispaces plus a reserved old generation.
+/// Memory layout: [Context][Young space 0][Young space 1][Old generation][Permanent]
 type Heap(size: int) =
     // Permanent space for property name strings (never collected)
     let permSize = max 32768 (size / 10)
@@ -36,7 +39,10 @@ type Heap(size: int) =
     do for i in 0..CONTEXT_SIZE-1 do Marshal.WriteByte(rawMemory + nativeint i, 0uy)
     // Heap memory starts after context
     let memory = rawMemory + nativeint CONTEXT_SIZE
-    let spaceSize = size / 2
+    // Keep enough nursery space to avoid pathological minor-GC frequency
+    // under small debug heaps while still reserving room for old-gen.
+    let youngSpaceSize = max 4096 (size / 4)
+    let oldGenSize = size - (youngSpaceSize * 2)
 
     // Permanent space starts after both semispaces
     let permBase = memory + nativeint size
@@ -57,28 +63,37 @@ type Heap(size: int) =
 
     /// Get base of current from-space
     member _.FromSpaceBase() =
-        memory + nativeint (currentSpace * spaceSize)
+        memory + nativeint (currentSpace * youngSpaceSize)
 
     /// Get limit of current from-space
     member _.FromSpaceLimit() =
-        memory + nativeint ((currentSpace + 1) * spaceSize)
+        memory + nativeint ((currentSpace + 1) * youngSpaceSize)
 
     /// Get base of to-space
     member _.ToSpaceBase() =
-        memory + nativeint ((1 - currentSpace) * spaceSize)
+        memory + nativeint ((1 - currentSpace) * youngSpaceSize)
+
+    /// Get base of old generation reservation
+    member _.OldGenBase() =
+        memory + nativeint (youngSpaceSize * 2)
+
+    /// Get end of old generation reservation
+    member _.OldGenEnd() =
+        memory + nativeint (youngSpaceSize * 2 + oldGenSize)
 
     /// Get current free pointer
     member _.FreePtr() =
-        memory + nativeint (currentSpace * spaceSize + nextFree)
+        memory + nativeint (currentSpace * youngSpaceSize + nextFree)
 
     /// Get space size
-    member _.SpaceSize = spaceSize
+    member _.SpaceSize = youngSpaceSize
+    member _.OldGenSize = oldGenSize
 
     /// Allocate raw bytes, returns pointer
     member this.AllocRaw(bytes: int) : nativeint =
         // Align to 8 bytes
         let aligned = (bytes + 7) &&& ~~~7
-        if nextFree + aligned > spaceSize then
+        if nextFree + aligned > youngSpaceSize then
             failwith "Heap overflow - need GC"
         let ptr = this.FromSpaceBase() + nativeint nextFree
         nextFree <- nextFree + aligned
@@ -90,7 +105,7 @@ type Heap(size: int) =
     member this.SyncWithJitAllocPtr(jitAllocPtr: nativeint) =
         let fromBase = this.FromSpaceBase()
         let offset = int (jitAllocPtr - fromBase)
-        if offset >= 8 && offset <= spaceSize then
+        if offset >= 8 && offset <= youngSpaceSize then
             // Valid pointer in current from-space; only advance (never go backwards)
             if offset >= nextFree then
                 nextFree <- offset
@@ -98,7 +113,7 @@ type Heap(size: int) =
             // Check if GC flipped the semispaces
             let otherBase = this.ToSpaceBase()
             let otherOffset = int (jitAllocPtr - otherBase)
-            if otherOffset >= 8 && otherOffset <= spaceSize then
+            if otherOffset >= 8 && otherOffset <= youngSpaceSize then
                 currentSpace <- 1 - currentSpace
                 nextFree <- otherOffset
             elif offset <> 0 then

@@ -42,7 +42,9 @@ let getGlobalThis () : int64 =
 /// Must be used instead of JsObject.setProperty for objects accessed by JIT IC.
 let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) : unit =
     let ctx = Js.Runtime.Context.contextPtr
+    let heap = Js.Runtime.Heap.get()
     let hash = Js.Runtime.Builtins.hashPropertyName propertyName
+    let nameStr = int32 (heap.AllocPermanentString(propertyName))
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
     let shapeDescSize = int64 Js.Runtime.Context.ShapeDescriptorSize
     let headerSize = 16
@@ -121,7 +123,7 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
         let newSlotIdx = curPropCount + hasProtoSlot
         Marshal.WriteInt64(newPd, hash) // NameHash
         Marshal.WriteInt32(newPd + 8n, newSlotIdx) // SlotIndex
-        Marshal.WriteInt32(newPd + 12n, 0) // NameStr (no tagged string needed)
+        Marshal.WriteInt32(newPd + 12n, nameStr) // NameStr
         // Update object's shapeId
         Marshal.WriteInt32(objPtr + 4n, int32 newShapeId)
         // Write value to new slot
@@ -149,22 +151,75 @@ let getGlobalProperty (name: string) : int64 =
 // ============================================================================
 
 /// Fast map-based global store for compiler
-/// Maps global name -> 64-bit tagged value
-let mutable private globalStore : Map<string, int64> = Map.empty
+/// Maps global name -> native root slot index.
+let mutable private globalStore : Map<string, int> = Map.empty
+let mutable private globalRootCapacity = 4096
+let mutable private globalRootTable =
+    let bytes = globalRootCapacity * 8
+    let p = Marshal.AllocHGlobal(bytes)
+    for i in 0..bytes-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    p
+let mutable private globalRootCount = 0
+
+let private writeGlobalRootContext () =
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NativeRootTableBase) (int64 globalRootTable)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NativeRootCount) (int64 globalRootCount)
+
+let private readGlobalRootValueByIndex (index: int) =
+    Marshal.ReadInt64(globalRootTable + nativeint (index * 8))
+
+let private writeGlobalRootValueByIndex (index: int) (value: int64) =
+    Marshal.WriteInt64(globalRootTable + nativeint (index * 8), value)
+
+let private ensureGlobalRootCapacity (neededCount: int) =
+    if neededCount > globalRootCapacity then
+        let oldCap = globalRootCapacity
+        while neededCount > globalRootCapacity do
+            globalRootCapacity <- globalRootCapacity * 2
+        let newBytes = globalRootCapacity * 8
+        let newPtr = Marshal.AllocHGlobal(newBytes)
+        for i in 0..newBytes-1 do Marshal.WriteByte(newPtr + nativeint i, 0uy)
+        for i in 0..(oldCap * 8) - 1 do
+            Marshal.WriteByte(newPtr + nativeint i, Marshal.ReadByte(globalRootTable + nativeint i))
+        let oldPtr = globalRootTable
+        globalRootTable <- newPtr
+        Marshal.FreeHGlobal(oldPtr)
+        writeGlobalRootContext ()
+
+let private allocGlobalRootSlot (value: int64) =
+    ensureGlobalRootCapacity (globalRootCount + 1)
+    let slot = globalRootCount
+    writeGlobalRootValueByIndex slot value
+    globalRootCount <- globalRootCount + 1
+    writeGlobalRootContext ()
+    slot
 
 /// Get the entire global store (for per-tab save)
-let getGlobalStore () = globalStore
+let getGlobalStore () =
+    globalStore |> Map.map (fun _ idx -> readGlobalRootValueByIndex idx)
 
 /// Set the entire global store (for per-tab restore)
-let setGlobalStore (store: Map<string, int64>) = globalStore <- store
+let setGlobalStore (store: Map<string, int64>) =
+    let count = store.Count
+    ensureGlobalRootCapacity count
+    globalStore <- Map.empty
+    globalRootCount <- 0
+    for KeyValue(name, value) in store do
+        let slot = allocGlobalRootSlot value
+        globalStore <- Map.add name slot globalStore
+    writeGlobalRootContext ()
 
 /// Store a global value (called during prelude loading)
 let setGlobal (name: string) (value: int64) : unit =
-    globalStore <- Map.add name value globalStore
+    match Map.tryFind name globalStore with
+    | Some slot -> writeGlobalRootValueByIndex slot value
+    | None ->
+        let slot = allocGlobalRootSlot value
+        globalStore <- Map.add name slot globalStore
 
 /// Get a global value (returns None if not found)
 let tryGetGlobal (name: string) : int64 option =
-    Map.tryFind name globalStore
+    Map.tryFind name globalStore |> Option.map readGlobalRootValueByIndex
 
 /// Check if a global exists
 let hasGlobal (name: string) : bool =
@@ -179,20 +234,13 @@ let getGlobalNames () : string list =
 /// can leave the compiler's globalStore ahead of the live page global object.
 /// Page scripts resolve globals from globalThis, so re-sync before browser code runs.
 let syncGlobalStoreToGlobalThis () =
-    for KeyValue(name, value) in globalStore do
-        setGlobalProperty name value
+    for KeyValue(name, slot) in globalStore do
+        setGlobalProperty name (readGlobalRootValueByIndex slot)
 
-/// Register globalStore as GC managed roots.
-/// Called once during init. The GC will read/update these entries during collection.
+/// Initialize native root table context fields for the compiler-visible global store.
+/// The collector now reads these roots directly from native memory.
 let registerGlobalStoreAsGcRoots () =
-    let getter () =
-        globalStore |> Map.toArray
-    let setter (updated: (string * int64) array) =
-        let mutable newStore = Map.empty
-        for (name, value) in updated do
-            newStore <- Map.add name value newStore
-        globalStore <- newStore
-    Js.Runtime.Gc.registerManagedRoots getter setter
+    writeGlobalRootContext ()
 
 // ============================================================================
 // Value Display (used by Program.fs for test output)
