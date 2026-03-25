@@ -51,6 +51,9 @@ let callIndirect2 (funcPtr: int64) (arg1: int64) (arg2: int64) : int64 = 0L
 /// Call function pointer with 3 arguments
 let callIndirect3 (funcPtr: int64) (arg1: int64) (arg2: int64) (arg3: int64) : int64 = 0L
 
+/// Call function pointer with 4 arguments
+let callIndirect4 (funcPtr: int64) (arg1: int64) (arg2: int64) (arg3: int64) (arg4: int64) : int64 = 0L
+
 /// Convert heap number (absolute ptr) to heap string (absolute ptr)
 let numToStr (absPtr: int64) : int64 = 0L
 

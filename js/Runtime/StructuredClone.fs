@@ -122,27 +122,25 @@ let enumerateNativeProperties (shapeId: int64) : (string * int) list =
         let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeTableBase))
         if shapeTableBase = 0L || tableIdx < 0L then []
         else
-            let shapeDescSize = int64 ShapeDescriptorSize
-            let descAddr = nativeint (shapeTableBase + tableIdx * shapeDescSize)
-            let propCount = Marshal.ReadInt32(descAddr)
-            let headerSize = 16
-            let propDescSize = 16
+            let shapeTable = ShapeTable(shapeTableBase)
+            let block0 = shapeTable.Block(tableIdx)
+            let propCount = block0.PropCount
             let maxPB = MaxPropsPerBlock
-            let mutable blk = descAddr
+            let mutable blk = block0
             let mutable bj = 0
             let mutable result = []
             for i in 0..propCount-1 do
                 if bj >= maxPB then
-                    blk <- nativeint (Marshal.ReadInt64(blk + nativeint (headerSize + maxPB * propDescSize)))
+                    blk <- blk.NextBlock.Value
                     bj <- 0
-                let pd = blk + nativeint (headerSize + bj * propDescSize)
-                let hash = Marshal.ReadInt64(pd)
-                let slotIdx = int (Marshal.ReadInt32(pd + 8n)) &&& 0xFFFF
+                let pd = blk.Prop(bj)
+                let hash = pd.NameHash
+                let slotIdx = int pd.SlotIndex &&& 0xFFFF
                 match tryGetPropertyName hash with
                 | Some name -> result <- (name, slotIdx) :: result
                 | None ->
                     // Try to read the nameStr tagged value
-                    let nameStr = Marshal.ReadInt32(pd + 12n)
+                    let nameStr = pd.NameStr
                     if nameStr <> 0 && isHeap nameStr then
                         let strPtr = nativeint (int64 nameStr + int64 heapBase)
                         let tag = Marshal.ReadByte(strPtr)
@@ -299,4 +297,3 @@ let deserialize (data: byte[]) : int32 =
 
     if data.Length = 0 then jsUndefined
     else read ()
-

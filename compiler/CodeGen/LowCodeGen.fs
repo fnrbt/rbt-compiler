@@ -234,14 +234,20 @@ let setTypeErrorThrow (addr: int64) = typeErrorThrowAddr <- addr
 let getTypeErrorThrow () = typeErrorThrowAddr
 
 /// Diagnostic: pinned buffer where typeErrorThrow writes its return address
-/// Layout: [0:8] return address, [8:8] property hash
-let typeErrorDiagBuf = Marshal.AllocHGlobal(16)
-do Marshal.WriteInt64(typeErrorDiagBuf, 0L); Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
+/// Layout: [0:8] return address, [8:8] property hash, [16:8] reason code, [24:8] aux value
+let typeErrorDiagBuf = Marshal.AllocHGlobal(32)
+do
+    Marshal.WriteInt64(typeErrorDiagBuf, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 24n, 0L)
 
 /// Read the last TypeError return address (for debugging)
 let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagBuf)
 /// Read the last TypeError property hash (for debugging)
 let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
+let getTypeErrorReason () = Marshal.ReadInt64(typeErrorDiagBuf + 16n)
+let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagBuf + 24n)
 
 /// Managed callback for TypeError diagnostics — called from the throw trampoline
 /// Parameter: pointer to diagBuf (contains retAddr at +0, propHash at +8)
@@ -256,7 +262,9 @@ let private diagCallbackImpl (diagBufAddr: int64) =
     typeErrorDiagCount <- typeErrorDiagCount + 1
     let retAddr = Marshal.ReadInt64(nativeint diagBufAddr)
     let propHash = Marshal.ReadInt64(nativeint diagBufAddr + 8n)
-    eprintfn "[TypeError#%d] retAddr=0x%X propHash=0x%X" typeErrorDiagCount (uint64 retAddr) (uint64 propHash)
+    let reason = Marshal.ReadInt64(nativeint diagBufAddr + 16n)
+    let aux = Marshal.ReadInt64(nativeint diagBufAddr + 24n)
+    eprintfn "[TypeError#%d] retAddr=0x%X propHash=0x%X reason=%d aux=0x%X" typeErrorDiagCount (uint64 retAddr) (uint64 propHash) reason (uint64 aux)
 let private diagCallback = TypeErrorDiagCallback(diagCallbackImpl)
 let private diagCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(diagCallback)
 let typeErrorDiagCallbackAddr =
@@ -336,6 +344,8 @@ let resetTypeErrorDiagnostics () =
     typeErrorAbortCount <- 0
     Marshal.WriteInt64(typeErrorDiagBuf, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 24n, 0L)
     Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
     Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
     Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
@@ -4353,7 +4363,17 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Br(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl)
                     ])
                     (badLbl, seqList [
-                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        if typeErrorThrowAddr <> 0L then
+                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                            seqList [
+                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RCX 2UL)
+                                Instr(movMemReg Reg.RDX Reg.RCX)
+                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
+                                CallAddr typeErrorThrowAddr
+                            ]
                         else Instr(X64.movImm64 Reg.RAX 3UL)
                     ])
                     (freshGuardLabel "join_K_calli_bad_fb", seqList [
@@ -4377,7 +4397,17 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 acc.Add(Br(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
                 acc.Add(LabelBlock [
                     (badLbl, seqList [
-                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        if typeErrorThrowAddr <> 0L then
+                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                            seqList [
+                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RAX 2UL)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
+                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(movMemReg Reg.RDX Reg.RCX)
+                                CallAddr typeErrorThrowAddr
+                            ]
                         else Instr(X64.movImm64 Reg.RAX 3UL)
                     ])
                     (freshGuardLabel "join_K_calli_noguard_bad_fb", seqList [
@@ -4470,7 +4500,17 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                         Br(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl)
                     ])
                     (badLbl, seqList [
-                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        if typeErrorThrowAddr <> 0L then
+                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                            seqList [
+                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RAX 2UL)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
+                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(movMemReg Reg.RDX Reg.RCX)
+                                CallAddr typeErrorThrowAddr
+                            ]
                         else Instr(X64.movImm64 Reg.RAX 3UL)
                     ])
                     (freshGuardLabel "join_K_jscalli_bad_fb", seqList [
@@ -4494,7 +4534,17 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 acc.Add(Br(Cond.CNotZero(Reg.RCX), okLbl, badLbl))
                 acc.Add(LabelBlock [
                     (badLbl, seqList [
-                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                        if typeErrorThrowAddr <> 0L then
+                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                            seqList [
+                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RAX 2UL)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
+                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(movMemReg Reg.RDX Reg.RCX)
+                                CallAddr typeErrorThrowAddr
+                            ]
                         else Instr(X64.movImm64 Reg.RAX 3UL)
                     ])
                     (freshGuardLabel "join_K_jscalli_noguard_bad_fb", seqList [
@@ -4788,9 +4838,16 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         // Save property hash to diagBuf, then call trampoline.
                         // CallAddr is a TERMINAL in S-tree — trampoline either unwinds or returns here.
                         let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
+                        let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                        let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                         Instr(X64.movImm64 Reg.RCX (uint64 propHash))
                         Instr(X64.movImm64 Reg.RDX diagBufAddr8)
                         Instr(movMemReg Reg.RDX Reg.RCX)
+                        Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                        Instr(X64.movImm64 Reg.RCX 1UL)
+                        Instr(movMemReg Reg.RDX Reg.RCX)
+                        Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                        Instr(movMemReg Reg.RDX Reg.RAX)
                         Instr(X64.push Reg.RAX)  // push original value as arg
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                         else Instr(X64.movImm32 Reg.RAX 3u)
@@ -4990,6 +5047,11 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("pic_null_chk", Br(Cond.CZero Reg.RCX, "pic_throw_te", "pic_ret_undef"))
                     ("pic_throw_te", seqList [
+                        Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 16L)))
+                        Instr(X64.movImm64 Reg.RCX 1UL)
+                        Instr(movMemReg Reg.RDX Reg.RCX)
+                        Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 24L)))
+                        Instr(movMemReg Reg.RDX Reg.RAX)
                         Instr(X64.push Reg.RAX)
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                         else Instr(X64.movImm32 Reg.RAX 3u)
@@ -6113,7 +6175,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg block (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), badLbl, chkHi))
                 jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                if typeErrorThrowAddr <> 0L then
+                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 2UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
+                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
@@ -6129,7 +6199,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let contLbl = jitNewBlock cfg
                 // Inline null check instead of calling managed validator
                 jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                if typeErrorThrowAddr <> 0L then
+                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 2UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
+                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
@@ -6213,7 +6291,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitTerm cfg block (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), badLbl, chkHi))
                 jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                if typeErrorThrowAddr <> 0L then
+                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 2UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
+                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
@@ -6229,7 +6315,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let contLbl = jitNewBlock cfg
                 // Inline null check instead of calling managed validator
                 jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okCallLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+                if typeErrorThrowAddr <> 0L then
+                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 2UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
+                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
                 jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
                 jitTerm cfg badLbl (CJmp contLbl)
@@ -6291,9 +6385,16 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
             (il "ic_throw_te", seqList (
                 // Diagnostic: save property hash to diagBuf+8
                 let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
+                let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
+                let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                 [Instr(X64.movImm64 Reg.RCX (uint64 propHash))
                  Instr(X64.movImm64 Reg.RDX diagBufAddr8)
                  Instr(movMemReg Reg.RDX Reg.RCX)
+                 Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                 Instr(X64.movImm64 Reg.RCX 1UL)
+                 Instr(movMemReg Reg.RDX Reg.RCX)
+                 Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                 Instr(movMemReg Reg.RDX Reg.RAX)
                  Instr(X64.push Reg.RAX)
                  if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                  else Instr(X64.movImm32 Reg.RAX 3u)
@@ -6476,6 +6577,11 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
             ])
             (pl "pic_null_chk", Br(Cond.CZero Reg.RCX, pl "pic_throw_te", pl "pic_ret_undef"))
             (pl "pic_throw_te", seqList [
+                Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 16L)))
+                Instr(X64.movImm64 Reg.RCX 1UL)
+                Instr(movMemReg Reg.RDX Reg.RCX)
+                Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 24L)))
+                Instr(movMemReg Reg.RDX Reg.RAX)
                 Instr(X64.push Reg.RAX)
                 if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
                 else Instr(X64.movImm32 Reg.RAX 3u)

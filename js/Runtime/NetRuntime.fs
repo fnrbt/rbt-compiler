@@ -6,6 +6,7 @@ open System.Runtime.InteropServices
 open Js.Value.Tagged
 open Js.Object.JsObject
 open Js.Runtime.Heap
+open Js.Runtime.Context
 
 // ============================================================================
 // Global Object (globalThis)
@@ -46,28 +47,35 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
     let hash = Js.Runtime.Builtins.hashPropertyName propertyName
     let nameStr = int32 (heap.AllocPermanentString(propertyName))
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
-    let shapeDescSize = int64 Js.Runtime.Context.ShapeDescriptorSize
-    let headerSize = 16
-    let propDescSize = 16
-    let maxPB = Js.Runtime.Context.MaxPropsPerBlock
+    let maxPB = MaxPropsPerBlock
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
+    let blockAddr (tableIndex: int64) = nativeint (shapeTableBase + tableIndex * shapeDescSize)
+    let propCountOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr)
+    let flagsOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr + 8n)
+    let nextBlockAddrOf (blkAddr: nativeint) =
+        Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize))
+    let propDescAddr (blkAddr: nativeint) (slotIndex: int) =
+        blkAddr + shapeHeaderSize + nativeint (slotIndex * int propDescSize)
     // Read current shape
     let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
     let curTableIdx = curShapeId >>> 8
-    let curDescAddr = nativeint (shapeTableBase + curTableIdx * shapeDescSize)
-    let curPropCount = Marshal.ReadInt32(curDescAddr)
+    let curBlockAddr = blockAddr curTableIdx
+    let curPropCount = propCountOf curBlockAddr
     // Scan existing properties
     let mutable found = false
-    let mutable blk = curDescAddr
+    let mutable blkAddr = curBlockAddr
     let mutable bj = 0
     let mutable i = 0
     while i < curPropCount && not found do
         if bj >= maxPB then
-            blk <- nativeint (Marshal.ReadInt64(blk + nativeint (headerSize + maxPB * propDescSize)))
+            blkAddr <- nativeint (nextBlockAddrOf blkAddr)
             bj <- 0
-        let pd = blk + nativeint (headerSize + bj * propDescSize)
-        let h = Marshal.ReadInt64(pd)
+        let pdAddr = propDescAddr blkAddr bj
+        let h = Marshal.ReadInt64(pdAddr)
         if h = hash then
-            let si = int (Marshal.ReadInt32(pd + 8n)) &&& 0xFFFF
+            let si = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
             Marshal.WriteInt32(objPtr + nativeint (8 + si * 4), value)
             found <- true
         bj <- bj + 1
@@ -77,37 +85,41 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
         let shapeCount = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeCount))
         Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeCount), shapeCount + 1L)
         let newShapeId = (shapeCount <<< 8) ||| 2L  // heapTagObject = 2
-        let newDescAddr = nativeint (shapeTableBase + shapeCount * shapeDescSize)
+        let newBlockAddr = blockAddr shapeCount
         let newPropCount = curPropCount + 1
-        Marshal.WriteInt32(newDescAddr, newPropCount) // PropCount
-        let oldFlags = Marshal.ReadInt32(curDescAddr + 8n)
+        Marshal.WriteInt32(newBlockAddr, newPropCount)
+        let oldFlags = flagsOf curBlockAddr
         let hasProtoSlot = oldFlags &&& 1
         let rawSize = 8 + (newPropCount + hasProtoSlot) * 4
-        Marshal.WriteInt32(newDescAddr + 4n, (rawSize + 7) &&& ~~~7) // ObjectSize
-        Marshal.WriteInt32(newDescAddr + 8n, oldFlags) // Flags
-        Marshal.WriteInt32(newDescAddr + 12n, 0) // ValidityCellIdx
+        Marshal.WriteInt32(newBlockAddr + 4n, (rawSize + 7) &&& ~~~7)
+        Marshal.WriteInt32(newBlockAddr + 8n, oldFlags)
+        Marshal.WriteInt32(newBlockAddr + 12n, 0)
         // Copy existing descriptors
-        let mutable srcBlk = curDescAddr
+        let mutable srcBlkAddr = curBlockAddr
         let mutable srcJ = 0
-        let mutable dstBlk = newDescAddr
+        let mutable dstBlkAddr = newBlockAddr
         let mutable dstJ = 0
         let mutable ci = 0
         while ci < curPropCount do
             if srcJ >= maxPB then
-                srcBlk <- nativeint (Marshal.ReadInt64(srcBlk + nativeint (headerSize + maxPB * propDescSize)))
+                srcBlkAddr <- nativeint (nextBlockAddrOf srcBlkAddr)
                 srcJ <- 0
             if dstJ >= maxPB then
                 let ovIdx = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeCount))
                 Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeCount), ovIdx + 1L)
-                let ovAddr = nativeint (shapeTableBase + ovIdx * shapeDescSize)
-                Marshal.WriteInt64(dstBlk + nativeint (headerSize + maxPB * propDescSize), int64 ovAddr)
-                dstBlk <- ovAddr
+                let ovBlkAddr = blockAddr ovIdx
+                Marshal.WriteInt64(dstBlkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize), int64 ovBlkAddr)
+                Marshal.WriteInt32(ovBlkAddr, 0)
+                Marshal.WriteInt32(ovBlkAddr + 4n, 0)
+                Marshal.WriteInt32(ovBlkAddr + 8n, 0)
+                Marshal.WriteInt32(ovBlkAddr + 12n, 0)
+                dstBlkAddr <- ovBlkAddr
                 dstJ <- 0
-            let srcPd = srcBlk + nativeint (headerSize + srcJ * propDescSize)
-            let dstPd = dstBlk + nativeint (headerSize + dstJ * propDescSize)
-            Marshal.WriteInt64(dstPd, Marshal.ReadInt64(srcPd))           // NameHash
-            Marshal.WriteInt32(dstPd + 8n, Marshal.ReadInt32(srcPd + 8n)) // SlotIndex
-            Marshal.WriteInt32(dstPd + 12n, Marshal.ReadInt32(srcPd + 12n)) // NameStr
+            let srcPdAddr = propDescAddr srcBlkAddr srcJ
+            let dstPdAddr = propDescAddr dstBlkAddr dstJ
+            Marshal.WriteInt64(dstPdAddr, Marshal.ReadInt64(srcPdAddr))
+            Marshal.WriteInt32(dstPdAddr + 8n, Marshal.ReadInt32(srcPdAddr + 8n))
+            Marshal.WriteInt32(dstPdAddr + 12n, Marshal.ReadInt32(srcPdAddr + 12n))
             srcJ <- srcJ + 1
             dstJ <- dstJ + 1
             ci <- ci + 1
@@ -115,15 +127,19 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
         if dstJ >= maxPB then
             let ovIdx = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeCount))
             Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeCount), ovIdx + 1L)
-            let ovAddr = nativeint (shapeTableBase + ovIdx * shapeDescSize)
-            Marshal.WriteInt64(dstBlk + nativeint (headerSize + maxPB * propDescSize), int64 ovAddr)
-            dstBlk <- ovAddr
+            let ovBlkAddr = blockAddr ovIdx
+            Marshal.WriteInt64(dstBlkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize), int64 ovBlkAddr)
+            Marshal.WriteInt32(ovBlkAddr, 0)
+            Marshal.WriteInt32(ovBlkAddr + 4n, 0)
+            Marshal.WriteInt32(ovBlkAddr + 8n, 0)
+            Marshal.WriteInt32(ovBlkAddr + 12n, 0)
+            dstBlkAddr <- ovBlkAddr
             dstJ <- 0
-        let newPd = dstBlk + nativeint (headerSize + dstJ * propDescSize)
+        let newPdAddr = propDescAddr dstBlkAddr dstJ
         let newSlotIdx = curPropCount + hasProtoSlot
-        Marshal.WriteInt64(newPd, hash) // NameHash
-        Marshal.WriteInt32(newPd + 8n, newSlotIdx) // SlotIndex
-        Marshal.WriteInt32(newPd + 12n, nameStr) // NameStr
+        Marshal.WriteInt64(newPdAddr, hash)
+        Marshal.WriteInt32(newPdAddr + 8n, newSlotIdx)
+        Marshal.WriteInt32(newPdAddr + 12n, nameStr)
         // Update object's shapeId
         Marshal.WriteInt32(objPtr + 4n, int32 newShapeId)
         // Write value to new slot
@@ -137,12 +153,46 @@ let setGlobalProperty (name: string) (value: int64) : unit =
         let objPtr = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
         setPropertyNative objPtr name (int32 value)
 
+let private getPropertyNative (objPtr: nativeint) (propertyName: string) : int64 =
+    let ctx = Js.Runtime.Context.contextPtr
+    let hash = Js.Runtime.Builtins.hashPropertyName propertyName
+    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
+    let maxPB = MaxPropsPerBlock
+
+    let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
+    let curTableIdx = curShapeId >>> 8
+    let mutable blkAddr = nativeint (shapeTableBase + curTableIdx * shapeDescSize)
+    let curPropCount = Marshal.ReadInt32(blkAddr)
+
+    let mutable found = false
+    let mutable value = int64 jsUndefined
+    let mutable bj = 0
+    let mutable i = 0
+
+    while i < curPropCount && not found do
+        if bj >= maxPB then
+            blkAddr <- nativeint (Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize)))
+            bj <- 0
+        let pdAddr = blkAddr + shapeHeaderSize + nativeint (bj * int propDescSize)
+        let h = Marshal.ReadInt64(pdAddr)
+        if h = hash then
+            let si = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
+            value <- int64 (Marshal.ReadInt32(objPtr + nativeint (8 + si * 4)))
+            found <- true
+        bj <- bj + 1
+        i <- i + 1
+
+    value
+
 /// Get a property from globalThis (called from F# for global lookup)
 let getGlobalProperty (name: string) : int64 =
     let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
     if globalThisOffset <> 0 then
         let objPtr = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
-        int64 (getProperty objPtr name).Bits
+        getPropertyNative objPtr name
     else
         Tag.Undefined
 
@@ -236,6 +286,14 @@ let getGlobalNames () : string list =
 let syncGlobalStoreToGlobalThis () =
     for KeyValue(name, slot) in globalStore do
         setGlobalProperty name (readGlobalRootValueByIndex slot)
+
+/// Replay only missing globals from the managed store onto globalThis.
+/// This preserves bridge-installed host globals like document/window while
+/// making prelude builtins visible to ordinary page scripts.
+let syncMissingGlobalStoreToGlobalThis () =
+    for KeyValue(name, slot) in globalStore do
+        if getGlobalProperty name = int64 jsUndefined then
+            setGlobalProperty name (readGlobalRootValueByIndex slot)
 
 /// Initialize native root table context fields for the compiler-visible global store.
 /// The collector now reads these roots directly from native memory.

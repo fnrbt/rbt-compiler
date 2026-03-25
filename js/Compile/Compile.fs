@@ -35,6 +35,9 @@ module Id = Js.IR.Ident
 /// When true, use baseline JIT for initial compilation (fast compile, slower code)
 let mutable useBaselineJIT = false
 
+let private directOptimizingEntryEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
+
 // ============================================================================
 // Builtin Registry Bridge
 // ============================================================================
@@ -69,10 +72,10 @@ extern nativeint private shapeTableMmap(nativeint addr, unativeint length, int p
 [<DllImport("libc", EntryPoint = "munmap", SetLastError = true)>]
 extern int private shapeTableMunmap(nativeint addr, unativeint length)
 
-// Large pages like YouTube can legitimately allocate well past 262k shape-table entries
-// once compile-time overflow blocks are included. Reserve more virtual address space up
-// front; mmap-backed reservation is cheap until pages are touched.
-let private shapeTableReservationSize = 4L * 1024L * 1024L * 1024L  // 4GB
+// Large pages like YouTube can legitimately allocate beyond 1M shape-table entries once
+// compile-time overflow blocks and runtime-created shapes accumulate. Reserve substantially
+// more virtual address space up front; mmap-backed reservation is cheap until pages are touched.
+let private shapeTableReservationSize = 16L * 1024L * 1024L * 1024L  // 16GB
 let private shapeTableMaxEntries = int (shapeTableReservationSize / int64 ShapeDescriptorSize)
 
 let mutable private shapeCapacity = shapeTableMaxEntries
@@ -101,6 +104,109 @@ let setShapeTable (baseAddr: int64) (cap: int) =
 let getPropNameStringCache () = propNameStringCache
 let setPropNameStringCache (cache: System.Collections.Generic.Dictionary<string, int32>) =
     propNameStringCache <- cache
+
+let private shapeStatsEnabled () =
+    match Environment.GetEnvironmentVariable("JS_SHAPE_STATS") with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
+
+let private mib (bytes: int64) =
+    float bytes / 1048576.0
+
+let dumpShapeTableSnapshot (label: string) =
+    if shapeStatsEnabled() then
+        let currentCount = readCtx64 (int ContextOffsets.ShapeCount)
+        let touchedBytes = currentCount * int64 ShapeDescriptorSize
+        let capacityBytes = int64 shapeCapacity * int64 ShapeDescriptorSize
+        printfn
+            "[shape-stats] snapshot=%s currentCount=%d touchedMiB=%.1f capacityMiB=%.1f entrySize=%d maxPropsPerBlock=%d"
+            label
+            currentCount
+            (mib touchedBytes)
+            (mib capacityBytes)
+            ShapeDescriptorSize
+            MaxPropsPerBlock
+
+let private logShapeSyncStats
+    (shapeRegistry: Js.Object.Shape.ShapeRegistry)
+    (currentCount: int)
+    (baseEntries: int)
+    (totalEntries: int)
+    =
+    if shapeStatsEnabled() then
+        let allShapes = shapeRegistry.AllShapes()
+        let shapeCount = allShapes.Length
+        let nextCounter = int shapeRegistry.NextCounter
+        let headerSize = int64 (Marshal.SizeOf<ShapeHeader>())
+        let descSize = int64 (Marshal.SizeOf<PropDescriptor>())
+        let mutable totalProps = 0
+        let mutable protoShapes = 0
+        let mutable proxyShapes = 0
+        let mutable overflowShapes = 0
+        let mutable overflowEntries = 0
+        let mutable approxUsedBytes = 0L
+        let buckets = Array.zeroCreate<int> 8
+        let bucketFor propCount =
+            if propCount = 0 then 0
+            elif propCount = 1 then 1
+            elif propCount <= 4 then 2
+            elif propCount <= 8 then 3
+            elif propCount <= 16 then 4
+            elif propCount <= 32 then 5
+            elif propCount <= 64 then 6
+            else 7
+        for shape in allShapes do
+            let propCount = shape.PropertyMap.Count
+            let blocks = max 1 ((propCount + MaxPropsPerBlock - 1) / MaxPropsPerBlock)
+            let extraBlocks = blocks - 1
+            totalProps <- totalProps + propCount
+            if shape.HasProto then protoShapes <- protoShapes + 1
+            if shape.IsProxy then proxyShapes <- proxyShapes + 1
+            if extraBlocks > 0 then
+                overflowShapes <- overflowShapes + 1
+                overflowEntries <- overflowEntries + extraBlocks
+            // Approximate payload: one header per block, one descriptor per property,
+            // plus one link descriptor for each overflow edge in the chain.
+            approxUsedBytes <-
+                approxUsedBytes
+                + int64 blocks * headerSize
+                + int64 propCount * descSize
+                + int64 extraBlocks * descSize
+            buckets.[bucketFor propCount] <- buckets.[bucketFor propCount] + 1
+        let reservedBytes = int64 totalEntries * int64 ShapeDescriptorSize
+        let managedReservedBytes = int64 (shapeCount + overflowEntries) * int64 ShapeDescriptorSize
+        let retainedRuntimeEntries = max 0 (currentCount - nextCounter)
+        let reservedWasteBytes = max 0L (reservedBytes - approxUsedBytes)
+        printfn
+            "[shape-stats] sync shapes=%d props=%d nextCounter=%d currentCount=%d baseEntries=%d totalEntries=%d retainedRuntimeEntries=%d protoShapes=%d proxyShapes=%d overflowShapes=%d overflowEntries=%d approxUsedMiB=%.1f reservedMiB=%.1f managedReservedMiB=%.1f approxWasteMiB=%.1f buckets=[0:%d 1:%d 2-4:%d 5-8:%d 9-16:%d 17-32:%d 33-64:%d 65+:%d]"
+            shapeCount
+            totalProps
+            nextCounter
+            currentCount
+            baseEntries
+            totalEntries
+            retainedRuntimeEntries
+            protoShapes
+            proxyShapes
+            overflowShapes
+            overflowEntries
+            (mib approxUsedBytes)
+            (mib reservedBytes)
+            (mib managedReservedBytes)
+            (mib reservedWasteBytes)
+            buckets.[0]
+            buckets.[1]
+            buckets.[2]
+            buckets.[3]
+            buckets.[4]
+            buckets.[5]
+            buckets.[6]
+            buckets.[7]
 
 /// Sync all registered shapes to the shape table
 /// Must be called after compilation (when all shapes are known) and before JIT execution
@@ -197,6 +303,8 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
     writeCtx(int ContextOffsets.ShapeTableBase) (nativeint shapeTableBase)
     let newCount = max nextCounter (max totalEntries currentCount)
     writeCtx(int ContextOffsets.ShapeCount) (nativeint newCount)
+    logShapeSyncStats shapeRegistry currentCount baseEntries totalEntries
+    dumpShapeTableSnapshot "post-sync"
 
 // ============================================================================
 // Compiled Function
@@ -232,6 +340,10 @@ let private runWithLargeStack (f: unit -> 'T) : 'T =
         eprintfn "Inner stack trace: %s" exn.StackTrace
         raise exn
     result
+
+/// JIT-executed browser scripts can generate multi-megabyte frames in large real-world bundles.
+/// Give those worker threads more headroom than the old 64 MB default.
+let private jitExecutionThreadStackSize = 256 * 1024 * 1024
 
 /// Compile HL.Module through pipeline to CpsProgram
 let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
@@ -1515,6 +1627,465 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             ()
     refs |> Seq.toList |> Set.ofList
 
+let private hlExprShape (expr: HL.Expr) : string =
+    let rec go depth (e: HL.Expr) =
+        if depth <= 0 then "..."
+        else
+            match e with
+            | HL.Var v -> sprintf "Var(%s)" (Id.toLabel v)
+            | HL.Lit _ -> "Lit"
+            | HL.Call(HL.Var fn, args) -> sprintf "Call(%s,%d)" (Id.toLabel fn) args.Length
+            | HL.Call(_, args) -> sprintf "Call(<expr>,%d)" args.Length
+            | HL.Let(vs, _, body) -> sprintf "Let(%d,%s)" vs.Length (go (depth - 1) body)
+            | HL.Set(v, _) -> sprintf "Set(%s)" (Id.toLabel v)
+            | HL.LetRec(bindings, body) -> sprintf "LetRec(%d,%s)" bindings.Length (go (depth - 1) body)
+            | HL.Lambda(ps, rest, body) -> sprintf "Lambda(%d,%b,%s)" ps.Length rest.IsSome (go (depth - 1) body)
+            | HL.Seq(_, b) -> sprintf "Seq(%s)" (go (depth - 1) b)
+            | HL.If(_, t, e2) -> sprintf "If(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
+            | HL.Block b -> sprintf "Block(%s)" (go (depth - 1) b)
+            | HL.Loop b -> sprintf "Loop(%s)" (go (depth - 1) b)
+            | HL.Break(depth, vs) -> sprintf "Break(%d,%d)" depth vs.Length
+            | HL.Continue depth -> sprintf "Continue(%d)" depth
+            | HL.Return vs -> sprintf "Return(%d)" vs.Length
+            | HL.Op(_, args) -> sprintf "Op(%d)" args.Length
+            | HL.JsOp(_, args) -> sprintf "JsOp(%d)" args.Length
+            | HL.Builtin(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
+            | HL.Intrinsic(_, args) -> sprintf "Intrinsic(%d)" args.Length
+            | HL.Load(_, _) -> "Load"
+            | HL.Store(_, _, _) -> "Store"
+            | HL.JsPropGet(_, p) -> sprintf "JsPropGet(%s)" p
+            | HL.JsPropSet(_, p, _) -> sprintf "JsPropSet(%s)" p
+            | HL.JsPropGetDyn(_, _) -> "JsPropGetDyn"
+            | HL.JsPropSetDyn(_, _, _) -> "JsPropSetDyn"
+            | HL.JsArrayGet(_, _) -> "JsArrayGet"
+            | HL.JsArraySet(_, _, _) -> "JsArraySet"
+            | HL.JsNewArray elems -> sprintf "JsNewArray(%d)" elems.Length
+            | HL.JsNewObject props -> sprintf "JsNewObject(%d)" props.Length
+            | HL.Throw(_, _) -> "Throw"
+            | HL.Try(body, catches, catchAll) -> sprintf "Try(%s,catches=%d,catchAll=%b)" (go (depth - 1) body) catches.Length catchAll.IsSome
+            | HL.ICGet(_, p, _) -> sprintf "ICGet(0x%X)" p
+            | HL.Await(_, _) -> "Await"
+            | HL.Yield(_, _) -> "Yield"
+            | HL.Rethrow _ -> "Rethrow"
+    go 4 expr
+
+let private hlExprLeadStats (expr: HL.Expr) : string =
+    let mutable cur = expr
+    let mutable letNodes = 0
+    let mutable boundNames = 0
+    let mutable undefLets = 0
+    let mutable keepGoing = true
+    while keepGoing do
+        match cur with
+        | HL.Let(vs, HL.Lit(HL.LInt bits), body) when bits = int64 Js.Value.Tagged.jsUndefined ->
+            letNodes <- letNodes + 1
+            boundNames <- boundNames + vs.Length
+            undefLets <- undefLets + 1
+            cur <- body
+        | HL.Let(vs, _, body) ->
+            letNodes <- letNodes + 1
+            boundNames <- boundNames + vs.Length
+            cur <- body
+        | _ ->
+            keepGoing <- false
+    sprintf "letNodes=%d boundNames=%d undefLets=%d tail=%s" letNodes boundNames undefLets (hlExprShape cur)
+
+let private hlExprSeqPreview (expr: HL.Expr) : string =
+    let rec peelLets e =
+        match e with
+        | HL.Let(_, _, body) -> peelLets body
+        | other -> other
+    let tail = peelLets expr
+    let items = ResizeArray<string>()
+    let mutable cur = tail
+    let mutable steps = 0
+    let mutable doneFlag = false
+    while not doneFlag && steps < 8 do
+        match cur with
+        | HL.Seq(a, b) ->
+            items.Add(sprintf "seq[%d]=%s" steps (hlExprShape a))
+            cur <- b
+            steps <- steps + 1
+        | other ->
+            items.Add(sprintf "tail=%s" (hlExprShape other))
+            doneFlag <- true
+    if not doneFlag then
+        items.Add(sprintf "tail=%s" (hlExprShape cur))
+    String.concat "; " items
+
+let private hlExprNodeCount (expr: HL.Expr) : int =
+    let work = System.Collections.Generic.Stack<HL.Expr>()
+    work.Push(expr)
+    let mutable count = 0
+    while work.Count > 0 do
+        let e = work.Pop()
+        count <- count + 1
+        match e with
+        | HL.Var _
+        | HL.Lit _
+        | HL.Continue _
+        | HL.Rethrow _ -> ()
+        | HL.Let(_, value, body) ->
+            work.Push(body)
+            work.Push(value)
+        | HL.Set(_, value) ->
+            work.Push(value)
+        | HL.LetRec(bindings, body) ->
+            work.Push(body)
+            for (_, _, _, b) in bindings do work.Push(b)
+        | HL.Lambda(_, _, body)
+        | HL.Block body
+        | HL.Loop body
+        | HL.Load(_, body)
+        | HL.Await(body, _)
+        | HL.Yield(body, _)
+        | HL.JsPropGet(body, _)
+        | HL.ICGet(body, _, _) ->
+            work.Push(body)
+        | HL.Seq(a, b)
+        | HL.Store(_, a, b)
+        | HL.JsPropSet(a, _, b)
+        | HL.JsPropGetDyn(a, b)
+        | HL.JsArrayGet(a, b) ->
+            work.Push(b)
+            work.Push(a)
+        | HL.If(a, b, c) ->
+            work.Push(c)
+            work.Push(b)
+            work.Push(a)
+        | HL.Break(_, values)
+        | HL.Return values
+        | HL.Op(_, values)
+        | HL.JsOp(_, values)
+        | HL.Call(_, values)
+        | HL.Builtin(_, values)
+        | HL.Intrinsic(_, values)
+        | HL.Throw(_, values) ->
+            for v in values do work.Push(v)
+        | HL.Try(body, catches, catchAll) ->
+            work.Push(body)
+            for (_, _, handler) in catches do work.Push(handler)
+            Option.iter work.Push catchAll
+        | HL.JsPropSetDyn(a, b, c)
+        | HL.JsArraySet(a, b, c) ->
+            work.Push(c)
+            work.Push(c)
+            work.Push(b)
+            work.Push(a)
+        | HL.JsNewArray elems ->
+            for e in elems do work.Push(e)
+        | HL.JsNewObject props ->
+            for (_, e) in props do work.Push(e)
+    count
+
+let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
+    let rec peelLets e =
+        match e with
+        | HL.Let(_, _, body) -> peelLets body
+        | other -> other
+    let peelSeqPrefix limit e =
+        let items = ResizeArray<string>()
+        let mutable cur = peelLets e
+        let mutable steps = 0
+        let mutable doneFlag = false
+        while not doneFlag && steps < limit do
+            match cur with
+            | HL.Seq(a, b) ->
+                items.Add(sprintf "s%d=%s/%d" steps (hlExprShape a) (hlExprNodeCount a))
+                cur <- b
+                steps <- steps + 1
+            | other ->
+                items.Add(sprintf "tail=%s/%d" (hlExprShape other) (hlExprNodeCount other))
+                doneFlag <- true
+        let tailExpr =
+            if doneFlag then None
+            else Some cur
+        items, tailExpr
+    let exprKind e =
+        match e with
+        | HL.Lit _ -> "Lit"
+        | HL.Var _ -> "Var"
+        | HL.Set _ -> "Set"
+        | HL.Let _ -> "Let"
+        | HL.Seq _ -> "Seq"
+        | HL.If _ -> "If"
+        | HL.Block _ -> "Block"
+        | HL.Loop _ -> "Loop"
+        | HL.Return _ -> "Return"
+        | HL.Op _ -> "Op"
+        | HL.JsOp _ -> "JsOp"
+        | HL.Load _ -> "Load"
+        | HL.Store _ -> "Store"
+        | HL.JsPropGet _ -> "JsPropGet"
+        | HL.JsPropSet _ -> "JsPropSet"
+        | HL.JsPropGetDyn _ -> "JsPropGetDyn"
+        | HL.JsPropSetDyn _ -> "JsPropSetDyn"
+        | HL.JsArrayGet _ -> "JsArrayGet"
+        | HL.JsArraySet _ -> "JsArraySet"
+        | HL.JsNewArray _ -> "JsNewArray"
+        | HL.JsNewObject _ -> "JsNewObject"
+        | HL.Call _ -> "Call"
+        | HL.Builtin _ -> "Builtin"
+        | HL.Intrinsic _ -> "Intrinsic"
+        | HL.Throw _ -> "Throw"
+        | HL.Try _ -> "Try"
+        | HL.Rethrow _ -> "Rethrow"
+        | HL.Await _ -> "Await"
+        | HL.Yield _ -> "Yield"
+        | HL.LetRec _ -> "LetRec"
+        | HL.Lambda _ -> "Lambda"
+        | HL.Break _ -> "Break"
+        | HL.Continue _ -> "Continue"
+        | HL.ICGet _ -> "ICGet"
+    let kindSummary e =
+        let counts = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+        let inline bump kind =
+            match counts.TryGetValue(kind) with
+            | true, n -> counts.[kind] <- n + 1
+            | _ -> counts.[kind] <- 1
+        let work = System.Collections.Generic.Stack<HL.Expr>()
+        work.Push(e)
+        while work.Count > 0 do
+            let x = work.Pop()
+            bump (exprKind x)
+            match x with
+            | HL.Var _
+            | HL.Lit _
+            | HL.Continue _
+            | HL.Rethrow _ -> ()
+            | HL.Let(_, value, body) ->
+                work.Push(body)
+                work.Push(value)
+            | HL.Set(_, value) ->
+                work.Push(value)
+            | HL.LetRec(bindings, body) ->
+                work.Push(body)
+                for (_, _, _, b) in bindings do work.Push(b)
+            | HL.Lambda(_, _, body)
+            | HL.Block body
+            | HL.Loop body
+            | HL.Load(_, body)
+            | HL.Await(body, _)
+            | HL.Yield(body, _)
+            | HL.JsPropGet(body, _)
+            | HL.ICGet(body, _, _) ->
+                work.Push(body)
+            | HL.Seq(a, b)
+            | HL.Store(_, a, b)
+            | HL.JsPropSet(a, _, b)
+            | HL.JsPropGetDyn(a, b)
+            | HL.JsArrayGet(a, b) ->
+                work.Push(b)
+                work.Push(a)
+            | HL.If(a, b, c) ->
+                work.Push(c)
+                work.Push(b)
+                work.Push(a)
+            | HL.Break(_, values)
+            | HL.Return values
+            | HL.Op(_, values)
+            | HL.JsOp(_, values)
+            | HL.Call(_, values)
+            | HL.Builtin(_, values)
+            | HL.Intrinsic(_, values)
+            | HL.Throw(_, values) ->
+                for v in values do work.Push(v)
+            | HL.Try(body, catches, catchAll) ->
+                work.Push(body)
+                for (_, _, handler) in catches do work.Push(handler)
+                Option.iter work.Push catchAll
+            | HL.JsPropSetDyn(a, b, c)
+            | HL.JsArraySet(a, b, c) ->
+                work.Push(c)
+                work.Push(b)
+                work.Push(a)
+            | HL.JsNewArray elems ->
+                for v in elems do work.Push(v)
+            | HL.JsNewObject props ->
+                for (_, v) in props do work.Push(v)
+        counts
+        |> Seq.filter (fun kv -> kv.Value > 0)
+        |> Seq.sortByDescending (fun kv -> kv.Value)
+        |> Seq.truncate 8
+        |> Seq.map (fun kv -> sprintf "%s=%d" kv.Key kv.Value)
+        |> String.concat ","
+    let innerSeqPreview e =
+        let items, tailExpr = peelSeqPrefix 4 e
+        match tailExpr with
+        | Some tail when hlExprNodeCount tail > 100000 ->
+            let tailItems, tailTailExpr = peelSeqPrefix 4 tail
+            let tailSummary =
+                match tailTailExpr with
+                | Some remaining ->
+                    sprintf "rem=%s/%d" (hlExprShape remaining) (hlExprNodeCount remaining)
+                | None -> "rem=<done>"
+            items.Add(sprintf "tail4=[%s,%s]" (String.concat "," tailItems) tailSummary)
+        | Some tail ->
+            items.Add(sprintf "tail=%s/%d" (hlExprShape tail) (hlExprNodeCount tail))
+        | None -> ()
+        String.concat "," items
+    let summarize idx e =
+        match e with
+        | HL.Try(body, catches, catchAll) ->
+            let directCallees = collectDirectCalleesInHLExpr body |> Seq.truncate 12 |> Seq.toList
+            sprintf
+                "seq[%d]=Try nodes=%d body=%s catches=%d catchAll=%b kinds=[%s] inner=[%s] direct=%A"
+                idx
+                (hlExprNodeCount body)
+                (hlExprShape body)
+                catches.Length
+                catchAll.IsSome
+                (kindSummary body)
+                (innerSeqPreview body)
+                directCallees
+        | other ->
+            let directCallees = collectDirectCalleesInHLExpr other |> Seq.truncate 12 |> Seq.toList
+            sprintf
+                "seq[%d]=%s nodes=%d kinds=[%s] direct=%A"
+                idx
+                (hlExprShape other)
+                (hlExprNodeCount other)
+                (kindSummary other)
+                directCallees
+    let items = ResizeArray<string>()
+    let mutable cur = peelLets expr
+    let mutable steps = 0
+    let mutable doneFlag = false
+    while not doneFlag && steps < 6 do
+        match cur with
+        | HL.Seq(a, b) ->
+            items.Add(summarize steps a)
+            cur <- b
+            steps <- steps + 1
+        | other ->
+            items.Add(sprintf "tail=%s nodes=%d" (hlExprShape other) (hlExprNodeCount other))
+            doneFlag <- true
+    if not doneFlag then
+        items.Add(sprintf "tail=%s nodes=%d" (hlExprShape cur) (hlExprNodeCount cur))
+    String.concat " || " items
+
+let private hlExprTopLevelSeqNth (expr: HL.Expr) (targetIdx: int) : HL.Expr option =
+    let rec peelLets e =
+        match e with
+        | HL.Let(_, _, body) -> peelLets body
+        | other -> other
+    let mutable cur = peelLets expr
+    let mutable idx = 0
+    let mutable result = None
+    let mutable doneFlag = false
+    while not doneFlag do
+        match cur with
+        | HL.Seq(a, b) ->
+            if idx = targetIdx then
+                result <- Some a
+                doneFlag <- true
+            else
+                idx <- idx + 1
+                cur <- b
+        | _ ->
+            doneFlag <- true
+    result
+
+let private hlExprFocusedTryTailPreview (expr: HL.Expr) : string option =
+    match hlExprTopLevelSeqNth expr 1 with
+    | Some (HL.Try(body, _, _)) ->
+        let rec peelLets e =
+            match e with
+            | HL.Let(_, _, inner) -> peelLets inner
+            | other -> other
+        let mutable cur = peelLets body
+        let mutable skipped = 0
+        while skipped < 4 do
+            match cur with
+            | HL.Seq(_, b) ->
+                cur <- b
+                skipped <- skipped + 1
+            | _ ->
+                skipped <- 4
+        Some (hlExprSeqDeepPreview cur)
+    | _ -> None
+
+let private hlExprContentSummary (expr: HL.Expr) : string =
+    let builtins = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let directCalls = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let inline bump (dict: System.Collections.Generic.Dictionary<string, int>) key =
+        match dict.TryGetValue(key) with
+        | true, n -> dict.[key] <- n + 1
+        | _ -> dict.[key] <- 1
+    let work = System.Collections.Generic.Stack<HL.Expr>()
+    work.Push(expr)
+    while work.Count > 0 do
+        let e = work.Pop()
+        match e with
+        | HL.Builtin(name, values) ->
+            bump builtins name
+            for v in values do work.Push(v)
+        | HL.Call(HL.Var fn, values) ->
+            bump directCalls (Id.toLabel fn)
+            for v in values do work.Push(v)
+        | HL.Call(fn, values) ->
+            work.Push(fn)
+            for v in values do work.Push(v)
+        | HL.Var _
+        | HL.Lit _
+        | HL.Continue _
+        | HL.Rethrow _ -> ()
+        | HL.Let(_, value, body) ->
+            work.Push(body)
+            work.Push(value)
+        | HL.Set(_, value) ->
+            work.Push(value)
+        | HL.LetRec(bindings, body) ->
+            work.Push(body)
+            for (_, _, _, b) in bindings do work.Push(b)
+        | HL.Lambda(_, _, body)
+        | HL.Block body
+        | HL.Loop body
+        | HL.Load(_, body)
+        | HL.Await(body, _)
+        | HL.Yield(body, _)
+        | HL.JsPropGet(body, _)
+        | HL.ICGet(body, _, _) ->
+            work.Push(body)
+        | HL.Seq(a, b)
+        | HL.Store(_, a, b)
+        | HL.JsPropSet(a, _, b)
+        | HL.JsPropGetDyn(a, b)
+        | HL.JsArrayGet(a, b) ->
+            work.Push(b)
+            work.Push(a)
+        | HL.If(a, b, c) ->
+            work.Push(c)
+            work.Push(b)
+            work.Push(a)
+        | HL.Break(_, values)
+        | HL.Return values
+        | HL.Op(_, values)
+        | HL.JsOp(_, values)
+        | HL.Intrinsic(_, values)
+        | HL.Throw(_, values) ->
+            for v in values do work.Push(v)
+        | HL.Try(body, catches, catchAll) ->
+            work.Push(body)
+            for (_, _, handler) in catches do work.Push(handler)
+            Option.iter work.Push catchAll
+        | HL.JsPropSetDyn(a, b, c)
+        | HL.JsArraySet(a, b, c) ->
+            work.Push(c)
+            work.Push(b)
+            work.Push(a)
+        | HL.JsNewArray elems ->
+            for v in elems do work.Push(v)
+        | HL.JsNewObject props ->
+            for (_, v) in props do work.Push(v)
+    let top (dict: System.Collections.Generic.Dictionary<string, int>) =
+        dict
+        |> Seq.sortByDescending (fun kv -> kv.Value)
+        |> Seq.truncate 8
+        |> Seq.map (fun kv -> sprintf "%s=%d" kv.Key kv.Value)
+        |> String.concat ","
+    sprintf "builtins=[%s] directCalls=[%s]" (top builtins) (top directCalls)
+
 let private collectHLReachableFromMain (mainExpr: HL.Expr) (bindingDeps: Map<string, Set<string>>) (allBindingNames: Set<string>) : Set<string> =
     let visited = System.Collections.Generic.HashSet<string>()
     let q = System.Collections.Generic.Queue<string>()
@@ -1934,6 +2505,33 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                     | None, None ->
                         match savedDeferredBaselineFunctionsByFtIdx.TryGetValue(idx) with
                         | true, rootFn ->
+                            let (rootTraceName, _, parms, rest, body, captures) = rootFn
+                            match body with
+                            | Js.Compile.BaselineJIT.PendingHL hlBody ->
+                                eprintfn "[lazy-callback] baseline-root name=%s params=%d rest=%b captures=%d shape=%s lead=%s seq=%s"
+                                    rootTraceName parms.Length rest.IsSome captures.Length (hlExprShape hlBody) (hlExprLeadStats hlBody) (hlExprSeqPreview hlBody)
+                            | Js.Compile.BaselineJIT.PendingJsIR(stmts, _) ->
+                                eprintfn "[lazy-callback] baseline-root name=%s params=%d rest=%b captures=%d shape=JsIR(%d stmts) lead=jsir seq=jsir"
+                                    rootTraceName parms.Length rest.IsSome captures.Length stmts.Length
+                            match lazyDebugTraceFtIdx () with
+                            | Some traceIdx when traceIdx = idx ->
+                                match body with
+                                | Js.Compile.BaselineJIT.PendingHL hlBody ->
+                                    eprintfn "[lazy-callback] baseline-root-deep ftIdx=%d %s"
+                                        idx (hlExprSeqDeepPreview hlBody)
+                                    match hlExprFocusedTryTailPreview hlBody with
+                                    | Some preview ->
+                                        eprintfn "[lazy-callback] baseline-root-focus ftIdx=%d %s"
+                                            idx preview
+                                        match hlExprTopLevelSeqNth hlBody 1 with
+                                        | Some (HL.Try(tryBody, _, _)) ->
+                                            eprintfn "[lazy-callback] baseline-root-content ftIdx=%d %s"
+                                                idx (hlExprContentSummary tryBody)
+                                        | _ -> ()
+                                    | None -> ()
+                                | Js.Compile.BaselineJIT.PendingJsIR(stmts, _) ->
+                                    eprintfn "[lazy-callback] baseline-root-deep ftIdx=%d JsIR(%d stmts)" idx stmts.Length
+                            | _ -> ()
                             if preferHlSubsetDeferredLazy then
                                 let hlClosure = collectDeferredHlCompileClosure [rootLowName] |> Seq.toList
                                 if not (List.isEmpty hlClosure) then
@@ -1941,14 +2539,22 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                             match lazyDebugTraceFtIdx () with
                             | Some traceIdx when traceIdx = idx ->
                                 let (traceName, _, parms, rest, body, captures) = rootFn
-                                let directCallees = collectDirectCalleesInHLExpr body |> Seq.truncate 24 |> Seq.toList
-                                let varRefs = collectVarRefsInHLExpr body |> Seq.truncate 24 |> Seq.toList
-                                eprintfn "[lazy-trace] ftIdx=%d name=%s params=%d rest=%b captures=%A directCallees=%A varRefs=%A body=%A"
-                                    idx traceName parms.Length rest.IsSome captures directCallees varRefs body
+                                match body with
+                                | Js.Compile.BaselineJIT.PendingHL hlBody ->
+                                    let directCallees = collectDirectCalleesInHLExpr hlBody |> Seq.truncate 24 |> Seq.toList
+                                    let varRefs = collectVarRefsInHLExpr hlBody |> Seq.truncate 24 |> Seq.toList
+                                    eprintfn "[lazy-trace] ftIdx=%d name=%s params=%d rest=%b captures=%A directCallees=%A varRefs=%A"
+                                        idx traceName parms.Length rest.IsSome captures directCallees varRefs
+                                | Js.Compile.BaselineJIT.PendingJsIR(stmts, _) ->
+                                    eprintfn "[lazy-trace] ftIdx=%d name=%s params=%d rest=%b captures=%A jsirStmts=%d"
+                                        idx traceName parms.Length rest.IsSome captures stmts.Length
                                 match lazyDebugDumpBodyPrefix () with
                                 | Some prefix ->
                                     try
-                                        let bodyPath = sprintf "%s-ft%d-%s.hl.txt" prefix idx traceName
+                                        let bodyPath =
+                                            match body with
+                                            | Js.Compile.BaselineJIT.PendingHL _ -> sprintf "%s-ft%d-%s.hl.txt" prefix idx traceName
+                                            | Js.Compile.BaselineJIT.PendingJsIR _ -> sprintf "%s-ft%d-%s.jsir.txt" prefix idx traceName
                                         System.IO.File.WriteAllText(bodyPath, sprintf "%A" body)
                                         eprintfn "[lazy-dump-body] wrote %s" bodyPath
                                     with ex ->
@@ -3527,6 +4133,13 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin3 jit "bridge_querySelectorAllNth" (DomTernaryDelegate(domQuerySelectorAllNthCallback))
         registerDomBuiltin3 jit "bridge_insertAdjacentHTML" (DomTernaryDelegate(domInsertAdjacentHtmlCallback))
         registerDomBuiltin1 jit "bridge_getAttributeNames" (DomUnaryDelegate(domGetAttributeNamesCallback))
+        registerDomBuiltin2 jit "bc_register_global"
+            (DomBinaryDelegate(fun nameBits valueBits ->
+                let name = domValueToString nameBits
+                if name <> "" then
+                    Js.Runtime.NetRuntime.setGlobal name (int64 (int32 valueBits))
+                    Js.Runtime.NetRuntime.setGlobalProperty name (int64 (int32 valueBits))
+                int64 Js.Value.Tagged.jsUndefined))
 
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
@@ -3634,20 +4247,20 @@ let private useStrictInitReachable () =
 let private getBaselineStartupPendingPrefix () =
     match System.Environment.GetEnvironmentVariable("JS_LAZY_BASELINE_STARTUP_PENDING_PREFIX") with
     | null
-    | "" -> 1
+    | "" -> 0
     | s ->
         match System.Int32.TryParse(s) with
         | true, v when v >= 0 -> v
-        | _ -> 1
+        | _ -> 0
 
 let private getBaselineStartupDiscoveredPrefix () =
     match System.Environment.GetEnvironmentVariable("JS_LAZY_BASELINE_STARTUP_DISCOVERED_PREFIX") with
     | null
-    | "" -> 64
+    | "" -> 0
     | s ->
         match System.Int32.TryParse(s) with
         | true, v when v >= 0 -> v
-        | _ -> 64
+        | _ -> 0
 
 /// Each compilation gets its own scratch shape registry. Runtime shape evolution
 /// lives in the native shape table for the active context; compile-time shape
@@ -3658,14 +4271,62 @@ let private createCompileShapeRegistry () =
     shapeRegistry.SyncCounter(jitShapeCount)
     shapeRegistry
 
+let private baselineUseJsIr () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
+    | "1" -> true
+    | _ -> false
+
+let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source: string) (ast: Js.Lang.Ast.Program) =
+    if baselineUseJsIr () && useBaselineJIT then
+        let directBaselineRun =
+            match System.Environment.GetCommandLineArgs() |> Array.toList with
+            | args when args |> List.exists ((=) "--baseline-run") -> true
+            | _ -> false
+        let allowForThisCompile =
+            directBaselineRun || source.Length >= 1_000_000 || _allowGlobalConstFold
+        if not allowForThisCompile then
+            None
+        else
+            try
+                let jsIr = ast |> Js.Compile.JsAstToJsIR.compileProgram
+                eprintfn "[jsir] using JsIR baseline path (stmts=%d strict=%b)" jsIr.Body.Length jsIr.IsStrict
+                match jsIr.Body with
+                | first :: _ ->
+                    eprintfn "[jsir] first=%s" (Js.Compile.JsIR.Pretty.stmtShape 6 first)
+                | [] -> ()
+                Some jsIr
+            with
+            | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                eprintfn "[jsir] fallback to JsToHL: %s" ex.Message
+                None
+    else
+        None
+
 /// Compile JS source with functions to executable
 /// Escaping functions are deferred (lazy stubs installed) when above threshold; otherwise compiled eagerly.
-let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     activeLazyJit <- Some jit
     let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let ast = parse source
-    let prog = compileProgramToIRWithRegistry compileShapes ast
+    let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
+    let preferBuiltinNamedGet = directOptimizing
+    let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
+    if jsIrProgOpt.IsSome then
+        let preview =
+            if source.Length <= 220 then source
+            else source.Substring(0, 220) + "..."
+        eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+    let prog = lazy (
+        match jsIrProgOpt with
+        | Some jsIr ->
+            jsIr |> Js.Compile.JsIRToHL.compileProgram
+        | None ->
+            Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
+                allowGlobalConstFold
+                preferBuiltinNamedGet
+                compileShapes
+                ast)
     syncShapeTable compileShapes
 
     funcNameToFtIdx.Clear()
@@ -3712,13 +4373,14 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
     // Identify top-level IR function bindings and the subset with FuncTable entries (escaping).
     let allBindings =
-        match prog.Main with
+        match prog.Force().Main with
         | HL.LetRec(bindings, _) -> bindings
         | _ -> []
     let allBindingNames = allBindings |> List.map (fun (name, _, _, _) -> Id.toLabel name) |> Set.ofList
     let totalIrFunctions = allBindings.Length
     let largeSource = source.Length >= 500_000
-    let useBaselineForThisSource = useBaselineJIT || largeSource
+    let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
+    let useBaselineForThisSource = (not directOptimizing) || largeSource
     let lazyThreshold = if largeSource then 0 else getLazyThreshold ()
     let lowSnapshotRequested = useLowSnapshotLazy ()
     let strictInitReachable = useStrictInitReachable ()
@@ -3730,7 +4392,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         else totalIrFunctions > 256
     if not lowSnapshotRequested && lowSnapshotLazy then
         eprintfn "[lazy] forcing lowSnapshot for large module (bindings=%d ft=%d)" totalIrFunctions ftIndexList.Length
-    if largeSource && not useBaselineJIT then
+    if largeSource && directOptimizing then
         eprintfn "[lazy] forcing baseline mode for large source (%d chars)" source.Length
     eprintfn "[lazy] config: threshold=%d lowSnapshot=%b totalBindings=%d ft=%d largeSource=%b" lazyThreshold lowSnapshotLazy totalIrFunctions ftIndexList.Length largeSource
     let bindingCallees =
@@ -3752,7 +4414,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         savedAllBindingsByName.[Id.toLabel name] <- b
     savedAllHlDirectCallees <- bindingCallees
     savedAllHlDeps <- bindingDeps
-    let hlMainReachable = collectHLReachableFromMain prog.Main bindingDeps allBindingNames
+    let hlMainReachable = collectHLReachableFromMain (prog.Force().Main) bindingDeps allBindingNames
     let baselineNeedsSmallReachability = useBaselineForThisSource && lowSnapshotLazy && not largeSource
     let deferredLowSnapshotOpt, deferredLinearityFtOpt, deferredCfgSnapshotOpt, deferredCfgFtOpt, directCallReachable =
         if preferHlSubsetDeferredLazy then
@@ -3761,13 +4423,13 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
             let swSnapshot = System.Diagnostics.Stopwatch.StartNew()
             if totalIrFunctions = 0 && not largeSource then
                 eprintfn "[lazy] building cfg snapshot..."
-                let (deferredCfgSnapshot, deferredCfgFt) = buildDeferredCfgSnapshot prog preseedAll
+                let (deferredCfgSnapshot, deferredCfgFt) = buildDeferredCfgSnapshot (prog.Force()) preseedAll
                 eprintfn "[lazy] cfg snapshot built in %dms (functions=%d)"
                     swSnapshot.ElapsedMilliseconds deferredCfgSnapshot.Functions.Length
                 (None, None, Some deferredCfgSnapshot, Some deferredCfgFt, collectActuallyCalledCfgFromMain deferredCfgSnapshot)
             elif not useBaselineForThisSource || baselineNeedsSmallReachability then
                 eprintfn "[lazy] building low snapshot..."
-                let (deferredLowSnapshot, deferredLinearityFt) = buildDeferredLowSnapshot jit prog preseedAll
+                let (deferredLowSnapshot, deferredLinearityFt) = buildDeferredLowSnapshot jit (prog.Force()) preseedAll
                 eprintfn "[lazy] low snapshot built in %dms (functions=%d)" swSnapshot.ElapsedMilliseconds deferredLowSnapshot.Functions.Length
                 (Some deferredLowSnapshot, Some deferredLinearityFt, None, None, collectDirectCallReachableFromMain deferredLowSnapshot)
             else
@@ -3834,7 +4496,19 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
     if useBaselineForThisSource && lowSnapshotLazy then
         registerArrayAccessBuiltins jit
-        let (codeBase, pending) = compileBaselineMainOnlyToMachineCode jit prog
+        let (codeBase, pending) =
+            match jsIrProgOpt with
+            | Some jsIr ->
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                initTierUp jit
+                let builtins = getBuiltinRegistry()
+                let (code, labelOffsets, pending) = Js.Compile.BaselineJIT.compileProgramMainOnlyFromJsIR builtins jsIr
+                let codeBase = jit.WriteCode(code)
+                registerCodeBlock (int64 codeBase) code.Length labelOffsets
+                eprintfn "[compile-baseline-main-only-jsir] total=%dms code=%d bytes pending=%d" sw.ElapsedMilliseconds code.Length pending.Length
+                (codeBase, pending)
+            | None ->
+                compileBaselineMainOnlyToMachineCode jit (prog.Force())
         lazyEagerBytes <- 0
         lazyDeferredBytes <- 0
         lazyDeferredModules <- 0
@@ -3894,18 +4568,30 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(codeBase)
     elif deferrableCount < lazyThreshold then
         if useBaselineForThisSource then
-            let addr = compileBaselineToMachineCode jit prog
+            let addr =
+                match jsIrProgOpt with
+                | Some jsIr ->
+                    let sw = System.Diagnostics.Stopwatch.StartNew()
+                    initTierUp jit
+                    let builtins = getBuiltinRegistry()
+                    let (code, labelOffsets) = Js.Compile.BaselineJIT.compileProgramFromJsIR builtins jsIr
+                    let addr = jit.WriteCode(code)
+                    registerCodeBlock (int64 addr) code.Length labelOffsets
+                    eprintfn "[compile-baseline-jsir] total=%dms code=%d bytes" sw.ElapsedMilliseconds code.Length
+                    addr
+                | None ->
+                    compileBaselineToMachineCode jit (prog.Force())
             lazyEagerBytes <- 0
             lazyDeferredBytes <- 0
             lazyDeferredModules <- 0
             Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
         else
-        LowerToLowIR.preseedIndices <- ftIndexList
-        let addr = compileProgramToMachineCode backend jit prog
-        lazyEagerBytes <- lastMainModuleCodeSize
-        lazyDeferredBytes <- 0
-        lazyDeferredModules <- 0
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+            LowerToLowIR.preseedIndices <- ftIndexList
+            let addr = compileProgramToMachineCode backend jit (prog.Force())
+            lazyEagerBytes <- lastMainModuleCodeSize
+            lazyDeferredBytes <- 0
+            lazyDeferredModules <- 0
+            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     else
         for name in deferrableNames do deferredFunctionNames.Add(name) |> ignore
         match deferredLowSnapshotOpt, deferredLinearityFtOpt, deferredCfgSnapshotOpt, deferredCfgFtOpt with
@@ -3991,7 +4677,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                 savedDeferredCfgFtIndices.Clear()
 
         let stubbedProg =
-            match prog.Main with
+            match prog.Force().Main with
             | HL.LetRec(bindings, body) ->
                 let mutable eagerCount = 0
                 let stubbedBindings = bindings |> List.map (fun ((name, parms, rest, expr) as binding) ->
@@ -4014,7 +4700,7 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
                     (List.length bindings) eagerCount savedDeferredBodies.Count
                 { HL.Main = HL.LetRec(stubbedBindings, body) }
             | _ ->
-                prog
+                prog.Force()
 
         let deferredNameSet = deferredFunctionNames |> Seq.toList |> Set.ofList
         savedDeferredHlDirectCallees <-
@@ -4092,8 +4778,97 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
 
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
-// Wire up the dynamic compilation function reference now that compileWithFunctions is defined
-do dynCompileFunc <- Some compileWithFunctions
+let private resetCompileWithFunctionsState () =
+    funcNameToFtIdx.Clear()
+    ftIdxToName.Clear()
+    ftIdxToPatchedAddr.Clear()
+    compiledFunctions.Clear()
+    compiledFtIndices.Clear()
+    savedDeferredBodies.Clear()
+    savedNonEscapingBindings.Clear()
+    savedAllBindingsByName.Clear()
+    savedDeferredLowProgram <- None
+    savedDeferredCfgProgram <- None
+    savedDeferredFunctionsByName <- Map.empty
+    savedDeferredCfgFunctionsByName <- Map.empty
+    savedDeferredLowNameByFtIdx.Clear()
+    savedDeferredCfgNameByFtIdx.Clear()
+    savedDeferredFunctionsByFtIdx <- Map.empty
+    savedDeferredCfgFunctionsByFtIdx <- Map.empty
+    savedDeferredDirectCallees <- Map.empty
+    savedDeferredCfgDirectCallees <- Map.empty
+    savedDeferredDirectCalleesByFtIdx <- Map.empty
+    savedDeferredCfgDirectCalleesByFtIdx <- Map.empty
+    savedDeferredHlDirectCallees <- Map.empty
+    savedAllHlDirectCallees <- Map.empty
+    savedAllHlDeps <- Map.empty
+    preferHlSubsetDeferredLazy <- false
+    savedDeferredLinearityFtIndices.Clear()
+    savedDeferredCfgFtIndices.Clear()
+    savedDeferredBaselineFunctionsByName.Clear()
+    savedDeferredBaselineFunctionsByFtIdx.Clear()
+    deferredFunctionNames.Clear()
+    lazyStubAddrByFtIdx.Clear()
+    lazyCallCount <- 0
+    if lazyCompileCounterAddr <> 0n then
+        Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
+
+let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    activeLazyJit <- Some jit
+    let compileShapes = createCompileShapeRegistry ()
+    let ast = parse source
+    let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
+    if jsIrProgOpt.IsSome then
+        let preview =
+            if source.Length <= 220 then source
+            else source.Substring(0, 220) + "..."
+        eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+    let largeSource = source.Length >= 500_000
+    match jsIrProgOpt with
+    | Some jsIr when useBaselineJIT && largeSource ->
+        eprintfn "[jsir-wrapper] branch=large-direct baseline=%b large=%b" useBaselineJIT largeSource
+        syncShapeTable compileShapes
+        resetCompileWithFunctionsState ()
+        registerArrayAccessBuiltins jit
+        lazyCompilations <- lazyCompilations + 1
+        initTierUp jit
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let builtins = getBuiltinRegistry()
+        let (code, labelOffsets, pending) = Js.Compile.BaselineJIT.compileProgramMainOnlyFromJsIR builtins jsIr
+        let codeBase = jit.WriteCode(code)
+        registerCodeBlock (int64 codeBase) code.Length labelOffsets
+        lazyTotalIRFunctions <- pending.Length
+        lazyEagerCount <- 0
+        lazyDeferrableCount <- pending.Length
+        lazyEagerBytes <- 0
+        lazyDeferredBytes <- 0
+        lazyDeferredModules <- 0
+        installDeferredBaselineFunctionsImpl jit pending
+        lazyJit <- Some jit
+        eprintfn "[compile-baseline-main-only-jsir-direct] total=%dms code=%d bytes pending=%d" sw.ElapsedMilliseconds code.Length pending.Length
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(codeBase)
+    | Some jsIr when useBaselineJIT && not largeSource ->
+        eprintfn "[jsir-wrapper] branch=direct baseline=%b large=%b" useBaselineJIT largeSource
+        syncShapeTable compileShapes
+        resetCompileWithFunctionsState ()
+        lazyCompilations <- lazyCompilations + 1
+        initTierUp jit
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let builtins = getBuiltinRegistry()
+        let (code, labelOffsets) = Js.Compile.BaselineJIT.compileProgramFromJsIR builtins jsIr
+        let addr = jit.WriteCode(code)
+        registerCodeBlock (int64 addr) code.Length labelOffsets
+        lazyEagerBytes <- 0
+        lazyDeferredBytes <- 0
+        lazyDeferredModules <- 0
+        eprintfn "[compile-baseline-jsir-direct] total=%dms code=%d bytes" sw.ElapsedMilliseconds code.Length
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    | _ ->
+        eprintfn "[jsir-wrapper] branch=legacy baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
+        compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
+
+// Wire up the dynamic compilation function reference now that the core compiler is defined.
+do dynCompileFunc <- Some (compileWithFunctionsCore true)
 
 /// Read a .NET string from a tagged 32-bit JS string value
 let private readJsString (v: int32) : string =
@@ -4535,18 +5310,13 @@ let initTypeErrorThrow (jit: JitCompiler) =
     Js.IR.LowCodeGen.findFuncLabelForAddressHook <- Some findFuncLabelForAddress
     eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
-/// Compile prelude source: parse → rewrite $builtins → compile
-/// The prelude is an IIFE(globalThis) — top-level var assigns to globalThis
-/// are part of the prelude's own setup, not suppressed.
-let compilePrelude (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    let compileShapes = createCompileShapeRegistry ()
-    let backend = X64Backend() :> IBackend
-    let ast = parse source
-    let ast = Js.Lang.Ast.rewriteBuiltins ast
-    let prog = compileProgramToIRWithRegistry compileShapes ast
-    syncShapeTable compileShapes
-    let addr = compileProgramToMachineCode backend jit prog
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let prev = useBaselineJIT
+    useBaselineJIT <- not (directOptimizingEntryEnabled ())
+    try
+        compileWithFunctionsCore true jit source
+    finally
+        useBaselineJIT <- prev
 
 /// Compile JS source (convenience wrapper)
 let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
@@ -4559,29 +5329,48 @@ let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncW
 /// Compile source with builtin-call rewrite enabled ($name(...) -> EBuiltinCall("name", ...)).
 /// Intended for privileged runtime shims (e.g. DOM bridge adapters), not untrusted user code.
 let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    let compileShapes = createCompileShapeRegistry ()
-    let sw0 = System.Diagnostics.Stopwatch.StartNew()
-    let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
-    let tParse = sw0.ElapsedMilliseconds
-    let prog = compileProgramToIRWithRegistry compileShapes ast
-    let tIR = sw0.ElapsedMilliseconds
-    eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
-    if useBaselineJIT then
-        let addr = compileBaselineToMachineCode jit prog
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
-    else
-        let backend = X64Backend() :> IBackend
-        syncShapeTable compileShapes
-        let addr = compileProgramToMachineCode backend jit prog
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    let prev = useBaselineJIT
+    let directOptimizing = directOptimizingEntryEnabled ()
+    useBaselineJIT <- not directOptimizing
+    try
+        let compileShapes = createCompileShapeRegistry ()
+        let sw0 = System.Diagnostics.Stopwatch.StartNew()
+        let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
+        let tParse = sw0.ElapsedMilliseconds
+        let prog =
+            Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
+                true
+                directOptimizing
+                compileShapes
+                ast
+        let tIR = sw0.ElapsedMilliseconds
+        eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
+        if useBaselineJIT then
+            let addr = compileBaselineToMachineCode jit prog
+            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+        else
+            let backend = X64Backend() :> IBackend
+            syncShapeTable compileShapes
+            let addr = compileProgramToMachineCode backend jit prog
+            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    finally
+        useBaselineJIT <- prev
 
 /// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
-/// Uses compileWithFunctions for lazy compilation support (needed for large libraries like react-dom).
+/// Page scripts should always start in baseline mode; optimizing compilation is reserved
+/// for explicit tier-up later, not first-execution browser startup.
 let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    compileWithFunctions jit source
+    let prev = useBaselineJIT
+    useBaselineJIT <- true
+    try
+        compileWithFunctionsCore false jit source
+    finally
+        useBaselineJIT <- prev
 
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
+    if not (directOptimizingEntryEnabled ()) then
+        failwith "compileModuleFile requires JS_DIRECT_OPTIMIZING=1; direct optimizing entry is disabled by default"
     let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let modules = Js.Compile.ModuleLoader.resolveModules entryPath
@@ -4592,6 +5381,8 @@ let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithH
 
 /// Compile a pre-resolved module graph (from URL-based resolution)
 let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
+    if not (directOptimizingEntryEnabled ()) then
+        failwith "compileModuleGraph requires JS_DIRECT_OPTIMIZING=1; direct optimizing entry is disabled by default"
     let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let prog = Js.Compile.JsToHL.compileModuleGraphWithRegistry compileShapes modules
@@ -4640,7 +5431,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     for (name, offset) in funcLabels do
         eprintfn "[ic-func-label] %s @ +0x%X (%d)" name offset offset
     eprintfn "[ic-labels] total=%d, first 3: %A, last 3: %A" sortedLabels.Length (sortedLabels |> List.take (min 3 sortedLabels.Length)) (sortedLabels |> List.rev |> List.take (min 3 sortedLabels.Length))
-    let icCrashOffset = 0x1262D
+    let icCrashOffset = 0x7D7F
     let labelsBeforeCrash = sortedLabels |> List.takeWhile (fun (_, offset) -> offset <= icCrashOffset)
     match List.tryLast labelsBeforeCrash with
     | Some (name, offset) ->
@@ -4660,6 +5451,9 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
            code.[i+3] = 0x00uy && code.[i+4] = 0x10uy && code.[i+5] = 0x00uy && code.[i+6] = 0x00uy then
             subCount <- subCount + 1
     eprintfn "[ic-prologue] Found %d occurrences of 'sub rsp, 0x1000' in first 2000 bytes" subCount
+    let icDumpPath = "/tmp/ic_slow_get_code.bin"
+    System.IO.File.WriteAllBytes(icDumpPath, code)
+    eprintfn "[ic-slow-path] wrote %d bytes to %s" code.Length icDumpPath
 
     match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with
     | Some offset ->
@@ -4690,8 +5484,8 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     for f in lowProg.Functions do
         eprintfn "[obj_set_prop-func] name='%s' params=%d" f.Name f.Params
     let sortedLabels = labels |> Map.toList |> List.sortBy snd
-    // Find labels around crash offset 0x191E
-    let crashOffset = 0x191E
+    // Find labels around the current obj_set_prop crash offset
+    let crashOffset = 0x949C
     let nearLabels = sortedLabels |> List.filter (fun (_, off) -> off >= crashOffset - 200 && off <= crashOffset + 200)
     eprintfn "[obj_set_prop-crash-area] labels near offset 0x%X:" crashOffset
     for (name, off) in nearLabels do
@@ -4832,9 +5626,50 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let registry = getBuiltinRegistry()
     let (code, labels) = compileProgramToBytesWithLabels backend registry lowProg false
     let codeBase = jit.WriteCode(code)
+    registerCodeBlock (int64 codeBase) code.Length labels
     match labels |> Map.tryFind (Id.toLabel (Id.gen builtin.Name)) with
     | Some offset ->
         let funcAddr = int64 codeBase + int64 offset
+        let envName = System.Environment.GetEnvironmentVariable("JS_DEBUG_SINGLE_BUILTIN_NAME")
+        let envRel = System.Environment.GetEnvironmentVariable("JS_DEBUG_SINGLE_BUILTIN_CRASH_REL")
+        let envAbsRel = System.Environment.GetEnvironmentVariable("JS_DEBUG_SINGLE_BUILTIN_CRASH_ABSREL")
+        if not (System.String.IsNullOrEmpty envName) && envName = builtin.Name then
+            printfn "[single-builtin] builtin=%s base=0x%X func=0x%X entryOff=0x%X codeSize=0x%X" builtin.Name codeBase funcAddr offset code.Length
+            if not (System.String.IsNullOrEmpty envRel) then
+                match System.Int32.TryParse(envRel, System.Globalization.NumberStyles.HexNumber, null) with
+                | true, entryRel ->
+                    let rel = offset + entryRel
+                    if rel >= 0 && rel < code.Length then
+                        let sortedLabels = labels |> Map.toList |> List.sortBy snd
+                        let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
+                        match List.tryLast labelsBefore with
+                        | Some (name, off) ->
+                            printfn "[single-builtin-crash] builtin=%s base=0x%X func=0x%X entryRel=0x%X rel=0x%X label=%s @ +0x%X (+%d)" builtin.Name codeBase funcAddr entryRel rel name off (rel - off)
+                            match sortedLabels |> List.tryFind (fun (_, nextOff) -> nextOff > rel) with
+                            | Some (nextName, nextOff) ->
+                                printfn "[single-builtin-crash] next=%s @ +0x%X (%d bytes after)" nextName nextOff (nextOff - rel)
+                            | None -> ()
+                        | None -> ()
+                    else
+                        printfn "[single-builtin-crash] builtin=%s entryRel=0x%X mappedRel=0x%X out-of-range codeSize=0x%X" builtin.Name entryRel rel code.Length
+                | _ -> ()
+            if not (System.String.IsNullOrEmpty envAbsRel) then
+                match System.Int32.TryParse(envAbsRel, System.Globalization.NumberStyles.HexNumber, null) with
+                | true, rel ->
+                    if rel >= 0 && rel < code.Length then
+                        let sortedLabels = labels |> Map.toList |> List.sortBy snd
+                        let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
+                        match List.tryLast labelsBefore with
+                        | Some (name, off) ->
+                            printfn "[single-builtin-abs] builtin=%s base=0x%X rel=0x%X label=%s @ +0x%X (+%d)" builtin.Name codeBase rel name off (rel - off)
+                            match sortedLabels |> List.tryFind (fun (_, nextOff) -> nextOff > rel) with
+                            | Some (nextName, nextOff) ->
+                                printfn "[single-builtin-abs] next=%s @ +0x%X (%d bytes after)" nextName nextOff (nextOff - rel)
+                            | None -> ()
+                        | None -> ()
+                    else
+                        printfn "[single-builtin-abs] builtin=%s rel=0x%X out-of-range codeSize=0x%X" builtin.Name rel code.Length
+                | _ -> ()
         Js.Runtime.BuiltinRegistry.registerByAddress builtin.Name funcAddr paramCount
         funcAddr
     | None ->
@@ -4857,10 +5692,742 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let registry = getBuiltinRegistry()
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels backend registry lowProg false
     let codeBase = jit.WriteCode(code)
+    printfn "[batch-builtins] base=0x%X size=%d funcs=%d first=%s" codeBase code.Length builtins.Length (builtins |> List.tryHead |> Option.map (fun (b, _) -> b.Name) |> Option.defaultValue "<none>")
+    registerCodeBlock (int64 codeBase) code.Length labelOffsets
+    let emitBatchCrashLabel (rel: int) =
+        if rel >= 0 && rel < code.Length then
+            let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
+            let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
+            let funcBefore =
+                labelsBefore
+                |> List.filter (fun (name, _) -> not (name.StartsWith("__body_")) && not (name.StartsWith("join_")))
+                |> List.tryLast
+            match List.tryLast labelsBefore with
+            | Some (name, off) ->
+                printfn "[batch-crash] base=0x%X rel=0x%X label=%s @ +0x%X (+%d)" codeBase rel name off (rel - off)
+                match funcBefore with
+                | Some (fname, foff) ->
+                    printfn "[batch-crash] func=%s @ +0x%X" fname foff
+                | None -> ()
+                match sortedLabels |> List.tryFind (fun (_, nextOff) -> nextOff > rel) with
+                | Some (nextName, nextOff) ->
+                    printfn "[batch-crash] next=%s @ +0x%X (%d bytes after)" nextName nextOff (nextOff - rel)
+                | None -> ()
+            | None -> ()
+    match System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_CRASH_ADDR") with
+    | null
+    | "" -> ()
+    | s ->
+        match System.Int64.TryParse(s, System.Globalization.NumberStyles.HexNumber, null) with
+        | true, crashAddr -> emitBatchCrashLabel (int (crashAddr - int64 codeBase))
+        | _ -> ()
+    match System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_CRASH_REL") with
+    | null
+    | "" -> ()
+    | s ->
+        match System.Int32.TryParse(s, System.Globalization.NumberStyles.HexNumber, null) with
+        | true, rel -> emitBatchCrashLabel rel
+        | _ -> ()
     for (b, paramCount) in builtins do
         let offset = Map.tryFind (Id.toLabel (Id.gen b.Name)) labelOffsets |> Option.defaultValue 0
         let addr = int64 codeBase + int64 offset
         Js.Runtime.BuiltinRegistry.registerByAddress b.Name addr paramCount
+
+let compileBuiltinNative (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
+    compileSingleBuiltin jit builtin paramCount
+
+let compileJsBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArgPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArgReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArgPos = buf.Position
+    buf.PatchInt32(jgHasArgPos + 2, hasArgPos - (jgHasArgPos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)
+    let argReadyPos = buf.Position
+    buf.PatchInt32(jmpArgReadyPos + 1, argReadyPos - (jmpArgReadyPos + 5))
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArg0Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg0ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg0Pos = buf.Position
+    buf.PatchInt32(jgHasArg0Pos + 2, hasArg0Pos - (jgHasArg0Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)
+    let arg0ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    let jgHasArg1Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg1ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg1Pos = buf.Position
+    buf.PatchInt32(jgHasArg1Pos + 2, hasArg1Pos - (jgHasArg1Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 48y)
+    let arg1ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
+
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArg0Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg0ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg0Pos = buf.Position
+    buf.PatchInt32(jgHasArg0Pos + 2, hasArg0Pos - (jgHasArg0Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)
+    let arg0ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    let jgHasArg1Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg1ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg1Pos = buf.Position
+    buf.PatchInt32(jgHasArg1Pos + 2, hasArg1Pos - (jgHasArg1Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 48y)
+    let arg1ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    let jgHasArg2Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.R8 (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg2ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg2Pos = buf.Position
+    buf.PatchInt32(jgHasArg2Pos + 2, hasArg2Pos - (jgHasArg2Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RBX 56y)
+    let arg2ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg2ReadyPos + 1, arg2ReadyPos - (jmpArg2ReadyPos + 5))
+
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsBuiltinAdapter5 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+
+    let loadArgOrUndef threshold reg disp =
+        buf.Emit(X64.cmpImm32 Reg.RCX threshold)
+        let jgPos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+        buf.Emit(X64.movImm64 reg (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+        let jmpPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let hasPos = buf.Position
+        buf.PatchInt32(jgPos + 2, hasPos - (jgPos + 6))
+        buf.Emit(movRegMemDisp8 reg Reg.RBX disp)
+        let readyPos = buf.Position
+        buf.PatchInt32(jmpPos + 1, readyPos - (jmpPos + 5))
+
+    loadArgOrUndef 1 Reg.RDX 40y
+    loadArgOrUndef 2 Reg.RSI 48y
+    loadArgOrUndef 3 Reg.R8 56y
+    loadArgOrUndef 4 Reg.R9 64y
+    loadArgOrUndef 5 Reg.R10 72y
+
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.push Reg.R9)
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsMethodBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 16y)     // thisArg at frame+16
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsMethodBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArgPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArgReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArgPos = buf.Position
+    buf.PatchInt32(jgHasArgPos + 2, hasArgPos - (jgHasArgPos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)     // arg0 at frame+40
+    let argReadyPos = buf.Position
+    buf.PatchInt32(jmpArgReadyPos + 1, argReadyPos - (jmpArgReadyPos + 5))
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 16y)     // thisArg at frame+16
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArg0Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg0
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg0ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg0Pos = buf.Position
+    buf.PatchInt32(jgHasArg0Pos + 2, hasArg0Pos - (jgHasArg0Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)     // arg0 at frame+40
+    let arg0ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    let jgHasArg1Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg1
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg1ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg1Pos = buf.Position
+    buf.PatchInt32(jgHasArg1Pos + 2, hasArg1Pos - (jgHasArg1Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 48y)     // arg1 at frame+48
+    let arg1ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 16y)     // thisArg at frame+16
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArg0Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg0ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg0Pos = buf.Position
+    buf.PatchInt32(jgHasArg0Pos + 2, hasArg0Pos - (jgHasArg0Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)
+    let arg0ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    let jgHasArg1Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg1ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg1Pos = buf.Position
+    buf.PatchInt32(jgHasArg1Pos + 2, hasArg1Pos - (jgHasArg1Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 48y)
+    let arg1ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    let jgHasArg2Pos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.R8 (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArg2ReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArg2Pos = buf.Position
+    buf.PatchInt32(jgHasArg2Pos + 2, hasArg2Pos - (jgHasArg2Pos + 6))
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RBX 56y)
+    let arg2ReadyPos = buf.Position
+    buf.PatchInt32(jmpArg2ReadyPos + 1, arg2ReadyPos - (jmpArg2ReadyPos + 5))
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 16y)     // thisArg at frame+16
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // raw argCount incl closure
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasTargetPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_target
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpDoneNoTargetPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasTargetPos = buf.Position
+    buf.PatchInt32(jgHasTargetPos + 2, hasTargetPos - (jgHasTargetPos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 40y)     // target = arg0
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    let jgHasSourcesPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_sources
+    let jmpDoneNoSourcesPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasSourcesPos = buf.Position
+    buf.PatchInt32(jgHasSourcesPos + 2, hasSourcesPos - (jgHasSourcesPos + 6))
+
+    buf.Emit(X64.movRegReg Reg.R13 Reg.RCX)          // limit = rawCount - 1
+    buf.Emit(X64.subImm32 Reg.R13 1)
+    buf.Emit(X64.movImm64 Reg.R12 1UL)               // source index starts at 1
+
+    let loopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.R12 Reg.R13)
+    let jgeDoneLoopPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // jge .done
+
+    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R12 8)
+    buf.Emit(X64.addImm32 Reg.RDI 40)
+    buf.Emit(movRegMem Reg.RDX Reg.RDI)              // source = arg[index]
+
+    buf.Emit(X64.cmpImm32 Reg.RDX (int32 Js.Value.Tagged.jsUndefined))
+    let jeSkipUndefinedPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x84uy; 0uy; 0uy; 0uy; 0uy |]) // je .skip
+    buf.Emit(X64.cmpImm32 Reg.RDX (int32 Js.Value.Tagged.jsNull))
+    let jeSkipNullPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x84uy; 0uy; 0uy; 0uy; 0uy |]) // je .skip
+
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.R11 (uint64 builtinAddr))
+    buf.Emit(X64.callReg Reg.R11)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+
+    let skipPos = buf.Position
+    buf.PatchInt32(jeSkipUndefinedPos + 2, skipPos - (jeSkipUndefinedPos + 6))
+    buf.PatchInt32(jeSkipNullPos + 2, skipPos - (jeSkipNullPos + 6))
+
+    buf.Emit(X64.addImm32 Reg.R12 1)
+    buf.Emit(X64.jmpRel32 (loopPos - (buf.Position + 5)))
+
+    let donePos = buf.Position
+    buf.PatchInt32(jgeDoneLoopPos + 2, donePos - (jgeDoneLoopPos + 6))
+    buf.PatchInt32(jmpDoneNoTargetPos + 1, donePos - (jmpDoneNoTargetPos + 5))
+    buf.PatchInt32(jmpDoneNoSourcesPos + 1, donePos - (jmpDoneNoSourcesPos + 5))
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+/// Hand-assembled JS-call adapter for Array.of-style varargs packaging.
+/// Preserves current engine behavior by returning a fresh array containing all
+/// user arguments in order, ignoring the JS-call receiver.
+let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
+    let arrAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
+    let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
+    let buf = CodeBuffer()
+
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Allocate an empty result array.
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 arrAllocAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movRegReg Reg.R13 Reg.RAX)          // R13 = result array
+
+    // raw argCount at frame+24 includes closure/env. User args start at index 1.
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArgsPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_args
+    let jmpDoneNoArgsPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let hasArgsPos = buf.Position
+    buf.PatchInt32(jgHasArgsPos + 2, hasArgsPos - (jgHasArgsPos + 6))
+    buf.Emit(X64.movImm64 Reg.R12 1UL)               // current user arg index
+
+    let loopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.R12 Reg.RCX)
+    let jgeDoneLoopPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // jge .done
+
+    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R12 8)
+    buf.Emit(X64.addImm32 Reg.RDI 32)                // arg slot base 40 = 32 + 8*1
+    buf.Emit(movRegMem Reg.RDX Reg.RDI)              // RDX = current arg
+
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+
+    buf.Emit(X64.addImm32 Reg.R12 1)
+    buf.Emit(X64.jmpRel32 (loopPos - (buf.Position + 5)))
+
+    let donePos = buf.Position
+    buf.PatchInt32(jgeDoneLoopPos + 2, donePos - (jgeDoneLoopPos + 6))
+    buf.PatchInt32(jmpDoneNoArgsPos + 1, donePos - (jmpDoneNoArgsPos + 5))
+
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R13)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let mutable private boundCallInvokerCode: int64 option = None
+let mutable private boundCallInvokerFuncIdxSmi: int32 option = None
+
+let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
+    match boundCallInvokerFuncIdxSmi with
+    | Some smi -> smi
+    | None ->
+        let arrAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
+        let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
+        let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
+        let buf = CodeBuffer()
+
+        buf.Emit(X64.push Reg.RBP)
+        buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+        buf.Emit(X64.push Reg.RBX)
+        buf.Emit(X64.push Reg.R12)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.R15)
+
+        // [RBP+24] = argCount, [RBP+32] = closure env, [RBP+40..] = user args
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)    // RAX = closure env bits
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)         // RAX = absolute closure env
+        buf.Emit([| 0x80uy; 0x38uy; 0x07uy |])          // .env_fwd_check: cmp byte ptr [rax], 7
+        buf.Emit([| 0x75uy; 0x08uy |])                  // jne .env_not_fwd
+        buf.Emit([| 0x8Buy; 0x40uy; 0x04uy |])          // mov eax, dword ptr [rax+4]
+        buf.Emit([| 0x4Cuy; 0x01uy; 0xF0uy |])          // add rax, r14
+        buf.Emit([| 0xEBuy; 0xF3uy |])                  // jmp .env_fwd_check
+        // captures: fn, boundThis, boundArgsArray
+        buf.Emit(movReg32MemDisp8 Reg.R12 Reg.RAX 16y)  // R12 = fn bits
+        buf.Emit(movReg32MemDisp8 Reg.R13 Reg.RAX 20y)  // R13 = bound this
+        buf.Emit(movReg32MemDisp8 Reg.RDX Reg.RAX 24y)  // RDX = bound args array
+
+        // result = arr_alloc(0)
+        buf.Emit(X64.movImm64 Reg.RAX 0UL)
+        buf.Emit(X64.push Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 arrAllocAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+        buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)         // R15 = result array bits
+
+        // Copy bound args array into result if it is a valid array.
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+        buf.Emit(andImm32 Reg.RAX 7)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        let jnzSkipBoundArgsPos = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        let jzSkipBoundArgsPos = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit([| 0x80uy; 0x38uy; 0x07uy |])          // .bound_fwd_check
+        buf.Emit([| 0x75uy; 0x08uy |])                  // jne .bound_not_fwd
+        buf.Emit([| 0x8Buy; 0x40uy; 0x04uy |])          // mov eax, dword ptr [rax+4]
+        buf.Emit([| 0x4Cuy; 0x01uy; 0xF0uy |])          // add rax, r14
+        buf.Emit([| 0xEBuy; 0xF3uy |])                  // jmp .bound_fwd_check
+        buf.Emit([| 0x80uy; 0x38uy; 0x04uy |])          // .bound_not_fwd: cmp byte ptr [rax], 4
+        let jneSkipBoundArgsNonArrayPos = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(movReg32MemDisp8 Reg.RDI Reg.RAX 0y)   // RDI = array header
+        buf.Emit(X64.shrImm Reg.RDI 16)                 // RDI = length
+        buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+        let jzSkipBoundArgsZeroLenPos = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.addImm32 Reg.RAX 8)                // RAX = elements base
+        buf.Emit(X64.movImm64 Reg.R8 0UL)               // R8 = index
+        let boundLoopPos = buf.Position
+        buf.Emit(X64.cmpRegReg Reg.R8 Reg.RDI)
+        let jgeBoundDonePos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
+        buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
+        buf.Emit(X64.shlImm Reg.R9 2)
+        buf.Emit(X64.addRegReg Reg.R9 Reg.RAX)
+        buf.Emit([| 0x49uy; 0x63uy; 0x11uy |])          // movsxd rdx, [r9]
+        buf.Emit(X64.push Reg.RDX)
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.addImm32 Reg.R8 1)
+        buf.Emit(X64.jmpRel32 (boundLoopPos - (buf.Position + 5)))
+        let boundDonePos = buf.Position
+        buf.PatchInt32(jgeBoundDonePos + 2, boundDonePos - (jgeBoundDonePos + 6))
+        let skipBoundArgsPos = buf.Position
+        buf.PatchInt32(jnzSkipBoundArgsPos + 2, skipBoundArgsPos - (jnzSkipBoundArgsPos + 6))
+        buf.PatchInt32(jzSkipBoundArgsPos + 2, skipBoundArgsPos - (jzSkipBoundArgsPos + 6))
+        buf.PatchInt32(jneSkipBoundArgsNonArrayPos + 2, skipBoundArgsPos - (jneSkipBoundArgsNonArrayPos + 6))
+        buf.PatchInt32(jzSkipBoundArgsZeroLenPos + 2, skipBoundArgsPos - (jzSkipBoundArgsZeroLenPos + 6))
+
+        // Append incoming user args (indices 1..argCount-1).
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)    // RCX = raw argCount
+        buf.Emit(X64.cmpImm32 Reg.RCX 1)
+        let jgHasUserArgsPos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+        let jmpNoUserArgsPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let hasUserArgsPos = buf.Position
+        buf.PatchInt32(jgHasUserArgsPos + 2, hasUserArgsPos - (jgHasUserArgsPos + 6))
+        buf.Emit(X64.movImm64 Reg.R8 1UL)               // first user arg index
+        let userLoopPos = buf.Position
+        buf.Emit(X64.cmpRegReg Reg.R8 Reg.RCX)
+        let jgeUserDonePos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
+        buf.Emit(leaRegSib Reg.R9 Reg.RBP Reg.R8 8)
+        buf.Emit(X64.addImm32 Reg.R9 32)                // slot base 40 = 32 + 8*1
+        buf.Emit(movRegMem Reg.RDX Reg.R9)
+        buf.Emit(X64.push Reg.RDX)
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.addImm32 Reg.R8 1)
+        buf.Emit(X64.jmpRel32 (userLoopPos - (buf.Position + 5)))
+        let userDonePos = buf.Position
+        buf.PatchInt32(jgeUserDonePos + 2, userDonePos - (jgeUserDonePos + 6))
+        let noUserArgsPos = buf.Position
+        buf.PatchInt32(jmpNoUserArgsPos + 1, noUserArgsPos - (jmpNoUserArgsPos + 5))
+
+        // Call fn_apply(fn, boundThis, resultArgs)
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.R12)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 24)
+
+        buf.Emit(X64.pop Reg.R15)
+        buf.Emit(X64.pop Reg.R13)
+        buf.Emit(X64.pop Reg.R12)
+        buf.Emit(X64.pop Reg.RBX)
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+        buf.Emit(X64.pop Reg.RBP)
+        buf.Emit(X64.ret ())
+
+        let codeAddr = int64 (jit.WriteCode(buf.ToArray()))
+        let funcIdx = Js.Runtime.FuncTable.register codeAddr
+        let smi = (funcIdx <<< 3) ||| 1
+        boundCallInvokerCode <- Some codeAddr
+        boundCallInvokerFuncIdxSmi <- Some smi
+        smi
+
+let compileJsBindAdapter (jit: JitCompiler) : int64 =
+    let arrAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
+    let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
+    let closureCreate3Addr = Js.Runtime.BuiltinRegistry.getAddress "closure_create3"
+    let boundFuncIdxSmi = ensureBoundCallInvoker jit
+    let buf = CodeBuffer()
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R15)
+
+    // Capture target function from JS-call thisArg.
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RBP 16y)     // R12 = target fn
+
+    // boundThis = first user arg if present, else undefined
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)     // RCX = raw argCount
+    buf.Emit(X64.movImm64 Reg.R13 3UL)               // default undefined
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jleNoBoundThisPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Euy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RBP 40y)
+    let noBoundThisPos = buf.Position
+    buf.PatchInt32(jleNoBoundThisPos + 2, noBoundThisPos - (jleNoBoundThisPos + 6))
+
+    // Pack remaining bound args (indices 2..argCount-1) into an array.
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 arrAllocAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)          // R15 = boundArgsArray
+
+    // Reload raw argCount after the builtin call; RCX is caller-saved.
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    let jgHasBoundArgsPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    let jmpNoBoundArgsPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasBoundArgsPos = buf.Position
+    buf.PatchInt32(jgHasBoundArgsPos + 2, hasBoundArgsPos - (jgHasBoundArgsPos + 6))
+    buf.Emit(X64.movImm64 Reg.R8 2UL)
+    let boundArgsLoopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.R8 Reg.RCX)
+    let jgeBoundArgsDonePos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(leaRegSib Reg.RDI Reg.RBP Reg.R8 8)
+    buf.Emit(X64.addImm32 Reg.RDI 32)
+    buf.Emit(movRegMem Reg.RDX Reg.RDI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.addImm32 Reg.R8 1)
+    buf.Emit(X64.jmpRel32 (boundArgsLoopPos - (buf.Position + 5)))
+    let boundArgsDonePos = buf.Position
+    buf.PatchInt32(jgeBoundArgsDonePos + 2, boundArgsDonePos - (jgeBoundArgsDonePos + 6))
+    let noBoundArgsPos = buf.Position
+    buf.PatchInt32(jmpNoBoundArgsPos + 1, noBoundArgsPos - (jmpNoBoundArgsPos + 5))
+
+    // closure_create3(boundFuncIdxSmi, smi(0), undefined, fn, boundThis, boundArgsArray)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.movImm64 Reg.RAX 3UL)               // name = undefined
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX 1UL)               // companion = smi(0)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (uint32 boundFuncIdxSmi)))
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 closureCreate3Addr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 48)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    int64 (jit.WriteCode(buf.ToArray()))
 
 /// Hand-assembled __fn_apply(fn, thisArg, argsArray) trampoline
 /// Calls fn with thisArg as the JsCall 'this' slot and argsArray elements as arguments
@@ -5084,6 +6651,13 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // Call typeErrorThrow trampoline with the non-callable value on the stack
     let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     if teAddr <> 0L then
+        let diagReasonAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)
+        let diagAuxAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)
+        buf.Emit(X64.movImm64 Reg.RDX diagReasonAddr)
+        buf.Emit(X64.movImm64 Reg.RAX 3UL)
+        buf.Emit(movMemReg Reg.RDX Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX diagAuxAddr)
+        buf.Emit(movMemReg Reg.RDX Reg.RBX)
         buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
         buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
         buf.Emit(X64.callReg Reg.RAX)
@@ -5453,6 +7027,15 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
 
 /// Cached delegate for calling microtask closures from managed code
 let mutable private microtaskCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedFnApplyCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedMethodArrPushCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedMethodArrPopCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedMethodArrShiftCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedMethodArrUnshiftCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedObjGetByNameCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedObjSetPropCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedArrGetCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedArrLenCallerDelegate: CompiledFuncWithHeap option = None
 
 /// Hand-assembled call_microtask(contextPtr) trampoline
 /// Sets up R14/R12 from contextPtr, then calls invoke_accessor_getter to dispatch
@@ -5557,6 +7140,568 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     microtaskCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
     funcAddr
 
+/// Managed-callable helper that reads fn/thisArg/argsArray from context and invokes fn_apply.
+/// Uses AccessorGetterFn=this function, AccessorThisObj=thisArg, AccessorSetterValue=argsArray.
+let private compileManagedFnApplyCaller (jit: JitCompiler) : int64 =
+    let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let fnDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let thisDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let argsDisp = int ContextOffsets.AccessorSetterValue - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 argsDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    // Push builtin args for fn_apply: fn, thisArg, argsArray
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedFnApplyCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (argsArrayBits: int64) : int64 =
+    let caller =
+        match managedFnApplyCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedFnApplyCaller jit |> ignore
+            managedFnApplyCallerDelegate.Value
+    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let savedArgs = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) argsArrayBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArgs
+
+/// Managed-callable helper that reads arr/value from context and invokes method_arr_push.
+/// Uses AccessorGetterFn=arr, AccessorThisObj=value.
+let private compileManagedMethodArrPushCaller (jit: JitCompiler) : int64 =
+    let pushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let valueDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 valueDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 pushAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedMethodArrPushCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeMethodArrPushManaged (jit: JitCompiler) (arrBits: int64) (valueBits: int64) : int64 =
+    let caller =
+        match managedMethodArrPushCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedMethodArrPushCaller jit |> ignore
+            managedMethodArrPushCallerDelegate.Value
+    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedValue = readCtx64 (int ContextOffsets.AccessorThisObj)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) valueBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedValue
+
+/// Managed-callable helper that reads arr from context and invokes method_arr_pop.
+let private compileManagedMethodArrPopCaller (jit: JitCompiler) : int64 =
+    let popAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_pop"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 popAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedMethodArrPopCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeMethodArrPopManaged (jit: JitCompiler) (arrBits: int64) : int64 =
+    let caller =
+        match managedMethodArrPopCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedMethodArrPopCaller jit |> ignore
+            managedMethodArrPopCallerDelegate.Value
+    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+
+/// Managed-callable helper that reads arr from context and invokes method_arr_shift.
+let private compileManagedMethodArrShiftCaller (jit: JitCompiler) : int64 =
+    let shiftAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_shift"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 shiftAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedMethodArrShiftCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeMethodArrShiftManaged (jit: JitCompiler) (arrBits: int64) : int64 =
+    let caller =
+        match managedMethodArrShiftCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedMethodArrShiftCaller jit |> ignore
+            managedMethodArrShiftCallerDelegate.Value
+    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+
+/// Managed-callable helper that reads arr/value from context and invokes method_arr_unshift.
+let private compileManagedMethodArrUnshiftCaller (jit: JitCompiler) : int64 =
+    let unshiftAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_unshift"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let valueDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 valueDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 unshiftAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedMethodArrUnshiftCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeMethodArrUnshiftManaged (jit: JitCompiler) (arrBits: int64) (valueBits: int64) : int64 =
+    let caller =
+        match managedMethodArrUnshiftCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedMethodArrUnshiftCaller jit |> ignore
+            managedMethodArrUnshiftCallerDelegate.Value
+    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedValue = readCtx64 (int ContextOffsets.AccessorThisObj)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) valueBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedValue
+
+let private compileManagedObjGetByNameCaller (jit: JitCompiler) : int64 =
+    let getAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_name"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let nameDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 objDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 nameDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedObjGetByNameCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeObjGetByNameManaged (jit: JitCompiler) (objBits: int64) (nameBits: int64) : int64 =
+    let caller =
+        match managedObjGetByNameCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedObjGetByNameCaller jit |> ignore
+            managedObjGetByNameCallerDelegate.Value
+    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedName = readCtx64 (int ContextOffsets.AccessorThisObj)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) nameBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedName
+
+let private compileManagedObjSetPropCaller (jit: JitCompiler) : int64 =
+    let setAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_set_prop"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let nameDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 objDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 nameDisp)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedObjSetPropCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeObjSetPropManaged (jit: JitCompiler) (objBits: int64) (nameBits: int64) (valueBits: int64) : int64 =
+    let caller =
+        match managedObjSetPropCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedObjSetPropCaller jit |> ignore
+            managedObjSetPropCallerDelegate.Value
+    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedName = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let savedValue = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) nameBits
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) valueBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedName
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
+
+let private compileManagedArrGetCaller (jit: JitCompiler) : int64 =
+    let getAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_get"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let idxDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 idxDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedArrGetCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeArrGetManaged (jit: JitCompiler) (arrBits: int64) (index: int) : int64 =
+    let caller =
+        match managedArrGetCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedArrGetCaller jit |> ignore
+            managedArrGetCallerDelegate.Value
+    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedIdx = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let idxBits = int64 (Js.Value.Tagged.mkSmi index)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) idxBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedIdx
+
+let private compileManagedArrLenCaller (jit: JitCompiler) : int64 =
+    let lengthAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let valueDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 valueDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 lengthAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedArrLenCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeArrLenManaged (jit: JitCompiler) (valueBits: int64) : int64 =
+    let caller =
+        match managedArrLenCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedArrLenCaller jit |> ignore
+            managedArrLenCallerDelegate.Value
+    let savedValue = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) valueBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedValue
+
 let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     let ctxAddr = int64 contextPtr
     compileBatchBuiltins jit
@@ -5589,26 +7734,57 @@ let initializeIC (jit: JitCompiler) =
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
     testLetRecPipeline () |> ignore
     compileICSlowPath jit ctxAddr |> ignore
-    let objSetPropAddr = compileObjSetProp jit ctxAddr
-    // Compile Object.keys/values/entries/assign builtins
-    compileSingleBuiltin jit (createObjKeysBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjSymbolKeysBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
+    compileSingleBuiltin jit (createStringHashValueBuiltin()) 1 |> ignore
     registerObjGetByNameMarkers()
+    compileSingleBuiltin jit (createObjGetShapeChainBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjGetProtoByNameBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjGetArrayByNameBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjGetFunctionPrototypeBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjGetFunctionFallbackByHashBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjGetFunctionCompanionByHashBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjGetFunctionByNameBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropProtoWriteBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropExistingBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropProtoSetterBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropFrontBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropCachedChildBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropCommitBuiltin ctxAddr) 5 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropFillNewShapeBuiltin ctxAddr) 5 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropRecordTransitionBuiltin ctxAddr) 5 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropEnsureCapacityBuiltin ctxAddr) 5 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropInitPropCountBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropInitObjectSizeBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropInitFlagsBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropInitNewShapeHeaderBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropInvalidateShapeCellBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropInitNewShapeBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropNewShapeBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropBuiltin ctxAddr) 3 |> ignore
+    let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
+    let objSetPropAddr = compileObjSetProp jit ctxAddr
+    // Compile Object enumeration/assign builtins as one shared batch
+    let enumerationBuiltins = createJsObjectEnumerationBuiltins ctxAddr
     compileBatchBuiltins jit [
-        (createObjGetShapeChainBuiltin ctxAddr, 3)
-        (createObjGetProtoByNameBuiltin ctxAddr, 3)
-        (createObjGetArrayByNameBuiltin ctxAddr, 2)
-        (createObjGetFunctionByNameBuiltin ctxAddr, 2)
-        (createObjGetByNameBuiltin ctxAddr, 2)
+        for b in enumerationBuiltins do
+            yield (b, List.length b.Parameters)
     ]
-    compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSymbolKeysBuiltin ctxAddr) 1 |> ignore
+    let objSetPropFlagsAddr = compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3
+    let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
+    let descriptorBuiltins =
+        createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropFlagsAddr objGetPropFlagsAddr
+    compileBatchBuiltins jit [
+        for b in descriptorBuiltins do
+            yield (b, List.length b.Parameters)
+    ]
+    let definePropertyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_define_property"
+    let methodArrIndexOfAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf"
+    let methodArrIndexOfFromAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf_from"
+    compileSingleBuiltin jit (createJsArrayIndexOfBuiltin methodArrIndexOfAddr methodArrIndexOfFromAddr) 3 |> ignore
+    compileSingleBuiltin jit (createJsArrayIsArrayBuiltin ()) 2 |> ignore
+    compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 2 |> ignore
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
     // JSON.stringify: register marker functions, then batch-compile all 4 builtins
     registerJsonMarkers()
@@ -5620,6 +7796,12 @@ let initializeIC (jit: JitCompiler) =
     ]
     let fnApplyAddr = compileFnApply jit
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
+    let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
+    let arrayFromBuiltins = createJsArrayFromBuiltins fnApplyAddr methodArrPushAddr
+    compileBatchBuiltins jit [
+        for b in arrayFromBuiltins do
+            yield (b, List.length b.Parameters)
+    ]
     compileInvokeAccessorGetter jit |> ignore
     compileInvokeAccessorSetter jit |> ignore
     compileMicrotaskCaller jit |> ignore
@@ -5655,6 +7837,8 @@ let initHeapState () =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
+    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.EntryRBP) 0L  // set by main entry prologue
     writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
@@ -5686,6 +7870,8 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
+    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.EntryRBP) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
     writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
@@ -5714,7 +7900,7 @@ let jitValueToAbsolute (v: int64) : int64 =
         v
 
 /// Run a compiled function with heap state and process microtask queue
-let runWithHeap (func: CompiledFuncWithHeap) : int64 =
+let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context AllocPtr with F# heap's nextFree before running JIT code
     // This ensures JIT doesn't overwrite F# allocations
     let heap = Js.Runtime.Heap.get()
@@ -5742,6 +7928,13 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // from deeply nested closure calls (bridge prelude has 1MB+ frame)
     let mutable result = 0L
     let mutable jitException : exn = null
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let perfStart = Js.Runtime.Builtins.readBuiltinPerfCounters ()
+    let mutable lastPerf = perfStart
+    let twuStart = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+    let abortStart = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
+    let mutable lastTwu = twuStart
+    let mutable lastAbort = abortStart
     let thread = System.Threading.Thread(
         (fun () ->
             try
@@ -5750,12 +7943,66 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
                 eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
                 jitException <- ex),
-        64 * 1024 * 1024)  // 64 MB stack
+        jitExecutionThreadStackSize)
     thread.Start()
-    thread.Join()
+    let mutable reportedLongRun = false
+    while not (thread.Join(1000)) do
+        reportedLongRun <- true
+        let perfNow = Js.Runtime.Builtins.readBuiltinPerfCounters ()
+        let dGet = perfNow.ObjGetByName - lastPerf.ObjGetByName
+        let dSet = perfNow.ObjSetProp - lastPerf.ObjSetProp
+        let dFlags = perfNow.ObjGetPropFlags - lastPerf.ObjGetPropFlags
+        let dIc = perfNow.IcSlowGet - lastPerf.IcSlowGet
+        let dGetLength = perfNow.GetLength - lastPerf.GetLength
+        let dSetLength = perfNow.SetLength - lastPerf.SetLength
+        let dGetYt = perfNow.GetYt - lastPerf.GetYt
+        let dSetYt = perfNow.SetYt - lastPerf.SetYt
+        let dGetScheduler = perfNow.GetScheduler - lastPerf.GetScheduler
+        let dSetScheduler = perfNow.SetScheduler - lastPerf.SetScheduler
+        let dGetInstance = perfNow.GetInstance - lastPerf.GetInstance
+        let dSetInstance = perfNow.SetInstance - lastPerf.SetInstance
+        let dGetInitialized = perfNow.GetInitialized - lastPerf.GetInitialized
+        let dSetInitialized = perfNow.SetInitialized - lastPerf.SetInitialized
+        let dGetNumeric = perfNow.GetNumeric - lastPerf.GetNumeric
+        let dSetNumeric = perfNow.SetNumeric - lastPerf.SetNumeric
+        let twuNow = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+        let abortNow = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
+        let dTwu = twuNow - lastTwu
+        let dAbort = abortNow - lastAbort
+        lastPerf <- perfNow
+        lastTwu <- twuNow
+        lastAbort <- abortNow
+        eprintfn "[jit-exec] still running after %dms: %s (obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, twu +%d, abort +%d)"
+            sw.ElapsedMilliseconds label dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dTwu dAbort
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
+    if reportedLongRun || sw.ElapsedMilliseconds >= 100L then
+        let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters ()
+        let twuEnd = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+        let abortEnd = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
+        eprintfn "[jit-exec] completed in %dms: %s (totals: obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, twu +%d, abort +%d)"
+            sw.ElapsedMilliseconds label
+            (perfEnd.ObjGetByName - perfStart.ObjGetByName)
+            (perfEnd.ObjSetProp - perfStart.ObjSetProp)
+            (perfEnd.ObjGetPropFlags - perfStart.ObjGetPropFlags)
+            (perfEnd.IcSlowGet - perfStart.IcSlowGet)
+            (twuEnd - twuStart)
+            (abortEnd - abortStart)
+        eprintfn "[jit-exec] named totals: %s (length g/s %d/%d, numeric g/s %d/%d, yt g/s %d/%d, scheduler g/s %d/%d, instance g/s %d/%d, initialized g/s %d/%d)"
+            label
+            (perfEnd.GetLength - perfStart.GetLength)
+            (perfEnd.SetLength - perfStart.SetLength)
+            (perfEnd.GetNumeric - perfStart.GetNumeric)
+            (perfEnd.SetNumeric - perfStart.SetNumeric)
+            (perfEnd.GetYt - perfStart.GetYt)
+            (perfEnd.SetYt - perfStart.SetYt)
+            (perfEnd.GetScheduler - perfStart.GetScheduler)
+            (perfEnd.SetScheduler - perfStart.SetScheduler)
+            (perfEnd.GetInstance - perfStart.GetInstance)
+            (perfEnd.SetInstance - perfStart.SetInstance)
+            (perfEnd.GetInitialized - perfStart.GetInitialized)
+            (perfEnd.SetInitialized - perfStart.SetInitialized)
 
     // Sync F# heap's nextFree with JIT's updated AllocPtr
     // This ensures F# allocations don't overwrite JIT allocations
@@ -5789,7 +8036,7 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
             | Some caller ->
                 let thread = System.Threading.Thread(
                     (fun () -> caller.Invoke(contextPtr) |> ignore),
-                    64 * 1024 * 1024)
+                    jitExecutionThreadStackSize)
                 thread.Start()
                 thread.Join()
             | None -> ()
@@ -5815,6 +8062,9 @@ let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
     // Callers use int32 truncation for JsValue.FromBits, or jitValueToAbsolute for pointers
     result
+
+let runWithHeap (func: CompiledFuncWithHeap) : int64 =
+    runWithHeapNamed "<unnamed>" func
 
 let demo () =
     printfn ""

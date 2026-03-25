@@ -81,7 +81,21 @@ let inline ( *<- ) (p: Ptr<'T>) (v: 'T) : unit = store p v
 /// p .! - dereference (postfix-ish, use as: p.!)
 /// Note: F# doesn't have true postfix, so use |> deref or p.! via extension
 type Ptr<'T> with
+    member inline p.raw : int64 = raw p
+    member inline p.byteOffset(offset: int64) : Ptr<'T> = ptrAdd offset p
+    member inline p.cast<'U>() : Ptr<'U> = cast<'T, 'U> p
+    member inline p.field(f: 'T -> 'F) : Ptr<'F> = fieldPtr f p
+    member inline p.load() : 'T = deref p
+    member inline p.store(v: 'T) : unit = store p v
+    member inline p.asArr(len: int64) : Arr<'T> = arr (raw p) len
     member inline p.i : 'T = deref p  // p.i to dereference ("indirect")
+
+type Arr<'T> with
+    member inline a.baseAddr : int64 = raw (basePtr a)
+    member inline a.length : int64 = arrLen a
+    member inline a.itemPtr(i: int64) : Ptr<'T> = elemPtr a i
+    member inline a.load(i: int64) : 'T = elemPtr a i |> deref
+    member inline a.store(i: int64, v: 'T) : unit = elemPtr a i |> fun p -> store p v
 
 // ============================================================================
 // JS Heap Structure Definitions
@@ -127,6 +141,26 @@ type JsNumberHeader =
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
 type JsNumberValue =
     val mutable Bits: int64
+
+/// Native shape header: [propCount:4][objectSize:4][flags:4][validityCellIdx:4]
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type NativeShapeHeader =
+    val mutable PropCount: int32
+    val mutable ObjectSize: int32
+    val mutable Flags: int32
+    val mutable ValidityCellIdx: int32
+
+/// Native property descriptor: [nameHash:8][slotIndex:4][nameStr:4]
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type NativePropDescriptor =
+    val mutable NameHash: int64
+    val mutable SlotIndex: int32
+    val mutable NameStr: int32
+
+/// Overflow link stored in the reserved last descriptor slot
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type NativeShapeOverflowLink =
+    val mutable NextBlockAddr: int64
 
 // ============================================================================
 // Runtime-internal structures (64-bit values for full pointers)
@@ -195,6 +229,11 @@ module Sizes =
     let StringChar = 2L    // sizeOf<JsStringChar>()
     let NumberHeader = 4L  // sizeOf<JsNumberHeader>()
     let NumberValue = 8L   // sizeOf<JsNumberValue>()
+    let ShapeHeader = 16L  // sizeOf<NativeShapeHeader>()
+    let ShapePropDesc = 16L // sizeOf<NativePropDescriptor>()
+    let ShapeBlock = 1024L
+    let ShapeDescriptorSlotsPerBlock = (int ((ShapeBlock - ShapeHeader) / ShapePropDesc))
+    let ShapePropsPerBlock = ShapeDescriptorSlotsPerBlock - 1
     // Runtime-internal (64-bit)
     let ArgumentsHeader = 16L  // sizeOf<ArgumentsHeader>()
     let ArgumentsElem = 8L     // sizeOf<ArgumentsElem>()
@@ -313,3 +352,23 @@ module JsNumber =
     let inline setBits (hdr: Ptr<JsNumberHeader>) (b: int64) : unit =
         let vp = valuePtr hdr
         (vp .*-> fun v -> v.Bits) *<- b
+
+/// Native shape table accessors.
+module Shape =
+    let inline header (p: int64) : Ptr<NativeShapeHeader> = ptr p
+    let inline propCountPtr (hdr: Ptr<NativeShapeHeader>) = hdr .*-> fun h -> h.PropCount
+    let inline objectSizePtr (hdr: Ptr<NativeShapeHeader>) = hdr .*-> fun h -> h.ObjectSize
+    let inline flagsPtr (hdr: Ptr<NativeShapeHeader>) = hdr .*-> fun h -> h.Flags
+    let inline validityCellIdxPtr (hdr: Ptr<NativeShapeHeader>) = hdr .*-> fun h -> h.ValidityCellIdx
+    let inline props (hdr: Ptr<NativeShapeHeader>) : Arr<NativePropDescriptor> =
+        arr (raw hdr + Sizes.ShapeHeader) (int64 Sizes.ShapePropsPerBlock)
+    let inline propPtr (hdr: Ptr<NativeShapeHeader>) (i: int64) : Ptr<NativePropDescriptor> =
+        props hdr .@. i
+    let inline nextBlockPtr (hdr: Ptr<NativeShapeHeader>) : Ptr<int64> =
+        let linkAddr = raw hdr + Sizes.ShapeHeader + int64 Sizes.ShapePropsPerBlock * Sizes.ShapePropDesc
+        (ptr<NativeShapeOverflowLink> linkAddr) .*-> fun link -> link.NextBlockAddr
+
+module ShapeProp =
+    let inline nameHashPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.NameHash
+    let inline slotIndexPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.SlotIndex
+    let inline nameStrPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.NameStr

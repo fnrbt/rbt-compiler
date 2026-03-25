@@ -44,13 +44,16 @@
 
     <!-- Compile: JS AST → HighLang -->
     <Compile Include="Compile\ModuleLoader.fs" />
+    <Compile Include="Compile\JsIR.fs" />
+    <Compile Include="Compile\JsAstToJsIR.fs" />
+    <Compile Include="Compile\JsIRToHL.fs" />
     <Compile Include="Compile\JsToHL.fs" />
     <Compile Include="Compile\BaselineJIT.fs" />
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
+    <Compile Include="Runtime\ObjectDef.fs" />
 
     <!-- Prelude: bootstrap global objects -->
-    <Compile Include="Runtime\Prelude.fs" />
 
     <!-- DOM integration (WIP) -->
     <!-- <Compile Include="Dom\SharedMemory.fs" /> -->

@@ -5,6 +5,7 @@
 module Js.Compile.JsToHL
 
 open Js.Lang.Ast
+open System.Runtime.InteropServices
 open Js.Runtime.Context
 module Builtins = Js.Runtime.Builtins
 module NetRuntime = Js.Runtime.NetRuntime
@@ -12,6 +13,9 @@ open Js.IR.Types
 open Js.IR.Ident
 module Id = Js.IR.Ident
 module HL = Js.IR.HighLang
+
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private icArenaMmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
 
 // ============================================================================
 // Global Name Registry
@@ -166,43 +170,46 @@ type ShapeRegistryAdapter(registry: Js.Object.Shape.ShapeRegistry) =
 // ============================================================================
 
 /// Allocates polymorphic IC data slots in a chunked bump arena.
-/// Absolute addresses are baked into compiled code, so old chunks can never move.
+/// Absolute addresses are baked into compiled code, so the arena base must never move.
+/// Keep IC data in one contiguous native reservation so runtime bounds checks and GC
+/// invalidation can treat it as a single region.
 type ICDataAllocator() =
     let slotSize = 80  // 72 bytes IC data + 4 bytes propNameStr + 4 bytes padding
-    let mutable chunkSlots = 1024
-    let chunks = System.Collections.Generic.List<nativeint>()
-    let allocChunk (slots: int) =
-        let size = slots * slotSize
-        let p = System.Runtime.InteropServices.Marshal.AllocHGlobal(size)
-        for i in 0..size-1 do System.Runtime.InteropServices.Marshal.WriteByte(p + nativeint i, 0uy)
-        chunks.Add(p)
+    let arenaReservationSize = 1024L * 1024L * 1024L  // 1GB virtual reservation
+    let arenaSlots = int (arenaReservationSize / int64 slotSize)
+
+    let arenaBase =
+        let p = icArenaMmap(nativeint 0, unativeint arenaReservationSize, 1 ||| 2, 0x02 ||| 0x20, -1, 0L)
+        if p = nativeint -1 then
+            failwithf "IC arena mmap failed: %d" (Marshal.GetLastWin32Error())
+        // Touch only the currently-used slot pages; the rest stays virtual.
+        writeCtx64 (int ContextOffsets.ICDataBase) (int64 p)
+        writeCtx64 (int ContextOffsets.ICSlotCount) 0L
         p
-    let mutable currentChunk = allocChunk chunkSlots
     let mutable nextSlot = 0
 
     /// Allocate an IC data slot, pre-initialized as monomorphic.
     member _.Allocate() : nativeint =
-        if nextSlot >= chunkSlots then
-            chunkSlots <- chunkSlots * 2
-            currentChunk <- allocChunk chunkSlots
-            nextSlot <- 0
-        let addr = currentChunk + nativeint (nextSlot * slotSize)
+        if nextSlot >= arenaSlots then
+            failwithf "IC arena exhausted: %d slots (slot size %d)" arenaSlots slotSize
+        let addr = arenaBase + nativeint (nextSlot * slotSize)
         nextSlot <- nextSlot + 1
         // Pre-initialize: entryCount=1, state=1 (monomorphic), shapeId=sentinel, byteOffset=8
         // ShapeId sentinel 0xDEADBEEF: lower byte 0xEF != 2 (object heap tag), so it
         // can never match a real shape ID.  This prevents false IC hits on arrays/strings
         // whose offset-4 bytes happen to be 0 (empty array padding, etc).
-        System.Runtime.InteropServices.Marshal.WriteInt32(addr, 1)
-        System.Runtime.InteropServices.Marshal.WriteInt32(addr + 4n, 1)
-        System.Runtime.InteropServices.Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
-        System.Runtime.InteropServices.Marshal.WriteInt32(addr + 16n, 8)
+        Marshal.WriteInt32(addr, 1)
+        Marshal.WriteInt32(addr + 4n, 1)
+        Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
+        Marshal.WriteInt32(addr + 16n, 8)
+        writeCtx64 (int ContextOffsets.ICSlotCount) (int64 nextSlot)
         addr
 
+    member _.ArenaBase = int64 arenaBase
+    member _.SlotCount = int64 nextSlot
+
     interface System.IDisposable with
-        member _.Dispose() =
-            for c in chunks do
-                System.Runtime.InteropServices.Marshal.FreeHGlobal(c)
-            chunks.Clear()
+        member _.Dispose() = ()
 
 /// Module-level IC data allocator (lives for the process lifetime)
 let private icDataAllocator = ICDataAllocator()
@@ -210,6 +217,8 @@ let private icDataAllocator = ICDataAllocator()
 
 /// Public accessor for baseline JIT to allocate IC data slots
 let allocICSlot () : nativeint = icDataAllocator.Allocate()
+let getICDataBase () : int64 = icDataAllocator.ArenaBase
+let getICSlotCount () : int64 = icDataAllocator.SlotCount
 
 let rec private hoistTopLevelLetRecBindings (expr: HL.Expr) : (Ident * Ident list * Ident option * HL.Expr) list * HL.Expr =
     match expr with
@@ -251,8 +260,19 @@ type CompileCtx = {
     Functions: ResizeArray<Ident * Ident list * Ident option * HL.Expr>
     /// Top-level var names that live on globalThis (reads/writes go through IC/obj_set_prop)
     GlobalVarNames: Set<string>
+    /// Stable HL binder for JS `this` in the current body.
+    ThisIdent: Ident
+    /// Stable HL binder for the compilation unit's live global object.
+    GlobalThisIdent: Ident
     /// Global values from prelude (Array, Math, etc.)
     Globals: Map<string, int64>
+    /// Whether ordinary globals may be folded from the managed global store.
+    /// Page scripts must keep this off so reads observe the live page global.
+    AllowGlobalConstFold: bool
+    /// Route named property reads through the builtin path instead of HL.JsPropGet.
+    /// Baseline uses HL.JsPropGet for ICs; optimizing uses the builtin path until
+    /// its direct lowering is fixed.
+    PreferBuiltinNamedGet: bool
     /// Pre-computed FuncTable indices for escaping functions
     FuncTableIndices: System.Collections.Generic.Dictionary<string, int>
     /// Shape registry for IC pre-registration
@@ -269,6 +289,8 @@ type CompileCtx = {
     /// Each entry is (finCall, loopDepthAtTryEntry) — only applies when break/continue
     /// exits past the try body boundary
     PendingFinallyCalls: (HL.Expr * int) list
+    /// Strict-mode status for the current script/function body.
+    IsStrictMode: bool
 }
 
 /// Function expression JS-visible names: maps gen ident label → original JS name
@@ -285,7 +307,29 @@ let private privateSymbolIdents = System.Collections.Generic.Dictionary<int, Ide
 
 /// Heap-tagged values (tag=000, non-zero) are not GC-stable as compile-time constants.
 let private isGcStableGlobalConst (value: int64) : bool =
-    value = 0L || ((value &&& 7L) <> 0L)
+    value = 0L
+    || (((value &&& 7L) <> 0L)
+        && value <> Js.Value.Tagged.Tag.Undefined)
+
+/// Browser/live host globals must be read from the current global object.
+/// The managed global store can be stale or intentionally incomplete for these,
+/// and folding them to compile-time constants can freeze them to `undefined`.
+let private liveHostGlobalNames : Set<string> =
+    Set.ofList [
+        "document"
+        "customElements"
+        "navigator"
+        "location"
+        "history"
+        "screen"
+        "fetch"
+        "localStorage"
+        "sessionStorage"
+        "requestAnimationFrame"
+        "cancelAnimationFrame"
+        "matchMedia"
+        "getComputedStyle"
+    ]
 
 /// Resolve a JS variable name through the block-scope rename map
 let private resolveName (ctx: CompileCtx) (name: string) : Ident =
@@ -308,14 +352,35 @@ let private makeCtx (shapes: ShapeRegistryAdapter) =
       ForLoopIncr = None
       Functions = ResizeArray()
       GlobalVarNames = Set.empty
+      ThisIdent = Id.gen "this"
+      GlobalThisIdent = Id.gen "globalThis"
       Globals = getPreludeGlobals()
+      AllowGlobalConstFold = true
+      PreferBuiltinNamedGet = false
       FuncTableIndices = System.Collections.Generic.Dictionary()
       Shapes = shapes
       AsyncPromiseVar = None
       GeneratorStateVar = None
       FunctionParamCounts = System.Collections.Generic.Dictionary()
       RestParamFunctions = System.Collections.Generic.Dictionary()
-      PendingFinallyCalls = [] }
+      PendingFinallyCalls = []
+      IsStrictMode = false }
+
+let private hasUseStrictDirective (stmts: Stmt list) =
+    let rec loop xs =
+        match xs with
+        | SExpr(EString "use strict") :: _ -> true
+        | SExpr(EString _) :: rest -> loop rest
+        | _ -> false
+    loop stmts
+
+let private callThisArg (ctx: CompileCtx) =
+    if ctx.IsStrictMode then
+        HL.Const(SpecialValues.undefinedValue())
+    elif ctx.GeneratorStateVar.IsSome then
+        HL.Builtin("load_global_this", [])
+    else
+        HL.Var ctx.GlobalThisIdent
 
 /// Extend the current local scope with direct let/const bindings without
 /// alpha-renaming them. HLUniquify assigns binder identity later.
@@ -416,7 +481,7 @@ let private emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
     let tmp = fresh ctx "gs"
     let globalThisObj =
         if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-        else HL.Var (Id.gen "globalThis")
+        else HL.Var ctx.GlobalThisIdent
     [HL.Set(tmp, HL.Builtin("obj_set_prop",
         [globalThisObj; HL.Const nameOffset; HL.Var (Id.src name)]))]
 
@@ -516,37 +581,50 @@ let private debugNullishGuard (kind: string) (obj: HL.Expr) (detail: string) =
     | _ ->
         eprintfn "[nullish-guard] kind=%s detail=%s obj=%s" kind detail (HL.prettyPrint obj)
 
-let private emitNullishThrow (ctx: CompileCtx) (kind: string) (detail: string) (objTmp: Ident) (typeErrorObj: HL.Expr) : HL.Expr =
+let private emitNullishThrow (ctx: CompileCtx) (kind: string) (detail: string) (objTmp: Ident) (objExprText: string) (typeErrorObj: HL.Expr) : HL.Expr =
     match System.Environment.GetEnvironmentVariable("JS_DEBUG_NULLISH_GUARD_THROWS") with
     | null | "" -> HL.Throw(0, [typeErrorObj])
     | _ ->
-        let msg = sprintf "[nullish-throw] kind=%s detail=%s obj=%s" kind detail (Id.toLabel objTmp)
+        let msg = sprintf "[nullish-throw] kind=%s detail=%s obj=%s expr=%s" kind detail (Id.toLabel objTmp) objExprText
         let (msgExpr, msgPre) = emitStringAlloc ctx msg
-        HL.seqList (msgPre @ [HL.Builtin("console_log", [msgExpr]); HL.Throw(0, [typeErrorObj])])
+        let objTypeTmp = fresh ctx "ngt"
+        HL.seqList (
+            msgPre @
+            [HL.Builtin("console_log", [msgExpr])
+             HL.Set(objTypeTmp, HL.Builtin("typeof_to_str", [HL.Var objTmp]))
+             HL.Builtin("console_log", [HL.Var objTypeTmp])
+             HL.Builtin("console_log_val", [HL.Var objTmp])
+             HL.Throw(0, [typeErrorObj])])
 
-/// Emit property GET using obj_get_by_name builtin.
-/// This avoids the unstable IC slow path for large real-world scripts.
+/// Emit property GET using HL.JsPropGet so baseline can use ICGet.
 /// Returns (resultExpr, prefixStmts) where resultExpr is the property value
 let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Expr * HL.Expr list =
     debugNullishGuard "named-get" obj prop
     Js.Runtime.StructuredClone.registerPropertyName prop
-    let nameOffset = getPermanentPropString prop
     let objTmp = fresh ctx "pgo"
-    let tmp = fresh ctx "pg"
     let valTmp = fresh ctx "pgv"
+    let tmp = fresh ctx "pgt"
     let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
     let typeErrorObj =
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
-    (HL.Var valTmp,
-     [HL.Set(objTmp, obj)
-      HL.If(isNullish, emitNullishThrow ctx "named-get" prop objTmp typeErrorObj, HL.Const 0L)
-      HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; HL.Const nameOffset]))
-      HL.Set(valTmp,
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
-              HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
-              HL.Var tmp))])
+    let objExprText = HL.prettyPrint obj
+    if ctx.PreferBuiltinNamedGet then
+        let nameOffset = getPermanentPropString prop
+        (HL.Var valTmp,
+         [HL.Set(objTmp, obj)
+          HL.If(isNullish, (emitNullishThrow ctx "named-get" prop objTmp objExprText typeErrorObj), HL.Const 0L)
+          HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; HL.Const nameOffset]))
+          HL.Set(valTmp,
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
+                  HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
+                  HL.Var tmp))])
+    else
+        (HL.Var valTmp,
+         [HL.Set(objTmp, obj)
+          HL.If(isNullish, (emitNullishThrow ctx "named-get" prop objTmp objExprText typeErrorObj), HL.Const 0L)
+          HL.Set(valTmp, HL.JsPropGet(HL.Var objTmp, prop))])
 
 /// Emit property SET using obj_set_prop builtin
 /// Returns prefixStmts (no result value needed — sets are side effects)
@@ -563,8 +641,9 @@ let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: 
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
+    let objExprText = HL.prettyPrint obj
     [HL.Set(objTmp, obj)
-     HL.If(isNullish, emitNullishThrow ctx "named-set" prop objTmp typeErrorObj, HL.Const 0L)
+     HL.If(isNullish, (emitNullishThrow ctx "named-set" prop objTmp objExprText typeErrorObj), HL.Const 0L)
      HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const nameOffset; value]))
      HL.Set(setterTmp,
         HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
@@ -603,6 +682,7 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
+    let objExprText = HL.prettyPrint obj
     match tryLiteralIndexKey key with
     | Some n ->
         debugNullishGuard "dyn-get-index" obj (string n)
@@ -612,7 +692,7 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         (HL.Var valTmp,
          keyPre @ [
             HL.Set(objTmp, obj)
-            HL.If(isNullish, emitNullishThrow ctx "dyn-get-index" (string n) objTmp typeErrorObj, HL.Const 0L)
+            HL.If(isNullish, (emitNullishThrow ctx "dyn-get-index" (string n) objTmp objExprText typeErrorObj), HL.Const 0L)
             HL.Set(tmp,
                 HL.If(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
                       HL.Builtin("arr_get", [HL.Var objTmp; smiIdx]),
@@ -628,7 +708,7 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         (HL.Var valTmp, keyPre @
          [HL.Set(objTmp, obj)
           // Throw TypeError if null or undefined
-          HL.If(isNullish, emitNullishThrow ctx "dyn-get" (HL.prettyPrint key) objTmp typeErrorObj, HL.Const 0L)
+          HL.If(isNullish, (emitNullishThrow ctx "dyn-get" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
           // Normal path
           HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; strKey]))
           HL.Set(valTmp,
@@ -648,6 +728,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
+    let objExprText = HL.prettyPrint obj
     match tryLiteralIndexKey key with
     | Some n ->
         debugNullishGuard "dyn-set-index" obj (string n)
@@ -656,7 +737,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         let (strKey, keyPre) = emitKeyToString ctx smiIdx
         keyPre @ [
             HL.Set(objTmp, obj)
-            HL.If(isNullish, emitNullishThrow ctx "dyn-set-index" (string n) objTmp typeErrorObj, HL.Const 0L)
+            HL.If(isNullish, (emitNullishThrow ctx "dyn-set-index" (string n) objTmp objExprText typeErrorObj), HL.Const 0L)
             HL.Set(tmp,
                 HL.If(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
                       HL.Builtin("arr_set", [HL.Var objTmp; smiIdx; value]),
@@ -667,7 +748,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         debugNullishGuard "dyn-set" obj (HL.prettyPrint key)
         let (strKey, keyPre) = emitKeyToString ctx key
         keyPre @ [HL.Set(objTmp, obj)
-                  HL.If(isNullish, emitNullishThrow ctx "dyn-set" (HL.prettyPrint key) objTmp typeErrorObj, HL.Const 0L)
+                  HL.If(isNullish, (emitNullishThrow ctx "dyn-set" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
                   HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value]))
                   HL.Set(setterTmp,
                     HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
@@ -678,7 +759,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
 let private emitGlobalVarRead (ctx: CompileCtx) (name: string) : HL.Expr * HL.Expr list =
     let globalThisObj =
         if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-        else HL.Var (Id.gen "globalThis")
+        else HL.Var ctx.GlobalThisIdent
     let (v, vpre) = emitPropGet ctx globalThisObj name
     (v, vpre)
 
@@ -688,7 +769,7 @@ let private emitGlobalVarWrite (ctx: CompileCtx) (name: string) (value: HL.Expr)
     let tmp = fresh ctx "gs"
     let globalThisObj =
         if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-        else HL.Var (Id.gen "globalThis")
+        else HL.Var ctx.GlobalThisIdent
     [HL.Set(tmp, HL.Builtin("obj_set_prop",
         [globalThisObj; HL.Const nameOffset; value]))]
 
@@ -732,7 +813,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     | EString str -> emitStringAlloc ctx str
 
-    | EThis -> (HL.Var (Id.gen "this"), [])
+    | EThis -> (HL.Var ctx.ThisIdent, [])
 
     // --- Variables ---
     | EVar name ->
@@ -740,18 +821,22 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         match Map.tryFind name ctx.Renames with
         | Some freshName -> (HL.Var freshName, [])
         | None ->
-            if name = "globalThis" || name = "window" then
-                (HL.Var (Id.gen "globalThis"), [])
+            if name = "globalThis" || name = "window" || name = "self" then
+                (HL.Builtin("load_global_this", []), [])
+            elif Set.contains name liveHostGlobalNames then
+                emitGlobalVarRead ctx name
             else
                 match Map.tryFind name ctx.Globals with
-                | Some value when not (Set.contains name ctx.DeclaredVars) && isGcStableGlobalConst value ->
+                | Some value when ctx.AllowGlobalConstFold
+                                   && not (Set.contains name ctx.DeclaredVars)
+                                   && isGcStableGlobalConst value ->
                     (HL.Const value, [])
                 | _ ->
-                    if Set.contains name ctx.GlobalVarNames then
+                    if Set.contains name ctx.FunctionScopeVars || Set.contains name ctx.DeclaredVars then
+                        (HL.Var (Id.src name), [])
+                    elif Set.contains name ctx.GlobalVarNames then
                         // Global variable: read from globalThis
                         emitGlobalVarRead ctx name
-                    elif Set.contains name ctx.DeclaredVars then
-                        (HL.Var (Id.src name), [])
                     else
                         // Free variable: read from globalThis
                         emitGlobalVarRead ctx name
@@ -888,7 +973,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (awaitFn, awaitPre) = emitGlobalVarRead ctx "__awaitSync"
         let globalThisObj =
             if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-            else HL.Var (Id.gen "globalThis")
+            else HL.Var ctx.GlobalThisIdent
         let result = fresh ctx "awaited"
         let callExpr = HL.Call(awaitFn, [globalThisObj; e])
         (HL.Var result, pre @ awaitPre @ [HL.Set(result, callExpr)])
@@ -969,7 +1054,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
     // --- Builtin call (prelude $ syntax) ---
     | EBuiltinCall("this_arg", []) ->
         // $this_arg() → read __this from calling convention
-        (HL.Var (Id.gen "this"), [])
+        (HL.Var ctx.ThisIdent, [])
 
     | EBuiltinCall("obj_get_by_name", [obj; key]) ->
         let (o, opre) = compileExpr ctx obj
@@ -1176,7 +1261,7 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let helperKey = getPermanentPropString "__js_instanceof"
         let globalThisObj =
             if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-            else HL.Var (Id.gen "globalThis")
+            else HL.Var ctx.GlobalThisIdent
         let helperExpr = HL.Builtin("obj_get_by_name", [globalThisObj; HL.Const helperKey])
         (HL.Var resultTmp,
          lpre @ rpre @
@@ -1579,7 +1664,7 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
         let helperKey = getPermanentPropString "__js_instanceof"
         let globalThisObj =
             if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-            else HL.Var (Id.gen "globalThis")
+            else HL.Var ctx.GlobalThisIdent
         let helperExpr = HL.Builtin("obj_get_by_name", [globalThisObj; HL.Const helperKey])
         (HL.Var resultTmp,
          [ HL.Set(instofFnTmp, helperExpr)
@@ -1674,7 +1759,6 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
     let (keyExpr, keyPre) = compileExpr ctx key
     let objTmp = fresh ctx "dp_obj"
     let keyTmp = fresh ctx "dp_key"
-    let flagsTmp = fresh ctx "dp_flags"
     let mainKeyStrTmp = fresh ctx "dp_keystr"
     let getterPrefixTmp = fresh ctx "dp_getprefix"
     let setterPrefixTmp = fresh ctx "dp_setprefix"
@@ -1700,39 +1784,46 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
     let setValue = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; valueExpr]))]
     let setFlags bitsExpr =
         [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Var mainKeyStrTmp; bitsExpr]))]
-    let addFlag (bit: int64) (condAst: Expr option) (condExpr: HL.Expr) =
+    let smiZero = HL.Const 1L
+    let smiFlag (bit: int64) = HL.Const((bit <<< 3) ||| 1L)
+    let addFlagExpr (bit: int64) (condAst: Expr option) (condExpr: HL.Expr) =
         let cond =
             match condAst with
             | Some ast -> ensureBoolCond ast condExpr
             | None -> condExpr
-        HL.If(cond,
-              HL.Set(flagsTmp, HL.JsOp(JsAdd, [HL.Var flagsTmp; HL.Const((bit <<< 3) ||| 1L)])),
-              HL.seqList [])
+        HL.If(cond, smiFlag bit, smiZero)
+    let sumFlags (terms: HL.Expr list) =
+        terms |> List.fold (fun acc term -> HL.JsOp(JsAdd, [acc; term])) smiZero
+    let accessorFlagsExpr =
+        sumFlags [
+            addFlagExpr 2L (findProp "enumerable") enumExpr
+            addFlagExpr 4L (findProp "configurable") confExpr
+            HL.If(getterDefined, smiFlag 8L, smiZero)
+            HL.If(setterDefined, smiFlag 16L, smiZero)
+        ]
+    let valueFlagsExpr =
+        sumFlags [
+            addFlagExpr 1L (findProp "writable") writExpr
+            addFlagExpr 2L (findProp "enumerable") enumExpr
+            addFlagExpr 4L (findProp "configurable") confExpr
+        ]
     let accessorBody =
-        [HL.Set(flagsTmp, HL.Const 1L)] @
-        [addFlag 2L (findProp "enumerable") enumExpr] @
-        [addFlag 4L (findProp "configurable") confExpr] @
         [HL.If(getterDefined,
                HL.seqList (setMainGetter @
-                           setGetter @
-                           [HL.Set(flagsTmp, HL.JsOp(JsAdd, [HL.Var flagsTmp; HL.Const((8L <<< 3) ||| 1L)]))]),
+                           setGetter),
                HL.seqList setMainUndef)] @
         [HL.If(setterDefined,
-               HL.seqList (setSetter @
-                           [HL.Set(flagsTmp, HL.JsOp(JsAdd, [HL.Var flagsTmp; HL.Const((16L <<< 3) ||| 1L)]))]),
+               HL.seqList setSetter,
                HL.seqList [])] @
-        setFlags (HL.Var flagsTmp)
+        setFlags accessorFlagsExpr
     let valueBody =
         (if hasValue then setValue else []) @
-        [HL.Set(flagsTmp, HL.Const 1L)] @
-        [addFlag 1L (findProp "writable") writExpr] @
-        [addFlag 2L (findProp "enumerable") enumExpr] @
-        [addFlag 4L (findProp "configurable") confExpr] @
-        setFlags (HL.Var flagsTmp)
+        setFlags valueFlagsExpr
     (HL.Var objTmp,
-        objPre @ keyPre @ getterPre @ setterPre @ valuePre @ enumPre @ confPre @ writPre @ getterPrefixPre @ setterPrefixPre @ mainKeyStrPre @ [
+        objPre @ keyPre @ getterPre @ setterPre @ valuePre @ enumPre @ confPre @ writPre @ getterPrefixPre @ setterPrefixPre @ [
             HL.Set(objTmp, objExpr)
             HL.Set(keyTmp, keyExpr)
+        ] @ mainKeyStrPre @ [
             HL.Set(getterPrefixTmp, getterPrefixExpr)
             HL.Set(setterPrefixTmp, setterPrefixExpr)
             HL.Set(mainKeyStrTmp, mainKeyStrExpr)
@@ -1749,15 +1840,13 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
     | EAsyncFunction _
     | EGeneratorFunction _ ->
         let (fExpr, fPre) = compileExpr ctx callee
-        let globalThisObj =
-            if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-            else HL.Var (Id.gen "globalThis")
+        let callThis = callThisArg ctx
         if hasSpread then
             let iifeId = fresh ctx "iife"
             let (argsArr, argsPre) = buildSpreadArgs ctx args
             let resultTmp = fresh ctx "call"
             (HL.Var resultTmp, fPre @ [HL.Set(iifeId, fExpr)]
-                @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var iifeId; globalThisObj; argsArr]))])
+                @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var iifeId; callThis; argsArr]))])
         else
             let (argExprs, argsPre) = compileArgsSequential ctx args
             let resultTmp = fresh ctx "call"
@@ -1770,11 +1859,11 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
             | HL.LetRec(bindings, _) ->
                 let iifeFuncName = let (n,_,_,_) = List.head bindings in n
                 (HL.Var resultTmp, fPre @ argsPre @
-                    [HL.Set(resultTmp, HL.LetRec(bindings, HL.Call(HL.Var iifeFuncName, [globalThisObj] @ argExprs)))])
+                    [HL.Set(resultTmp, HL.LetRec(bindings, HL.Call(HL.Var iifeFuncName, [callThis] @ argExprs)))])
             | _ ->
                 let iifeId = fresh ctx "iife"
                 (HL.Var resultTmp, fPre @ [HL.Set(iifeId, fExpr)]
-                    @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var iifeId, [globalThisObj] @ argExprs))])
+                    @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var iifeId, [callThis] @ argExprs))])
     // Method call: obj.method(args) → get method, call with obj as __this
     | EProperty(EVar "Object", "defineProperty") ->
         match args with
@@ -1852,17 +1941,15 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
     // General call: expr(args) → call with globalThis as __this (sloppy mode)
     | _ ->
         let (f, fpre) = compileExpr ctx callee
-        let globalThisObj =
-            if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-            else HL.Var (Id.gen "globalThis")
+        let callThis = callThisArg ctx
         if hasSpread then
             let (argsArr, argsPre) = buildSpreadArgs ctx args
             let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [f; globalThisObj; argsArr]))])
+            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [f; callThis; argsArr]))])
         else
             let (argExprs, argsPre) = compileArgsSequential ctx args
             let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Call(f, [globalThisObj] @ argExprs))])
+            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Call(f, [callThis] @ argExprs))])
 
 // ============================================================================
 // New Expression Compilation
@@ -2079,18 +2166,21 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
     | Some n -> innerRenames <- Map.add n funcName innerRenames
     | None -> ()
     let varHoistNames = collectVarHoistNames body
+    let innerStrict = ctx.IsStrictMode || hasUseStrictDirective body
     let innerCtx = { ctx with
                         DeclaredVars = innerFuncScope
                         Renames = innerRenames
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
+                        ThisIdent = if isArrow then ctx.ThisIdent else thisParam
                         LoopDepth = 0
                         BlockNestingInLoop = 0
                         Labels = Map.empty
                         ForLoopIncr = None
                         Functions = ResizeArray()
                         AsyncPromiseVar = if isAsync then Some (fresh ctx "asyncProm") else None
-                        GeneratorStateVar = None }
+                        GeneratorStateVar = None
+                        IsStrictMode = innerStrict }
 
     // Compile function body
     let bodyExpr = compileBody innerCtx body restParamId cleanParms.Length isAsync false
@@ -2127,7 +2217,9 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allPar
     // The body function needs its OWN genState variable name, distinct from gsVar.
     let bodyGsVar = fresh ctx "bodyGS"
     let bodyExtraParams : Ident list = bodyGsVar :: (cleanParms |> List.map Id.src)
-    let bodyParams : Ident list = [Id.gen "this"; Id.gen "genInput"] @ bodyExtraParams
+    let bodyThisParam = Id.gen "this"
+    let bodyGenInputParam = Id.gen "genInput"
+    let bodyParams : Ident list = [bodyThisParam; bodyGenInputParam] @ bodyExtraParams
     let bodyParamJsNames = bodyParams |> List.map Id.name |> Set.ofList
     let ownVarJsNames = Set.union bodyParamJsNames (Set.union bodyDeclared bodyLetConst)
     let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
@@ -2141,6 +2233,7 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allPar
                       Renames = bodyRenames
                       FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
                       GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
+                      ThisIdent = bodyThisParam
                       LoopDepth = 0
                       BlockNestingInLoop = 0
                       Labels = Map.empty
@@ -2317,7 +2410,14 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allPar
 
     // [Symbol.iterator]() => this — makes generators conformant iterator protocol
     let symIterFuncName = fresh ctx "gen_symIter"
-    let symIterBody = HL.Return [HL.Var (Id.gen "this")]
+    let nextThisParam = Id.gen "this"
+    let nextInputParam = Id.gen "nextInput"
+    let returnThisParam = Id.gen "this"
+    let returnValParam = Id.gen "retVal"
+    let throwThisParam = Id.gen "this"
+    let throwErrParam = Id.gen "throwErr"
+    let symIterThisParam = Id.gen "this"
+    let symIterBody = HL.Return [HL.Var symIterThisParam]
     ctx.FunctionParamCounts.[Id.toLabel symIterFuncName] <- 0
     let symIterPropOff = getPermanentPropString "@@1"  // Symbol.iterator internal key
 
@@ -2325,10 +2425,10 @@ and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allPar
         HL.Set(gsVar, HL.Builtin("gen_create", [HL.Const 0L]))
         HL.LetRec([
             (bodyFuncName, bodyParams, None, fullBodyExpr)
-            (nextFuncName, [Id.gen "this"; Id.gen "nextInput"], None, nextBody)
-            (returnFuncName, [Id.gen "this"; Id.gen "retVal"], None, returnBody)
-            (throwFuncName, [Id.gen "this"; Id.gen "throwErr"], None, throwBody)
-            (symIterFuncName, [Id.gen "this"], None, symIterBody)
+            (nextFuncName, [nextThisParam; nextInputParam], None, nextBody)
+            (returnFuncName, [returnThisParam; returnValParam], None, returnBody)
+            (throwFuncName, [throwThisParam; throwErrParam], None, throwBody)
+            (symIterFuncName, [symIterThisParam], None, symIterBody)
         ],
         HL.seqList [
             HL.Set(objTmp, HL.Builtin("obj_create_default", [HL.Const 0L]))
@@ -2958,7 +3058,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let finFuncName = match finallyBody with
                           | Some _ when not useInlineFinally -> Some (fresh ctx "fin")
                           | _ -> None
-        let thisVar = HL.Var (Id.gen "this")
+        let thisVar = HL.Var ctx.ThisIdent
         let finCallExpr = match finFuncName with Some fn -> Some (HL.Call(HL.Var fn, [thisVar])) | None -> None
 
         // For inline finally in generators, compile the finally stmts now so we can use
@@ -3229,7 +3329,8 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
             else
                 (parms, None)
 
-    let allParams = Id.gen "this" :: (cleanParms |> List.map Id.src)
+    let thisParam = Id.gen "this"
+    let allParams = thisParam :: (cleanParms |> List.map Id.src)
     let funcNameId = resolveName ctx name
 
     ctx.FunctionParamCounts.[name] <- cleanParms.Length
@@ -3267,6 +3368,7 @@ and private compileFunctionDecl (ctx: CompileCtx) (name: string) (parms: string 
                         Renames = innerRenames
                         FunctionScopeVars = innerFuncScope
                         GlobalVarNames = Set.difference ctx.GlobalVarNames ownVars
+                        ThisIdent = thisParam
                         LoopDepth = 0
                         BlockNestingInLoop = 0
                         Labels = Map.empty
@@ -3390,9 +3492,17 @@ let getFuncExprJsName (label: string) : string option =
     | false, _ -> None
 
 /// Compile JS program to IR Module (functions + main)
-let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry) (program: Program) : HL.Module =
+let compileProgramToIRWithRegistryWithOptions
+    (allowGlobalConstFold: bool)
+    (preferBuiltinNamedGet: bool)
+    (shapeRegistry: Js.Object.Shape.ShapeRegistry)
+    (program: Program)
+    : HL.Module =
     let shapes = ShapeRegistryAdapter(shapeRegistry)
-    let ctx = makeCtx shapes
+    let ctx =
+        { makeCtx shapes with
+            AllowGlobalConstFold = allowGlobalConstFold
+            PreferBuiltinNamedGet = preferBuiltinNamedGet }
 
     // Generated function labels restart from a fresh counter on each compile, so
     // this name table must not leak across sequential page-script compilations.
@@ -3455,11 +3565,20 @@ let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry
             eprintfn "[MODGRAPH-DBG] globalVarNames has %d short: %s" globalShort.Length (String.concat ", " (List.truncate 50 globalShort))
 
     // Initialize context
-    // Include top-level let/const in FunctionScopeVars so they propagate into
-    // function declarations as captured local vars (not globalThis reads).
-    // Without this, `let x; function f() { x; }` reads x from globalThis (undefined)
-    // instead of capturing the local x binding.
-    let ctx = { ctx with DeclaredVars = declaredVars; GlobalVarNames = globalVarNames; FunctionScopeVars = topLetConst }
+    // Include top-level let/const and top-level function declarations in
+    // FunctionScopeVars so nested function bodies capture them lexically
+    // instead of reading them back from globalThis.
+    // Without this, helpers declared at top level of the bridge prelude can
+    // be compiled as globalThis reads inside other bridge functions, which is
+    // wrong for sibling function references like bridgeWrapNode/bridgeProtoForTag.
+    let topFunctionScopeVars =
+        Set.union topLetConst funcNames
+    let ctx =
+        { ctx with
+            DeclaredVars = declaredVars
+            GlobalVarNames = globalVarNames
+            FunctionScopeVars = topFunctionScopeVars
+            IsStrictMode = hasUseStrictDirective mainStmts }
 
     // Pre-create idents for all private symbol declarations (must happen before
     // hoisted functions are compiled, since they may reference EPrivateSymbol)
@@ -3502,11 +3621,8 @@ let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry
                 | other -> compileMainStmt other
             HL.seqList(restCompiled @ [lastCompiled])
 
-    // Set gen "this" to globalThis for top-level 'this' references
-    let globalThisInit = [HL.Set(Id.gen "this", HL.Builtin("load_global_this", []))]
-
     // Build main body
-    let mainBody = HL.seqList (globalThisInit @ funcInitCode @ globalSets @ [compileMainStmts mainStmts])
+    let mainBody = HL.seqList (funcInitCode @ globalSets @ [compileMainStmts mainStmts])
     let (liftedMainFuncs, mainBody) = hoistTopLevelLetRecBindings mainBody
 
     let funcs = (List.ofSeq ctx.Functions |> List.rev) @ liftedMainFuncs
@@ -3549,9 +3665,14 @@ let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry
             HL.Let([kv.Value], HL.Builtin("symbol_alloc", [HL.Const 0L]), acc)
         ) withGlobalHoists
     // Declare globalThis once at function top — GC forwards this stack slot automatically
+    let withThisDecl =
+        HL.Let([ctx.ThisIdent], HL.Builtin("load_global_this", []), withPrivateSymbols)
     let withGlobalThisDecl =
-        HL.Let([Id.gen "globalThis"], HL.Builtin("load_global_this", []), withPrivateSymbols)
+        HL.Let([ctx.GlobalThisIdent], HL.Builtin("load_global_this", []), withThisDecl)
     { HL.Main = withGlobalThisDecl }
+
+let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry) (program: Program) : HL.Module =
+    compileProgramToIRWithRegistryWithOptions true false shapeRegistry program
 
 /// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
 let compileProgram (program: Program) : HL.Expr =
@@ -3559,7 +3680,10 @@ let compileProgram (program: Program) : HL.Expr =
     let ctx = makeCtx (ShapeRegistryAdapter(Js.Object.Shape.ShapeRegistry()))
     let declaredVars = collectAllDeclaredNames program
     let topLetConst = collectDirectLetConst program |> Set.ofList
-    let ctx = { ctx with DeclaredVars = Set.union declaredVars topLetConst }
+    let ctx =
+        { ctx with
+            DeclaredVars = Set.union declaredVars topLetConst
+            IsStrictMode = hasUseStrictDirective program }
     let compileWithReturn stmts =
         match List.rev stmts with
         | [] -> HL.seqList []
@@ -3573,8 +3697,9 @@ let compileProgram (program: Program) : HL.Expr =
                     HL.seqList(pre @ [HL.Return [e]])
                 | other -> compileStmt ctx other
             HL.seqList(restCompiled @ [lastCompiled])
-    // Declare globalThis once — GC forwards this stack slot automatically
-    HL.Let([Id.gen "globalThis"], HL.Builtin("load_global_this", []), compileWithReturn program)
+    // Declare both `this` and `globalThis` once at top level.
+    HL.Let([ctx.GlobalThisIdent], HL.Builtin("load_global_this", []),
+        HL.Let([ctx.ThisIdent], HL.Builtin("load_global_this", []), compileWithReturn program))
 
 /// Compile to expression (legacy API)
 let compileToExpr (program: Program) : HL.Expr =

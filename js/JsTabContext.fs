@@ -6,18 +6,22 @@ open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
 
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private tabShapeTableMmap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
+
 /// Per-tab JS context. Owns a Heap and all associated runtime state.
 /// Call Activate() before running JS in this tab, Deactivate() when switching away.
 type JsTabContext(heapSize: int) =
     let heap = new Js.Runtime.Heap.Heap(heapSize)
     let mutable shapeRegistry = Js.Object.Shape.ShapeRegistry()
     let mutable shapeTableBase =
-        let cap = 2048
-        let size = cap * Js.Runtime.Context.ShapeDescriptorSize
-        let p = Marshal.AllocHGlobal(size)
-        for i in 0..size-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+        let cap = Js.Compile.Compile.getShapeCapacity()
+        let size = int64 cap * int64 Js.Runtime.Context.ShapeDescriptorSize
+        let p = tabShapeTableMmap(nativeint 0, unativeint size, 1 ||| 2, 0x02 ||| 0x20, -1, 0L)
+        if p = nativeint -1 then
+            failwithf "tab shape table mmap failed: %d" (Marshal.GetLastWin32Error())
         int64 p
-    let mutable shapeCapacity = 2048
+    let mutable shapeCapacity = Js.Compile.Compile.getShapeCapacity()
     let propNameStringCache = Dictionary<string, int32>()
     let mutable validityCellCapacity = 16384
     let mutable validityCellSize = validityCellCapacity * 4
@@ -51,6 +55,8 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.setShapeTable shapeTableBase shapeCapacity
         Js.Compile.Compile.setPropNameStringCache propNameStringCache
         Js.Runtime.Context.setValidityCellState validityCellPtr validityCellCapacity validityCellSize
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
         Js.Runtime.NetRuntime.setGlobalStore globalStore
         Js.Runtime.Gc.cardTableBase <- cardTableBase
         Js.Runtime.Gc.cardTableSize <- cardTableSize
@@ -72,17 +78,19 @@ type JsTabContext(heapSize: int) =
         cardTableSize <- Js.Runtime.Gc.cardTableSize
         gcGeneration <- Js.Runtime.Gc.gcGeneration
 
-    /// Initialize this context: set up heap, run prelude + register GC roots.
+    /// Initialize this context: set up heap, bootstrap runtime globals + register GC roots.
     /// The JIT compiler and builtins must already be initialized.
     member this.Initialize(jit: Js.Asm.Jit.JitCompiler) =
         this.Activate()
         Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
         Js.Runtime.Gc.initGcFields (heap.FromSpaceBase()) heap.SpaceSize
         Js.Runtime.Context.initConsoleOutput()
-        // Run prelude (already compiled, just execute on this heap)
         Js.Runtime.NetRuntime.initGlobalThis() |> ignore
-        Js.Runtime.Prelude.load jit
+        Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
+        Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
+        Js.Runtime.ObjectDef.installRegisteredPrototypes jit
         Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
+        Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
         // Save checkpoint
         let heapObj = Js.Runtime.Heap.get()
         heapObj.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
@@ -103,3 +111,4 @@ type JsTabContext(heapSize: int) =
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
             let heapObj = Js.Runtime.Heap.get()
             heapObj.SyncWithJitAllocPtr(checkpointAllocPtr)
+            Js.Compile.Compile.dumpShapeTableSnapshot "reset-for-navigation"

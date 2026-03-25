@@ -101,17 +101,15 @@ let setProto (objBits: int32) (protoBits: int32) : unit =
     let objPtr = nativeint (int64 objBits + int64 heapBase)
     let ctx = Context.contextPtr
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeTableBase))
-    let shapeDescSize = int64 Context.ShapeDescriptorSize
-    let headerSize = 16
-    let propDescSize = 16
+    let shapeTable = Context.ShapeTable(shapeTableBase)
     let maxPB = Context.MaxPropsPerBlock
 
     // Read current shape
     let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
     let curTableIdx = curShapeId >>> 8
-    let curDescAddr = nativeint (shapeTableBase + curTableIdx * shapeDescSize)
-    let curPropCount = Marshal.ReadInt32(curDescAddr)
-    let curFlags = Marshal.ReadInt32(curDescAddr + 8n)
+    let curBlock = shapeTable.Block(curTableIdx)
+    let curPropCount = curBlock.PropCount
+    let curFlags = curBlock.Flags
 
     if curFlags &&& 1 = 1 then
         // Already has proto slot — just write to slot 0
@@ -121,39 +119,39 @@ let setProto (objBits: int32) (protoBits: int32) : unit =
         let shapeCount = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount))
         Marshal.WriteInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount), shapeCount + 1L)
         let newShapeId = (shapeCount <<< 8) ||| 2L
-        let newDescAddr = nativeint (shapeTableBase + shapeCount * shapeDescSize)
+        let newBlock = shapeTable.Block(shapeCount)
         let newFlags = curFlags ||| 1  // HAS_PROTO
         // With HAS_PROTO, slot 0 is reserved for proto, other slots shift by 1
         let newPropCount = curPropCount
-        Marshal.WriteInt32(newDescAddr, newPropCount)
+        newBlock.WritePropCount(newPropCount)
         let rawSize = 8 + (newPropCount + 1) * 4  // +1 for proto slot
-        Marshal.WriteInt32(newDescAddr + 4n, (rawSize + 7) &&& ~~~7)
-        Marshal.WriteInt32(newDescAddr + 8n, newFlags)
-        Marshal.WriteInt32(newDescAddr + 12n, 0) // ValidityCellIdx
+        newBlock.WriteObjectSize((rawSize + 7) &&& ~~~7)
+        newBlock.WriteFlags(newFlags)
+        newBlock.WriteValidityCellIdx(0)
 
         // Copy existing property descriptors, incrementing slot indices by 1
-        let mutable srcBlk = curDescAddr
+        let mutable srcBlk = curBlock
         let mutable srcJ = 0
-        let mutable dstBlk = newDescAddr
+        let mutable dstBlk = newBlock
         let mutable dstJ = 0
         let mutable ci = 0
         while ci < curPropCount do
             if srcJ >= maxPB then
-                srcBlk <- nativeint (Marshal.ReadInt64(srcBlk + nativeint (headerSize + maxPB * propDescSize)))
+                srcBlk <- srcBlk.NextBlock.Value
                 srcJ <- 0
             if dstJ >= maxPB then
                 let ovIdx = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount))
                 Marshal.WriteInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount), ovIdx + 1L)
-                let ovAddr = nativeint (shapeTableBase + ovIdx * shapeDescSize)
-                Marshal.WriteInt64(dstBlk + nativeint (headerSize + maxPB * propDescSize), int64 ovAddr)
-                dstBlk <- ovAddr
+                let ovBlk = shapeTable.Block(ovIdx)
+                dstBlk.SetNextBlock(ovBlk)
+                dstBlk <- ovBlk
                 dstJ <- 0
-            let srcPd = srcBlk + nativeint (headerSize + srcJ * propDescSize)
-            let dstPd = dstBlk + nativeint (headerSize + dstJ * propDescSize)
-            Marshal.WriteInt64(dstPd, Marshal.ReadInt64(srcPd))           // NameHash
-            let oldSlot = int (Marshal.ReadInt32(srcPd + 8n)) &&& 0xFFFF
-            Marshal.WriteInt32(dstPd + 8n, oldSlot + 1)                  // SlotIndex shifted +1
-            Marshal.WriteInt32(dstPd + 12n, Marshal.ReadInt32(srcPd + 12n)) // NameStr
+            let srcPd = srcBlk.Prop(srcJ)
+            let dstPd = dstBlk.Prop(dstJ)
+            dstPd.WriteNameHash(srcPd.NameHash)
+            let oldSlot = int srcPd.SlotIndex &&& 0xFFFF
+            dstPd.WriteSlotIndex(oldSlot + 1)
+            dstPd.WriteNameStr(srcPd.NameStr)
             srcJ <- srcJ + 1
             dstJ <- dstJ + 1
             ci <- ci + 1

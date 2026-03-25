@@ -6,6 +6,7 @@ open System
 open System.Reflection
 open System.Collections.Generic
 open Microsoft.FSharp.Quotations
+open Microsoft.FSharp.Quotations.ExprShape
 open Microsoft.FSharp.Quotations.Patterns
 open Microsoft.FSharp.Quotations.DerivedPatterns
 open Microsoft.FSharp.Reflection
@@ -274,7 +275,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (absPtrImp, _, env') = compileExpr env absPtrExpr
         (HL.Builtin("num_to_str", [absPtrImp]), TInt64, env')
 
-    // callIndirect2/3 - indirect function calls (used by Intrinsics and Builtins)
+    // callIndirect1/2/3/4 - indirect function calls (used by Intrinsics and Builtins)
+    | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
+        let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
+        let (arg1Imp, _, env'') = compileExpr env' arg1Expr
+        (HL.Call(funcPtrImp, [arg1Imp]), TInt64, env'')
+
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
@@ -287,6 +293,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
         (HL.Call(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
+
+    | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr; arg4Expr]) when mi.Name = "callIndirect4" ->
+        let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
+        let (arg1Imp, _, env'') = compileExpr env' arg1Expr
+        let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
+        let (arg3Imp, _, env'''') = compileExpr env''' arg3Expr
+        let (arg4Imp, _, env''''') = compileExpr env'''' arg4Expr
+        (HL.Call(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp; arg4Imp]), TInt64, env''''')
 
     // sizeOf<T>
     | Call(None, mi, []) when mi.Name = "sizeOf" ->
@@ -703,6 +717,86 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                          | Struct s -> TStructPtr s
                          | _ -> TPtr
         (addrImp, resultType, env')
+
+    // header(addr) - typed pointer constructor wrapper used by accessor modules
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" ->
+        let (addrImp, _, env') = compileExpr env addrExpr
+        if not mi.ReturnType.IsGenericType then
+            failwithf "header wrapper must return Ptr<_>, got %A" mi.ReturnType
+        let elemType = mi.ReturnType.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let resultType =
+            match elemLayout with
+            | Struct s -> TStructPtr s
+            | _ -> TPtr
+        (addrImp, resultType, env')
+
+    // Typed field-pointer wrappers used by memory accessor modules
+    | Call(None, mi, [ptrExpr])
+        when mi.Name = "propCountPtr"
+          || mi.Name = "objectSizePtr"
+          || mi.Name = "flagsPtr"
+          || mi.Name = "validityCellIdxPtr"
+          || mi.Name = "nameHashPtr"
+          || mi.Name = "slotIndexPtr"
+          || mi.Name = "nameStrPtr" ->
+        let (ptrImp, _, env') = compileExpr env ptrExpr
+        let structType =
+            let pt = mi.GetParameters().[0].ParameterType
+            if pt.IsGenericType then pt.GetGenericArguments().[0]
+            else failwithf "Expected Ptr<_> parameter for %s, got %A" mi.Name pt
+        let fieldName =
+            match mi.Name with
+            | "propCountPtr" -> "PropCount"
+            | "objectSizePtr" -> "ObjectSize"
+            | "flagsPtr" -> "Flags"
+            | "validityCellIdxPtr" -> "ValidityCellIdx"
+            | "nameHashPtr" -> "NameHash"
+            | "slotIndexPtr" -> "SlotIndex"
+            | "nameStrPtr" -> "NameStr"
+            | _ -> failwithf "Unhandled typed ptr wrapper %s" mi.Name
+        let structLayout = getStructLayout structType
+        match findField structLayout fieldName with
+        | Some field ->
+            let ptr =
+                if field.Offset = 0 then ptrImp
+                else HL.Op(IAdd W64, [ptrImp; HL.Lit(HL.LInt(int64 field.Offset))])
+            let resultType =
+                match field.Type with
+                | Struct s -> TStructPtr s
+                | _ -> TPtr
+            (ptr, resultType, env')
+        | None ->
+            failwithf "Field '%s' not found in struct '%s'" fieldName structLayout.Name
+
+    // Shape.props(hdr) - array view over property descriptors in a shape block
+    | Call(None, mi, [hdrExpr]) when mi.Name = "props" ->
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let baseAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapeHeader)])
+        let elemLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor>
+        (baseAddr, TArrayPtr elemLayout, env')
+
+    // Shape.propPtr(hdr, i) - pointer to property descriptor in a shape block
+    | Call(None, mi, [hdrExpr; idxExpr]) when mi.Name = "propPtr" ->
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
+        let baseAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapeHeader)])
+        let scaledIdx = HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapePropDesc)])
+        let addr = HL.Op(IAdd W64, [baseAddr; scaledIdx])
+        let resultType =
+            match typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor> with
+            | Struct s -> TStructPtr s
+            | _ -> TPtr
+        (addr, resultType, env'')
+
+    // Shape.nextBlockPtr(hdr) - pointer to overflow link slot in a shape block
+    | Call(None, mi, [hdrExpr]) when mi.Name = "nextBlockPtr" ->
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let linkOffset =
+            Js.QuoteLang.TypedPtr.Sizes.ShapeHeader
+            + int64 Js.QuoteLang.TypedPtr.Sizes.ShapePropsPerBlock * Js.QuoteLang.TypedPtr.Sizes.ShapePropDesc
+        let addr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt linkOffset)])
+        (addr, TPtr, env')
 
     // arr<'T>(base, len) - create typed array from base + length
     | Call(None, mi, [baseExpr; _lenExpr]) when mi.Name = "arr" ->
@@ -1432,10 +1526,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [aExpr; nExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
         let (nImp, _, env'') = compileExpr env' nExpr
+        // Bind both inputs once. `aExpr` is often `Arr.open_ arr`, which lowers to a
+        // nontrivial forwarding-pointer walker. Reusing that tree directly in both the
+        // load and the store makes the header update fragile and has been observed to
+        // leave array length unchanged after push/pop.
+        let aVar = Ident.gen "__arr_setlen_a"
+        let nVar = Ident.gen "__arr_setlen_n"
+        let aRef = HL.Var aVar
+        let nRef = HL.Var nVar
         // header = (load32(a) & 0xFFFF) | (n << 16)
-        let oldLow = HL.Op(IAnd W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 0xFFFFL)])
-        let newHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nImp; HL.Lit (HL.LInt 16L)])])
-        (HL.Store(W32, aImp, newHeader), TInt64, env'')
+        let oldLow = HL.Op(IAnd W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 0xFFFFL)])
+        let newHeader = HL.Op(IOr W64, [oldLow; HL.Op(IShl W64, [nRef; HL.Lit (HL.LInt 16L)])])
+        (HL.Let([aVar], aImp,
+            HL.Let([nVar], nImp,
+                HL.Store(W32, aRef, newHeader))), TInt64, env'')
 
     // Arr.create: int64 → int64 (alloc + write uniform header + expando ptr, return absolute ptr)
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
@@ -2016,7 +2120,66 @@ let rec compileStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx
         let (imp, _, ctx') = compileExprWithCtx ctx expr
         (HL.Return [imp], ctx')
 
+// ============================================================================
+// Restricted local helper function lowering
+// ============================================================================
+
+/// Extract parameters from nested lambdas
+let rec private extractLambdaParams (expr: Expr) : Var list * Expr =
+    match expr with
+    | Lambda(param, body) ->
+        let (moreParams, innerBody) = extractLambdaParams body
+        (param :: moreParams, innerBody)
+    | body -> ([], body)
+
+/// Conservative free-variable analysis for restricted local helper lowering.
+/// This only needs to support the subset used by builtin quotations.
+let rec private helperFreeVars (expr: Expr) : Set<Var> =
+    match expr with
+    | Var v -> Set.singleton v
+    | Lambda(param, body) -> Set.remove param (helperFreeVars body)
+    | Let(v, value, body) ->
+        Set.union (helperFreeVars value) (Set.remove v (helperFreeVars body))
+    | LetRecursive(bindings, body) ->
+        let bindingNames = bindings |> List.map fst |> Set.ofList
+        let bindingFv =
+            bindings
+            |> List.map (fun (_, bindingExpr) -> helperFreeVars bindingExpr)
+            |> Set.unionMany
+        Set.difference (Set.union bindingFv (helperFreeVars body)) bindingNames
+    | ShapeCombination(_, args) ->
+        args |> List.map helperFreeVars |> Set.unionMany
+    | ShapeLambda(param, body) ->
+        Set.remove param (helperFreeVars body)
+    | ShapeVar v ->
+        Set.singleton v
+
+/// Lower non-capturing let-bound lambdas into LetRecursive so the normal
+/// QuoteLang compiler stays on the HL.LetRec path and avoids raw HL.Lambda.
+let rec private lowerRestrictedLocalHelpers (expr: Expr) : Expr =
+    match expr with
+    | Let(funcVar, (Lambda(_, _) as lambdaExpr), body) ->
+        let loweredLambda = lowerRestrictedLocalHelpers lambdaExpr
+        let loweredBody = lowerRestrictedLocalHelpers body
+        let (parameters, funcBody) = extractLambdaParams loweredLambda
+        let paramSet = parameters |> Set.ofList
+        let captured =
+            helperFreeVars funcBody
+            |> Set.remove funcVar
+            |> Set.filter (fun v -> not (Set.contains v paramSet))
+        if not (Set.isEmpty captured) then
+            let names = captured |> Seq.map (fun v -> v.Name) |> String.concat ", "
+            failwithf "QuoteLang local helper '%s' cannot capture outer variables (%s)" funcVar.Name names
+        Expr.LetRecursive([(funcVar, loweredLambda)], loweredBody)
+    | ShapeLambda(param, body) ->
+        Expr.Lambda(param, lowerRestrictedLocalHelpers body)
+    | ShapeCombination(shape, args) ->
+        RebuildShapeCombination(shape, args |> List.map lowerRestrictedLocalHelpers)
+    | ShapeVar _ ->
+        expr
+
 /// Top-level: compile typed quotation to imperative statement
 let compileTypedQuotation (expr: Expr) : HL.Expr =
-    let (result, _, _) = compileExpr Map.empty expr
+    let lowered = lowerRestrictedLocalHelpers expr
+    let (result, _, _) = compileExpr Map.empty lowered
     result

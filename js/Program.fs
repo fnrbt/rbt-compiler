@@ -36,6 +36,19 @@ let mutable private checkpointSaved = false
 // Cached compiled bridge prelude delegates — compiled once, re-executed on each navigation.
 // Split into sections for faster compilation (super-linear compile time).
 let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap list option = None
+let mutable private cachedBridgePreludeMode: string option = None
+let private builtinAccessSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
+let private pageSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
+
+let private browserDebugEnabled () =
+    match Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
 
 /// Reset JS runtime to post-prelude state.
 /// Call before compiling/running each page's bridge prelude + scripts.
@@ -128,9 +141,140 @@ let ensureJitInitialized() =
                     int64 nameVal))
         let t2 = sw.ElapsedMilliseconds
 
-        // Initialize globalThis and load prelude (defines Array, Math, Promise)
+        // Initialize globalThis and bootstrap runtime-owned globals/prototypes.
         Js.Runtime.NetRuntime.initGlobalThis() |> ignore
-        Js.Runtime.Prelude.load jit
+        let gtBeforePrelude = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+        Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
+        Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
+        Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_ARRAY_PUSH") = "1" then
+            Js.Runtime.ObjectDef.installArrayPushOverride jit
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_ERGONOMIC") = "1" then
+            Js.Runtime.ObjectDef.installErgonomicPrototypeExperiment jit
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_NATIVE") = "1" then
+            Js.Runtime.ObjectDef.registerNativePrototypeExperiment()
+            Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_HASOWN") = "1" then
+            let functionProtoBits = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
+            Js.Runtime.ObjectDef.defineMethodProperty
+                jit
+                functionProtoBits
+                "__rtCallProbe"
+                Js.Runtime.ObjectDef.PropertyFlags.method_
+                (fun fnBits _args ->
+                    if fnBits = 0L then int64 (Js.Value.Tagged.mkSmi -1)
+                    else int64 (Js.Value.Tagged.mkSmi 123))
+                |> ignore
+            let verifyFunc =
+                compileWithFunctions jit "'ho=' + ({a:1}).hasOwnProperty('a') + '/' + ({a:1}).hasOwnProperty('b') + ' call=' + Object.prototype.hasOwnProperty.call({x:1}, 'x') + ' apply=' + Object.prototype.hasOwnProperty.apply({x:1}, ['x']) + ' probe=' + Object.prototype.hasOwnProperty.__rtCallProbe()"
+            let verifyVal = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap verifyFunc))
+            let verifyDesc =
+                if verifyVal.IsString then Js.Runtime.NetRuntime.valueToString verifyVal
+                else sprintf "0x%X" (uint64 verifyVal.Bits)
+            eprintfn "[objectdef-hasown] %s" verifyDesc
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_ARRAY_PUSH") = "1" then
+            let arrayPushVerifyFunc =
+                compileWithFunctions jit "var q = []; var p1 = q.push(10); var p2 = q.push(20); var p3 = q.push(30); 'arr=' + q.length + '/' + q[0] + '/' + q[1] + '/' + q[2] + ' push=' + p1 + '/' + p2 + '/' + p3 + ' g=' + globalThis[0] + '/' + globalThis[1] + '/' + globalThis[2]"
+            let arrayPushVerifyVal = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap arrayPushVerifyFunc))
+            let arrayPushVerifyDesc =
+                if arrayPushVerifyVal.IsString then Js.Runtime.NetRuntime.valueToString arrayPushVerifyVal
+                elif arrayPushVerifyVal.IsHeapObject then sprintf "heap(tag=%d,bits=0x%X)" (int (Js.Value.Tagged.readHeapTagVal arrayPushVerifyVal.Bits)) (uint64 arrayPushVerifyVal.Bits)
+                else sprintf "0x%X" (uint64 arrayPushVerifyVal.Bits)
+            eprintfn "[objectdef-array-push] %s" arrayPushVerifyDesc
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_ERGONOMIC") = "1" then
+            let ergonomicVerifyFunc =
+                compileWithFunctions jit "var q = []; var p1 = q.pushNative2(10); var p2 = q.pushNative2(20, 30); var pk = q.peekNative2(); var popped = q.popNative2(); var shifted = q.shiftNative2(); var u1 = q.unshiftNative2(7); var u2 = q.unshiftNative2(5, 6); var o = {}; o.setNamedNative2('x', 123); 'arr=' + q.length + '/' + q[0] + '/' + q[1] + '/' + q[2] + '/' + q[3] + ' push=' + p1 + '/' + p2 + ' peek=' + pk + ' pop=' + popped + ' shift=' + shifted + ' unshift=' + u1 + '/' + u2 + ' own=' + ({a:1}).hasOwnNative2('a') + '/' + ({a:1}).hasOwnNative2('b') + ' obj=' + o.getNamedNative2('x')"
+            let ergonomicVerifyVal = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap ergonomicVerifyFunc))
+            let ergonomicVerifyDesc =
+                if ergonomicVerifyVal.IsString then Js.Runtime.NetRuntime.valueToString ergonomicVerifyVal
+                elif ergonomicVerifyVal.IsHeapObject then sprintf "heap(tag=%d,bits=0x%X)" (int (Js.Value.Tagged.readHeapTagVal ergonomicVerifyVal.Bits)) (uint64 ergonomicVerifyVal.Bits)
+                else sprintf "0x%X" (uint64 ergonomicVerifyVal.Bits)
+            eprintfn "[objectdef-ergonomic] %s" ergonomicVerifyDesc
+            let arrBridgeProbeFunc =
+                compileWithFunctions jit "var q = []; q.pushNative2(10, 20, 30); q"
+            let arrBridgeProbeBits = int64 (runWithHeap arrBridgeProbeFunc)
+            let arrBridgeLenBits = Js.Compile.Compile.invokeArrLenManaged jit arrBridgeProbeBits
+            let arrBridgeGet0 = Js.Compile.Compile.invokeArrGetManaged jit arrBridgeProbeBits 0
+            let arrBridgeGet1 = Js.Compile.Compile.invokeArrGetManaged jit arrBridgeProbeBits 1
+            let arrBridgeGet2 = Js.Compile.Compile.invokeArrGetManaged jit arrBridgeProbeBits 2
+            let show bits =
+                let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+                if v.IsString then Js.Runtime.NetRuntime.valueToString v
+                elif v.IsInt32 then string (v.ToInt32())
+                elif v.IsSmi then string (v.ToSmi())
+                elif v.IsUndefined then "undefined"
+                else sprintf "0x%X" (uint64 bits)
+            eprintfn "[objectdef-arr-bridge] len=%s arr_get=%s/%s/%s"
+                (show arrBridgeLenBits) (show arrBridgeGet0) (show arrBridgeGet1) (show arrBridgeGet2)
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_NATIVE") = "1" then
+            let nativeVerifyFunc =
+                compileWithFunctions jit "var q = []; var p1 = q.pushNativeQ(10); var p2 = q.pushNativeQ(20); var p3 = q.unshiftNativeQ(5); var pk = q.peekNativeQ(); var shifted = q.shiftNativeQ(); var popped = q.popNativeQ(); 'arr=' + q.length + '/' + q[0] + '/' + q[1] + '/' + q[2] + ' push=' + p1 + '/' + p2 + ' unshift=' + p3 + ' peek=' + pk + ' shift=' + shifted + ' pop=' + popped"
+            let nativeVerifyVal = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap nativeVerifyFunc))
+            let nativeVerifyDesc =
+                if nativeVerifyVal.IsString then Js.Runtime.NetRuntime.valueToString nativeVerifyVal
+                elif nativeVerifyVal.IsHeapObject then sprintf "heap(tag=%d,bits=0x%X)" (int (Js.Value.Tagged.readHeapTagVal nativeVerifyVal.Bits)) (uint64 nativeVerifyVal.Bits)
+                else sprintf "0x%X" (uint64 nativeVerifyVal.Bits)
+            eprintfn "[objectdef-native] %s" nativeVerifyDesc
+        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_SMOKE") = "1" then
+            let hasOwnNativeBits =
+                Js.Runtime.ObjectDef.defineMethodValue jit "rt_has_own_native"
+                    (fun selfBits args ->
+                        if args.Length = 0 then
+                            int64 Js.Value.Tagged.jsFalse
+                        else
+                            let keyVal = Js.Value.Tagged.JsValue.FromBits(int32 args.[0])
+                            if keyVal.IsString then
+                                let key = Js.Runtime.NetRuntime.valueToString keyVal
+                                if Js.Runtime.ObjectDef.hasOwnNamedProperty selfBits key then int64 Js.Value.Tagged.jsTrue
+                                else int64 Js.Value.Tagged.jsFalse
+                            else
+                                int64 Js.Value.Tagged.jsFalse)
+            let (_protoBits, _objBits) = Js.Runtime.ObjectDef.installSmokeObjects(Some hasOwnNativeBits)
+            let smokeProbeFunc =
+                compileWithFunctions jit "var o = globalThis.__runtimeDefinerObj; var p = globalThis.__runtimeDefinerProto; 'own=' + o.own + ' shared=' + o.shared + ' ok=' + (Object.getPrototypeOf(o) === p) + ' hasOwnNative=' + o.hasOwnNative('own') + '/' + o.hasOwnNative('shared') + ' pkeys=' + Object.keys(p).join(',')"
+            let smokeProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap smokeProbeFunc))
+            let smokeDesc =
+                if smokeProbe.IsString then Js.Runtime.NetRuntime.valueToString smokeProbe
+                else sprintf "0x%X" (uint64 smokeProbe.Bits)
+            eprintfn "[objectdef-smoke] %s" smokeDesc
+        if System.Environment.GetEnvironmentVariable("JS_PRELUDE_PROBES") = "1" then
+            let builtinProbeFunc =
+                compileWithBuiltinAccess jit "(function(g){ g.__builtin_access_probe = 1; return typeof g + ':' + typeof g.__builtin_access_probe + ':' + typeof g['__builtin_access_probe'] + ':' + typeof $obj_get_by_name(g, '__builtin_access_probe') + ':' + typeof __builtin_access_probe; })(this)"
+            let builtinProbeResult = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap builtinProbeFunc))
+            let builtinProbeGlobal = Js.Runtime.NetRuntime.getGlobalProperty "__builtin_access_probe"
+            let gtAfterBuiltinProbe = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+            let builtinProbeDesc =
+                if builtinProbeResult.IsString then Js.Runtime.NetRuntime.valueToString builtinProbeResult
+                else sprintf "0x%X" (uint64 builtinProbeResult.Bits)
+            eprintfn "[post-prelude-builtin-probe] gtBefore=0x%X gtAfter=0x%X result=0x%X global=0x%X"
+                gtBeforePrelude gtAfterBuiltinProbe (uint64 builtinProbeResult.Bits) (uint64 builtinProbeGlobal)
+            let userProbeFunc =
+                compileWithFunctions jit "(function(g){ g.__compile_with_functions_probe = 1; return typeof g + ':' + typeof g.__compile_with_functions_probe + ':' + typeof g['__compile_with_functions_probe'] + ':' + typeof __compile_with_functions_probe; })(this)"
+            let userProbeResult = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap userProbeFunc))
+            let userProbeGlobal = Js.Runtime.NetRuntime.getGlobalProperty "__compile_with_functions_probe"
+            let gtAfterUserProbe = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+            let userProbeDesc =
+                if userProbeResult.IsString then Js.Runtime.NetRuntime.valueToString userProbeResult
+                else sprintf "0x%X" (uint64 userProbeResult.Bits)
+            eprintfn "[post-prelude-builtin-probe] desc=%s" builtinProbeDesc
+            eprintfn "[post-prelude-user-probe] gtAfter=0x%X result=0x%X global=0x%X"
+                gtAfterUserProbe (uint64 userProbeResult.Bits) (uint64 userProbeGlobal)
+            eprintfn "[post-prelude-user-probe] desc=%s" userProbeDesc
+            Js.Runtime.NetRuntime.setGlobalProperty "__managed_global_probe" 1L
+            let managedProbeFunc = compileWithFunctions jit "typeof __managed_global_probe + ':' + typeof globalThis.__managed_global_probe + ':' + typeof this.__managed_global_probe"
+            let managedProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap managedProbeFunc))
+            let managedProbeDesc =
+                if managedProbe.IsString then Js.Runtime.NetRuntime.valueToString managedProbe
+                else sprintf "0x%X" (uint64 managedProbe.Bits)
+            let managedProbeGlobal = Js.Runtime.NetRuntime.getGlobalProperty "__managed_global_probe"
+            eprintfn "[post-prelude-managed-probe] desc=%s global=0x%X"
+                managedProbeDesc (uint64 managedProbeGlobal)
+            let crossUnitProbeFunc = compileWithFunctions jit "typeof __compile_with_functions_probe + ':' + typeof __builtin_access_probe + ':' + typeof Object"
+            let crossUnitProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap crossUnitProbeFunc))
+            let crossUnitDesc =
+                if crossUnitProbe.IsString then Js.Runtime.NetRuntime.valueToString crossUnitProbe
+                else sprintf "0x%X" (uint64 crossUnitProbe.Bits)
+            eprintfn "[post-prelude-cross-unit-probe] %s" crossUnitDesc
         // Register globalStore as GC roots so prelude globals survive collection
         Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
         // Capture TypeErrorUndefined value for throw instrumentation
@@ -149,6 +293,16 @@ let ensureJitInitialized() =
         checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
         checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
         checkpointSaved <- true
+        resetForNavigation()
+        let resetProbeDesc =
+            match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
+            | "1" -> "<skipped under JSIR>"
+            | _ ->
+                let resetProbeFunc = compileWithFunctions jit "typeof Object + ':' + (typeof globalThis !== 'undefined' ? typeof globalThis.Object : 'no-global')"
+                let resetProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap resetProbeFunc))
+                if resetProbe.IsString then Js.Runtime.NetRuntime.valueToString resetProbe
+                else sprintf "0x%X" (uint64 resetProbe.Bits)
+        eprintfn "[post-checkpoint-reset-probe] %s" resetProbeDesc
 
         globalTestJit <- Some jit
         jit
@@ -160,7 +314,7 @@ let run (code: string) : JsValue =
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = runWithHeap func
+    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "builtin-access len=%d" code.Length) func
     let abortFT = Js.IR.LowCodeGen.getIcAbortFallthroughCount()
     let throwCount = Js.IR.LowCodeGen.throwCallbackCount
     if abortFT > 0L || throwCount > 0 then
@@ -174,7 +328,7 @@ let runModule (entryPath: string) : JsValue =
     let func = Js.Compile.Compile.compileModuleFile jit entryPath
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = runWithHeap func
+    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
     JsValue.FromBits(int32 result)
 
 /// Run a pre-resolved module graph (for browser-side URL-based modules).
@@ -183,28 +337,46 @@ let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsVa
     let func = Js.Compile.Compile.compileModuleGraph jit modules
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = runWithHeap func
+    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
     JsValue.FromBits(int32 result)
 
 /// Run JS code with builtin-call rewrite enabled.
 /// Used by privileged runtime shims that intentionally call $builtins.
 let runWithBuiltinAccess (code: string) : JsValue =
     let jit = ensureJitInitialized()
-    let func = compileWithBuiltinAccess jit code
+    let func =
+        if code.Length <= 8192 then
+            match builtinAccessSnippetCache.TryGetValue(code) with
+            | true, cached -> cached
+            | _ ->
+                let compiled = compileWithBuiltinAccess jit code
+                builtinAccessSnippetCache.[code] <- compiled
+                compiled
+        else
+            compileWithBuiltinAccess jit code
     // Ensure shape table has room for runtime shape allocation.
     // The bridge prelude can create ~700 shapes at runtime; use generous buffer.
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = runWithHeap func
+    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "builtin-access len=%d" code.Length) func
     JsValue.FromBits(int32 result)
 
 /// Run a page script (no $builtin rewriting, safe for user code with $ variables).
 let runPageScript (code: string) : JsValue =
     let jit = ensureJitInitialized()
-    let func = compilePageScript jit code
+    let func =
+        if code.Length <= 8192 then
+            match pageSnippetCache.TryGetValue(code) with
+            | true, cached -> cached
+            | _ ->
+                let compiled = compilePageScript jit code
+                pageSnippetCache.[code] <- compiled
+                compiled
+        else
+            compilePageScript jit code
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = runWithHeap func
+    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "page-script len=%d" code.Length) func
     JsValue.FromBits(int32 result)
 
 /// Run the bridge prelude (compiled once, cached, re-executed on each navigation).
@@ -212,17 +384,49 @@ let runPageScript (code: string) : JsValue =
 /// Accepts a list of JS sections that are compiled independently for speed.
 let runBridgePrelude (sections: string list) : JsValue =
     let jit = ensureJitInitialized()
-    Js.Runtime.NetRuntime.syncGlobalStoreToGlobalThis()
+    if Js.Runtime.NetRuntime.hasGlobal "Object" then
+        Js.Runtime.NetRuntime.syncGlobalStoreToGlobalThis()
+    let debugBrowser = browserDebugEnabled()
+    if debugBrowser then
+        let preProbe =
+            runPageScript """
+try {
+  "to=" + (typeof Object) +
+  " two=" + ((typeof window !== "undefined" && window) ? typeof window.Object : "no-window") +
+  " tgo=" + (typeof globalThis !== "undefined" ? typeof globalThis.Object : "no-global") +
+  " tdocp=" + (typeof __bridgeDocumentProto);
+} catch (e) {
+  "ERR:" + (e && e.message ? e.message : e);
+}
+"""
+        let preProbeDesc =
+            if preProbe.IsUndefined then "undefined"
+            elif preProbe.IsString then Js.Runtime.NetRuntime.valueToString preProbe
+            else sprintf "bits=0x%X" (uint64 preProbe.Bits)
+        let preStoreObject = Js.Runtime.NetRuntime.tryGetGlobal "Object"
+        let preStoreDesc =
+            match preStoreObject with
+            | Some bits ->
+                let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+                if v.IsFunction then "function"
+                elif v.IsObject then "object"
+                elif v.IsUndefined then "undefined"
+                else sprintf "bits=0x%X" (uint64 bits)
+            | None -> "<none>"
+        eprintfn "[bridge-prelude-run] pre-probe %s store.Object=%s" preProbeDesc preStoreDesc
     let funcs =
-        match cachedBridgePrelude with
-        | Some cached -> cached
-        | None ->
+        let optimizingBridge = System.Environment.GetEnvironmentVariable("BRIDGE_PRELUDE_OPTIMIZING") = "1"
+        let baselineBridge = not optimizingBridge
+        let mode = if baselineBridge then "baseline" else "optimizing"
+        match cachedBridgePrelude, cachedBridgePreludeMode with
+        | Some cached, Some cachedMode when cachedMode = mode -> cached
+        | None, _
+        | _, None ->
             let sw = System.Diagnostics.Stopwatch.StartNew()
             let totalChars = sections |> List.sumBy (fun s -> s.Length)
-            eprintfn "[bridge-prelude] compiling %d sections (%d chars)..." sections.Length totalChars
-            // Bridge prelude always uses optimizing pipeline (baseline has bridge bugs)
+            eprintfn "[bridge-prelude] compiling %d sections (%d chars, mode=%s)..." sections.Length totalChars mode
             let savedBaseline = Js.Compile.Compile.useBaselineJIT
-            Js.Compile.Compile.useBaselineJIT <- false
+            Js.Compile.Compile.useBaselineJIT <- baselineBridge
             let compiled =
                 sections |> List.mapi (fun i section ->
                     let sw2 = System.Diagnostics.Stopwatch.StartNew()
@@ -232,21 +436,43 @@ let runBridgePrelude (sections: string list) : JsValue =
             Js.Compile.Compile.useBaselineJIT <- savedBaseline
             eprintfn "[bridge-prelude] all sections compiled in %dms" sw.ElapsedMilliseconds
             cachedBridgePrelude <- Some compiled
+            cachedBridgePreludeMode <- Some mode
+            compiled
+        | Some _, _ ->
+            cachedBridgePrelude <- None
+            cachedBridgePreludeMode <- None
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+            let totalChars = sections |> List.sumBy (fun s -> s.Length)
+            eprintfn "[bridge-prelude] recompiling %d sections (%d chars, mode=%s)..." sections.Length totalChars mode
+            let savedBaseline = Js.Compile.Compile.useBaselineJIT
+            Js.Compile.Compile.useBaselineJIT <- baselineBridge
+            let compiled =
+                sections |> List.mapi (fun i section ->
+                    let sw2 = System.Diagnostics.Stopwatch.StartNew()
+                    let c = compileWithBuiltinAccess jit section
+                    eprintfn "[bridge-prelude] section %d/%d: %d chars in %dms" (i+1) sections.Length section.Length sw2.ElapsedMilliseconds
+                    c)
+            Js.Compile.Compile.useBaselineJIT <- savedBaseline
+            eprintfn "[bridge-prelude] all sections compiled in %dms" sw.ElapsedMilliseconds
+            cachedBridgePrelude <- Some compiled
+            cachedBridgePreludeMode <- Some mode
             compiled
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let mutable lastResult = 0L
     for i, func in funcs |> List.indexed do
-        let twuBefore = Js.IR.LowCodeGen.getThrowWithUnwindCount()
-        let abortBefore = Js.IR.LowCodeGen.typeErrorAbortCount
-        eprintfn "[bridge-prelude-run] section %d/%d start" (i + 1) funcs.Length
+        let twuBefore = if debugBrowser then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
+        let abortBefore = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
+        if debugBrowser then
+            eprintfn "[bridge-prelude-run] section %d/%d start" (i + 1) funcs.Length
         lastResult <- runWithHeap func
-        let twuAfter = Js.IR.LowCodeGen.getThrowWithUnwindCount()
-        let abortAfter = Js.IR.LowCodeGen.typeErrorAbortCount
-        eprintfn "[bridge-prelude-run] section %d/%d done result=0x%X twuDelta=%d abortDelta=%d"
-            (i + 1) funcs.Length (uint64 lastResult) (twuAfter - twuBefore) (abortAfter - abortBefore)
-        if twuAfter > twuBefore then
+        let twuAfter = if debugBrowser then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
+        let abortAfter = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
+        if debugBrowser then
+            eprintfn "[bridge-prelude-run] section %d/%d done result=0x%X twuDelta=%d abortDelta=%d"
+                (i + 1) funcs.Length (uint64 lastResult) (twuAfter - twuBefore) (abortAfter - abortBefore)
+        if debugBrowser && twuAfter > twuBefore then
             let lastValue = Js.IR.LowCodeGen.getThrowWithUnwindLastValue()
             let lastIp = Js.IR.LowCodeGen.getThrowWithUnwindLastIP()
             let lastSite = Js.IR.LowCodeGen.getThrowWithUnwindLastSiteId()
@@ -254,6 +480,63 @@ let runBridgePrelude (sections: string list) : JsValue =
             let tookAbort = Js.IR.LowCodeGen.getThrowWithUnwindTookAbort()
             eprintfn "[bridge-prelude-run] section %d/%d twu lastValue=0x%X lastIP=0x%X lastSite=%d lastChain=0x%X tookAbort=%d"
                 (i + 1) funcs.Length (uint64 lastValue) (uint64 lastIp) lastSite (uint64 lastChain) tookAbort
+        if debugBrowser then
+            let probe =
+                runPageScript """
+try {
+  "tw=" + (typeof window) +
+  " td=" + (typeof document) +
+  " tgd=" + (typeof globalThis !== "undefined" ? typeof globalThis.document : "no-global") +
+  " to=" + (typeof Object) +
+  " toc=" + ((typeof Object !== "undefined" && Object) ? typeof Object.create : "no-Object") +
+  " two=" + ((typeof window !== "undefined" && window) ? typeof window.Object : "no-window") +
+  " tgo=" + (typeof globalThis !== "undefined" ? typeof globalThis.Object : "no-global") +
+  " tevt=" + (typeof __bridgeEventTargetProto) +
+  " tdocp=" + (typeof __bridgeDocumentProto) +
+  " tds=" + (typeof __bridge_doc_stage !== "undefined" ? __bridge_doc_stage : "no-stage");
+} catch (e) {
+  "ERR:" + (e && e.message ? e.message : e);
+}
+"""
+            let probeDesc =
+                if probe.IsUndefined then "undefined"
+                elif probe.IsString then Js.Runtime.NetRuntime.valueToString probe
+                else sprintf "bits=0x%X" (uint64 probe.Bits)
+            eprintfn "[bridge-prelude-run] section %d/%d probe %s" (i + 1) funcs.Length probeDesc
+        if debugBrowser && i + 1 = 9 then
+            let describeBits (bits: int64) =
+                let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+                if v.IsUndefined then "undefined"
+                elif v.IsNull then "null"
+                elif v.IsFunction then "function"
+                elif v.IsString then "string"
+                elif v.IsArray then "array"
+                elif v.IsObject then "object"
+                elif v.IsDouble then "double"
+                elif v.IsInt32 then "int32"
+                else sprintf "bits=0x%X" (uint64 bits)
+            let gtObject = Js.Runtime.NetRuntime.getGlobalProperty "Object"
+            let gtWindow = Js.Runtime.NetRuntime.getGlobalProperty "window"
+            let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
+            let gsObject = Js.Runtime.NetRuntime.tryGetGlobal "Object"
+            let gsWindow = Js.Runtime.NetRuntime.tryGetGlobal "window"
+            let gsDocument = Js.Runtime.NetRuntime.tryGetGlobal "document"
+            let describeOpt = function | Some bits -> describeBits bits | None -> "<none>"
+            eprintfn "[bridge-prelude-run] section %d/%d managed-global live:Object=%s window=%s document=%s store:Object=%s window=%s document=%s"
+                (i + 1) funcs.Length
+                (describeBits gtObject) (describeBits gtWindow) (describeBits gtDocument)
+                (describeOpt gsObject) (describeOpt gsWindow) (describeOpt gsDocument)
+            let probeDesc (v: JsValue) =
+                if v.IsUndefined then "undefined"
+                elif v.IsString then Js.Runtime.NetRuntime.valueToString v
+                else sprintf "bits=0x%X" (uint64 v.Bits)
+            let createProbe1 = runPageScript """try { "tdocp=" + (typeof __bridgeDocumentProto) + " to=" + (typeof Object) + " two=" + ((typeof window !== "undefined" && window) ? typeof window.Object : "no-window") + " tgo=" + (typeof globalThis !== "undefined" ? typeof globalThis.Object : "no-global") + " tbuiltin=" + (typeof $obj_create); } catch (e) { "ERR1:" + (e && e.name ? e.name + ":" : "") + (e && e.message ? e.message : e); }"""
+            let createProbe2 = runPageScript """try { (typeof $obj_create(__bridgeDocumentProto)); } catch (e) { "ERR2:" + (e && e.name ? e.name + ":" : "") + (e && e.message ? e.message : e); }"""
+            let createProbe3 = runPageScript """try { var x = Object.create(__bridgeDocumentProto); "wrap:" + (typeof x); } catch (e) { "ERR3:" + (e && e.name ? e.name + ":" : "") + (e && e.message ? e.message : e); }"""
+            eprintfn "[bridge-prelude-run] section %d/%d create-probe1 %s" (i + 1) funcs.Length (probeDesc createProbe1)
+            eprintfn "[bridge-prelude-run] section %d/%d create-probe2 %s" (i + 1) funcs.Length (probeDesc createProbe2)
+            eprintfn "[bridge-prelude-run] section %d/%d create-probe3 %s" (i + 1) funcs.Length (probeDesc createProbe3)
+    Js.Runtime.NetRuntime.syncMissingGlobalStoreToGlobalThis()
     JsValue.FromBits(int32 lastResult)
 
 let private safeTopLevelDisplay (v: JsValue) : string option =

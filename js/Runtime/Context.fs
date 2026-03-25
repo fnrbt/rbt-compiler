@@ -3,6 +3,7 @@
 module Js.Runtime.Context
 
 open System.Runtime.InteropServices
+open Js.QuoteLang.TypedPtr
 
 // ============================================================================
 // Type Aliases for Clarity
@@ -48,15 +49,82 @@ type ShapeHeader =
 /// Maximum properties per shape (for fixed-size allocation, legacy)
 let MaxPropsPerShape = 32
 
-/// Maximum usable property descriptors per shape block (before link slot)
-/// Block layout: 16-byte header + 255 descriptors; last descriptor slot is reserved as overflow link.
-let MaxPropsPerBlock = 254
+/// Size of each shape block in bytes.
+/// 1KB is large enough for common small shapes while avoiding the old 4KB-per-shape waste.
+let ShapeBlockSize = 1024
 
-/// Size of each shape block in bytes: 16-byte header + 255 PropDescriptor slots (255 x 16 = 4080)
-let ShapeBlockSize = 4096
+/// Total descriptor slots that fit after the fixed header.
+let ShapeDescriptorSlotsPerBlock =
+    (ShapeBlockSize - Marshal.SizeOf<ShapeHeader>()) / Marshal.SizeOf<PropDescriptor>()
 
-/// Size of shape descriptor in bytes: one shape block
+/// Maximum usable property descriptors per shape block (before link slot).
+/// The last slot is reserved as the overflow-link sentinel for multi-block shapes.
+let MaxPropsPerBlock = ShapeDescriptorSlotsPerBlock - 1
+
+/// Size of shape descriptor in bytes: one shape block.
 let ShapeDescriptorSize = ShapeBlockSize
+
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type ShapeOverflowLink =
+    val mutable NextBlockAddr: int64
+
+[<Struct>]
+type ShapeProp =
+    val Ptr: Ptr<PropDescriptor>
+    new(ptr) = { Ptr = ptr }
+    member x.NameHashPtr = x.Ptr.field(fun d -> d.NameHash)
+    member x.SlotIndexPtr = x.Ptr.field(fun d -> d.SlotIndex)
+    member x.NameStrPtr = x.Ptr.field(fun d -> d.NameStr)
+    member x.NameHash = x.NameHashPtr.load()
+    member x.SlotIndex = x.SlotIndexPtr.load()
+    member x.NameStr = x.NameStrPtr.load()
+    member x.WriteNameHash(v) = x.NameHashPtr.store(v)
+    member x.WriteSlotIndex(v) = x.SlotIndexPtr.store(v)
+    member x.WriteNameStr(v) = x.NameStrPtr.store(v)
+
+[<Struct>]
+type ShapeBlock =
+    val HeaderPtr: Ptr<ShapeHeader>
+    new(headerPtr) = { HeaderPtr = headerPtr }
+    member x.RawAddr = x.HeaderPtr.raw
+    member x.RawNative = nativeint x.RawAddr
+    member x.PropCountPtr = x.HeaderPtr.field(fun h -> h.PropCount)
+    member x.ObjectSizePtr = x.HeaderPtr.field(fun h -> h.ObjectSize)
+    member x.FlagsPtr = x.HeaderPtr.field(fun h -> h.Flags)
+    member x.ValidityCellIdxPtr = x.HeaderPtr.field(fun h -> h.ValidityCellIdx)
+    member x.PropCount = x.PropCountPtr.load()
+    member x.ObjectSize = x.ObjectSizePtr.load()
+    member x.Flags = x.FlagsPtr.load()
+    member x.ValidityCellIdx = x.ValidityCellIdxPtr.load()
+    member x.WritePropCount(v) = x.PropCountPtr.store(v)
+    member x.WriteObjectSize(v) = x.ObjectSizePtr.store(v)
+    member x.WriteFlags(v) = x.FlagsPtr.store(v)
+    member x.WriteValidityCellIdx(v) = x.ValidityCellIdxPtr.store(v)
+    member x.DescriptorBase =
+        x.HeaderPtr.byteOffset(int64 (Marshal.SizeOf<ShapeHeader>())).cast<PropDescriptor>()
+    member x.Prop(slotIndex: int) =
+        ShapeProp(x.DescriptorBase.byteOffset(int64 slotIndex * int64 (Marshal.SizeOf<PropDescriptor>())))
+    member x.LinkPtr =
+        x.HeaderPtr
+            .byteOffset(
+                int64 (Marshal.SizeOf<ShapeHeader>())
+                + int64 MaxPropsPerBlock * int64 (Marshal.SizeOf<PropDescriptor>()))
+            .cast<ShapeOverflowLink>()
+            .field(fun link -> link.NextBlockAddr)
+    member x.NextBlockAddr = x.LinkPtr.load()
+    member x.WriteNextBlockAddr(v) = x.LinkPtr.store(v)
+    member x.NextBlock =
+        let next = x.NextBlockAddr
+        if next = 0L then None else Some(ShapeBlock(ptr<ShapeHeader> next))
+    member x.SetNextBlock(nextBlock: ShapeBlock) =
+        x.WriteNextBlockAddr(nextBlock.RawAddr)
+
+[<Struct>]
+type ShapeTable =
+    val BaseAddr: int64
+    new(baseAddr) = { BaseAddr = baseAddr }
+    member x.Block(tableIndex: int64) =
+        ShapeBlock(ptr<ShapeHeader>(x.BaseAddr + tableIndex * int64 ShapeDescriptorSize))
 
 // ============================================================================
 // Runtime Context (native memory layout)
