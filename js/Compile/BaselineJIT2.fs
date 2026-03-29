@@ -279,6 +279,7 @@ type BrowserHostContext = {
     Globals: IDictionary<string, ExecValue>
     HostRegistry: HostObjectRegistry<ExecValue>
     ScriptBindings: Dictionary<string, ExecValue>
+    BaseGlobals: Dictionary<string, ExecValue>
 }
 
 let makeBrowserHostContext () : BrowserHostContext =
@@ -434,14 +435,31 @@ let makeBrowserHostContext () : BrowserHostContext =
     globals["window"] <- windowValue
     globals["self"] <- windowValue
     globals["globalThis"] <- windowValue
+    let baseGlobals = Dictionary<string, ExecValue>(globals)
     {
         Globals = (globals :> IDictionary<string, ExecValue>)
         HostRegistry = hostRegistry
         ScriptBindings = Dictionary<string, ExecValue>()
+        BaseGlobals = baseGlobals
     }
 
 let makeBrowserGlobals () : IDictionary<string, ExecValue> =
     (makeBrowserHostContext ()).Globals
+
+let resetBrowserHostContext (ctx: BrowserHostContext) =
+    ctx.ScriptBindings.Clear()
+    ctx.HostRegistry.Clear()
+    match ctx.Globals with
+    | :? Dictionary<string, ExecValue> as globals ->
+        let toRemove =
+            globals.Keys
+            |> Seq.filter (fun key -> not (ctx.BaseGlobals.ContainsKey key))
+            |> Seq.toArray
+        for key in toRemove do
+            globals.Remove key |> ignore
+        for KeyValue(key, value) in ctx.BaseGlobals do
+            globals.[key] <- value
+    | _ -> unsupportedExec "BrowserHostContext.Globals must be backed by Dictionary<string, ExecValue>"
 
 let private bindFunctionSelf (fn: FunctionDef) (closure: ExecValue) (callFrame: ExecFrame) =
     fn.Scope.Slots
