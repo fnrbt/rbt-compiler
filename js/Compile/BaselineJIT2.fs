@@ -456,6 +456,12 @@ and private callClosure (state: ExecState) (closure: ExecClosure) (thisValue: Ex
     | ControlBreak label -> unsupportedExec "function break escaped with label %A" label
     | ControlContinue label -> unsupportedExec "function continue escaped with label %A" label
 
+and private callValue (state: ExecState) (thisValue: ExecValue) (calleeValue: ExecValue) (argValues: ExecValue list) =
+    match calleeValue with
+    | EClosure closure -> callClosure state closure thisValue argValues
+    | ENativeFn fn -> fn.Call thisValue argValues
+    | _ -> unsupportedExec "attempted to call non-function value %s" (ExecValue.toDebugString calleeValue)
+
 and private evalExpr (state: ExecState) (frame: ExecFrame) = function
     | Literal Undefined -> EUndefined
     | Literal Null -> ENull
@@ -564,17 +570,11 @@ and private evalExpr (state: ExecState) (frame: ExecFrame) = function
         let calleeValue = evalExpr state frame callee
         let thisValue = evalExpr state frame thisArg
         let argValues = args |> List.map (evalExpr state frame)
-        match calleeValue with
-        | EClosure closure -> callClosure state closure thisValue argValues
-        | ENativeFn fn -> fn.Call thisValue argValues
-        | _ -> unsupportedExec "attempted method call on non-function value %s" (ExecValue.toDebugString calleeValue)
+        callValue state thisValue calleeValue argValues
     | Call(callee, None, args) ->
         let calleeValue = evalExpr state frame callee
         let argValues = args |> List.map (evalExpr state frame)
-        match calleeValue with
-        | EClosure closure -> callClosure state closure EUndefined argValues
-        | ENativeFn fn -> fn.Call EUndefined argValues
-        | _ -> unsupportedExec "attempted to call non-function value %s" (ExecValue.toDebugString calleeValue)
+        callValue state EUndefined calleeValue argValues
     | Construct(callee, args) ->
         let calleeValue = evalExpr state frame callee
         let argValues = args |> List.map (evalExpr state frame)
