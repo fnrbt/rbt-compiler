@@ -278,6 +278,7 @@ let private writePropValue (objValue: ExecValue) (key: string) (value: ExecValue
 type BrowserHostContext = {
     Globals: IDictionary<string, ExecValue>
     HostRegistry: HostObjectRegistry<ExecValue>
+    ScriptBindings: Dictionary<string, ExecValue>
 }
 
 let makeBrowserHostContext () : BrowserHostContext =
@@ -436,6 +437,7 @@ let makeBrowserHostContext () : BrowserHostContext =
     {
         Globals = (globals :> IDictionary<string, ExecValue>)
         HostRegistry = hostRegistry
+        ScriptBindings = Dictionary<string, ExecValue>()
     }
 
 let makeBrowserGlobals () : IDictionary<string, ExecValue> =
@@ -778,7 +780,37 @@ let evalSourceTextWithBrowserGlobals (source: string) : string * (string * strin
     ExecValue.toDebugString value, globalsOut
 
 let evalProgramWithHostContext (ctx: BrowserHostContext) (program: Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
-    evalProgram ctx.Globals program
+    match ctx.Globals with
+    | :? Dictionary<string, ExecValue> as globals ->
+        Js.Compile.BaselineValidate.validateProgram program
+        let state = { Globals = globals }
+        let topFrame = allocFrame program.TopScope None EUndefined
+        for (name, slot, _) in program.TopScope.Slots do
+            match ctx.ScriptBindings.TryGetValue name with
+            | true, value -> topFrame.Locals.[slot] <- value
+            | _ ->
+                match globals.TryGetValue name with
+                | true, value -> topFrame.Locals.[slot] <- value
+                | _ -> ()
+        let result, outGlobals : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+            match evalStmtList state topFrame program.Body with
+            | ControlReturn value -> value, (state.Globals :> IReadOnlyDictionary<string, ExecValue>)
+            | ControlNormal -> EUndefined, (state.Globals :> IReadOnlyDictionary<string, ExecValue>)
+            | ControlBreak label -> unsupportedExec "top-level break escaped with label %A" label
+            | ControlContinue label -> unsupportedExec "top-level continue escaped with label %A" label
+        for (name, slot, kind) in program.TopScope.Slots do
+            match kind with
+            | Parameter
+            | FunctionName -> ()
+            | Var ->
+                let value = topFrame.Locals.[slot]
+                ctx.ScriptBindings.[name] <- value
+                globals.[name] <- value
+            | Let
+            | Const
+            | Catch -> ctx.ScriptBindings.[name] <- topFrame.Locals.[slot]
+        result, outGlobals
+    | _ -> unsupportedExec "BrowserHostContext.Globals must be backed by Dictionary<string, ExecValue>"
 
 let evalProgramTextWithHostContext (ctx: BrowserHostContext) (program: Js.Lang.Ast.Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
     program |> lowerProgram |> evalProgramWithHostContext ctx
