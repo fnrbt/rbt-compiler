@@ -6,6 +6,7 @@ open Js.Compile.BaselineIR
 open Js.Lang.Parser
 open Js.Runtime.HostInterop
 open Js.Runtime.HostInteropRegistry
+open Js.Runtime.HostObjectRegistry
 
 /// Baseline-v2 entry point scaffold.
 /// Contract:
@@ -274,11 +275,15 @@ let private writePropValue (objValue: ExecValue) (key: string) (value: ExecValue
             unsupportedExec "property write on read-only native object %s.%s" (obj.Name |> Option.defaultValue "<anon>") key
     | _ -> unsupportedExec "property write on non-object value %s" (ExecValue.toDebugString objValue)
 
-let makeBrowserGlobals () : IDictionary<string, ExecValue> =
+type BrowserHostContext = {
+    Globals: IDictionary<string, ExecValue>
+    HostRegistry: HostObjectRegistry<ExecValue>
+}
+
+let makeBrowserHostContext () : BrowserHostContext =
     let hooks = getDomHooks ()
     let globals = Dictionary<string, ExecValue>()
-    let nodeCache = Dictionary<int, ExecValue>()
-    let nodeListCache = Dictionary<struct (int * string), ExecValue>()
+    let hostRegistry = HostObjectRegistry<ExecValue>()
     let mkNativeMethod name impl =
         ENativeFn {
             Name = Some name
@@ -286,13 +291,10 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
             Construct = None
         }
     let rec makeNodeList (ownerHandle: int) (selector: string) : ExecValue =
-        let cacheKey = struct (ownerHandle, selector)
-        match nodeListCache.TryGetValue cacheKey with
-        | true, value -> value
-        | _ ->
-            let value =
+        let hostRef = { Kind = sprintf "nodelist:%d:%s" ownerHandle selector; Id = 0L }
+        hostRegistry.GetOrAdd(hostRef, fun () ->
                 ENativeObj {
-                    Ref = { Kind = "nodelist"; Id = int64 (hash cacheKey) }
+                    Ref = hostRef
                     Name = Some (sprintf "nodelist(%d,%s)" ownerHandle selector)
                     Get = (fun key ->
                         match key, hooks.QuerySelectorAllNth with
@@ -325,16 +327,12 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
                             | None -> EUndefined
                         | _ -> EUndefined)
                     Set = None
-                }
-            nodeListCache.[cacheKey] <- value
-            value
+                })
     and wrapNode (handle: int) : ExecValue =
-        match nodeCache.TryGetValue handle with
-        | true, value -> value
-        | _ ->
-            let nodeValue =
+        let hostRef = { Kind = "node"; Id = int64 handle }
+        hostRegistry.GetOrAdd(hostRef, fun () ->
                 ENativeObj {
-                    Ref = { Kind = "node"; Id = int64 handle }
+                    Ref = hostRef
                     Name = Some (sprintf "node#%d" handle)
                     Get = (fun key ->
                         match key with
@@ -379,9 +377,7 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
                         match key, hooks.SetTextContent with
                         | "textContent", Some setter -> setter handle (ExecValue.toString value) |> ignore
                         | _ -> ())
-                }
-            nodeCache.[handle] <- nodeValue
-            nodeValue
+                })
     let rec makeDocument () =
         ENativeObj {
             Ref = { Kind = "document"; Id = 1L }
@@ -437,7 +433,13 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
     globals["window"] <- windowValue
     globals["self"] <- windowValue
     globals["globalThis"] <- windowValue
-    globals :> IDictionary<string, ExecValue>
+    {
+        Globals = (globals :> IDictionary<string, ExecValue>)
+        HostRegistry = hostRegistry
+    }
+
+let makeBrowserGlobals () : IDictionary<string, ExecValue> =
+    (makeBrowserHostContext ()).Globals
 
 let private bindFunctionSelf (fn: FunctionDef) (closure: ExecValue) (callFrame: ExecFrame) =
     fn.Scope.Slots
@@ -768,6 +770,21 @@ let evalProgramTextWithBrowserGlobals (program: Js.Lang.Ast.Program) : ExecValue
 
 let evalSourceTextWithBrowserGlobals (source: string) : string * (string * string) list =
     let value, globals = source |> parse |> evalProgramTextWithBrowserGlobals
+    let globalsOut =
+        globals
+        |> Seq.map (fun kv -> kv.Key, ExecValue.toDebugString kv.Value)
+        |> Seq.sortBy fst
+        |> Seq.toList
+    ExecValue.toDebugString value, globalsOut
+
+let evalProgramWithHostContext (ctx: BrowserHostContext) (program: Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+    evalProgram ctx.Globals program
+
+let evalProgramTextWithHostContext (ctx: BrowserHostContext) (program: Js.Lang.Ast.Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+    program |> lowerProgram |> evalProgramWithHostContext ctx
+
+let evalSourceTextWithHostContext (ctx: BrowserHostContext) (source: string) : string * (string * string) list =
+    let value, globals = source |> parse |> evalProgramTextWithHostContext ctx
     let globalsOut =
         globals
         |> Seq.map (fun kv -> kv.Key, ExecValue.toDebugString kv.Value)
