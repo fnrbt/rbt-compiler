@@ -1018,7 +1018,13 @@ let private resolvePrototypeTarget = function
     | ObjectPrototype -> readCtx64 (int ContextOffsets.ObjectProtoAddr)
     | ArrayPrototype -> readCtx64 (int ContextOffsets.ArrayProtoAddr)
     | FunctionPrototype -> readCtx64 (int ContextOffsets.FunctionProtoAddr)
-    | GlobalBinding name -> NetRuntime.getGlobalProperty name
+    | GlobalBinding name ->
+        let live = NetRuntime.getGlobalProperty name
+        if live <> int64 Js.Value.Tagged.jsUndefined && live <> 0L then live
+        else
+            match NetRuntime.tryGetGlobal name with
+            | Some bits -> bits
+            | None -> live
 
 type PrototypeDslBuilder() =
     member _.Yield(()) : PrototypeDirective list = []
@@ -1076,7 +1082,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "Object.prototype"
             Prototype = None
-            SlotCapacity = Some 16
+            SlotCapacity = Some 64
             Properties = []
         }
     publishContext ContextOffsets.ObjectProtoAddr objectProto
@@ -1086,7 +1092,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "Function.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 64
             Properties = []
         }
     publishContext ContextOffsets.FunctionProtoAddr functionProto
@@ -1096,7 +1102,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "Array.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 64
             Properties = []
         }
     publishContext ContextOffsets.ArrayProtoAddr arrayProto
@@ -1106,7 +1112,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "String.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 64
             Properties = []
         }
     publishContext ContextOffsets.StringProtoAddr stringProto
@@ -1116,7 +1122,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "Number.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 32
             Properties = []
         }
     publishContext ContextOffsets.NumberProtoAddr numberProto
@@ -1126,7 +1132,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "Boolean.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 32
             Properties = []
         }
     publishContext ContextOffsets.BooleanProtoAddr booleanProto
@@ -1136,7 +1142,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "RegExp.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 32
             Properties = []
         }
     publishContext ContextOffsets.RegExpProtoAddr regexpProto
@@ -1146,7 +1152,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         definePrototypeRaw {
             DebugName = Some "Date.prototype"
             Prototype = Some objectProto
-            SlotCapacity = Some 16
+            SlotCapacity = Some 48
             Properties = []
         }
     publishGlobal "__DateProto" dateProto
@@ -1207,6 +1213,34 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "__dynCompileNative" (defineBuiltinFunctionValue1 jit "dyn_compile")
     publishGlobal "__regexCompile" (defineBuiltinFunctionValue2 jit "regex_compile")
     publishGlobal "__dateNowNative" (defineBuiltinFunctionValue0 jit "date_now")
+    publishGlobal "__isRegex" (defineBuiltinFunctionValue1 jit "is_regex")
+    publishGlobal "__regexIsGlobal" (defineBuiltinFunctionValue1 jit "regex_is_global")
+    publishGlobal "__regexGetLastIndex" (defineBuiltinFunctionValue1 jit "regex_get_last_index")
+    publishGlobal "__regexSetLastIndex" (defineBuiltinFunctionValue2 jit "regex_set_last_index")
+    publishGlobal "__regexExecFrom" (defineBuiltinFunctionValue3 jit "regex_exec_from")
+    publishGlobal "__strSearchRegex" (defineBuiltinFunctionValue2 jit "str_search_re")
+    publishGlobal "__strMatchRegex" (defineBuiltinFunctionValue2 jit "str_match_re")
+    publishGlobal "__toStringNative" (defineBuiltinFunctionValue1 jit "to_string")
+    publishGlobal "__strCharAt" (defineBuiltinFunctionValue2 jit "method_str_charAt")
+    publishGlobal "__strCharCodeAt" (defineBuiltinFunctionValue2 jit "method_str_charCodeAt")
+    publishGlobal "__strSubstring" (defineBuiltinFunctionValue3 jit "method_str_substring")
+    publishGlobal "__strSubstr" (defineBuiltinFunctionValue3 jit "method_str_substr")
+    publishGlobal "__strSlice" (defineBuiltinFunctionValue3 jit "method_str_slice")
+    publishGlobal "__strIndexOf" (defineBuiltinFunctionValue3 jit "method_str_indexOf")
+    publishGlobal "__strLastIndexOf" (defineBuiltinFunctionValue2 jit "method_str_lastIndexOf")
+    publishGlobal "__strToUpperCase" (defineBuiltinFunctionValue1 jit "method_str_toUpperCase")
+    publishGlobal "__strToLowerCase" (defineBuiltinFunctionValue1 jit "method_str_toLowerCase")
+    publishGlobal "__strTrim" (defineBuiltinFunctionValue1 jit "method_str_trim")
+    publishGlobal "__strTrimStart" (defineBuiltinFunctionValue1 jit "method_str_trimStart")
+    publishGlobal "__strTrimEnd" (defineBuiltinFunctionValue1 jit "method_str_trimEnd")
+    publishGlobal "__strStartsWith" (defineBuiltinFunctionValue2 jit "method_str_startsWith")
+    publishGlobal "__strEndsWith" (defineBuiltinFunctionValue2 jit "method_str_endsWith")
+    publishGlobal "__strIncludes" (defineBuiltinFunctionValue2 jit "method_str_includes")
+    publishGlobal "__strRepeat" (defineBuiltinFunctionValue2 jit "method_str_repeat")
+    publishGlobal "__strPadStart" (defineBuiltinFunctionValue3 jit "method_str_padStart")
+    publishGlobal "__strPadEnd" (defineBuiltinFunctionValue3 jit "method_str_padEnd")
+    publishGlobal "__strReplace" (defineBuiltinFunctionValue3 jit "method_str_replace")
+    publishGlobal "__strSplit" (defineBuiltinFunctionValue2 jit "method_str_split")
     publishGlobal "__parseIntNative" (defineBuiltinFunctionValue1 jit "parseInt")
     publishGlobal "__parseIntRadixNative" (defineBuiltinFunctionValue2 jit "parseInt_radix")
     publishGlobal "__numberIsNaNNative" (defineBuiltinFunctionValue1 jit "number_isNaN")
@@ -1274,10 +1308,29 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         let bits = resolvePrototypeTarget (GlobalBinding name)
         if bits <> 0L then setPrototypeBits bits functionProto
 
-    ignore (defineConstructorValueFromSource jit """((function() { var Map = function Map(entries) { this.__keys = []; this.__vals = []; this.size = 0; if (entries !== undefined && entries !== null) { for (var mi = 0; mi < entries.length; mi++) this.set(entries[mi][0], entries[mi][1]); } }; Map.prototype = {}; Map.prototype.set = function(key, value) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) { this.__vals[i] = value; return this; } i = i + 1; } this.__keys.push(key); this.__vals.push(value); this.size = this.__keys.length; return this; }; Map.prototype.get = function(key) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) return this.__vals[i]; i = i + 1; } return undefined; }; Map.prototype.has = function(key) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) return true; i = i + 1; } return false; }; Map.prototype.delete = function(key) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) { this.__keys.splice(i, 1); this.__vals.splice(i, 1); this.size = this.__keys.length; return true; } i = i + 1; } return false; }; Map.prototype.forEach = function(fn) { var i = 0; while (i < this.__keys.length) { fn(this.__vals[i], this.__keys[i], this); i = i + 1; } }; Map.prototype.entries = function() { var keys = this.__keys; var vals = this.__vals; var idx = 0; var iter = { next: function() { if (idx < keys.length) { var pair = [keys[idx], vals[idx]]; idx = idx + 1; return {value: pair, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Map.prototype[Symbol.iterator] = function() { return this.entries(); }; Map.prototype.keys = function() { var keys = this.__keys; var idx = 0; var iter = { next: function() { if (idx < keys.length) { var v = keys[idx]; idx = idx + 1; return {value: v, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Map.prototype.values = function() { var vals = this.__vals; var idx = 0; var iter = { next: function() { if (idx < vals.length) { var v = vals[idx]; idx = idx + 1; return {value: v, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Map.prototype.clear = function() { this.__keys = []; this.__vals = []; this.size = 0; }; var Set = function Set(items) { this.__items = []; this.size = 0; if (items !== undefined && items !== null) for (var si = 0; si < items.length; si++) this.add(items[si]); }; Set.prototype = {}; Set.prototype.add = function(value) { var i = 0; while (i < this.__items.length) { var item = this.__items[i]; if (item === value || (item !== item && value !== value)) return this; i = i + 1; } this.__items.push(value); this.size = this.__items.length; return this; }; Set.prototype.has = function(value) { var i = 0; while (i < this.__items.length) { var item = this.__items[i]; if (item === value || (item !== item && value !== value)) return true; i = i + 1; } return false; }; Set.prototype.delete = function(value) { var i = 0; while (i < this.__items.length) { var item = this.__items[i]; if (item === value || (item !== item && value !== value)) { this.__items.splice(i, 1); this.size = this.__items.length; return true; } i = i + 1; } return false; }; Set.prototype.forEach = function(fn) { var i = 0; while (i < this.__items.length) { fn(this.__items[i], this.__items[i], this); i = i + 1; } }; Set.prototype.values = function() { var items = this.__items; var idx = 0; var iter = { next: function() { if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: v, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Set.prototype.keys = function() { return this.values(); }; Set.prototype.entries = function() { var items = this.__items; var idx = 0; var iter = { next: function() { if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: [v, v], done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Set.prototype[Symbol.iterator] = function() { return this.values(); }; Set.prototype.clear = function() { this.__items = []; this.size = 0; }; var WeakMap = function WeakMap(entries) { this.__keys = []; this.__vals = []; if (entries) { for (var i = 0; i < entries.length; i++) this.set(entries[i][0], entries[i][1]); } }; WeakMap.prototype = {}; WeakMap.prototype.set = function(key, value) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) { this.__vals[i] = value; return this; } i = i + 1; } this.__keys.push(key); this.__vals.push(value); return this; }; WeakMap.prototype.get = function(key) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) return this.__vals[i]; i = i + 1; } return undefined; }; WeakMap.prototype.has = function(key) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) return true; i = i + 1; } return false; }; WeakMap.prototype.delete = function(key) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) { this.__keys.splice(i, 1); this.__vals.splice(i, 1); return true; } i = i + 1; } return false; }; var WeakSet = function WeakSet(entries) { this.__items = []; if (entries) { for (var i = 0; i < entries.length; i++) this.add(entries[i]); } }; WeakSet.prototype = {}; WeakSet.prototype.add = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value) return this; i = i + 1; } this.__items.push(value); return this; }; WeakSet.prototype.has = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value) return true; i = i + 1; } return false; }; WeakSet.prototype.delete = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value) { this.__items.splice(i, 1); return true; } i = i + 1; } return false; }; this.Map = Map; this.Set = Set; this.WeakMap = WeakMap; this.WeakSet = WeakSet; return Map; })())""")
-    for name in [ "Map"; "Set"; "WeakMap"; "WeakSet" ] do
-        let bits = resolvePrototypeTarget (GlobalBinding name)
-        if bits <> 0L then setPrototypeBits bits functionProto
+    let mapCtor =
+        defineConstructorValueFromSource jit "(function Map(entries) { this.__keys = []; this.__vals = []; this.size = 0; if (entries !== undefined && entries !== null) { for (var mi = 0; mi < entries.length; mi++) this.set(entries[mi][0], entries[mi][1]); } })"
+    publishGlobal "Map" mapCtor
+    setPrototypeBits mapCtor functionProto
+    ignore (defineMethodValueFromSource jit "((function(){ Map.prototype = {}; Map.prototype.set = function(key, value) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) { this.__vals[i] = value; return this; } i = i + 1; } this.__keys.push(key); this.__vals.push(value); this.size = this.__keys.length; return this; }; Map.prototype.get = function(key) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) return this.__vals[i]; i = i + 1; } return undefined; }; Map.prototype.has = function(key) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) return true; i = i + 1; } return false; }; Map.prototype.delete = function(key) { var i = 0; while (i < this.__keys.length) { var k = this.__keys[i]; if (k === key || (k !== k && key !== key)) { this.__keys.splice(i, 1); this.__vals.splice(i, 1); this.size = this.__keys.length; return true; } i = i + 1; } return false; }; Map.prototype.forEach = function(fn) { var i = 0; while (i < this.__keys.length) { fn(this.__vals[i], this.__keys[i], this); i = i + 1; } }; Map.prototype.entries = function() { var keys = this.__keys; var vals = this.__vals; var idx = 0; var iter = { next: function() { if (idx < keys.length) { var pair = [keys[idx], vals[idx]]; idx = idx + 1; return {value: pair, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Map.prototype[Symbol.iterator] = function() { return this.entries(); }; Map.prototype.keys = function() { var keys = this.__keys; var idx = 0; var iter = { next: function() { if (idx < keys.length) { var v = keys[idx]; idx = idx + 1; return {value: v, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Map.prototype.values = function() { var vals = this.__vals; var idx = 0; var iter = { next: function() { if (idx < vals.length) { var v = vals[idx]; idx = idx + 1; return {value: v, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Map.prototype.clear = function() { this.__keys = []; this.__vals = []; this.size = 0; }; return 0; })())")
+
+    let setCtor =
+        defineConstructorValueFromSource jit "(function Set(items) { this.__items = []; this.size = 0; if (items !== undefined && items !== null) for (var si = 0; si < items.length; si++) this.add(items[si]); })"
+    publishGlobal "Set" setCtor
+    setPrototypeBits setCtor functionProto
+    ignore (defineMethodValueFromSource jit "((function(){ Set.prototype = {}; Set.prototype.add = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value || (this.__items[i] !== this.__items[i] && value !== value)) return this; i = i + 1; } this.__items.push(value); this.size = this.__items.length; return this; }; Set.prototype.has = function(value) { var i = 0; while (i < this.__items.length) { var item = this.__items[i]; if (item === value || (item !== item && value !== value)) return true; i = i + 1; } return false; }; Set.prototype.delete = function(value) { var i = 0; while (i < this.__items.length) { var item = this.__items[i]; if (item === value || (item !== item && value !== value)) { this.__items.splice(i, 1); this.size = this.__items.length; return true; } i = i + 1; } return false; }; Set.prototype.forEach = function(fn) { var i = 0; while (i < this.__items.length) { fn(this.__items[i], this.__items[i], this); i = i + 1; } }; Set.prototype.values = function() { var items = this.__items; var idx = 0; var iter = { next: function() { if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: v, done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Set.prototype.keys = function() { return this.values(); }; Set.prototype.entries = function() { var items = this.__items; var idx = 0; var iter = { next: function() { if (idx < items.length) { var v = items[idx]; idx = idx + 1; return {value: [v, v], done: false}; } return {value: undefined, done: true}; } }; iter[Symbol.iterator] = function() { return iter; }; return iter; }; Set.prototype[Symbol.iterator] = function() { return this.values(); }; Set.prototype.clear = function() { this.__items = []; this.size = 0; }; return 0; })())")
+
+    let weakMapCtor =
+        defineConstructorValueFromSource jit "(function WeakMap(entries) { this.__keys = []; this.__vals = []; if (entries) { for (var i = 0; i < entries.length; i++) this.set(entries[i][0], entries[i][1]); } })"
+    publishGlobal "WeakMap" weakMapCtor
+    setPrototypeBits weakMapCtor functionProto
+    ignore (defineMethodValueFromSource jit "((function(){ WeakMap.prototype = {}; WeakMap.prototype.set = function(key, value) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) { this.__vals[i] = value; return this; } i = i + 1; } this.__keys.push(key); this.__vals.push(value); return this; }; WeakMap.prototype.get = function(key) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) return this.__vals[i]; i = i + 1; } return undefined; }; WeakMap.prototype.has = function(key) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) return true; i = i + 1; } return false; }; WeakMap.prototype.delete = function(key) { var i = 0; while (i < this.__keys.length) { if (this.__keys[i] === key) { this.__keys.splice(i, 1); this.__vals.splice(i, 1); return true; } i = i + 1; } return false; }; return 0; })())")
+
+    let weakSetCtor =
+        defineConstructorValueFromSource jit "(function WeakSet(entries) { this.__items = []; if (entries) { for (var i = 0; i < entries.length; i++) this.add(entries[i]); } })"
+    publishGlobal "WeakSet" weakSetCtor
+    setPrototypeBits weakSetCtor functionProto
+    ignore (defineMethodValueFromSource jit "((function(){ WeakSet.prototype = {}; WeakSet.prototype.add = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value) return this; i = i + 1; } this.__items.push(value); return this; }; WeakSet.prototype.has = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value) return true; i = i + 1; } return false; }; WeakSet.prototype.delete = function(value) { var i = 0; while (i < this.__items.length) { if (this.__items[i] === value) { this.__items.splice(i, 1); return true; } i = i + 1; } return false; }; return 0; })())")
 
     let proxyCtor =
         defineConstructorValueFromSource jit """((function() { var Proxy = function(target, handler) { if (target === undefined || target === null) throw new TypeError('Cannot create proxy with a non-object as target'); if (handler === undefined || handler === null) throw new TypeError('Cannot create proxy with a non-object as handler'); var getTrap = typeof handler.get === 'function' ? handler.get : function(t, p) { return t[p]; }; var setTrap = typeof handler.set === 'function' ? handler.set : function(t, p, v) { t[p] = v; return true; }; var hasTrap = typeof handler.has === 'function' ? handler.has : function(t, p) { return p in t; }; var proxy = __proxyCreateNative(target, handler, getTrap, setTrap, hasTrap); if (typeof handler.deleteProperty === 'function') __proxySetDeleteTrapNative(proxy, handler.deleteProperty); return proxy; }; return Proxy; })())"""
@@ -1312,6 +1365,15 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let jsInstanceOfFn =
         defineConstructorValueFromSource jit "(function(obj, ctor) { if (obj === null || obj === undefined) return false; var objType = typeof obj; if (objType !== 'object' && objType !== 'function') return false; if (ctor === null || ctor === undefined) return false; var ctorProto = ctor.prototype; if (ctorProto === null || ctorProto === undefined) return false; var cur = Object.getPrototypeOf(obj); while (cur !== null && cur !== undefined) { if (cur === ctorProto) return true; cur = Object.getPrototypeOf(cur); } return false; })"
     publishGlobal "__js_instanceof" jsInstanceOfFn
+    let jsInFn =
+        defineConstructorValueFromSource jit "(function(prop, obj) { return prop in obj; })"
+    publishGlobal "__js_in" jsInFn
+    let objDeleteByNameFn =
+        defineConstructorValueFromSource jit "(function(obj, name) { return delete obj[name]; })"
+    publishGlobal "__obj_delete_by_name" objDeleteByNameFn
+    let objDeleteByKeyFn =
+        defineConstructorValueFromSource jit "(function(obj, key) { return delete obj[key]; })"
+    publishGlobal "__obj_delete_by_key" objDeleteByKeyFn
 
     let forOfFn =
         defineConstructorValueFromSource jit "(function(iterable) { if (iterable === null || iterable === undefined) throw new TypeError('Cannot iterate over ' + iterable); if (Array.isArray(iterable)) return iterable; if (typeof iterable === 'string') { var chars = []; for (var si = 0; si < iterable.length; si++) chars.push(iterable[si]); return chars; } var iterFn = iterable[Symbol.iterator]; if (typeof iterFn === 'function') { var iter = iterFn.call(iterable); var result = []; var next = iter.next(); while (!next.done) { result.push(next.value); next = iter.next(); } return result; } if (typeof iterable.length === 'number') { var arr = []; for (var ai = 0; ai < iterable.length; ai++) arr.push(iterable[ai]); return arr; } throw new TypeError('object is not iterable'); })"
@@ -1333,7 +1395,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "Math" mathObj
 
     let forInKeysFn =
-        defineConstructorValueFromSource jit "(function(obj) { var keys = []; for (var k in obj) keys.push(k); return keys; })"
+        defineBuiltinFunctionValue1 jit "obj_keys_enum"
     publishGlobal "__forin_keys" forInKeysFn
 
     let dynamicImportFn =
@@ -1463,6 +1525,30 @@ let registerCorePrototypeOverrides () =
             fun p ->
                 p.NativeBuiltinMethod2("indexOf", "js_array_index_of")
                 p.NativeBuiltinMethod1("join", "method_arr_join")
+                p.SourceMethod(
+                    "forEach",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { if (useThis) callback.call(thisArg, self[i], i, self); else callback(self[i], i, self); } })")
+                p.SourceMethod(
+                    "map",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var result = new Array(len); var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { result[i] = useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self); } return result; })")
+                p.SourceMethod(
+                    "filter",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var result = []; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { var value = self[i]; if (useThis ? callback.call(thisArg, value, i, self) : callback(value, i, self)) result.push(value); } return result; })")
+                p.SourceMethod(
+                    "reduce",
+                    "(function(callback, initialValue) { var self = this; var len = self.length >>> 0; var i = 0; var acc; if (arguments.length > 1) acc = initialValue; else { while (i < len && !(i in self)) i++; if (i >= len) throw new TypeError('Reduce of empty array with no initial value'); acc = self[i++]; } while (i < len) { if (i in self) acc = callback(acc, self[i], i, self); i++; } return acc; })")
+                p.SourceMethod(
+                    "find",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { var value = self[i]; if (useThis ? callback.call(thisArg, value, i, self) : callback(value, i, self)) return value; } return undefined; })")
+                p.SourceMethod(
+                    "findIndex",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { if (useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self)) return i; } return -1; })")
+                p.SourceMethod(
+                    "every",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { if (!(useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self))) return false; } return true; })")
+                p.SourceMethod(
+                    "some",
+                    "(function(callback, thisArg) { var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) { if (useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self)) return true; } return false; })")
 
         definePrototype ObjectPrototype <|
             fun p ->
@@ -1486,6 +1572,9 @@ let registerCorePrototypeOverrides () =
         definePrototype FunctionPrototype <|
             fun p ->
                 p.CallMethod("call")
+                p.SourceMethod(
+                    "apply",
+                    "(function(thisArg, argsArray) { return __fnApplyNative(this, thisArg, argsArray); })")
                 p.SourceMethod(
                     "bind",
                     "(function(thisArg) { var fn = this; var boundArgs = []; for (var i = 1; i < arguments.length; i++) boundArgs.push(arguments[i]); return function() { var callArgs = []; for (var j = 0; j < boundArgs.length; j++) callArgs.push(boundArgs[j]); for (var k = 0; k < arguments.length; k++) callArgs.push(arguments[k]); return fn.apply(thisArg, callArgs); }; })")
@@ -1524,8 +1613,33 @@ let registerCorePrototypeOverrides () =
 
         definePrototype (GlobalBinding "__StringProto") <|
             fun p ->
-                p.SourceMethod("toString", "(function() { return '' + this; })")
-                p.SourceMethod("valueOf", "(function() { return '' + this; })")
+                p.NativeBuiltinMethod0("toString", "to_string")
+                p.NativeBuiltinMethod0("valueOf", "to_string")
+                p.NativeBuiltinMethod1("charAt", "method_str_charAt")
+                p.NativeBuiltinMethod1("charCodeAt", "method_str_charCodeAt")
+                p.NativeBuiltinMethod2("substring", "method_str_substring")
+                p.NativeBuiltinMethod2("slice", "method_str_slice")
+                p.NativeBuiltinMethod2("substr", "method_str_substr")
+                p.NativeBuiltinMethod2("indexOf", "method_str_indexOf")
+                p.NativeBuiltinMethod1("lastIndexOf", "method_str_lastIndexOf")
+                p.NativeBuiltinMethod0("toUpperCase", "method_str_toUpperCase")
+                p.NativeBuiltinMethod0("toLowerCase", "method_str_toLowerCase")
+                p.NativeBuiltinMethod0("trim", "method_str_trim")
+                p.NativeBuiltinMethod0("trimStart", "method_str_trimStart")
+                p.NativeBuiltinMethod0("trimEnd", "method_str_trimEnd")
+                p.NativeBuiltinMethod0("trimLeft", "method_str_trimStart")
+                p.NativeBuiltinMethod0("trimRight", "method_str_trimEnd")
+                p.SourceMethod("startsWith", "(function(prefix, position) { var self = __toStringNative(this); if (position !== undefined && position > 0) self = self.substring(position); return __strStartsWith(self, prefix); })")
+                p.SourceMethod("endsWith", "(function(suffix, endPosition) { var self = __toStringNative(this); if (endPosition !== undefined) self = self.substring(0, endPosition); return __strEndsWith(self, suffix); })")
+                p.SourceMethod("includes", "(function(search, fromIndex) { var self = __toStringNative(this); if (fromIndex !== undefined && fromIndex > 0) return self.indexOf(search, fromIndex) !== -1; return __strIncludes(self, search); })")
+                p.NativeBuiltinMethod1("repeat", "method_str_repeat")
+                p.NativeBuiltinMethod2("padStart", "method_str_padStart")
+                p.NativeBuiltinMethod2("padEnd", "method_str_padEnd")
+                p.SourceMethod("replace", "(function(search, replacement) { var self = __toStringNative(this); if (__isRegex(search)) { var isGlobal = __regexIsGlobal(search); var result = ''; var lastEnd = 0; for (;;) { var m = __regexExecFrom(search, self, lastEnd); if (m === null) { result = result + self.substring(lastEnd); break; } var matched = m[0]; var mlen = matched.length; var pos = mlen > 0 ? self.indexOf(matched, lastEnd) : lastEnd; if (pos < lastEnd) pos = lastEnd; result = result + self.substring(lastEnd, pos); if (typeof replacement === 'function') { var args = [matched]; for (var gi = 1; gi < m.length; gi++) args.push(m[gi]); args.push(pos); args.push(self); result = result + replacement.apply(undefined, args); } else { var r = __toStringNative(replacement); var rout = ''; var ri = 0; while (ri < r.length) { if (r.charCodeAt(ri) === 36 && ri + 1 < r.length) { var nc = r.charCodeAt(ri + 1); if (nc === 38) { rout = rout + matched; ri = ri + 2; } else if (nc === 96) { rout = rout + self.substring(0, pos); ri = ri + 2; } else if (nc === 39) { rout = rout + self.substring(pos + mlen); ri = ri + 2; } else if (nc >= 49 && nc <= 57) { var gn = nc - 48; if (ri + 2 < r.length && r.charCodeAt(ri + 2) >= 48 && r.charCodeAt(ri + 2) <= 57) { var gn2 = gn * 10 + (r.charCodeAt(ri + 2) - 48); if (gn2 < m.length) { rout = rout + (m[gn2] !== undefined ? m[gn2] : ''); ri = ri + 3; } else if (gn < m.length) { rout = rout + (m[gn] !== undefined ? m[gn] : ''); ri = ri + 2; } else { rout = rout + '$'; ri = ri + 1; } } else { if (gn < m.length) rout = rout + (m[gn] !== undefined ? m[gn] : ''); else rout = rout + '$' + r.charAt(ri + 1); ri = ri + 2; } } else if (nc === 36) { rout = rout + '$'; ri = ri + 2; } else { rout = rout + '$'; ri = ri + 1; } } else { rout = rout + r.charAt(ri); ri = ri + 1; } } result = result + rout; } if (mlen === 0) { if (pos < self.length) result = result + self.charAt(pos); lastEnd = pos + 1; } else { lastEnd = pos + mlen; } if (!isGlobal) { result = result + self.substring(lastEnd); break; } } return result; } if (typeof replacement === 'function') { var pos = self.indexOf(search); if (pos === -1) return self; return self.substring(0, pos) + replacement(search, pos, self) + self.substring(pos + search.length); } return __strReplace(self, search, __toStringNative(replacement)); })")
+                p.NativeBuiltinMethod1("split", "method_str_split")
+                p.SourceMethod("match", "(function(re) { if (typeof re === 'string') re = RegExp(re); var self = __toStringNative(this); var result = __strMatchRegex(self, re); if (result !== null) { result.index = __strSearchRegex(self, re); result.input = self; } return result; })")
+                p.SourceMethod("search", "(function(re) { if (typeof re === 'string') re = RegExp(re); return __strSearchRegex(__toStringNative(this), re); })")
+                p.SourceMethod("concat", "(function() { var self = __toStringNative(this); for (var i = 0; i < arguments.length; i++) self = self + arguments[i]; return self; })")
 
         definePrototype (GlobalBinding "__NumberProto") <|
             fun p ->
@@ -1539,9 +1653,15 @@ let registerCorePrototypeOverrides () =
 
         definePrototype (GlobalBinding "Object") <|
             fun p ->
-                p.NativeBuiltinMethod1("keys", "obj_keys_enum")
-                p.NativeBuiltinMethod1("values", "obj_values")
-                p.NativeBuiltinMethod1("entries", "obj_entries")
+                p.SourceMethod(
+                    "keys",
+                    "(function(obj) { if (obj === null || obj === undefined) throw new TypeError('Cannot convert undefined or null to object'); var src = obj; var out = []; for (var key in src) out.push(key); return out; })")
+                p.SourceMethod(
+                    "values",
+                    "(function(obj) { if (obj === null || obj === undefined) throw new TypeError('Cannot convert undefined or null to object'); var src = obj; var out = []; for (var key in src) out.push(src[key]); return out; })")
+                p.SourceMethod(
+                    "entries",
+                    "(function(obj) { if (obj === null || obj === undefined) throw new TypeError('Cannot convert undefined or null to object'); var src = obj; var out = []; for (var key in src) out.push([key, src[key]]); return out; })")
                 p.NativeBuiltinFoldMethod1("assign", "js_object_assign")
                 p.NativeBuiltinMethod3("defineProperty", "js_object_define_property")
                 p.NativeBuiltinMethod1("getPrototypeOf", "js_object_get_prototype")

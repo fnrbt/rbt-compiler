@@ -3806,23 +3806,56 @@ let registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryD
     domTernaryDelegates <- callback :: domTernaryDelegates
     registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
 
+let private tryResolveHeapObjectForBuiltin (bits: int32) : struct (nativeint * byte) option =
+    if not (Js.Value.Tagged.isHeap bits) || bits <= 0 || bits >= 0x20000000 then
+        None
+    else
+        let mutable curBits = bits
+        let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute curBits)
+        let mutable heapTag = Marshal.ReadByte(absPtr)
+        let mutable hops = 0
+        while heapTag = 7uy && hops < 16 do
+            let fwd = Marshal.ReadInt32(absPtr + 4n)
+            if fwd <= 0 || (fwd &&& 7) <> 0 || fwd >= 0x20000000 then
+                hops <- 16
+            else
+                curBits <- fwd
+                absPtr <- nativeint (Js.Value.Tagged.heapAbsolute curBits)
+                heapTag <- Marshal.ReadByte(absPtr)
+                hops <- hops + 1
+        if hops >= 16 || heapTag = 7uy then None
+        else Some (struct (absPtr, heapTag))
+
 let private tryDecodeArrayIndexForBuiltin (bits: int32) : int option =
     if Js.Value.Tagged.isSmi bits then
         Some (Js.Value.Tagged.smiValue bits)
-    elif Js.Value.Tagged.isHeap bits && Js.Value.Tagged.readHeapTagVal bits = Js.Value.Tagged.HeapTag.Number then
-        let d = Js.Value.Tagged.toNumber bits
-        if Double.IsFinite(d) && d >= 0.0 && d = Math.Truncate(d) then Some (int d) else None
     else
-        None
+        match tryResolveHeapObjectForBuiltin bits with
+        | Some (struct (absPtr, heapTag)) when heapTag = Js.Value.Tagged.HeapTag.Number ->
+            let d = Js.Value.Tagged.readHeapNumber (int64 absPtr)
+            if Double.IsFinite(d) && d >= 0.0 && d = Math.Truncate(d) then Some (int d) else None
+        | _ ->
+            None
+
+let private formatBuiltinHotName (bits: int64) (count: int64) =
+    if bits = 0L || count = 0L then
+        "<empty>"
+    else
+        let name =
+            match Js.Runtime.Builtins.tryDecodeTaggedString bits with
+            | Some s when s.Length <= 40 -> s
+            | Some s -> s.Substring(0, 40) + "..."
+            | None -> sprintf "0x%X" bits
+        sprintf "%s:%d" name count
 
 let private getArrayAbsAndLenForBuiltin (arrBits: int32) : nativeint * int =
-    if not (Js.Value.Tagged.isHeap arrBits) || Js.Value.Tagged.readHeapTagVal arrBits <> Js.Value.Tagged.HeapTag.Array then
-        0n, 0
-    else
-        let absPtr = nativeint (Js.Value.Tagged.heapAbsolute arrBits)
+    match tryResolveHeapObjectForBuiltin arrBits with
+    | Some (struct (absPtr, heapTag)) when heapTag = Js.Value.Tagged.HeapTag.Array ->
         let header = Marshal.ReadInt32(absPtr)
         let len = (header >>> 16) &&& 0xFFFF
         absPtr, len
+    | _ ->
+        0n, 0
 
 let private allocExtendedArrayForBuiltin (oldAbs: nativeint) (oldLen: int) (newIndex: int) (valueBits: int32) : unit =
     let newLen = newIndex + 1
@@ -4278,27 +4311,18 @@ let private baselineUseJsIr () =
 
 let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source: string) (ast: Js.Lang.Ast.Program) =
     if baselineUseJsIr () && useBaselineJIT then
-        let directBaselineRun =
-            match System.Environment.GetCommandLineArgs() |> Array.toList with
-            | args when args |> List.exists ((=) "--baseline-run") -> true
-            | _ -> false
-        let allowForThisCompile =
-            directBaselineRun || source.Length >= 1_000_000 || _allowGlobalConstFold
-        if not allowForThisCompile then
+        try
+            let jsIr = ast |> Js.Compile.JsAstToJsIR.compileProgram
+            eprintfn "[jsir] using JsIR baseline path (stmts=%d strict=%b)" jsIr.Body.Length jsIr.IsStrict
+            match jsIr.Body with
+            | first :: _ ->
+                eprintfn "[jsir] first=%s" (Js.Compile.JsIR.Pretty.stmtShape 6 first)
+            | [] -> ()
+            Some jsIr
+        with
+        | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+            eprintfn "[jsir] fallback to JsToHL: %s" ex.Message
             None
-        else
-            try
-                let jsIr = ast |> Js.Compile.JsAstToJsIR.compileProgram
-                eprintfn "[jsir] using JsIR baseline path (stmts=%d strict=%b)" jsIr.Body.Length jsIr.IsStrict
-                match jsIr.Body with
-                | first :: _ ->
-                    eprintfn "[jsir] first=%s" (Js.Compile.JsIR.Pretty.stmtShape 6 first)
-                | [] -> ()
-                Some jsIr
-            with
-            | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                eprintfn "[jsir] fallback to JsToHL: %s" ex.Message
-                None
     else
         None
 
@@ -4823,7 +4847,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
             if source.Length <= 220 then source
             else source.Substring(0, 220) + "..."
         eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-    let largeSource = source.Length >= 500_000
+    let largeSource = source.Length >= 500_000 && not (source.Contains("/*codex-force-full-direct*/"))
     match jsIrProgOpt with
     | Some jsIr when useBaselineJIT && largeSource ->
         eprintfn "[jsir-wrapper] branch=large-direct baseline=%b large=%b" useBaselineJIT largeSource
@@ -4857,6 +4881,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
         let builtins = getBuiltinRegistry()
         let (code, labelOffsets) = Js.Compile.BaselineJIT.compileProgramFromJsIR builtins jsIr
         let addr = jit.WriteCode(code)
+        Js.Compile.BaselineJIT.patchFuncTable (int64 addr) labelOffsets
         registerCodeBlock (int64 addr) code.Length labelOffsets
         lazyEagerBytes <- 0
         lazyDeferredBytes <- 0
@@ -5756,7 +5781,7 @@ let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArgPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5784,7 +5809,7 @@ let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5796,7 +5821,7 @@ let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let arg0ReadyPos = buf.Position
     buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
     let jgHasArg1Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5826,7 +5851,7 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5838,7 +5863,7 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let arg0ReadyPos = buf.Position
     buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
     let jgHasArg1Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5850,7 +5875,7 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let arg1ReadyPos = buf.Position
     buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
     let jgHasArg2Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.R8 (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5894,11 +5919,11 @@ let compileJsBuiltinAdapter5 (jit: JitCompiler) (builtinAddr: int64) : int64 =
         let readyPos = buf.Position
         buf.PatchInt32(jmpPos + 1, readyPos - (jmpPos + 5))
 
-    loadArgOrUndef 1 Reg.RDX 40y
-    loadArgOrUndef 2 Reg.RSI 48y
-    loadArgOrUndef 3 Reg.R8 56y
-    loadArgOrUndef 4 Reg.R9 64y
-    loadArgOrUndef 5 Reg.R10 72y
+    loadArgOrUndef 0 Reg.RDX 40y
+    loadArgOrUndef 1 Reg.RSI 48y
+    loadArgOrUndef 2 Reg.R8 56y
+    loadArgOrUndef 3 Reg.R9 64y
+    loadArgOrUndef 4 Reg.R10 72y
 
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.push Reg.R9)
@@ -5936,7 +5961,7 @@ let compileJsMethodBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArgPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5967,7 +5992,7 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
 
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg0
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -5979,7 +6004,7 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
     let arg0ReadyPos = buf.Position
     buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
     let jgHasArg1Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg1
     buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -6012,7 +6037,7 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
 
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -6024,7 +6049,7 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     let arg0ReadyPos = buf.Position
     buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
     let jgHasArg1Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.RSI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -6036,7 +6061,7 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     let arg1ReadyPos = buf.Position
     buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
     let jgHasArg2Pos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(X64.movImm64 Reg.R8 (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -6071,7 +6096,7 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // raw argCount incl closure
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasTargetPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_target
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
@@ -6081,7 +6106,7 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     buf.PatchInt32(jgHasTargetPos + 2, hasTargetPos - (jgHasTargetPos + 6))
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 40y)     // target = arg0
 
-    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
     let jgHasSourcesPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_sources
     let jmpDoneNoSourcesPos = buf.Position
@@ -6160,7 +6185,7 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
 
     // raw argCount at frame+24 includes closure/env. User args start at index 1.
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArgsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_args
     let jmpDoneNoArgsPos = buf.Position
@@ -6293,7 +6318,7 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
 
         // Append incoming user args (indices 1..argCount-1).
         buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)    // RCX = raw argCount
-        buf.Emit(X64.cmpImm32 Reg.RCX 1)
+        buf.Emit(X64.cmpImm32 Reg.RCX 0)
         let jgHasUserArgsPos = buf.Position
         buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
         let jmpNoUserArgsPos = buf.Position
@@ -6362,7 +6387,7 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
     // boundThis = first user arg if present, else undefined
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)     // RCX = raw argCount
     buf.Emit(X64.movImm64 Reg.R13 3UL)               // default undefined
-    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jleNoBoundThisPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Euy; 0uy; 0uy; 0uy; 0uy |])
     buf.Emit(movRegMemDisp8 Reg.R13 Reg.RBP 40y)
@@ -6379,7 +6404,7 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
 
     // Reload raw argCount after the builtin call; RCX is caller-saved.
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)
-    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
     let jgHasBoundArgsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
     let jmpNoBoundArgsPos = buf.Position
@@ -7761,6 +7786,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjSetNamedObjectPropNewShapeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropBuiltin ctxAddr) 3 |> ignore
     let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
+    compileSingleBuiltin jit (createObjGetByValBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetByValBuiltin()) 3 |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr
     // Compile Object enumeration/assign builtins as one shared batch
     let enumerationBuiltins = createJsObjectEnumerationBuiltins ctxAddr
@@ -7965,6 +7992,22 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
         let dSetInitialized = perfNow.SetInitialized - lastPerf.SetInitialized
         let dGetNumeric = perfNow.GetNumeric - lastPerf.GetNumeric
         let dSetNumeric = perfNow.SetNumeric - lastPerf.SetNumeric
+        let dGetReflect = perfNow.GetReflect - lastPerf.GetReflect
+        let dGetConstruct = perfNow.GetConstruct - lastPerf.GetConstruct
+        let dGetPrototype = perfNow.GetPrototype - lastPerf.GetPrototype
+        let dGetCall = perfNow.GetCall - lastPerf.GetCall
+        let dGetApply = perfNow.GetApply - lastPerf.GetApply
+        let dGetSetPrototypeOf = perfNow.GetSetPrototypeOf - lastPerf.GetSetPrototypeOf
+        let dGetCreate = perfNow.GetCreate - lastPerf.GetCreate
+        let dGetDefineProperty = perfNow.GetDefineProperty - lastPerf.GetDefineProperty
+        let dGetDefineProperties = perfNow.GetDefineProperties - lastPerf.GetDefineProperties
+        let dGetAssign = perfNow.GetAssign - lastPerf.GetAssign
+        let dGetNext = perfNow.GetNext - lastPerf.GetNext
+        let dGetValue = perfNow.GetValue - lastPerf.GetValue
+        let hot0 = formatBuiltinHotName perfNow.HotName0Bits perfNow.HotName0Count
+        let hot1 = formatBuiltinHotName perfNow.HotName1Bits perfNow.HotName1Count
+        let hot2 = formatBuiltinHotName perfNow.HotName2Bits perfNow.HotName2Count
+        let hot3 = formatBuiltinHotName perfNow.HotName3Bits perfNow.HotName3Count
         let twuNow = Js.IR.LowCodeGen.getThrowWithUnwindCount()
         let abortNow = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
         let dTwu = twuNow - lastTwu
@@ -7972,8 +8015,8 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
         lastPerf <- perfNow
         lastTwu <- twuNow
         lastAbort <- abortNow
-        eprintfn "[jit-exec] still running after %dms: %s (obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, twu +%d, abort +%d)"
-            sw.ElapsedMilliseconds label dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dTwu dAbort
+        eprintfn "[jit-exec] still running after %dms: %s (obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
+            sw.ElapsedMilliseconds label dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue hot0 hot1 hot2 hot3 dTwu dAbort
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
@@ -8003,6 +8046,26 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             (perfEnd.SetInstance - perfStart.SetInstance)
             (perfEnd.GetInitialized - perfStart.GetInitialized)
             (perfEnd.SetInitialized - perfStart.SetInitialized)
+        eprintfn "[jit-exec] key totals: %s (Reflect %d, construct %d, prototype %d, call %d, apply %d, setPrototypeOf %d, create %d, defineProperty %d, defineProperties %d, assign %d, next %d, value %d)"
+            label
+            (perfEnd.GetReflect - perfStart.GetReflect)
+            (perfEnd.GetConstruct - perfStart.GetConstruct)
+            (perfEnd.GetPrototype - perfStart.GetPrototype)
+            (perfEnd.GetCall - perfStart.GetCall)
+            (perfEnd.GetApply - perfStart.GetApply)
+            (perfEnd.GetSetPrototypeOf - perfStart.GetSetPrototypeOf)
+            (perfEnd.GetCreate - perfStart.GetCreate)
+            (perfEnd.GetDefineProperty - perfStart.GetDefineProperty)
+            (perfEnd.GetDefineProperties - perfStart.GetDefineProperties)
+            (perfEnd.GetAssign - perfStart.GetAssign)
+            (perfEnd.GetNext - perfStart.GetNext)
+            (perfEnd.GetValue - perfStart.GetValue)
+        eprintfn "[jit-exec] hot totals: %s [%s | %s | %s | %s]"
+            label
+            (formatBuiltinHotName perfEnd.HotName0Bits perfEnd.HotName0Count)
+            (formatBuiltinHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
+            (formatBuiltinHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
+            (formatBuiltinHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
 
     // Sync F# heap's nextFree with JIT's updated AllocPtr
     // This ensures F# allocations don't overwrite JIT allocations

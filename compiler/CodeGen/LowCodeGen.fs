@@ -673,233 +673,217 @@ let rec private freeVRegs (expr: Expr) : Set<VReg> =
         let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
         Set.union propFree (Set.remove v (freeVRegs b))
 
-let computeAllocSafepointRoots (expr: Expr) : VReg array array =
-    let rec go (expr: Expr) : Set<VReg> * (VReg array list) =
-        match expr with
-        | LetAtom(v, a, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomUses a) (Set.remove v bodyFree), allocs)
-        | LetPrim(v, _, args, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomsUse args) (Set.remove v bodyFree), allocs)
-        | Case(cond, thn, els) ->
-            let (thnFree, thnAllocs) = go thn
-            let (elsFree, elsAllocs) = go els
-            (Set.union (atomUses cond) (Set.union thnFree elsFree), thnAllocs @ elsAllocs)
-        | Js.IR.LowIR.Return a ->
-            (atomUses a, [])
-        | Label(_, body) ->
-            go body
-        | Js.IR.LowIR.Goto _ ->
-            (Set.empty, [])
-        | MultiLabel blocks ->
-            let mutable free = Set.empty
-            let mutable allocs = []
-            for (_, pars, body) in blocks do
-                let (bodyFree, bodyAllocs) = go body
-                free <- Set.union free (Set.difference bodyFree (Set.ofList pars))
-                allocs <- allocs @ bodyAllocs
-            (free, allocs)
-        | Loop(loopVars, initValues, condition, body, after) ->
-            let (bodyFree, bodyAllocs) = go body
-            let (afterFree, afterAllocs) = go after
-            let loopBound = Set.ofList loopVars
-            let free =
-                Set.unionMany [
-                    atomsUse initValues
-                    atomUses condition
-                    Set.difference bodyFree loopBound
-                    afterFree
-                ]
-            (free, bodyAllocs @ afterAllocs)
-        | Call(v, _, args, b)
-        | CallIndirect(v, _, args, b)
-        | CallDirect(v, _, args, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomsUse args) (Set.remove v bodyFree), allocs)
-        | JsCall(v, _, thisArg, args, b)
-        | JsCallIndirect(v, _, thisArg, args, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v bodyFree], allocs)
-        | LetAllocPtr(v, b) ->
-            let (bodyFree, bodyAllocs) = go b
-            let liveAfter = Set.remove v bodyFree |> Set.toArray
-            (Set.remove v bodyFree, liveAfter :: bodyAllocs)
-        | SetAllocPtr(a, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomUses a) bodyFree, allocs)
-        | LetLoad(v, _, ptr, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomUses ptr) (Set.remove v bodyFree), allocs)
-        | Store(_, ptr, value, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], allocs)
-        | LetPtrAdd(v, ptr, offset, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses ptr; atomUses offset; Set.remove v bodyFree], allocs)
-        | LetHeapLoad(v, _, ptr, _, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomUses ptr) (Set.remove v bodyFree), allocs)
-        | HeapStore(_, ptr, _, value, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], allocs)
-        | LetICGet(v, obj, _, _, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomUses obj) (Set.remove v bodyFree), allocs)
-        | LetFuncAddr(v, _, b)
-        | LetJsArgCount(v, b)
-        | LetJsArgsBase(v, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.remove v bodyFree, allocs)
-        | Throw(_, value) ->
-            (atomUses value, [])
-        | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-            let (bodyFree, bodyAllocs) = go body
-            let (afterFree, afterAllocs) = go afterBody
-            (Set.unionMany [atomUses ctxAddr; bodyFree; afterFree], bodyAllocs @ afterAllocs)
-        | PushCatch(_, b)
-        | PopCatch(b) ->
-            go b
-        | ThrowWithUnwind(ctxAddr, value) ->
-            (Set.union (atomUses ctxAddr) (atomUses value), [])
-        | LetJsPropGet(v, obj, _, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomUses obj) (Set.remove v bodyFree), allocs)
-        | LetJsPropGetDyn(v, obj, key, b)
-        | LetJsArrayGet(v, obj, key, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses obj; atomUses key; Set.remove v bodyFree], allocs)
-        | JsPropSet(obj, _, value, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses obj; atomUses value; bodyFree], allocs)
-        | JsPropSetDyn(obj, key, value, b)
-        | JsArraySet(obj, key, value, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.unionMany [atomUses obj; atomUses key; atomUses value; bodyFree], allocs)
-        | LetJsNewArray(v, elems, b) ->
-            let (bodyFree, allocs) = go b
-            (Set.union (atomsUse elems) (Set.remove v bodyFree), allocs)
-        | LetJsNewObject(v, props, b) ->
-            let (bodyFree, allocs) = go b
-            let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
-            (Set.union propFree (Set.remove v bodyFree), allocs)
+type private SafepointWorkItem =
+    | VisitSafepoint of Expr
+    | ReduceSafepoint of Expr
 
-    let (_, allocs) = go expr
-    allocs |> List.toArray
+let private computeSafepointRoots
+    (recordSafepoint: Expr -> Set<VReg> -> VReg array option)
+    (expr: Expr)
+    : VReg array array =
+    let work = System.Collections.Generic.Stack<SafepointWorkItem>()
+    let results = System.Collections.Generic.Stack<Set<VReg> * (VReg array list)>()
+
+    let popResult () = results.Pop()
+    let mergeLists left right = left @ right
+
+    work.Push(VisitSafepoint expr)
+
+    while work.Count > 0 do
+        match work.Pop() with
+        | VisitSafepoint node ->
+            work.Push(ReduceSafepoint node)
+            match node with
+            | LetAtom(_, _, b)
+            | LetPrim(_, _, _, b)
+            | Label(_, b)
+            | Call(_, _, _, b)
+            | CallIndirect(_, _, _, b)
+            | CallDirect(_, _, _, b)
+            | JsCall(_, _, _, _, b)
+            | JsCallIndirect(_, _, _, _, b)
+            | LetAllocPtr(_, b)
+            | SetAllocPtr(_, b)
+            | LetLoad(_, _, _, b)
+            | Store(_, _, _, b)
+            | LetPtrAdd(_, _, _, b)
+            | LetHeapLoad(_, _, _, _, b)
+            | HeapStore(_, _, _, _, b)
+            | LetICGet(_, _, _, _, b)
+            | LetFuncAddr(_, _, b)
+            | LetJsArgCount(_, b)
+            | LetJsArgsBase(_, b)
+            | PushCatch(_, b)
+            | PopCatch(b)
+            | LetJsPropGet(_, _, _, b)
+            | LetJsPropGetDyn(_, _, _, b)
+            | LetJsArrayGet(_, _, _, b)
+            | JsPropSet(_, _, _, b)
+            | JsPropSetDyn(_, _, _, b)
+            | JsArraySet(_, _, _, b)
+            | LetJsNewArray(_, _, b)
+            | LetJsNewObject(_, _, b) ->
+                work.Push(VisitSafepoint b)
+            | Case(_, thn, els) ->
+                work.Push(VisitSafepoint els)
+                work.Push(VisitSafepoint thn)
+            | MultiLabel blocks ->
+                for (_, _, body) in List.rev blocks do
+                    work.Push(VisitSafepoint body)
+            | Loop(_, _, _, body, after) ->
+                work.Push(VisitSafepoint after)
+                work.Push(VisitSafepoint body)
+            | PushCatchFrame(_, _, body, afterBody) ->
+                work.Push(VisitSafepoint afterBody)
+                work.Push(VisitSafepoint body)
+            | Js.IR.LowIR.Return _
+            | Js.IR.LowIR.Goto _
+            | Throw _
+            | ThrowWithUnwind _ -> ()
+        | ReduceSafepoint node ->
+            match node with
+            | LetAtom(v, a, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomUses a) (Set.remove v bodyFree), safepoints)
+            | LetPrim(v, _, args, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomsUse args) (Set.remove v bodyFree), safepoints)
+            | Case(cond, _, _) ->
+                let (thnFree, thnSafepoints) = popResult ()
+                let (elsFree, elsSafepoints) = popResult ()
+                results.Push(
+                    Set.union (atomUses cond) (Set.union thnFree elsFree),
+                    mergeLists thnSafepoints elsSafepoints)
+            | Js.IR.LowIR.Return a ->
+                results.Push(atomUses a, [])
+            | Label(_, _) ->
+                let child = popResult ()
+                results.Push child
+            | Js.IR.LowIR.Goto _ ->
+                results.Push(Set.empty, [])
+            | MultiLabel blocks ->
+                let mutable free = Set.empty
+                let mutable safepoints = []
+                for (_, pars, _) in blocks do
+                    let (bodyFree, bodySafepoints) = popResult ()
+                    free <- Set.union free (Set.difference bodyFree (Set.ofList pars))
+                    safepoints <- mergeLists safepoints bodySafepoints
+                results.Push(free, safepoints)
+            | Loop(loopVars, initValues, condition, _, _) ->
+                let (bodyFree, bodySafepoints) = popResult ()
+                let (afterFree, afterSafepoints) = popResult ()
+                let loopBound = Set.ofList loopVars
+                let free =
+                    Set.unionMany [
+                        atomsUse initValues
+                        atomUses condition
+                        Set.difference bodyFree loopBound
+                        afterFree
+                    ]
+                results.Push(free, mergeLists bodySafepoints afterSafepoints)
+            | Call(v, _, args, _)
+            | CallIndirect(v, _, args, _)
+            | CallDirect(v, _, args, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomsUse args) (Set.remove v bodyFree), safepoints)
+            | JsCall(v, _, thisArg, args, _)
+            | JsCallIndirect(v, _, thisArg, args, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                let free = Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v bodyFree]
+                let safepoints =
+                    match recordSafepoint node bodyFree with
+                    | Some roots -> roots :: safepoints
+                    | None -> safepoints
+                results.Push(free, safepoints)
+            | LetAllocPtr(v, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                let free = Set.remove v bodyFree
+                let safepoints =
+                    match recordSafepoint node bodyFree with
+                    | Some roots -> roots :: safepoints
+                    | None -> safepoints
+                results.Push(free, safepoints)
+            | SetAllocPtr(a, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomUses a) bodyFree, safepoints)
+            | LetLoad(v, _, ptr, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomUses ptr) (Set.remove v bodyFree), safepoints)
+            | Store(_, ptr, value, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.unionMany [atomUses ptr; atomUses value; bodyFree], safepoints)
+            | LetPtrAdd(v, ptr, offset, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.unionMany [atomUses ptr; atomUses offset; Set.remove v bodyFree], safepoints)
+            | LetHeapLoad(v, _, ptr, _, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomUses ptr) (Set.remove v bodyFree), safepoints)
+            | HeapStore(_, ptr, _, value, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.unionMany [atomUses ptr; atomUses value; bodyFree], safepoints)
+            | LetICGet(v, obj, _, _, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomUses obj) (Set.remove v bodyFree), safepoints)
+            | LetFuncAddr(v, _, _)
+            | LetJsArgCount(v, _)
+            | LetJsArgsBase(v, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.remove v bodyFree, safepoints)
+            | Throw(_, value) ->
+                results.Push(atomUses value, [])
+            | PushCatchFrame(ctxAddr, _, _, _) ->
+                let (bodyFree, bodySafepoints) = popResult ()
+                let (afterFree, afterSafepoints) = popResult ()
+                results.Push(
+                    Set.unionMany [atomUses ctxAddr; bodyFree; afterFree],
+                    mergeLists bodySafepoints afterSafepoints)
+            | PushCatch(_, _)
+            | PopCatch(_) ->
+                let child = popResult ()
+                results.Push child
+            | ThrowWithUnwind(ctxAddr, value) ->
+                results.Push(Set.union (atomUses ctxAddr) (atomUses value), [])
+            | LetJsPropGet(v, obj, _, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomUses obj) (Set.remove v bodyFree), safepoints)
+            | LetJsPropGetDyn(v, obj, key, _)
+            | LetJsArrayGet(v, obj, key, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.unionMany [atomUses obj; atomUses key; Set.remove v bodyFree], safepoints)
+            | JsPropSet(obj, _, value, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.unionMany [atomUses obj; atomUses value; bodyFree], safepoints)
+            | JsPropSetDyn(obj, key, value, _)
+            | JsArraySet(obj, key, value, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.unionMany [atomUses obj; atomUses key; atomUses value; bodyFree], safepoints)
+            | LetJsNewArray(v, elems, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                results.Push(Set.union (atomsUse elems) (Set.remove v bodyFree), safepoints)
+            | LetJsNewObject(v, props, _) ->
+                let (bodyFree, safepoints) = popResult ()
+                let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
+                results.Push(Set.union propFree (Set.remove v bodyFree), safepoints)
+
+    let (_, safepoints) = results.Pop()
+    safepoints |> List.toArray
+
+let computeAllocSafepointRoots (expr: Expr) : VReg array array =
+    computeSafepointRoots
+        (fun node bodyFree ->
+            match node with
+            | LetAllocPtr(v, _) -> Some (Set.remove v bodyFree |> Set.toArray)
+            | _ -> None)
+        expr
 
 let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
-    let rec go (expr: Expr) : Set<VReg> * (VReg array list) =
-        match expr with
-        | LetAtom(v, a, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomUses a) (Set.remove v bodyFree), calls)
-        | LetPrim(v, _, args, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomsUse args) (Set.remove v bodyFree), calls)
-        | Case(cond, thn, els) ->
-            let (thnFree, thnCalls) = go thn
-            let (elsFree, elsCalls) = go els
-            (Set.union (atomUses cond) (Set.union thnFree elsFree), thnCalls @ elsCalls)
-        | Js.IR.LowIR.Return a ->
-            (atomUses a, [])
-        | Label(_, body) ->
-            go body
-        | Js.IR.LowIR.Goto _ ->
-            (Set.empty, [])
-        | MultiLabel blocks ->
-            let mutable free = Set.empty
-            let mutable calls = []
-            for (_, pars, body) in blocks do
-                let (bodyFree, bodyCalls) = go body
-                free <- Set.union free (Set.difference bodyFree (Set.ofList pars))
-                calls <- calls @ bodyCalls
-            (free, calls)
-        | Loop(loopVars, initValues, condition, body, after) ->
-            let (bodyFree, bodyCalls) = go body
-            let (afterFree, afterCalls) = go after
-            let loopBound = Set.ofList loopVars
-            let free =
-                Set.unionMany [
-                    atomsUse initValues
-                    atomUses condition
-                    Set.difference bodyFree loopBound
-                    afterFree
-                ]
-            (free, bodyCalls @ afterCalls)
-        | Call(v, _, args, b)
-        | CallIndirect(v, _, args, b)
-        | CallDirect(v, _, args, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomsUse args) (Set.remove v bodyFree), calls)
-        | JsCall(v, _, thisArg, args, b)
-        | JsCallIndirect(v, _, thisArg, args, b) ->
-            let (bodyFree, bodyCalls) = go b
-            let liveAfter = Set.remove v bodyFree |> Set.toArray
-            (Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v bodyFree], liveAfter :: bodyCalls)
-        | LetAllocPtr(v, b) ->
-            let (bodyFree, calls) = go b
-            (Set.remove v bodyFree, calls)
-        | SetAllocPtr(a, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomUses a) bodyFree, calls)
-        | LetLoad(v, _, ptr, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomUses ptr) (Set.remove v bodyFree), calls)
-        | Store(_, ptr, value, b) ->
-            let (bodyFree, calls) = go b
-            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], calls)
-        | LetPtrAdd(v, ptr, offset, b) ->
-            let (bodyFree, calls) = go b
-            (Set.unionMany [atomUses ptr; atomUses offset; Set.remove v bodyFree], calls)
-        | LetHeapLoad(v, _, ptr, _, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomUses ptr) (Set.remove v bodyFree), calls)
-        | HeapStore(_, ptr, _, value, b) ->
-            let (bodyFree, calls) = go b
-            (Set.unionMany [atomUses ptr; atomUses value; bodyFree], calls)
-        | LetICGet(v, obj, _, _, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomUses obj) (Set.remove v bodyFree), calls)
-        | LetFuncAddr(v, _, b)
-        | LetJsArgCount(v, b)
-        | LetJsArgsBase(v, b) ->
-            let (bodyFree, calls) = go b
-            (Set.remove v bodyFree, calls)
-        | Throw(_, value) ->
-            (atomUses value, [])
-        | PushCatchFrame(ctxAddr, _, body, afterBody) ->
-            let (bodyFree, bodyCalls) = go body
-            let (afterFree, afterCalls) = go afterBody
-            (Set.unionMany [atomUses ctxAddr; bodyFree; afterFree], bodyCalls @ afterCalls)
-        | PushCatch(_, b)
-        | PopCatch(b) ->
-            go b
-        | ThrowWithUnwind(ctxAddr, value) ->
-            (Set.union (atomUses ctxAddr) (atomUses value), [])
-        | LetJsPropGet(v, obj, _, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomUses obj) (Set.remove v bodyFree), calls)
-        | LetJsPropGetDyn(v, obj, key, b)
-        | LetJsArrayGet(v, obj, key, b) ->
-            let (bodyFree, calls) = go b
-            (Set.unionMany [atomUses obj; atomUses key; Set.remove v bodyFree], calls)
-        | JsPropSet(obj, _, value, b) ->
-            let (bodyFree, calls) = go b
-            (Set.unionMany [atomUses obj; atomUses value; bodyFree], calls)
-        | JsPropSetDyn(obj, key, value, b)
-        | JsArraySet(obj, key, value, b) ->
-            let (bodyFree, calls) = go b
-            (Set.unionMany [atomUses obj; atomUses key; atomUses value; bodyFree], calls)
-        | LetJsNewArray(v, elems, b) ->
-            let (bodyFree, calls) = go b
-            (Set.union (atomsUse elems) (Set.remove v bodyFree), calls)
-        | LetJsNewObject(v, props, b) ->
-            let (bodyFree, calls) = go b
-            let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
-            (Set.union propFree (Set.remove v bodyFree), calls)
-
-    let (_, calls) = go expr
-    calls |> List.toArray
+    computeSafepointRoots
+        (fun node bodyFree ->
+            match node with
+            | JsCall(v, _, _, _, _)
+            | JsCallIndirect(v, _, _, _, _) -> Some (Set.remove v bodyFree |> Set.toArray)
+            | _ -> None)
+        expr
 
 let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Expr) : Expr =
     match expr with

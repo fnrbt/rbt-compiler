@@ -1,0 +1,489 @@
+module Js.Compile.BaselineJIT2
+
+open System
+open System.Collections.Generic
+open Js.Compile.BaselineIR
+open Js.Lang.Parser
+
+/// Baseline-v2 entry point scaffold.
+/// Contract:
+/// - input is BaselineIR.Program, not JsIR
+/// - names are already resolved to locals/captures/globals
+/// - lexical scope layout is explicit
+/// - codegen should be mechanical and near-linear
+///
+/// This module is intentionally not wired into execution yet.
+
+let lowerProgram (program: Js.Lang.Ast.Program) : Program =
+    let resolved = Js.Compile.BaselineResolve.compileProgram program
+    Js.Compile.BaselineValidate.validateProgram resolved
+    resolved
+
+let lowerProgramText (program: Js.Lang.Ast.Program) : string =
+    program |> lowerProgram |> Js.Compile.BaselineIR.Pretty.program
+
+let lowerSourceText (source: string) : string =
+    source |> parse |> lowerProgramText
+
+exception UnsupportedBaselineExec of string
+
+let private unsupportedExec fmt =
+    Printf.ksprintf (UnsupportedBaselineExec >> raise) fmt
+
+type ExecFrame = {
+    Scope: ScopeLayout
+    Parent: ExecFrame option
+    Locals: ExecValue array
+}
+
+and ExecClosure = {
+    Fn: FunctionDef
+    ParentFrame: ExecFrame option
+}
+
+and ExecObject = {
+    Props: Dictionary<string, ExecValue>
+}
+
+and ExecArray = {
+    Items: ResizeArray<ExecValue>
+    Props: Dictionary<string, ExecValue>
+}
+
+and ExecValue =
+    | EUndefined
+    | ENull
+    | EBool of bool
+    | ENumber of float
+    | EString of string
+    | EClosure of ExecClosure
+    | EObject of ExecObject
+    | EArray of ExecArray
+
+module ExecValue =
+    let toDebugString = function
+        | EUndefined -> "undefined"
+        | ENull -> "null"
+        | EBool false -> "false"
+        | EBool true -> "true"
+        | ENumber n when Double.IsNaN n -> "NaN"
+        | ENumber n -> string n
+        | EString s -> sprintf "%A" s
+        | EClosure closure -> sprintf "<function %s>" (closure.Fn.Name |> Option.defaultValue "<anon>")
+        | EObject _ -> "<object>"
+        | EArray arr -> sprintf "<array len=%d>" arr.Items.Count
+
+    let isTruthy = function
+        | EUndefined
+        | ENull -> false
+        | EBool b -> b
+        | ENumber n -> not (n = 0.0 || Double.IsNaN n)
+        | EString s -> s <> ""
+        | EClosure _ -> true
+        | EObject _
+        | EArray _ -> true
+
+    let typeofString = function
+        | EUndefined -> "undefined"
+        | ENull -> "object"
+        | EBool _ -> "boolean"
+        | ENumber _ -> "number"
+        | EString _ -> "string"
+        | EClosure _ -> "function"
+        | EObject _
+        | EArray _ -> "object"
+
+    let strictEq a b =
+        match a, b with
+        | EUndefined, EUndefined
+        | ENull, ENull -> true
+        | EBool x, EBool y -> x = y
+        | ENumber x, ENumber y -> x = y
+        | EString x, EString y -> x = y
+        | EClosure x, EClosure y -> obj.ReferenceEquals(x, y)
+        | EObject x, EObject y -> obj.ReferenceEquals(x, y)
+        | EArray x, EArray y -> obj.ReferenceEquals(x, y)
+        | _ -> false
+
+    let eq a b =
+        match a, b with
+        | EUndefined, ENull
+        | ENull, EUndefined -> true
+        | _ -> strictEq a b
+
+    let toNumber = function
+        | EUndefined -> Double.NaN
+        | ENull -> 0.0
+        | EBool false -> 0.0
+        | EBool true -> 1.0
+        | ENumber n -> n
+        | EString s ->
+            match Double.TryParse s with
+            | true, n -> n
+            | _ -> Double.NaN
+        | EClosure _ -> Double.NaN
+        | EObject _
+        | EArray _ -> Double.NaN
+
+    let rec toString = function
+        | EUndefined -> "undefined"
+        | ENull -> "null"
+        | EBool false -> "false"
+        | EBool true -> "true"
+        | ENumber n when Double.IsNaN n -> "NaN"
+        | ENumber n -> string n
+        | EString s -> s
+        | EClosure _ -> "function () { [baseline-v2 closure] }"
+        | EObject _ -> "[object Object]"
+        | EArray arr ->
+            arr.Items
+            |> Seq.map toString
+            |> String.concat ","
+
+type private ExecState = {
+    Globals: Dictionary<string, ExecValue>
+}
+
+type private ExecControl =
+    | ControlNormal
+    | ControlReturn of ExecValue
+    | ControlBreak of string option
+    | ControlContinue of string option
+
+let private allocFrame (scope: ScopeLayout) (parent: ExecFrame option) =
+    let slotCount =
+        scope.Slots
+        |> List.fold (fun maxSlot (_, slot, _) -> max maxSlot (slot + 1)) 0
+    {
+        Scope = scope
+        Parent = parent
+        Locals = Array.create slotCount EUndefined
+    }
+
+let private lookupCaptureFrame (frame: ExecFrame) (depth: int) =
+    let mutable remaining = depth
+    let mutable cur = Some frame
+    while remaining > 0 && cur.IsSome do
+        cur <- cur.Value.Parent
+        remaining <- remaining - 1
+    match cur with
+    | Some found when remaining = 0 -> found
+    | _ -> unsupportedExec "capture depth %d escapes runtime frame chain from scope %d" depth frame.Scope.ScopeId
+
+let private readName (state: ExecState) (frame: ExecFrame) = function
+    | Local slot -> frame.Locals.[slot]
+    | Capture(depth, slot) -> (lookupCaptureFrame frame depth).Locals.[slot]
+    | Global name ->
+        match state.Globals.TryGetValue name with
+        | true, value -> value
+        | _ -> EUndefined
+
+let private writeName (state: ExecState) (frame: ExecFrame) nameRef value =
+    match nameRef with
+    | Local slot -> frame.Locals.[slot] <- value
+    | Capture(depth, slot) -> (lookupCaptureFrame frame depth).Locals.[slot] <- value
+    | Global name -> state.Globals.[name] <- value
+
+let private makeClosure (frame: ExecFrame option) (fn: FunctionDef) =
+    EClosure { Fn = fn; ParentFrame = frame }
+
+let private emptyObject () =
+    EObject { Props = Dictionary<string, ExecValue>() }
+
+let private emptyArray () =
+    EArray { Items = ResizeArray<ExecValue>(); Props = Dictionary<string, ExecValue>() }
+
+let private toPropertyName = function
+    | Named name -> name
+    | Computed keyExpr -> failwithf "computed property key expr should be evaluated before conversion: %A" keyExpr
+
+let private keyToString (value: ExecValue) =
+    ExecValue.toString value
+
+let private tryParseArrayIndex (key: string) =
+    match Int32.TryParse key with
+    | true, idx when idx >= 0 -> Some idx
+    | _ -> None
+
+let private readPropValue (objValue: ExecValue) (key: string) =
+    match objValue with
+    | EObject obj ->
+        match obj.Props.TryGetValue key with
+        | true, value -> value
+        | _ -> EUndefined
+    | EArray arr ->
+        match key with
+        | "length" -> ENumber(float arr.Items.Count)
+        | _ ->
+            match tryParseArrayIndex key with
+            | Some idx when idx < arr.Items.Count -> arr.Items.[idx]
+            | Some _ -> EUndefined
+            | None ->
+                match arr.Props.TryGetValue key with
+                | true, value -> value
+                | _ -> EUndefined
+    | _ -> unsupportedExec "property read on non-object value %s" (ExecValue.toDebugString objValue)
+
+let private writePropValue (objValue: ExecValue) (key: string) (value: ExecValue) =
+    match objValue with
+    | EObject obj ->
+        obj.Props.[key] <- value
+        value
+    | EArray arr ->
+        match tryParseArrayIndex key with
+        | Some idx ->
+            while arr.Items.Count <= idx do
+                arr.Items.Add EUndefined
+            arr.Items.[idx] <- value
+            value
+        | None ->
+            arr.Props.[key] <- value
+            value
+    | _ -> unsupportedExec "property write on non-object value %s" (ExecValue.toDebugString objValue)
+
+let private bindFunctionSelf (fn: FunctionDef) (closure: ExecValue) (callFrame: ExecFrame) =
+    fn.Scope.Slots
+    |> List.tryFind (fun (_, _, kind) -> kind = FunctionName)
+    |> Option.iter (fun (_, slot, _) -> callFrame.Locals.[slot] <- closure)
+
+let rec private hoistFunctionDecls (state: ExecState) (frame: ExecFrame) (stmts: Stmt list) =
+    for stmt in stmts do
+        match stmt with
+        | FunctionDecl(decl, fn) ->
+            let closure = makeClosure (Some frame) fn
+            frame.Locals.[decl.Slot] <- closure
+        | _ -> ()
+
+and private callClosure (state: ExecState) (closure: ExecClosure) (args: ExecValue list) =
+    let callFrame = allocFrame closure.Fn.Scope closure.ParentFrame
+    bindFunctionSelf closure.Fn (EClosure closure) callFrame
+    closure.Fn.Parameters
+    |> List.iteri (fun idx (_, slot) ->
+        let arg = if idx < args.Length then args[idx] else EUndefined
+        callFrame.Locals.[slot] <- arg)
+    closure.Fn.RestParameter
+    |> Option.iter (fun (_, slot) -> callFrame.Locals.[slot] <- EUndefined)
+    hoistFunctionDecls state callFrame closure.Fn.Body
+    match evalStmtList state callFrame closure.Fn.Body with
+    | ControlReturn value -> value
+    | ControlNormal -> EUndefined
+    | ControlBreak label -> unsupportedExec "function break escaped with label %A" label
+    | ControlContinue label -> unsupportedExec "function continue escaped with label %A" label
+
+and private evalExpr (state: ExecState) (frame: ExecFrame) = function
+    | Literal Undefined -> EUndefined
+    | Literal Null -> ENull
+    | Literal(Bool b) -> EBool b
+    | Literal(Number n) -> ENumber n
+    | Literal(String s) -> EString s
+    | This -> unsupportedExec "`this` is not yet implemented in BaselineJIT2.Exec"
+    | Read nameRef -> readName state frame nameRef
+    | LoadProp(obj, Named name) ->
+        let objValue = evalExpr state frame obj
+        readPropValue objValue name
+    | LoadProp(obj, Computed key) ->
+        let objValue = evalExpr state frame obj
+        let keyValue = evalExpr state frame key
+        readPropValue objValue (keyToString keyValue)
+    | Unary(op, inner) ->
+        let value = evalExpr state frame inner
+        match op with
+        | Js.Lang.Ast.Neg -> ENumber(-(ExecValue.toNumber value))
+        | Js.Lang.Ast.Pos -> ENumber(ExecValue.toNumber value)
+        | Js.Lang.Ast.Not -> EBool(not (ExecValue.isTruthy value))
+        | Js.Lang.Ast.Void -> EUndefined
+        | Js.Lang.Ast.TypeOf -> EString(ExecValue.typeofString value)
+        | Js.Lang.Ast.BitNot -> ENumber(float (~~~(int (ExecValue.toNumber value))))
+        | _ -> unsupportedExec "unary op %A is not yet implemented in BaselineJIT2.Exec" op
+    | Binary(op, a, b) ->
+        match op with
+        | Js.Lang.Ast.And ->
+            let left = evalExpr state frame a
+            if ExecValue.isTruthy left then evalExpr state frame b else left
+        | Js.Lang.Ast.Or ->
+            let left = evalExpr state frame a
+            if ExecValue.isTruthy left then left else evalExpr state frame b
+        | Js.Lang.Ast.NullCoalesce ->
+            let left = evalExpr state frame a
+            match left with
+            | EUndefined
+            | ENull -> evalExpr state frame b
+            | _ -> left
+        | _ ->
+            let left = evalExpr state frame a
+            let right = evalExpr state frame b
+            match op with
+            | Js.Lang.Ast.Add ->
+                match left, right with
+                | EString _, _
+                | _, EString _ -> EString(ExecValue.toString left + ExecValue.toString right)
+                | _ -> ENumber(ExecValue.toNumber left + ExecValue.toNumber right)
+            | Js.Lang.Ast.Sub -> ENumber(ExecValue.toNumber left - ExecValue.toNumber right)
+            | Js.Lang.Ast.Mul -> ENumber(ExecValue.toNumber left * ExecValue.toNumber right)
+            | Js.Lang.Ast.Div -> ENumber(ExecValue.toNumber left / ExecValue.toNumber right)
+            | Js.Lang.Ast.Mod -> ENumber(ExecValue.toNumber left % ExecValue.toNumber right)
+            | Js.Lang.Ast.Lt -> EBool(ExecValue.toNumber left < ExecValue.toNumber right)
+            | Js.Lang.Ast.Gt -> EBool(ExecValue.toNumber left > ExecValue.toNumber right)
+            | Js.Lang.Ast.Le -> EBool(ExecValue.toNumber left <= ExecValue.toNumber right)
+            | Js.Lang.Ast.Ge -> EBool(ExecValue.toNumber left >= ExecValue.toNumber right)
+            | Js.Lang.Ast.Eq -> EBool(ExecValue.eq left right)
+            | Js.Lang.Ast.Ne -> EBool(not (ExecValue.eq left right))
+            | Js.Lang.Ast.StrictEq -> EBool(ExecValue.strictEq left right)
+            | Js.Lang.Ast.StrictNe -> EBool(not (ExecValue.strictEq left right))
+            | _ -> unsupportedExec "binary op %A is not yet implemented in BaselineJIT2.Exec" op
+    | AssignName(nameRef, valueExpr) ->
+        let value = evalExpr state frame valueExpr
+        writeName state frame nameRef value
+        value
+    | Function fn -> makeClosure (Some frame) fn
+    | ObjectLit props ->
+        let obj = emptyObject ()
+        match obj with
+        | EObject o ->
+            for (key, valueExpr) in props do
+                let value = evalExpr state frame valueExpr
+                let keyName =
+                    match key with
+                    | Named name -> name
+                    | Computed keyExpr -> keyToString (evalExpr state frame keyExpr)
+                o.Props.[keyName] <- value
+            obj
+        | _ -> failwith "unreachable"
+    | ArrayLit items ->
+        let arr = emptyArray ()
+        match arr with
+        | EArray a ->
+            for item in items do
+                a.Items.Add(evalExpr state frame item)
+            arr
+        | _ -> failwith "unreachable"
+    | StoreProp(obj, Named name, valueExpr) ->
+        let objValue = evalExpr state frame obj
+        let value = evalExpr state frame valueExpr
+        writePropValue objValue name value
+    | StoreProp(obj, Computed key, valueExpr) ->
+        let objValue = evalExpr state frame obj
+        let keyValue = evalExpr state frame key
+        let value = evalExpr state frame valueExpr
+        writePropValue objValue (keyToString keyValue) value
+    | Conditional(cond, thn, els) ->
+        if ExecValue.isTruthy (evalExpr state frame cond) then
+            evalExpr state frame thn
+        else
+            evalExpr state frame els
+    | Sequence exprs ->
+        exprs
+        |> List.fold (fun _ expr -> evalExpr state frame expr) EUndefined
+    | Call(callee, _, args) ->
+        let calleeValue = evalExpr state frame callee
+        let argValues = args |> List.map (evalExpr state frame)
+        match calleeValue with
+        | EClosure closure -> callClosure state closure argValues
+        | _ -> unsupportedExec "attempted to call non-function value %s" (ExecValue.toDebugString calleeValue)
+    | expr ->
+        unsupportedExec "expr %A is not yet executable in BaselineJIT2.Exec" expr
+
+and private evalStmtList (state: ExecState) (frame: ExecFrame) (stmts: Stmt list) : ExecControl =
+    hoistFunctionDecls state frame stmts
+    match stmts with
+    | [] -> ControlNormal
+    | stmt :: rest ->
+        match evalStmt state frame stmt with
+        | ControlNormal -> evalStmtList state frame rest
+        | control -> control
+
+and private evalStmt (state: ExecState) (frame: ExecFrame) = function
+    | VarDecls decls ->
+        for decl in decls do
+            let value = decl.Init |> Option.map (evalExpr state frame) |> Option.defaultValue EUndefined
+            frame.Locals.[decl.Slot] <- value
+        ControlNormal
+    | ExprStmt expr ->
+        evalExpr state frame expr |> ignore
+        ControlNormal
+    | Block(scope, body) ->
+        let blockFrame = allocFrame scope (Some frame)
+        evalStmtList state blockFrame body
+    | If(cond, thn, els) ->
+        if ExecValue.isTruthy (evalExpr state frame cond) then
+            evalStmtList state frame thn
+        else
+            els |> Option.map (evalStmtList state frame) |> Option.defaultValue ControlNormal
+    | While(cond, body) ->
+        let mutable doneLoop = false
+        let mutable control = ControlNormal
+        while not doneLoop && ExecValue.isTruthy (evalExpr state frame cond) do
+            match evalStmtList state frame body with
+            | ControlNormal
+            | ControlContinue None -> ()
+            | ControlContinue(Some _) as c -> control <- c; doneLoop <- true
+            | ControlBreak None -> doneLoop <- true
+            | ControlBreak(Some _) as c -> control <- c; doneLoop <- true
+            | ControlReturn _ as c -> control <- c; doneLoop <- true
+        control
+    | DoWhile(body, cond) ->
+        let mutable doneLoop = false
+        let mutable control = ControlNormal
+        while not doneLoop do
+            match evalStmtList state frame body with
+            | ControlNormal
+            | ControlContinue None -> ()
+            | ControlContinue(Some _) as c -> control <- c; doneLoop <- true
+            | ControlBreak None -> doneLoop <- true
+            | ControlBreak(Some _) as c -> control <- c; doneLoop <- true
+            | ControlReturn _ as c -> control <- c; doneLoop <- true
+            if not doneLoop && not (ExecValue.isTruthy (evalExpr state frame cond)) then
+                doneLoop <- true
+        control
+    | For(init, cond, step, body) ->
+        init |> Option.iter (fun stmt ->
+            match evalStmt state frame stmt with
+            | ControlNormal -> ()
+            | control -> unsupportedExec "non-local control from for-init not yet supported: %A" control)
+        let mutable doneLoop = false
+        let mutable control = ControlNormal
+        let loopCond () = cond |> Option.map (evalExpr state frame >> ExecValue.isTruthy) |> Option.defaultValue true
+        while not doneLoop && loopCond () do
+            match evalStmtList state frame body with
+            | ControlNormal
+            | ControlContinue None -> ()
+            | ControlContinue(Some _) as c -> control <- c; doneLoop <- true
+            | ControlBreak None -> doneLoop <- true
+            | ControlBreak(Some _) as c -> control <- c; doneLoop <- true
+            | ControlReturn _ as c -> control <- c; doneLoop <- true
+            if not doneLoop then step |> Option.iter (evalExpr state frame >> ignore)
+        control
+    | Return value -> ControlReturn(value |> Option.map (evalExpr state frame) |> Option.defaultValue EUndefined)
+    | Break label -> ControlBreak label
+    | Continue label -> ControlContinue label
+    | Label(label, body) ->
+        match evalStmtList state frame body with
+        | ControlBreak(Some breakLabel) when breakLabel = label -> ControlNormal
+        | ControlContinue(Some continueLabel) when continueLabel = label -> ControlContinue None
+        | control -> control
+    | FunctionDecl _ -> ControlNormal
+    | Empty -> ControlNormal
+    | stmt ->
+        unsupportedExec "stmt %A is not yet executable in BaselineJIT2.Exec" stmt
+
+let evalProgram (globals: IDictionary<string, ExecValue>) (program: Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+    Js.Compile.BaselineValidate.validateProgram program
+    let state = { Globals = Dictionary<string, ExecValue>(globals) }
+    let topFrame = allocFrame program.TopScope None
+    match evalStmtList state topFrame program.Body with
+    | ControlReturn value -> value, upcast state.Globals
+    | ControlNormal -> EUndefined, upcast state.Globals
+    | ControlBreak label -> unsupportedExec "top-level break escaped with label %A" label
+    | ControlContinue label -> unsupportedExec "top-level continue escaped with label %A" label
+
+let evalProgramText (program: Js.Lang.Ast.Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+    program |> lowerProgram |> evalProgram (dict [])
+
+let evalSourceText (source: string) : string * (string * string) list =
+    let value, globals = source |> parse |> evalProgramText
+    let globalsOut =
+        globals
+        |> Seq.map (fun kv -> kv.Key, ExecValue.toDebugString kv.Value)
+        |> Seq.sortBy fst
+        |> Seq.toList
+    ExecValue.toDebugString value, globalsOut

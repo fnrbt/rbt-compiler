@@ -133,17 +133,37 @@ type BuiltinPerfSnapshot = {
     SetInitialized: int64
     GetNumeric: int64
     SetNumeric: int64
+    GetReflect: int64
+    GetConstruct: int64
+    GetPrototype: int64
+    GetCall: int64
+    GetApply: int64
+    GetSetPrototypeOf: int64
+    GetCreate: int64
+    GetDefineProperty: int64
+    GetDefineProperties: int64
+    GetAssign: int64
+    GetNext: int64
+    GetValue: int64
+    HotName0Bits: int64
+    HotName0Count: int64
+    HotName1Bits: int64
+    HotName1Count: int64
+    HotName2Bits: int64
+    HotName2Count: int64
+    HotName3Bits: int64
+    HotName3Count: int64
 }
 
-let private builtinPerfBuf = Marshal.AllocHGlobal(128)
+let private builtinPerfBuf = Marshal.AllocHGlobal(304)
 do
-    for i in 0 .. 15 do
+    for i in 0 .. 37 do
         Marshal.WriteInt64(builtinPerfBuf + nativeint (i * 8), 0L)
 
 let private builtinPerfAddr (slot: int) = int64 (builtinPerfBuf + nativeint (slot * 8))
 
 let resetBuiltinPerfCounters () =
-    for i in 0 .. 15 do
+    for i in 0 .. 37 do
         Marshal.WriteInt64(builtinPerfBuf + nativeint (i * 8), 0L)
 
 let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
@@ -164,7 +184,40 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         SetInitialized = Marshal.ReadInt64(builtinPerfBuf + 104n)
         GetNumeric = Marshal.ReadInt64(builtinPerfBuf + 112n)
         SetNumeric = Marshal.ReadInt64(builtinPerfBuf + 120n)
+        GetReflect = Marshal.ReadInt64(builtinPerfBuf + 128n)
+        GetConstruct = Marshal.ReadInt64(builtinPerfBuf + 136n)
+        GetPrototype = Marshal.ReadInt64(builtinPerfBuf + 144n)
+        GetCall = Marshal.ReadInt64(builtinPerfBuf + 152n)
+        GetApply = Marshal.ReadInt64(builtinPerfBuf + 160n)
+        GetSetPrototypeOf = Marshal.ReadInt64(builtinPerfBuf + 168n)
+        GetCreate = Marshal.ReadInt64(builtinPerfBuf + 176n)
+        GetDefineProperty = Marshal.ReadInt64(builtinPerfBuf + 184n)
+        GetDefineProperties = Marshal.ReadInt64(builtinPerfBuf + 192n)
+        GetAssign = Marshal.ReadInt64(builtinPerfBuf + 200n)
+        GetNext = Marshal.ReadInt64(builtinPerfBuf + 208n)
+        GetValue = Marshal.ReadInt64(builtinPerfBuf + 216n)
+        HotName0Bits = Marshal.ReadInt64(builtinPerfBuf + 224n)
+        HotName0Count = Marshal.ReadInt64(builtinPerfBuf + 232n)
+        HotName1Bits = Marshal.ReadInt64(builtinPerfBuf + 240n)
+        HotName1Count = Marshal.ReadInt64(builtinPerfBuf + 248n)
+        HotName2Bits = Marshal.ReadInt64(builtinPerfBuf + 256n)
+        HotName2Count = Marshal.ReadInt64(builtinPerfBuf + 264n)
+        HotName3Bits = Marshal.ReadInt64(builtinPerfBuf + 272n)
+        HotName3Count = Marshal.ReadInt64(builtinPerfBuf + 280n)
     }
+
+let tryDecodeTaggedString (bits: int64) : string option =
+    let v = int32 bits
+    if not (isHeap v) || readHeapTagVal v <> HeapTag.String then
+        None
+    else
+        let ptr = nativeint (heapAbsolute v)
+        let header = Marshal.ReadInt32(ptr)
+        let len = (header >>> 16) &&& 0xFFFF
+        let chars = Array.zeroCreate<char> len
+        for i = 0 to len - 1 do
+            chars.[i] <- char (Marshal.ReadInt16(ptr + nativeint (4 + i * 2)))
+        Some (System.String(chars))
 
 // ============================================================================
 // Compile-time helpers (F# code that runs during compilation, not runtime)
@@ -1586,6 +1639,8 @@ let createAddPropDescBuiltin () : Builtin =
 
 let objSetNamedObjectProp (obj: int64) (nameStr: int64) (value: int64) : int64 = failwith "builtin"
 let obj_get_by_name (obj: int64) (nameStr: int64) : int64 = failwith "builtin"
+let obj_get_by_val (obj: int64) (key: int64) : int64 = failwith "builtin"
+let obj_set_by_val (obj: int64) (key: int64) (value: int64) : int64 = failwith "builtin"
 let obj_keys (obj: int64) : int64 = failwith "builtin"
 let obj_keys_enum (obj: int64) : int64 = failwith "builtin"
 let obj_symbol_keys (obj: int64) : int64 = failwith "builtin"
@@ -1593,6 +1648,7 @@ let arr_is_array (obj: int64) : int64 = failwith "builtin"
 let proxy_get_target (obj: int64) : int64 = failwith "builtin"
 let arr_len_smi (arr: int64) : int64 = failwith "builtin"
 let arr_get (arr: int64) (idx: int64) : int64 = failwith "builtin"
+let arr_set (arr: int64) (idx: int64) (value: int64) : int64 = failwith "builtin"
 let obj_create (proto: int64) : int64 = failwith "builtin"
 let obj_create_default (dummy: int64) : int64 = failwith "builtin"
 let js_object_define_property (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) : int64 = failwith "builtin"
@@ -2202,6 +2258,8 @@ let objSetNamedObjectPropInvalidateShapeCell (curDescAddr: int64) (newDescAddr: 
 let objSetNamedObjectPropNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = failwith "builtin"
 let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_name @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_val @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_by_val @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_keys @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_keys_enum @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_symbol_keys @>)
@@ -2209,6 +2267,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ proxy_get_target @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_len_smi @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_get @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_set @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create_default @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_object_define_property @>)
@@ -3333,6 +3392,8 @@ let createObjSetNamedObjectPropBuiltin (ctxAddr: int64) : Builtin =
 let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeDescSize = int64 ShapeDescriptorSize
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let arrayProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ArrayProtoAddr"))
     let functionProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
@@ -3340,6 +3401,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let stringProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
     let numberProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("NumberProtoAddr"))
     let booleanProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
+    let globalThisOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let prototypeHash3 = hashPropertyName "prototype"
     let protoShadowHash3 = hashPropertyName "__proto_shadow__"
     let protoHash3 = hashPropertyName "__proto__"
@@ -3371,6 +3433,26 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let getInstanceCounterAddr = builtinPerfAddr 10
     let getInitializedCounterAddr = builtinPerfAddr 12
     let getNumericCounterAddr = builtinPerfAddr 14
+    let getReflectCounterAddr = builtinPerfAddr 16
+    let getConstructCounterAddr = builtinPerfAddr 17
+    let getPrototypeCounterAddr = builtinPerfAddr 18
+    let getCallCounterAddr = builtinPerfAddr 19
+    let getApplyCounterAddr = builtinPerfAddr 20
+    let getSetPrototypeOfCounterAddr = builtinPerfAddr 21
+    let getCreateCounterAddr = builtinPerfAddr 22
+    let getDefinePropertyCounterAddr = builtinPerfAddr 23
+    let getDefinePropertiesCounterAddr = builtinPerfAddr 24
+    let getAssignCounterAddr = builtinPerfAddr 25
+    let getNextCounterAddr = builtinPerfAddr 26
+    let getValueCounterAddr = builtinPerfAddr 27
+    let hotName0BitsAddr = builtinPerfAddr 28
+    let hotName0CountAddr = builtinPerfAddr 29
+    let hotName1BitsAddr = builtinPerfAddr 30
+    let hotName1CountAddr = builtinPerfAddr 31
+    let hotName2BitsAddr = builtinPerfAddr 32
+    let hotName2CountAddr = builtinPerfAddr 33
+    let hotName3BitsAddr = builtinPerfAddr 34
+    let hotName3CountAddr = builtinPerfAddr 35
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -3379,6 +3461,30 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
             let perfLen = Str.length perfName
             if perfLen = 6L && Str.get perfName 0L = 108L && Str.get perfName 1L = 101L && Str.get perfName 2L = 110L && Str.get perfName 3L = 103L && Str.get perfName 4L = 116L && Str.get perfName 5L = 104L then
                 store64i getLengthCounterAddr (load64i getLengthCounterAddr + 1L) |> ignore
+            elif perfLen = 7L && Str.get perfName 0L = 82L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 108L && Str.get perfName 4L = 101L && Str.get perfName 5L = 99L && Str.get perfName 6L = 116L then
+                store64i getReflectCounterAddr (load64i getReflectCounterAddr + 1L) |> ignore
+            elif perfLen = 9L && Str.get perfName 0L = 99L && Str.get perfName 1L = 111L && Str.get perfName 2L = 110L && Str.get perfName 3L = 115L && Str.get perfName 4L = 116L && Str.get perfName 5L = 114L && Str.get perfName 6L = 117L && Str.get perfName 7L = 99L && Str.get perfName 8L = 116L then
+                store64i getConstructCounterAddr (load64i getConstructCounterAddr + 1L) |> ignore
+            elif perfLen = 9L && Str.get perfName 0L = 112L && Str.get perfName 1L = 114L && Str.get perfName 2L = 111L && Str.get perfName 3L = 116L && Str.get perfName 4L = 111L && Str.get perfName 5L = 116L && Str.get perfName 6L = 121L && Str.get perfName 7L = 112L && Str.get perfName 8L = 101L then
+                store64i getPrototypeCounterAddr (load64i getPrototypeCounterAddr + 1L) |> ignore
+            elif perfLen = 4L && Str.get perfName 0L = 99L && Str.get perfName 1L = 97L && Str.get perfName 2L = 108L && Str.get perfName 3L = 108L then
+                store64i getCallCounterAddr (load64i getCallCounterAddr + 1L) |> ignore
+            elif perfLen = 5L && Str.get perfName 0L = 97L && Str.get perfName 1L = 112L && Str.get perfName 2L = 112L && Str.get perfName 3L = 108L && Str.get perfName 4L = 121L then
+                store64i getApplyCounterAddr (load64i getApplyCounterAddr + 1L) |> ignore
+            elif perfLen = 14L && Str.get perfName 0L = 115L && Str.get perfName 1L = 101L && Str.get perfName 2L = 116L && Str.get perfName 3L = 80L && Str.get perfName 4L = 114L && Str.get perfName 5L = 111L && Str.get perfName 6L = 116L && Str.get perfName 7L = 111L && Str.get perfName 8L = 116L && Str.get perfName 9L = 121L && Str.get perfName 10L = 112L && Str.get perfName 11L = 101L && Str.get perfName 12L = 79L && Str.get perfName 13L = 102L then
+                store64i getSetPrototypeOfCounterAddr (load64i getSetPrototypeOfCounterAddr + 1L) |> ignore
+            elif perfLen = 6L && Str.get perfName 0L = 99L && Str.get perfName 1L = 114L && Str.get perfName 2L = 101L && Str.get perfName 3L = 97L && Str.get perfName 4L = 116L && Str.get perfName 5L = 101L then
+                store64i getCreateCounterAddr (load64i getCreateCounterAddr + 1L) |> ignore
+            elif perfLen = 14L && Str.get perfName 0L = 100L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 105L && Str.get perfName 4L = 110L && Str.get perfName 5L = 101L && Str.get perfName 6L = 80L && Str.get perfName 7L = 114L && Str.get perfName 8L = 111L && Str.get perfName 9L = 112L && Str.get perfName 10L = 101L && Str.get perfName 11L = 114L && Str.get perfName 12L = 116L && Str.get perfName 13L = 121L then
+                store64i getDefinePropertyCounterAddr (load64i getDefinePropertyCounterAddr + 1L) |> ignore
+            elif perfLen = 16L && Str.get perfName 0L = 100L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 105L && Str.get perfName 4L = 110L && Str.get perfName 5L = 101L && Str.get perfName 6L = 80L && Str.get perfName 7L = 114L && Str.get perfName 8L = 111L && Str.get perfName 9L = 112L && Str.get perfName 10L = 101L && Str.get perfName 11L = 114L && Str.get perfName 12L = 116L && Str.get perfName 13L = 105L && Str.get perfName 14L = 101L && Str.get perfName 15L = 115L then
+                store64i getDefinePropertiesCounterAddr (load64i getDefinePropertiesCounterAddr + 1L) |> ignore
+            elif perfLen = 6L && Str.get perfName 0L = 97L && Str.get perfName 1L = 115L && Str.get perfName 2L = 115L && Str.get perfName 3L = 105L && Str.get perfName 4L = 103L && Str.get perfName 5L = 110L then
+                store64i getAssignCounterAddr (load64i getAssignCounterAddr + 1L) |> ignore
+            elif perfLen = 4L && Str.get perfName 0L = 110L && Str.get perfName 1L = 101L && Str.get perfName 2L = 120L && Str.get perfName 3L = 116L then
+                store64i getNextCounterAddr (load64i getNextCounterAddr + 1L) |> ignore
+            elif perfLen = 5L && Str.get perfName 0L = 118L && Str.get perfName 1L = 97L && Str.get perfName 2L = 108L && Str.get perfName 3L = 117L && Str.get perfName 4L = 101L then
+                store64i getValueCounterAddr (load64i getValueCounterAddr + 1L) |> ignore
             elif perfLen = 2L && Str.get perfName 0L = 121L && Str.get perfName 1L = 116L then
                 store64i getYtCounterAddr (load64i getYtCounterAddr + 1L) |> ignore
             elif perfLen = 9L && Str.get perfName 0L = 115L && Str.get perfName 1L = 99L && Str.get perfName 2L = 104L && Str.get perfName 3L = 101L && Str.get perfName 4L = 100L && Str.get perfName 5L = 117L && Str.get perfName 6L = 108L && Str.get perfName 7L = 101L && Str.get perfName 8L = 114L then
@@ -3395,6 +3501,48 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                 perfI <- perfI + 1L
             if perfAllDigits = 1L then
                 store64i getNumericCounterAddr (load64i getNumericCounterAddr + 1L) |> ignore
+            let hot0 = load64i hotName0BitsAddr
+            let hot0c = load64i hotName0CountAddr
+            let hot1 = load64i hotName1BitsAddr
+            let hot1c = load64i hotName1CountAddr
+            let hot2 = load64i hotName2BitsAddr
+            let hot2c = load64i hotName2CountAddr
+            let hot3 = load64i hotName3BitsAddr
+            let hot3c = load64i hotName3CountAddr
+            if hot0 = nameStr then
+                store64i hotName0CountAddr (hot0c + 1L) |> ignore
+            elif hot1 = nameStr then
+                store64i hotName1CountAddr (hot1c + 1L) |> ignore
+            elif hot2 = nameStr then
+                store64i hotName2CountAddr (hot2c + 1L) |> ignore
+            elif hot3 = nameStr then
+                store64i hotName3CountAddr (hot3c + 1L) |> ignore
+            elif hot0c = 0L then
+                store64i hotName0BitsAddr nameStr |> ignore
+                store64i hotName0CountAddr 1L |> ignore
+            elif hot1c = 0L then
+                store64i hotName1BitsAddr nameStr |> ignore
+                store64i hotName1CountAddr 1L |> ignore
+            elif hot2c = 0L then
+                store64i hotName2BitsAddr nameStr |> ignore
+                store64i hotName2CountAddr 1L |> ignore
+            elif hot3c = 0L then
+                store64i hotName3BitsAddr nameStr |> ignore
+                store64i hotName3CountAddr 1L |> ignore
+            else
+                let dec c = if c > 0L then c - 1L else 0L
+                let next0 = dec hot0c
+                let next1 = dec hot1c
+                let next2 = dec hot2c
+                let next3 = dec hot3c
+                store64i hotName0CountAddr next0 |> ignore
+                store64i hotName1CountAddr next1 |> ignore
+                store64i hotName2CountAddr next2 |> ignore
+                store64i hotName3CountAddr next3 |> ignore
+                if next0 = 0L then store64i hotName0BitsAddr 0L |> ignore
+                if next1 = 0L then store64i hotName1BitsAddr 0L |> ignore
+                if next2 = 0L then store64i hotName2BitsAddr 0L |> ignore
+                if next3 = 0L then store64i hotName3BitsAddr 0L |> ignore
             // Accessor/proxy dispatch scratch is per-operation state.
             // Start clean so any accessor sentinel returned from this lookup
             // always pairs with live getter/proxy context from this exact get.
@@ -3466,12 +3614,141 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             3L
                     else
                         objGetProtoByName liveObj liveObj nameStr
-                elif heapTag = 3L then
-                    objGetFunctionByName obj nameStr
-                else 3L  // not object/function/array
+                else
+                    let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset3))
+                    let shapeIdMaybe = int64 (load32i(absPtr + 4L))
+                    let isWeirdGlobalObject =
+                        liveObj = currentGlobalOff && currentGlobalOff <> 0L && (shapeIdMaybe &&& 0xFFL) = 2L
+                    if isWeirdGlobalObject then
+                        let sObj = Str.open_ (int32 nameStr)
+                        let nObj = Str.length sObj
+                        if nObj = 9L && Str.get sObj 0L = 95L && Str.get sObj 1L = 95L && Str.get sObj 2L = 112L && Str.get sObj 3L = 114L && Str.get sObj 4L = 111L && Str.get sObj 5L = 116L && Str.get sObj 6L = 111L && Str.get sObj 7L = 95L && Str.get sObj 8L = 95L then
+                            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                            let descHdr = shapeTableBase + (shapeIdMaybe >>> 8) * shapeDescSize
+                            let curFlags = int64 (load32i(descHdr + flagsFieldOffset3))
+                            if (curFlags &&& 1L) <> 0L then
+                                int64 (load32i(absPtr + 8L))
+                            else
+                                3L
+                        else
+                            let rec hashLoopOwn (i: int64) (h: int64) : int64 =
+                                if i < nObj then
+                                    let ch = Str.get sObj i
+                                    let h' = (h ^^^ ch) * 0x100000001b3L
+                                    hashLoopOwn (i + 1L) h'
+                                else h
+                            let nameHash = hashLoopOwn 0L (~~~0x340d631b7bdddcdaL)
+                            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                            let descHdr = shapeTableBase + (shapeIdMaybe >>> 8) * shapeDescSize
+                            let propCount = int64 (load32i descHdr)
+                            let mutable found = -1L
+                            let mutable blk = descHdr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            while pi < propCount && found < 0L do
+                                if bj >= maxPB then
+                                    blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                    bj <- 0L
+                                let pd = blk + shapeHeaderSize + bj * propDescSize
+                                if load64i pd = nameHash then
+                                    let rawSI = int64 (load32i(pd + 8L))
+                                    let si = rawSI &&& 0xFFFFL
+                                    let sv = int64 (load32i(absPtr + 8L + si * 4L))
+                                    found <- if sv = 7L then 3L else sv
+                                else
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
+                            if found >= 0L then found else 3L
+                    elif heapTag = 3L then
+                        objGetFunctionByName obj nameStr
+                    else 3L  // not object/function/array
             else 3L  // not heap pointer
     @>
     defineBuiltin "obj_get_by_name" quot.Raw
+
+let createObjGetByValBuiltin () : Builtin =
+    let quot = <@
+        fun (obj: int64) (key: int64) ->
+            let keyTag = key &&& 7L
+            if keyTag = 1L then
+                arr_get obj key
+            elif keyTag = 0L && key <> 0L then
+                let mutable keyAbs = toAbsolute (int32 key)
+                let mutable keyHeapTag = load8i keyAbs
+                while keyHeapTag = 7L do
+                    let fwd = int64 (load32i (keyAbs + 4L))
+                    keyAbs <- toAbsolute (int32 fwd)
+                    keyHeapTag <- load8i keyAbs
+                if keyHeapTag = 1L then
+                    obj_get_by_name obj key
+                elif keyHeapTag = 0L then
+                    let bits = Num.bits keyAbs
+                    let sign = (bits >>> 63) &&& 1L
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL then
+                        3L
+                    else
+                        let intPart =
+                            if exp = 0L then 0L
+                            else
+                                let e = exp - 1023L
+                                if e < 0L || e > 30L then 0L
+                                else
+                                    let mant = (1L <<< 52) ||| man
+                                    if e >= 52L then mant <<< int (e - 52L)
+                                    else mant >>> int (52L - e)
+                        let signedInt = if sign = 1L then -intPart else intPart
+                        let keySmi = int64 (mkSmi (int32 signedInt))
+                        arr_get obj keySmi
+                else
+                    3L
+            else
+                3L
+    @>
+    defineBuiltin "obj_get_by_val" quot.Raw
+
+let createObjSetByValBuiltin () : Builtin =
+    let quot = <@
+        fun (obj: int64) (key: int64) (value: int64) ->
+            let keyTag = key &&& 7L
+            if keyTag = 1L then
+                arr_set obj key value
+            elif keyTag = 0L && key <> 0L then
+                let mutable keyAbs = toAbsolute (int32 key)
+                let mutable keyHeapTag = load8i keyAbs
+                while keyHeapTag = 7L do
+                    let fwd = int64 (load32i (keyAbs + 4L))
+                    keyAbs <- toAbsolute (int32 fwd)
+                    keyHeapTag <- load8i keyAbs
+                if keyHeapTag = 1L then
+                    objSetNamedObjectProp obj key value
+                elif keyHeapTag = 0L then
+                    let bits = Num.bits keyAbs
+                    let sign = (bits >>> 63) &&& 1L
+                    let exp = (bits >>> 52) &&& 0x7FFL
+                    let man = bits &&& 0x000FFFFFFFFFFFFFL
+                    if exp = 0x7FFL then
+                        value
+                    else
+                        let intPart =
+                            if exp = 0L then 0L
+                            else
+                                let e = exp - 1023L
+                                if e < 0L || e > 30L then 0L
+                                else
+                                    let mant = (1L <<< 52) ||| man
+                                    if e >= 52L then mant <<< int (e - 52L)
+                                    else mant >>> int (52L - e)
+                        let signedInt = if sign = 1L then -intPart else intPart
+                        let keySmi = int64 (mkSmi (int32 signedInt))
+                        arr_set obj keySmi value
+                else
+                    value
+            else
+                value
+    @>
+    defineBuiltin "obj_set_by_val" quot.Raw
 
 /// ToPrimitive-string: look up toString on an object and call it.
 /// Returns a tagged JS string value, or falls back to "[object Object]".

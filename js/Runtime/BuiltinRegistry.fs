@@ -1858,13 +1858,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Split into individual characters
                 // Reserve array space first (8 header + len*4 elements, aligned to 8)
                 let newArr = Arr.create len
+                let newArrOff = toOffset newArr
                 let totalBytes = 8L + len * 4L
                 let aligned = (totalBytes + 7L) &&& -8L
                 allocPtrSet (newArr + aligned) |> ignore
                 for i = 0 to int len - 1 do
-                    Arr.set newArr (int64 i) (Str.char (Str.get s (int64 i)))
+                    let curArr = Arr.open_ newArrOff
+                    Arr.set curArr (int64 i) (Str.char (Str.get s (int64 i)))
                 // Return array offset (already space-reserved)
-                toOffset newArr
+                Arr.finish (Arr.open_ newArrOff)
             else
                 // Count occurrences first
                 let mutable count = 1L
@@ -1878,6 +1880,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pos <- idx + sepLen
                 // Allocate array and reserve space for elements
                 let newArr = Arr.create count
+                let newArrOff = toOffset newArr
                 let totalBytes = 8L + count * 4L
                 let aligned = (totalBytes + 7L) &&& -8L
                 allocPtrSet (newArr + aligned) |> ignore
@@ -1889,13 +1892,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let idx = Str.find s sp segStart
                     if idx = -1L then splitting <- 0L
                     else
-                        Arr.set newArr arrIdx (Str.sub s segStart (idx - segStart))
+                        let piece = Str.sub s segStart (idx - segStart)
+                        let curArr = Arr.open_ newArrOff
+                        Arr.set curArr arrIdx piece
                         arrIdx <- arrIdx + 1L
                         segStart <- idx + sepLen
                 // Last segment
-                Arr.set newArr arrIdx (Str.sub s segStart (len - segStart))
+                let lastPiece = Str.sub s segStart (len - segStart)
+                let curArr = Arr.open_ newArrOff
+                Arr.set curArr arrIdx lastPiece
                 // Return array offset (space already reserved)
-                toOffset newArr
+                Arr.finish (Arr.open_ newArrOff)
         @>
 
         // String equality: compare byte-by-byte, return tagged bool

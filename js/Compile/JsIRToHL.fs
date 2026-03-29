@@ -138,6 +138,70 @@ and private lowerCall ctx target thisArg args kind =
 
 and private lowerUnary ctx op inner =
     let e = lowerExpr ctx inner
+    let one = HL.Const((1L <<< 3) ||| 1L)
+    let emitPrePostIncDec (isPre: bool) (isInc: bool) =
+        let jsOp = if isInc then Js.IR.Types.JsAdd else Js.IR.Types.JsSub
+        let oldVal = gen "old"
+        let numVal = gen "num"
+        let newVal = gen "new"
+        let computeNew =
+            [ HL.Set(numVal, HL.Builtin("to_number", [HL.Var oldVal]))
+              HL.Set(newVal, HL.JsOp(jsOp, [HL.Var numVal; one])) ]
+        match inner with
+        | EVar name ->
+            HL.Let(
+                [oldVal],
+                HL.Var(id name),
+                HL.seqList (
+                    computeNew @
+                    [ HL.Set(id name, HL.Var newVal)
+                      if isPre then HL.Var newVal else HL.Var oldVal ]))
+        | ERead(baseExpr, Named name, _) ->
+            let objTmp = gen "obj"
+            HL.Let(
+                [objTmp],
+                lowerExpr ctx baseExpr,
+                HL.Let(
+                    [oldVal],
+                    HL.JsPropGet(HL.Var objTmp, name),
+                    HL.seqList (
+                        computeNew @
+                        [ HL.JsPropSet(HL.Var objTmp, name, HL.Var newVal)
+                          if isPre then HL.Var newVal else HL.Var oldVal ])))
+        | ERead(baseExpr, Computed keyExpr, _) ->
+            let objTmp = gen "obj"
+            let keyTmp = gen "key"
+            HL.Let(
+                [objTmp],
+                lowerExpr ctx baseExpr,
+                HL.Let(
+                    [keyTmp],
+                    lowerExpr ctx keyExpr,
+                    HL.Let(
+                        [oldVal],
+                        HL.JsPropGetDyn(HL.Var objTmp, HL.Var keyTmp),
+                        HL.seqList (
+                            computeNew @
+                            [ HL.JsPropSetDyn(HL.Var objTmp, HL.Var keyTmp, HL.Var newVal)
+                              if isPre then HL.Var newVal else HL.Var oldVal ]))))
+        | ERead(baseExpr, Private pid, _) ->
+            let objTmp = gen "obj"
+            let keyExpr = HL.Lit(HL.LFloat(float pid))
+            HL.Let(
+                [objTmp],
+                lowerExpr ctx baseExpr,
+                HL.Let(
+                    [oldVal],
+                    HL.JsPropGetDyn(HL.Var objTmp, keyExpr),
+                    HL.seqList (
+                        computeNew @
+                        [ HL.JsPropSetDyn(HL.Var objTmp, keyExpr, HL.Var newVal)
+                          if isPre then HL.Var newVal else HL.Var oldVal ])))
+        | _ ->
+            HL.Let(
+                [oldVal],
+                e,
+                HL.seqList (computeNew @ [if isPre then HL.Var newVal else HL.Var oldVal]))
     match op with
     | Js.Lang.Ast.UnaryOp.TypeOf -> HL.JsOp(Js.IR.Types.JsTypeOf, [e])
     | Js.Lang.Ast.UnaryOp.Not -> HL.JsOp(Js.IR.Types.JsNot, [e])
@@ -149,7 +213,10 @@ and private lowerUnary ctx op inner =
         match inner with
         | ERead(baseExpr, key, _) -> lowerExpr ctx (EDelete(baseExpr, key))
         | _ -> HL.Lit(HL.LBool true)
-    | _ -> unsupported "unsupported unary op in JsIR->HL: %A" op
+    | Js.Lang.Ast.UnaryOp.PreInc -> emitPrePostIncDec true true
+    | Js.Lang.Ast.UnaryOp.PreDec -> emitPrePostIncDec true false
+    | Js.Lang.Ast.UnaryOp.PostInc -> emitPrePostIncDec false true
+    | Js.Lang.Ast.UnaryOp.PostDec -> emitPrePostIncDec false false
 
 and private lowerBinary ctx op a b =
     let l = lowerExpr ctx a
@@ -256,10 +323,120 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
             |> Option.defaultValue []
         let tryExpr = HL.Try(lowerStmtList ctx body, catches, finallyBody |> Option.map (lowerStmtList ctx))
         HL.Seq(tryExpr, rest)
-    | SSwitch _ ->
-        unsupported "switch is not yet supported in JsIR->HL"
-    | SLoop _ ->
-        unsupported "loops are not yet supported in JsIR->HL"
+    | SSwitch(expr, cases) ->
+        let switchTmp = gen "switch"
+        let matchIdx = gen "midx"
+        let defaultIdx = cases |> List.tryFindIndex (fun c -> c.Test.IsNone)
+        let numCases = List.length cases
+        let noMatchVal = int64 numCases <<< 1 ||| 1L
+        let idxChecks =
+            cases
+            |> List.mapi (fun i case ->
+                match case.Test with
+                | Some test ->
+                    [ HL.If(
+                        HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var matchIdx; HL.Const noMatchVal]),
+                        HL.If(
+                            HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var switchTmp; lowerExpr ctx test]),
+                            HL.Set(matchIdx, HL.Const(int64 i <<< 1 ||| 1L)),
+                            HL.Lit HL.LUndefined),
+                        HL.Lit HL.LUndefined) ]
+                | None -> [])
+            |> List.concat
+        let defaultFallback =
+            match defaultIdx with
+            | Some di ->
+                [ HL.If(
+                    HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var matchIdx; HL.Const noMatchVal]),
+                    HL.Set(matchIdx, HL.Const(int64 di <<< 1 ||| 1L)),
+                    HL.Lit HL.LUndefined) ]
+            | None -> []
+        let bodyExec =
+            cases
+            |> List.mapi (fun i case ->
+                let caseBody = case.Body |> List.map (fun stmt -> lowerStmtInto ctx stmt (HL.Lit HL.LUndefined)) |> HL.seqList
+                [ HL.If(
+                    HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Le), [HL.Var matchIdx; HL.Const(int64 i <<< 1 ||| 1L)]),
+                    caseBody,
+                    HL.Lit HL.LUndefined) ])
+            |> List.concat
+        let switchExpr =
+            HL.Let(
+                [switchTmp],
+                lowerExpr ctx expr,
+                HL.Let(
+                    [matchIdx],
+                    HL.Const noMatchVal,
+                    HL.Block(HL.seqList (idxChecks @ defaultFallback @ bodyExec))))
+        HL.Seq(switchExpr, rest)
+    | SLoop(kind, init, cond, step, body) ->
+        let one = HL.Const((1L <<< 3) ||| 1L)
+        let bodyExpr = lowerStmtList ctx body
+        let condExpr = cond |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit(HL.LBool true))
+        let initExpr = init |> Option.map (fun stmt -> lowerStmtInto ctx stmt (HL.Lit HL.LUndefined)) |> Option.defaultValue (HL.Lit HL.LUndefined)
+        let stepExpr = step |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
+        let loopExpr =
+            match kind with
+            | IterationKind.While
+            | IterationKind.For ->
+                HL.seqList [
+                    initExpr
+                    HL.Loop(
+                        HL.If(
+                            condExpr,
+                            HL.seqList [bodyExpr; stepExpr; HL.Continue 0],
+                            HL.Break(0, [])))
+                ]
+            | IterationKind.DoWhile ->
+                HL.seqList [
+                    initExpr
+                    HL.Loop(
+                        HL.seqList [
+                            bodyExpr
+                            HL.If(condExpr, HL.seqList [stepExpr; HL.Continue 0], HL.Break(0, []))
+                        ])
+                ]
+            | IterationKind.ForIn
+            | IterationKind.ForOf ->
+                let loopVarNameOpt =
+                    match init with
+                    | Some (SVarDecl [{ Name = name; Value = None }]) -> Some name
+                    | Some (SExpr(EVar name)) -> Some name
+                    | _ -> None
+                match loopVarNameOpt, cond with
+                | Some loopVarName, Some sourceExpr ->
+                    let itemsTmp = gen "iterItems"
+                    let lenTmp = gen "iterLen"
+                    let idxTmp = gen "iterIdx"
+                    let helperName =
+                        match kind with
+                        | IterationKind.ForIn -> "__forin_keys"
+                        | IterationKind.ForOf -> "__forOf"
+                        | _ -> failwith "unreachable"
+                    let helperCall = HL.Call(HL.Var(id helperName), [lowerExpr ctx sourceExpr])
+                    let loopValueExpr = HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp)
+                    HL.Let(
+                        [itemsTmp],
+                        helperCall,
+                        HL.Let(
+                            [lenTmp],
+                            HL.JsPropGet(HL.Var itemsTmp, "length"),
+                            HL.Let(
+                                [idxTmp],
+                                HL.Const((0L <<< 3) ||| 1L),
+                                HL.Loop(
+                                    HL.If(
+                                        HL.JsOp(Js.IR.Types.JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
+                                        HL.seqList [
+                                            HL.Set(id loopVarName, loopValueExpr)
+                                            bodyExpr
+                                            HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
+                                            HL.Continue 0
+                                        ],
+                                        HL.Break(0, []))))))
+                | _ ->
+                    unsupported "loops are not yet supported in JsIR->HL: kind=%A init=%A cond=%A step=%A bodyLen=%d" kind init cond step body.Length
+        HL.Seq(loopExpr, rest)
     | SWith _ ->
         unsupported "with is not yet supported in JsIR->HL"
     | SExportDefault expr ->
