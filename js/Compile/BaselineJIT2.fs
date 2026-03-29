@@ -34,6 +34,7 @@ type ExecFrame = {
     Scope: ScopeLayout
     Parent: ExecFrame option
     Locals: ExecValue array
+    ThisValue: ExecValue
 }
 
 and ExecClosure = {
@@ -59,6 +60,8 @@ and ExecValue =
     | EClosure of ExecClosure
     | EObject of ExecObject
     | EArray of ExecArray
+
+exception ExecThrow of ExecValue
 
 module ExecValue =
     let toDebugString = function
@@ -150,7 +153,7 @@ type private ExecControl =
     | ControlBreak of string option
     | ControlContinue of string option
 
-let private allocFrame (scope: ScopeLayout) (parent: ExecFrame option) =
+let private allocFrame (scope: ScopeLayout) (parent: ExecFrame option) (thisValue: ExecValue) =
     let slotCount =
         scope.Slots
         |> List.fold (fun maxSlot (_, slot, _) -> max maxSlot (slot + 1)) 0
@@ -158,6 +161,7 @@ let private allocFrame (scope: ScopeLayout) (parent: ExecFrame option) =
         Scope = scope
         Parent = parent
         Locals = Array.create slotCount EUndefined
+        ThisValue = thisValue
     }
 
 let private lookupCaptureFrame (frame: ExecFrame) (depth: int) =
@@ -254,8 +258,8 @@ let rec private hoistFunctionDecls (state: ExecState) (frame: ExecFrame) (stmts:
             frame.Locals.[decl.Slot] <- closure
         | _ -> ()
 
-and private callClosure (state: ExecState) (closure: ExecClosure) (args: ExecValue list) =
-    let callFrame = allocFrame closure.Fn.Scope closure.ParentFrame
+and private callClosure (state: ExecState) (closure: ExecClosure) (thisValue: ExecValue) (args: ExecValue list) =
+    let callFrame = allocFrame closure.Fn.Scope closure.ParentFrame thisValue
     bindFunctionSelf closure.Fn (EClosure closure) callFrame
     closure.Fn.Parameters
     |> List.iteri (fun idx (_, slot) ->
@@ -276,7 +280,7 @@ and private evalExpr (state: ExecState) (frame: ExecFrame) = function
     | Literal(Bool b) -> EBool b
     | Literal(Number n) -> ENumber n
     | Literal(String s) -> EString s
-    | This -> unsupportedExec "`this` is not yet implemented in BaselineJIT2.Exec"
+    | This -> frame.ThisValue
     | Read nameRef -> readName state frame nameRef
     | LoadProp(obj, Named name) ->
         let objValue = evalExpr state frame obj
@@ -374,12 +378,32 @@ and private evalExpr (state: ExecState) (frame: ExecFrame) = function
     | Sequence exprs ->
         exprs
         |> List.fold (fun _ expr -> evalExpr state frame expr) EUndefined
-    | Call(callee, _, args) ->
+    | Call(callee, Some thisArg, args) ->
+        let calleeValue = evalExpr state frame callee
+        let thisValue = evalExpr state frame thisArg
+        let argValues = args |> List.map (evalExpr state frame)
+        match calleeValue with
+        | EClosure closure -> callClosure state closure thisValue argValues
+        | _ -> unsupportedExec "attempted method call on non-function value %s" (ExecValue.toDebugString calleeValue)
+    | Call(callee, None, args) ->
         let calleeValue = evalExpr state frame callee
         let argValues = args |> List.map (evalExpr state frame)
         match calleeValue with
-        | EClosure closure -> callClosure state closure argValues
+        | EClosure closure -> callClosure state closure EUndefined argValues
         | _ -> unsupportedExec "attempted to call non-function value %s" (ExecValue.toDebugString calleeValue)
+    | Construct(callee, args) ->
+        let calleeValue = evalExpr state frame callee
+        let argValues = args |> List.map (evalExpr state frame)
+        match calleeValue with
+        | EClosure closure ->
+            let receiver = emptyObject ()
+            let result = callClosure state closure receiver argValues
+            match result with
+            | EObject _
+            | EArray _
+            | EClosure _ -> result
+            | _ -> receiver
+        | _ -> unsupportedExec "attempted to construct non-function value %s" (ExecValue.toDebugString calleeValue)
     | expr ->
         unsupportedExec "expr %A is not yet executable in BaselineJIT2.Exec" expr
 
@@ -402,7 +426,7 @@ and private evalStmt (state: ExecState) (frame: ExecFrame) = function
         evalExpr state frame expr |> ignore
         ControlNormal
     | Block(scope, body) ->
-        let blockFrame = allocFrame scope (Some frame)
+        let blockFrame = allocFrame scope (Some frame) frame.ThisValue
         evalStmtList state blockFrame body
     | If(cond, thn, els) ->
         if ExecValue.isTruthy (evalExpr state frame cond) then
@@ -456,6 +480,54 @@ and private evalStmt (state: ExecState) (frame: ExecFrame) = function
     | Return value -> ControlReturn(value |> Option.map (evalExpr state frame) |> Option.defaultValue EUndefined)
     | Break label -> ControlBreak label
     | Continue label -> ControlContinue label
+    | Throw expr -> raise (ExecThrow (evalExpr state frame expr))
+    | Try(body, catchClause, finallyBody) ->
+        let inline ok control : Choice<ExecControl, ExecValue> = Choice1Of2 control
+        let inline rethrow value : Choice<ExecControl, ExecValue> = Choice2Of2 value
+        let runFinally prior =
+            match finallyBody with
+            | None -> prior
+            | Some stmts ->
+                match evalStmtList state frame stmts with
+                | ControlNormal -> prior
+                | control -> ok control
+        let bodyResult : Choice<ExecControl, ExecValue> =
+            try
+                ok (evalStmtList state frame body)
+            with
+            | ExecThrow thrownValue ->
+                match catchClause with
+                | Some catchClause ->
+                    let catchFrame = allocFrame catchClause.Scope (Some frame) frame.ThisValue
+                    catchClause.BindingSlot |> Option.iter (fun slot -> catchFrame.Locals.[slot] <- thrownValue)
+                    ok (evalStmtList state catchFrame catchClause.Body)
+                | None ->
+                    rethrow thrownValue
+        match runFinally bodyResult with
+        | Choice1Of2 control -> control
+        | Choice2Of2 thrownValue -> raise (ExecThrow thrownValue)
+    | Switch(expr, cases) ->
+        let discr = evalExpr state frame expr
+        let defaultIdx = cases |> List.tryFindIndex (fun c -> c.Test.IsNone)
+        let startIdx =
+            cases
+            |> List.tryFindIndex (fun c ->
+                match c.Test with
+                | Some testExpr -> ExecValue.strictEq discr (evalExpr state frame testExpr)
+                | None -> false)
+            |> Option.orElse defaultIdx
+        match startIdx with
+        | None -> ControlNormal
+        | Some idx ->
+            let mutable caseIdx = idx
+            let mutable doneSwitch = false
+            let mutable control = ControlNormal
+            while not doneSwitch && caseIdx < cases.Length do
+                match evalStmtList state frame cases.[caseIdx].Body with
+                | ControlNormal -> caseIdx <- caseIdx + 1
+                | ControlBreak None -> doneSwitch <- true
+                | other -> control <- other; doneSwitch <- true
+            control
     | Label(label, body) ->
         match evalStmtList state frame body with
         | ControlBreak(Some breakLabel) when breakLabel = label -> ControlNormal
@@ -469,7 +541,7 @@ and private evalStmt (state: ExecState) (frame: ExecFrame) = function
 let evalProgram (globals: IDictionary<string, ExecValue>) (program: Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
     Js.Compile.BaselineValidate.validateProgram program
     let state = { Globals = Dictionary<string, ExecValue>(globals) }
-    let topFrame = allocFrame program.TopScope None
+    let topFrame = allocFrame program.TopScope None EUndefined
     match evalStmtList state topFrame program.Body with
     | ControlReturn value -> value, upcast state.Globals
     | ControlNormal -> EUndefined, upcast state.Globals
