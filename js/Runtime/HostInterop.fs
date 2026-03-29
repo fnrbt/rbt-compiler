@@ -5,6 +5,11 @@ module Js.Runtime.HostInterop
 /// - baseline-v2 can interpret through it
 /// - existing/optimizing paths can target the same contracts later
 
+type HostRef = {
+    Kind: string
+    Id: int64
+}
+
 type HostCallable<'Value> = {
     Name: string option
     Call: 'Value -> 'Value list -> 'Value
@@ -12,6 +17,7 @@ type HostCallable<'Value> = {
 }
 
 type HostObject<'Value> = {
+    Ref: HostRef
     Name: string option
     Get: string -> 'Value
     Set: (string -> 'Value -> unit) option

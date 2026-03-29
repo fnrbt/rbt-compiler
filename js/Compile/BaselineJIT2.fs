@@ -121,7 +121,7 @@ module ExecValue =
         | EObject x, EObject y -> obj.ReferenceEquals(x, y)
         | EArray x, EArray y -> obj.ReferenceEquals(x, y)
         | ENativeFn x, ENativeFn y -> obj.ReferenceEquals(x, y)
-        | ENativeObj x, ENativeObj y -> obj.ReferenceEquals(x, y)
+        | ENativeObj x, ENativeObj y -> x.Ref = y.Ref
         | _ -> false
 
     let eq a b =
@@ -278,6 +278,7 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
     let hooks = getDomHooks ()
     let globals = Dictionary<string, ExecValue>()
     let nodeCache = Dictionary<int, ExecValue>()
+    let nodeListCache = Dictionary<struct (int * string), ExecValue>()
     let mkNativeMethod name impl =
         ENativeFn {
             Name = Some name
@@ -285,46 +286,55 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
             Construct = None
         }
     let rec makeNodeList (ownerHandle: int) (selector: string) : ExecValue =
-        ENativeObj {
-            Name = Some (sprintf "nodelist(%d,%s)" ownerHandle selector)
-            Get = (fun key ->
-                match key, hooks.QuerySelectorAllNth with
-                | "length", Some qsaNth ->
-                    let mutable count = 0
-                    let mutable keepGoing = true
-                    while keepGoing do
-                        let next = qsaNth ownerHandle selector count
-                        if next > 0 then
-                            count <- count + 1
-                        else
-                            keepGoing <- false
-                    ENumber(float count)
-                | "item", Some qsaNth ->
-                    mkNativeMethod "item" (fun _ args ->
-                        match args with
-                        | [arg] ->
-                            let idx =
-                                match arg with
-                                | ENumber n -> int n
-                                | _ -> ExecValue.toString arg |> int
-                            let next = qsaNth ownerHandle selector idx
-                            if next > 0 then wrapNode next else EUndefined
+        let cacheKey = struct (ownerHandle, selector)
+        match nodeListCache.TryGetValue cacheKey with
+        | true, value -> value
+        | _ ->
+            let value =
+                ENativeObj {
+                    Ref = { Kind = "nodelist"; Id = int64 (hash cacheKey) }
+                    Name = Some (sprintf "nodelist(%d,%s)" ownerHandle selector)
+                    Get = (fun key ->
+                        match key, hooks.QuerySelectorAllNth with
+                        | "length", Some qsaNth ->
+                            let mutable count = 0
+                            let mutable keepGoing = true
+                            while keepGoing do
+                                let next = qsaNth ownerHandle selector count
+                                if next > 0 then
+                                    count <- count + 1
+                                else
+                                    keepGoing <- false
+                            ENumber(float count)
+                        | "item", Some qsaNth ->
+                            mkNativeMethod "item" (fun _ args ->
+                                match args with
+                                | [arg] ->
+                                    let idx =
+                                        match arg with
+                                        | ENumber n -> int n
+                                        | _ -> ExecValue.toString arg |> int
+                                    let next = qsaNth ownerHandle selector idx
+                                    if next > 0 then wrapNode next else EUndefined
+                                | _ -> EUndefined)
+                        | _, Some qsaNth ->
+                            match tryParseArrayIndex key with
+                            | Some idx ->
+                                let next = qsaNth ownerHandle selector idx
+                                if next > 0 then wrapNode next else EUndefined
+                            | None -> EUndefined
                         | _ -> EUndefined)
-                | _, Some qsaNth ->
-                    match tryParseArrayIndex key with
-                    | Some idx ->
-                        let next = qsaNth ownerHandle selector idx
-                        if next > 0 then wrapNode next else EUndefined
-                    | None -> EUndefined
-                | _ -> EUndefined)
-            Set = None
-        }
+                    Set = None
+                }
+            nodeListCache.[cacheKey] <- value
+            value
     and wrapNode (handle: int) : ExecValue =
         match nodeCache.TryGetValue handle with
         | true, value -> value
         | _ ->
             let nodeValue =
                 ENativeObj {
+                    Ref = { Kind = "node"; Id = int64 handle }
                     Name = Some (sprintf "node#%d" handle)
                     Get = (fun key ->
                         match key with
@@ -374,6 +384,7 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
             nodeValue
     let rec makeDocument () =
         ENativeObj {
+            Ref = { Kind = "document"; Id = 1L }
             Name = Some "document"
             Get = (fun key ->
                 match key with
@@ -408,6 +419,7 @@ let makeBrowserGlobals () : IDictionary<string, ExecValue> =
     let documentValue = makeDocument ()
     let windowValue =
         ENativeObj {
+            Ref = { Kind = "window"; Id = 1L }
             Name = Some "window"
             Get = (fun key ->
                 match key with
