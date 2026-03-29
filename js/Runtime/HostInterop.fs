@@ -10,10 +10,14 @@ type HostRef = {
     Id: int64
 }
 
+type HostCallContext<'Value> = {
+    InvokeJs: 'Value -> 'Value -> 'Value list -> 'Value
+}
+
 type HostCallable<'Value> = {
     Name: string option
-    Call: 'Value -> 'Value list -> 'Value
-    Construct: ('Value list -> 'Value) option
+    Call: HostCallContext<'Value> -> 'Value -> 'Value list -> 'Value
+    Construct: (HostCallContext<'Value> -> 'Value list -> 'Value) option
 }
 
 type HostObject<'Value> = {

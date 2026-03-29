@@ -311,7 +311,7 @@ let makeBrowserHostContext () : BrowserHostContext =
                                     keepGoing <- false
                             ENumber(float count)
                         | "item", Some qsaNth ->
-                            mkNativeMethod "item" (fun _ args ->
+                            mkNativeMethod "item" (fun _ _ args ->
                                 match args with
                                 | [arg] ->
                                     let idx =
@@ -339,24 +339,24 @@ let makeBrowserHostContext () : BrowserHostContext =
                     Get = (fun key ->
                         match key with
                         | "querySelector" ->
-                            mkNativeMethod "querySelector" (fun _ args ->
+                            mkNativeMethod "querySelector" (fun _ _ args ->
                                 match hooks.QuerySelectorAllNth, args with
                                 | Some qsaNth, [arg] ->
                                     let next = qsaNth handle (ExecValue.toString arg) 0
                                     if next > 0 then wrapNode next else EUndefined
                                 | _ -> EUndefined)
                         | "querySelectorAll" ->
-                            mkNativeMethod "querySelectorAll" (fun _ args ->
+                            mkNativeMethod "querySelectorAll" (fun _ _ args ->
                                 match args with
                                 | [arg] -> makeNodeList handle (ExecValue.toString arg)
                                 | _ -> makeNodeList handle "")
                         | "matches" ->
-                            mkNativeMethod "matches" (fun _ args ->
+                            mkNativeMethod "matches" (fun _ _ args ->
                                 match hooks.Matches, args with
                                 | Some matches, [arg] -> EBool(matches handle (ExecValue.toString arg))
                                 | _ -> EBool false)
                         | "getAttribute" ->
-                            mkNativeMethod "getAttribute" (fun _ args ->
+                            mkNativeMethod "getAttribute" (fun _ _ args ->
                                 match hooks.GetAttribute, args with
                                 | Some getter, [arg] ->
                                     getter handle (ExecValue.toString arg)
@@ -364,7 +364,7 @@ let makeBrowserHostContext () : BrowserHostContext =
                                     |> Option.defaultValue EUndefined
                                 | _ -> EUndefined)
                         | "setAttribute" ->
-                            mkNativeMethod "setAttribute" (fun _ args ->
+                            mkNativeMethod "setAttribute" (fun _ _ args ->
                                 match hooks.SetAttribute, args with
                                 | Some setter, [nameArg; valueArg] ->
                                     setter handle (ExecValue.toString nameArg) (ExecValue.toString valueArg) |> ignore
@@ -387,19 +387,19 @@ let makeBrowserHostContext () : BrowserHostContext =
             Get = (fun key ->
                 match key with
                 | "querySelector" ->
-                    mkNativeMethod "querySelector" (fun _ args ->
+                    mkNativeMethod "querySelector" (fun _ _ args ->
                         match hooks.QuerySelector, args with
                         | Some query, [arg] ->
                             let handle = query (ExecValue.toString arg)
                             if handle > 0 then wrapNode handle else EUndefined
                         | _ -> EUndefined)
                 | "querySelectorAll" ->
-                    mkNativeMethod "querySelectorAll" (fun _ args ->
+                    mkNativeMethod "querySelectorAll" (fun _ _ args ->
                         match args with
                         | [arg] -> makeNodeList 0 (ExecValue.toString arg)
                         | _ -> makeNodeList 0 "")
                 | "getElementById" ->
-                    mkNativeMethod "getElementById" (fun _ args ->
+                    mkNativeMethod "getElementById" (fun _ _ args ->
                         match hooks.GetElementById, args with
                         | Some getById, [arg] ->
                             let handle = getById (ExecValue.toString arg)
@@ -490,10 +490,15 @@ and private callClosure (state: ExecState) (closure: ExecClosure) (thisValue: Ex
     | ControlBreak label -> unsupportedExec "function break escaped with label %A" label
     | ControlContinue label -> unsupportedExec "function continue escaped with label %A" label
 
+and private makeHostCallContext (state: ExecState) : HostCallContext<ExecValue> =
+    {
+        InvokeJs = fun thisValue calleeValue argValues -> callValue state thisValue calleeValue argValues
+    }
+
 and private callValue (state: ExecState) (thisValue: ExecValue) (calleeValue: ExecValue) (argValues: ExecValue list) =
     match calleeValue with
     | EClosure closure -> callClosure state closure thisValue argValues
-    | ENativeFn fn -> fn.Call thisValue argValues
+    | ENativeFn fn -> fn.Call (makeHostCallContext state) thisValue argValues
     | _ -> unsupportedExec "attempted to call non-function value %s" (ExecValue.toDebugString calleeValue)
 
 and private evalExpr (state: ExecState) (frame: ExecFrame) = function
@@ -623,7 +628,7 @@ and private evalExpr (state: ExecState) (frame: ExecFrame) = function
             | _ -> receiver
         | ENativeFn fn ->
             match fn.Construct with
-            | Some ctor -> ctor argValues
+            | Some ctor -> ctor (makeHostCallContext state) argValues
             | None -> unsupportedExec "attempted to construct non-constructable native function %s" (fn.Name |> Option.defaultValue "<anon>")
         | _ -> unsupportedExec "attempted to construct non-function value %s" (ExecValue.toDebugString calleeValue)
     | expr ->
