@@ -2890,8 +2890,10 @@ let setDomSetAttrByIdHandler (handler: (string -> string -> string -> bool) opti
     domSetAttrByIdHandler <- handler
 let setDomGetElementByIdHandler (handler: (string -> int) option) =
     domGetElementByIdHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().GetElementById <- handler
 let setDomGetBodyHandler (handler: (unit -> int) option) =
     domGetBodyHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().GetBody <- handler
 let setDomCreateElementHandler (handler: (string -> int) option) =
     domCreateElementHandler <- handler
 let setDomCreateTextNodeHandler (handler: (string -> int) option) =
@@ -2930,8 +2932,10 @@ let setDomGetTagNameHandler (handler: (int -> string option) option) =
     domGetTagNameHandler <- handler
 let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
     domSetAttributeHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().SetAttribute <- handler
 let setDomGetAttributeHandler (handler: (int -> string -> string option) option) =
     domGetAttributeHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().GetAttribute <- handler
 let setDomHasAttributeHandler (handler: (int -> string -> bool) option) =
     domHasAttributeHandler <- handler
 let setDomRemoveAttributeHandler (handler: (int -> string -> bool) option) =
@@ -2950,18 +2954,23 @@ let setDomGetClassNameHandler (handler: (int -> string) option) =
     domGetClassNameHandler <- handler
 let setDomGetTextContentHandler (handler: (int -> string) option) =
     domGetTextContentHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().GetTextContent <- handler
 let setDomSetStyleHandler (handler: (int -> string -> string -> bool) option) =
     domSetStyleHandler <- handler
 let setDomSetTextContentHandler (handler: (int -> string -> bool) option) =
     domSetTextContentHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().SetTextContent <- handler
 let setDomSetInnerHtmlHandler (handler: (int -> string -> bool) option) =
     domSetInnerHtmlHandler <- handler
 let setDomQuerySelectorHandler (handler: (string -> int) option) =
     domQuerySelectorHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelector <- handler
 let setDomMatchesHandler (handler: (int -> string -> bool) option) =
     domMatchesHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().Matches <- handler
 let setDomQuerySelectorAllNthHandler (handler: (int -> string -> int -> int) option) =
     domQuerySelectorAllNthHandler <- handler
+    Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelectorAllNth <- handler
 let setDomInsertAdjacentHtmlHandler (handler: (int -> string -> string -> bool) option) =
     domInsertAdjacentHtmlHandler <- handler
 let setDomGetAttributeNamesHandler (handler: (int -> string) option) =

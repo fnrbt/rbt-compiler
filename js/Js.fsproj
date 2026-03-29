@@ -31,6 +31,8 @@
 
     <!-- .NET runtime helpers (globalThis, global store, display) -->
     <Compile Include="Runtime\NetRuntime.fs" />
+    <Compile Include="Runtime\HostInterop.fs" />
+    <Compile Include="Runtime\HostInteropRegistry.fs" />
     <Compile Include="Runtime\StructuredClone.fs" />
 
     <Compile Include="Runtime\TypedRuntime.fs" />

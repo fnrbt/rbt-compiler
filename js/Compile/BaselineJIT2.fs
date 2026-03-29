@@ -4,6 +4,8 @@ open System
 open System.Collections.Generic
 open Js.Compile.BaselineIR
 open Js.Lang.Parser
+open Js.Runtime.HostInterop
+open Js.Runtime.HostInteropRegistry
 
 /// Baseline-v2 entry point scaffold.
 /// Contract:
@@ -51,6 +53,10 @@ and ExecArray = {
     Props: Dictionary<string, ExecValue>
 }
 
+and ExecNativeFunction = HostCallable<ExecValue>
+
+and ExecNativeObject = HostObject<ExecValue>
+
 and ExecValue =
     | EUndefined
     | ENull
@@ -60,6 +66,8 @@ and ExecValue =
     | EClosure of ExecClosure
     | EObject of ExecObject
     | EArray of ExecArray
+    | ENativeFn of ExecNativeFunction
+    | ENativeObj of ExecNativeObject
 
 exception ExecThrow of ExecValue
 
@@ -75,6 +83,8 @@ module ExecValue =
         | EClosure closure -> sprintf "<function %s>" (closure.Fn.Name |> Option.defaultValue "<anon>")
         | EObject _ -> "<object>"
         | EArray arr -> sprintf "<array len=%d>" arr.Items.Count
+        | ENativeFn fn -> sprintf "<native-function %s>" (fn.Name |> Option.defaultValue "<anon>")
+        | ENativeObj obj -> sprintf "<native-object %s>" (obj.Name |> Option.defaultValue "<anon>")
 
     let isTruthy = function
         | EUndefined
@@ -84,7 +94,9 @@ module ExecValue =
         | EString s -> s <> ""
         | EClosure _ -> true
         | EObject _
-        | EArray _ -> true
+        | EArray _
+        | ENativeFn _
+        | ENativeObj _ -> true
 
     let typeofString = function
         | EUndefined -> "undefined"
@@ -95,6 +107,8 @@ module ExecValue =
         | EClosure _ -> "function"
         | EObject _
         | EArray _ -> "object"
+        | ENativeFn _ -> "function"
+        | ENativeObj _ -> "object"
 
     let strictEq a b =
         match a, b with
@@ -106,6 +120,8 @@ module ExecValue =
         | EClosure x, EClosure y -> obj.ReferenceEquals(x, y)
         | EObject x, EObject y -> obj.ReferenceEquals(x, y)
         | EArray x, EArray y -> obj.ReferenceEquals(x, y)
+        | ENativeFn x, ENativeFn y -> obj.ReferenceEquals(x, y)
+        | ENativeObj x, ENativeObj y -> obj.ReferenceEquals(x, y)
         | _ -> false
 
     let eq a b =
@@ -126,7 +142,9 @@ module ExecValue =
             | _ -> Double.NaN
         | EClosure _ -> Double.NaN
         | EObject _
-        | EArray _ -> Double.NaN
+        | EArray _
+        | ENativeFn _
+        | ENativeObj _ -> Double.NaN
 
     let rec toString = function
         | EUndefined -> "undefined"
@@ -142,6 +160,8 @@ module ExecValue =
             arr.Items
             |> Seq.map toString
             |> String.concat ","
+        | ENativeFn _ -> "function () { [baseline-v2 native] }"
+        | ENativeObj _ -> "[object NativeObject]"
 
 type private ExecState = {
     Globals: Dictionary<string, ExecValue>
@@ -226,6 +246,8 @@ let private readPropValue (objValue: ExecValue) (key: string) =
                 match arr.Props.TryGetValue key with
                 | true, value -> value
                 | _ -> EUndefined
+    | ENativeObj obj ->
+        obj.Get key
     | _ -> unsupportedExec "property read on non-object value %s" (ExecValue.toDebugString objValue)
 
 let private writePropValue (objValue: ExecValue) (key: string) (value: ExecValue) =
@@ -243,7 +265,167 @@ let private writePropValue (objValue: ExecValue) (key: string) (value: ExecValue
         | None ->
             arr.Props.[key] <- value
             value
+    | ENativeObj obj ->
+        match obj.Set with
+        | Some setter ->
+            setter key value
+            value
+        | None ->
+            unsupportedExec "property write on read-only native object %s.%s" (obj.Name |> Option.defaultValue "<anon>") key
     | _ -> unsupportedExec "property write on non-object value %s" (ExecValue.toDebugString objValue)
+
+let makeBrowserGlobals () : IDictionary<string, ExecValue> =
+    let hooks = getDomHooks ()
+    let globals = Dictionary<string, ExecValue>()
+    let nodeCache = Dictionary<int, ExecValue>()
+    let mkNativeMethod name impl =
+        ENativeFn {
+            Name = Some name
+            Call = impl
+            Construct = None
+        }
+    let rec makeNodeList (ownerHandle: int) (selector: string) : ExecValue =
+        ENativeObj {
+            Name = Some (sprintf "nodelist(%d,%s)" ownerHandle selector)
+            Get = (fun key ->
+                match key, hooks.QuerySelectorAllNth with
+                | "length", Some qsaNth ->
+                    let mutable count = 0
+                    let mutable keepGoing = true
+                    while keepGoing do
+                        let next = qsaNth ownerHandle selector count
+                        if next > 0 then
+                            count <- count + 1
+                        else
+                            keepGoing <- false
+                    ENumber(float count)
+                | "item", Some qsaNth ->
+                    mkNativeMethod "item" (fun _ args ->
+                        match args with
+                        | [arg] ->
+                            let idx =
+                                match arg with
+                                | ENumber n -> int n
+                                | _ -> ExecValue.toString arg |> int
+                            let next = qsaNth ownerHandle selector idx
+                            if next > 0 then wrapNode next else EUndefined
+                        | _ -> EUndefined)
+                | _, Some qsaNth ->
+                    match tryParseArrayIndex key with
+                    | Some idx ->
+                        let next = qsaNth ownerHandle selector idx
+                        if next > 0 then wrapNode next else EUndefined
+                    | None -> EUndefined
+                | _ -> EUndefined)
+            Set = None
+        }
+    and wrapNode (handle: int) : ExecValue =
+        match nodeCache.TryGetValue handle with
+        | true, value -> value
+        | _ ->
+            let nodeValue =
+                ENativeObj {
+                    Name = Some (sprintf "node#%d" handle)
+                    Get = (fun key ->
+                        match key with
+                        | "querySelector" ->
+                            mkNativeMethod "querySelector" (fun _ args ->
+                                match hooks.QuerySelectorAllNth, args with
+                                | Some qsaNth, [arg] ->
+                                    let next = qsaNth handle (ExecValue.toString arg) 0
+                                    if next > 0 then wrapNode next else EUndefined
+                                | _ -> EUndefined)
+                        | "querySelectorAll" ->
+                            mkNativeMethod "querySelectorAll" (fun _ args ->
+                                match args with
+                                | [arg] -> makeNodeList handle (ExecValue.toString arg)
+                                | _ -> makeNodeList handle "")
+                        | "matches" ->
+                            mkNativeMethod "matches" (fun _ args ->
+                                match hooks.Matches, args with
+                                | Some matches, [arg] -> EBool(matches handle (ExecValue.toString arg))
+                                | _ -> EBool false)
+                        | "getAttribute" ->
+                            mkNativeMethod "getAttribute" (fun _ args ->
+                                match hooks.GetAttribute, args with
+                                | Some getter, [arg] ->
+                                    getter handle (ExecValue.toString arg)
+                                    |> Option.map EString
+                                    |> Option.defaultValue EUndefined
+                                | _ -> EUndefined)
+                        | "setAttribute" ->
+                            mkNativeMethod "setAttribute" (fun _ args ->
+                                match hooks.SetAttribute, args with
+                                | Some setter, [nameArg; valueArg] ->
+                                    setter handle (ExecValue.toString nameArg) (ExecValue.toString valueArg) |> ignore
+                                    EUndefined
+                                | _ -> EUndefined)
+                        | "textContent" ->
+                            match hooks.GetTextContent with
+                            | Some getter -> EString(getter handle)
+                            | None -> EUndefined
+                        | _ -> EUndefined)
+                    Set = Some(fun key value ->
+                        match key, hooks.SetTextContent with
+                        | "textContent", Some setter -> setter handle (ExecValue.toString value) |> ignore
+                        | _ -> ())
+                }
+            nodeCache.[handle] <- nodeValue
+            nodeValue
+    let rec makeDocument () =
+        ENativeObj {
+            Name = Some "document"
+            Get = (fun key ->
+                match key with
+                | "querySelector" ->
+                    mkNativeMethod "querySelector" (fun _ args ->
+                        match hooks.QuerySelector, args with
+                        | Some query, [arg] ->
+                            let handle = query (ExecValue.toString arg)
+                            if handle > 0 then wrapNode handle else EUndefined
+                        | _ -> EUndefined)
+                | "querySelectorAll" ->
+                    mkNativeMethod "querySelectorAll" (fun _ args ->
+                        match args with
+                        | [arg] -> makeNodeList 0 (ExecValue.toString arg)
+                        | _ -> makeNodeList 0 "")
+                | "getElementById" ->
+                    mkNativeMethod "getElementById" (fun _ args ->
+                        match hooks.GetElementById, args with
+                        | Some getById, [arg] ->
+                            let handle = getById (ExecValue.toString arg)
+                            if handle > 0 then wrapNode handle else EUndefined
+                        | _ -> EUndefined)
+                | "body" ->
+                    match hooks.GetBody with
+                    | Some getBody ->
+                        let handle = getBody ()
+                        if handle > 0 then wrapNode handle else EUndefined
+                    | None -> EUndefined
+                | _ -> EUndefined)
+            Set = None
+        }
+    let documentValue = makeDocument ()
+    let windowValue =
+        ENativeObj {
+            Name = Some "window"
+            Get = (fun key ->
+                match key with
+                | "document" -> documentValue
+                | "window"
+                | "self"
+                | "globalThis" -> globals.["window"]
+                | _ -> EUndefined)
+            Set = Some(fun key value ->
+                match key with
+                | "document" -> globals.["document"] <- value
+                | _ -> globals.[key] <- value)
+        }
+    globals["document"] <- documentValue
+    globals["window"] <- windowValue
+    globals["self"] <- windowValue
+    globals["globalThis"] <- windowValue
+    globals :> IDictionary<string, ExecValue>
 
 let private bindFunctionSelf (fn: FunctionDef) (closure: ExecValue) (callFrame: ExecFrame) =
     fn.Scope.Slots
@@ -384,12 +566,14 @@ and private evalExpr (state: ExecState) (frame: ExecFrame) = function
         let argValues = args |> List.map (evalExpr state frame)
         match calleeValue with
         | EClosure closure -> callClosure state closure thisValue argValues
+        | ENativeFn fn -> fn.Call thisValue argValues
         | _ -> unsupportedExec "attempted method call on non-function value %s" (ExecValue.toDebugString calleeValue)
     | Call(callee, None, args) ->
         let calleeValue = evalExpr state frame callee
         let argValues = args |> List.map (evalExpr state frame)
         match calleeValue with
         | EClosure closure -> callClosure state closure EUndefined argValues
+        | ENativeFn fn -> fn.Call EUndefined argValues
         | _ -> unsupportedExec "attempted to call non-function value %s" (ExecValue.toDebugString calleeValue)
     | Construct(callee, args) ->
         let calleeValue = evalExpr state frame callee
@@ -403,6 +587,10 @@ and private evalExpr (state: ExecState) (frame: ExecFrame) = function
             | EArray _
             | EClosure _ -> result
             | _ -> receiver
+        | ENativeFn fn ->
+            match fn.Construct with
+            | Some ctor -> ctor argValues
+            | None -> unsupportedExec "attempted to construct non-constructable native function %s" (fn.Name |> Option.defaultValue "<anon>")
         | _ -> unsupportedExec "attempted to construct non-function value %s" (ExecValue.toDebugString calleeValue)
     | expr ->
         unsupportedExec "expr %A is not yet executable in BaselineJIT2.Exec" expr
@@ -553,6 +741,21 @@ let evalProgramText (program: Js.Lang.Ast.Program) : ExecValue * IReadOnlyDictio
 
 let evalSourceText (source: string) : string * (string * string) list =
     let value, globals = source |> parse |> evalProgramText
+    let globalsOut =
+        globals
+        |> Seq.map (fun kv -> kv.Key, ExecValue.toDebugString kv.Value)
+        |> Seq.sortBy fst
+        |> Seq.toList
+    ExecValue.toDebugString value, globalsOut
+
+let evalProgramWithBrowserGlobals (program: Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+    evalProgram (makeBrowserGlobals ()) program
+
+let evalProgramTextWithBrowserGlobals (program: Js.Lang.Ast.Program) : ExecValue * IReadOnlyDictionary<string, ExecValue> =
+    program |> lowerProgram |> evalProgramWithBrowserGlobals
+
+let evalSourceTextWithBrowserGlobals (source: string) : string * (string * string) list =
+    let value, globals = source |> parse |> evalProgramTextWithBrowserGlobals
     let globalsOut =
         globals
         |> Seq.map (fun kv -> kv.Key, ExecValue.toDebugString kv.Value)
