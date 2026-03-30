@@ -10,13 +10,18 @@ open Js.Runtime.NetRuntime
 open Js.Runtime.ObjectDef
 open Js.Value.Tagged
 open System.Collections.Generic
+open System.Globalization
 open System.Runtime.InteropServices
 
-/// Runtime-backed baseline-v2 scaffold.
+/// Active baseline-v2 execution path.
 /// This is the architectural switch away from the private ExecValue world:
 /// - values are real tagged runtime values (int64 bits)
 /// - globals/properties use the existing runtime/global object machinery
 /// - coverage is intentionally narrow; unsupported features should fail fast
+///
+/// New baseline-v2 execution work lands here or in shared runtime/bridge code.
+/// BaselineJIT2 remains frozen scaffolding only.
+/// Target end state remains: BaselineIR -> baseline-v2 codegen -> existing runtime ABI.
 
 exception UnsupportedBaselineRuntimeExec of string
 exception RuntimeThrow of int64
@@ -344,6 +349,22 @@ let private getArrayLikeItem (ctx: RuntimeExecContext) (objBits: int64) (idx: in
         | Some jit when itemBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
         | _ -> itemBits
 
+let private setArrayLikeItem (ctx: RuntimeExecContext) (objBits: int64) (idx: int) (valueBits: int64) =
+    match tryResolveArrayAbsAndLen objBits with
+    | Some(absPtr, len) when idx >= 0 && idx < len ->
+        Marshal.WriteInt32(absPtr + nativeint (8 + idx * 4), int32 valueBits)
+    | _ ->
+        let keyBits = boxString (string idx)
+        match ctx.Jit with
+        | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit objBits keyBits valueBits |> ignore
+        | None -> setNamedProperty objBits (string idx) valueBits
+
+let private setArrayLikeLength (ctx: RuntimeExecContext) (objBits: int64) (len: int) =
+    let lenBits = boxNumber (float len)
+    match ctx.Jit with
+    | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit objBits (boxString "length") lenBits |> ignore
+    | None -> setNamedProperty objBits "length" lenBits
+
 let private isObjectLikeBits (bits: int64) =
     let value = JsValue.FromBits(int32 bits)
     value.IsObject || value.IsArray || value.IsFunction
@@ -608,6 +629,46 @@ let private tryGetByBridgeProto (ctx: RuntimeExecContext) (objBits: int64) (name
     else
         None
 
+let private tryGetByIntrinsicProto (ctx: RuntimeExecContext) (objBits: int64) (name: string) =
+    let value = JsValue.FromBits(int32 objBits)
+    let protoBits =
+        if value.IsArray then
+            readCtx64 (int ContextOffsets.ArrayProtoAddr)
+        elif value.IsFunction then
+            readCtx64 (int ContextOffsets.FunctionProtoAddr)
+        elif value.IsString then
+            readCtx64 (int ContextOffsets.StringProtoAddr)
+        elif value.IsObject then
+            readCtx64 (int ContextOffsets.ObjectProtoAddr)
+        else
+            int64 jsUndefined
+    if isObjectLikeBits protoBits then
+        let valueBits =
+            match ctx.Jit with
+            | Some jit -> Js.Compile.Compile.invokeObjGetByNameManaged jit protoBits (boxString name)
+            | None -> getNamedProperty protoBits name
+        let valueBits = materializeAccessorIfNeeded ctx valueBits
+        if valueBits <> 3L && valueBits <> int64 jsUndefined then Some valueBits else None
+    else
+        None
+
+let private tryGetByPrototypeChain (ctx: RuntimeExecContext) (objBits: int64) (name: string) =
+    let mutable cur = getPrototypeBitsDirect ctx objBits
+    let mutable found = None
+    let mutable guard = 0
+    while found.IsNone && isObjectLikeBits cur && guard < 1024 do
+        let valueBits =
+            match ctx.Jit with
+            | Some jit -> Js.Compile.Compile.invokeObjGetByNameManaged jit cur (boxString name)
+            | None -> getNamedProperty cur name
+        let valueBits = materializeAccessorIfNeeded ctx valueBits
+        if valueBits <> 3L && valueBits <> int64 jsUndefined then
+            found <- Some valueBits
+        else
+            cur <- getPrototypeBitsDirect ctx cur
+            guard <- guard + 1
+    found
+
 let private readName (frame: Frame) = function
     | Local slot -> frame.Locals.[slot]
     | Capture(depth, slot) -> (lookupCaptureFrame frame depth).Locals.[slot]
@@ -632,6 +693,47 @@ let private isTruthyBits (bits: int64) =
     v.IsTruthy
 
 let private strictEqBits (a: int64) (b: int64) = a = b
+
+let private parseJsStringNumber (text: string) =
+    let trimmed = if obj.ReferenceEquals(text, null) then "" else text.Trim()
+    if trimmed.Length = 0 then
+        0.0
+    else
+        let mutable parsed = 0.0
+        if Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, &parsed) then
+            parsed
+        elif String.Equals(trimmed, "Infinity", StringComparison.Ordinal) then
+            Double.PositiveInfinity
+        elif String.Equals(trimmed, "+Infinity", StringComparison.Ordinal) then
+            Double.PositiveInfinity
+        elif String.Equals(trimmed, "-Infinity", StringComparison.Ordinal) then
+            Double.NegativeInfinity
+        else
+            Double.NaN
+
+let private toRelationalNumber (bits: int64) =
+    let value = JsValue.FromBits(int32 bits)
+    if value.IsString then
+        parseJsStringNumber (valueToString value)
+    else
+        Js.Value.Tagged.toNumber (int32 bits)
+
+let private compareRelationalBits (aBits: int64) (bBits: int64) =
+    let aVal = JsValue.FromBits(int32 aBits)
+    let bVal = JsValue.FromBits(int32 bBits)
+    if aVal.IsString && bVal.IsString then
+        Some(String.CompareOrdinal(valueToString aVal, valueToString bVal))
+    else
+        let af = toRelationalNumber aBits
+        let bf = toRelationalNumber bBits
+        if Double.IsNaN af || Double.IsNaN bf then
+            None
+        elif af < bf then
+            Some(-1)
+        elif af > bf then
+            Some(1)
+        else
+            Some(0)
 
 let private jsToInt32 (bits: int64) =
     let v = JsValue.FromBits(int32 bits)
@@ -721,8 +823,9 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
     | Read nameRef -> readName frame nameRef
     | LoadProp(obj, Named name) ->
         let objBits = evalExpr ctx frame obj
+        let objValue = JsValue.FromBits(int32 objBits)
         let styleMarker =
-            if name <> "__bre_styleTarget" then
+            if name <> "__bre_styleTarget" && objValue.IsObject && not objValue.IsArray && not objValue.IsFunction then
                 tryGetOwnNamedProperty ctx objBits "__bre_styleTarget"
             else
                 None
@@ -741,7 +844,9 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                         | None -> getNamedProperty objBits name
                     let valueBits = materializeAccessorIfNeeded ctx valueBits
                     if valueBits = 3L || valueBits = int64 jsUndefined then
-                        tryGetByShadowProto ctx objBits name
+                        tryGetByPrototypeChain ctx objBits name
+                        |> Option.orElseWith (fun () -> tryGetByIntrinsicProto ctx objBits name)
+                        |> Option.orElseWith (fun () -> tryGetByShadowProto ctx objBits name)
                         |> Option.orElseWith (fun () -> tryGetByBridgeProto ctx objBits name)
                         |> Option.orElseWith (fun () ->
                             if name = "classList" then
@@ -792,7 +897,9 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                         | None -> getNamedProperty objBits keyName
                     let valueBits = materializeAccessorIfNeeded ctx valueBits
                     if valueBits = 3L || valueBits = int64 jsUndefined then
-                        tryGetByShadowProto ctx objBits keyName
+                        tryGetByPrototypeChain ctx objBits keyName
+                        |> Option.orElseWith (fun () -> tryGetByIntrinsicProto ctx objBits keyName)
+                        |> Option.orElseWith (fun () -> tryGetByShadowProto ctx objBits keyName)
                         |> Option.orElseWith (fun () -> tryGetByBridgeProto ctx objBits keyName)
                         |> Option.defaultValue valueBits
                     else
@@ -908,17 +1015,21 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         let result = (uint32 ai) >>> (bi &&& 31)
         boxNumber (float result)
     | Binary(Js.Lang.Ast.BinOp.Lt, a, b) ->
-        let af, bf = expectNumberOp "Lt" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if af < bf then int64 jsTrue else int64 jsFalse
+        match compareRelationalBits (evalExpr ctx frame a) (evalExpr ctx frame b) with
+        | Some cmp when cmp < 0 -> int64 jsTrue
+        | _ -> int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Gt, a, b) ->
-        let af, bf = expectNumberOp "Gt" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if af > bf then int64 jsTrue else int64 jsFalse
+        match compareRelationalBits (evalExpr ctx frame a) (evalExpr ctx frame b) with
+        | Some cmp when cmp > 0 -> int64 jsTrue
+        | _ -> int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Le, a, b) ->
-        let af, bf = expectNumberOp "Le" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if af <= bf then int64 jsTrue else int64 jsFalse
+        match compareRelationalBits (evalExpr ctx frame a) (evalExpr ctx frame b) with
+        | Some cmp when cmp <= 0 -> int64 jsTrue
+        | _ -> int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Ge, a, b) ->
-        let af, bf = expectNumberOp "Ge" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if af >= bf then int64 jsTrue else int64 jsFalse
+        match compareRelationalBits (evalExpr ctx frame a) (evalExpr ctx frame b) with
+        | Some cmp when cmp >= 0 -> int64 jsTrue
+        | _ -> int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Eq, a, b) ->
         if strictEqBits (evalExpr ctx frame a) (evalExpr ctx frame b) then int64 jsTrue else int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Ne, a, b) ->
@@ -1003,6 +1114,14 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         objBits
     | ArrayLit items ->
         items |> List.map (evalExpr ctx frame) |> List.toArray |> Js.Runtime.ObjectDef.arrayValue
+    | Call(LoadProp(_, Named "split"), Some thisExpr, [sepExpr]) ->
+        match ctx.Jit with
+        | Some jit ->
+            let thisBits = evalExpr ctx frame thisExpr
+            let sepBits = evalExpr ctx frame sepExpr
+            Js.Compile.Compile.invokeMethodStrSplitManaged jit thisBits sepBits
+        | None ->
+            unsupported "runtime-backed scaffold needs a JIT context for String.prototype.split"
     | Call(LoadProp(objExpr, Named "push"), Some thisExpr, args) ->
         match ctx.Jit with
         | Some jit ->
@@ -1042,6 +1161,50 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 let argValues = args |> List.map (evalExpr ctx frame)
                 let argsArrayBits = allocArgsArray jit argValues
                 Js.Compile.Compile.invokeFnApplyManaged jit calleeBits thisBits argsArrayBits
+        | None ->
+            unsupported "runtime-backed scaffold needs a JIT context for calls"
+    | Call(LoadProp(objExpr, Named "shift"), Some thisExpr, []) ->
+        match ctx.Jit with
+        | Some jit ->
+            let rawThisBits = evalExpr ctx frame thisExpr
+            let rawObjBits = evalExpr ctx frame objExpr
+            let thisBits = normalizeForwardedArrayBits rawThisBits
+            let objBits = normalizeForwardedArrayBits rawObjBits
+            match thisExpr with
+            | Read nameRef when thisBits <> rawThisBits -> writeName frame nameRef thisBits
+            | _ -> ()
+            match objExpr with
+            | Read nameRef when objBits <> rawObjBits -> writeName frame nameRef objBits
+            | _ -> ()
+            if thisBits <> objBits then
+                unsupported "runtime-backed scaffold expected method receiver and object expression to agree for shift"
+            match tryResolveArrayAbsAndLen thisBits with
+            | Some _ -> Js.Compile.Compile.invokeMethodArrShiftManaged jit thisBits
+            | _ ->
+                let thisValue = JsValue.FromBits(int32 thisBits)
+                if thisValue.IsObject then
+                    let len = getArrayLikeLength ctx thisBits
+                    if len > 0 then
+                        let first = getArrayLikeItem ctx thisBits 0
+                        for idx = 1 to len - 1 do
+                            setArrayLikeItem ctx thisBits (idx - 1) (getArrayLikeItem ctx thisBits idx)
+                        setArrayLikeItem ctx thisBits (len - 1) (int64 jsUndefined)
+                        setArrayLikeLength ctx thisBits (len - 1)
+                        first
+                    elif len = 0 then
+                        int64 jsUndefined
+                    else
+                        let calleeBits = getNamedProperty thisBits "shift"
+                        if not (isCallableBits calleeBits) then
+                            throwNonCallable calleeBits
+                        let argsArrayBits = allocArgsArray jit []
+                        Js.Compile.Compile.invokeFnApplyManaged jit calleeBits thisBits argsArrayBits
+                else
+                    let calleeBits = getNamedProperty thisBits "shift"
+                    if not (isCallableBits calleeBits) then
+                        throwNonCallable calleeBits
+                    let argsArrayBits = allocArgsArray jit []
+                    Js.Compile.Compile.invokeFnApplyManaged jit calleeBits thisBits argsArrayBits
         | None ->
             unsupported "runtime-backed scaffold needs a JIT context for calls"
     | Call(LoadProp(objExpr, Named "querySelectorAll"), Some _, [selectorExpr]) ->

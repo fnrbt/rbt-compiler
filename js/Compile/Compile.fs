@@ -7082,6 +7082,7 @@ let mutable private managedMethodArrPushCallerDelegate: CompiledFuncWithHeap opt
 let mutable private managedMethodArrPopCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedMethodArrShiftCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedMethodArrUnshiftCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedMethodStrSplitCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjGetByNameCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjSetPropCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjSetByValCallerDelegate: CompiledFuncWithHeap option = None
@@ -7497,6 +7498,70 @@ let invokeMethodArrShiftManaged (jit: JitCompiler) (arrBits: int64) : int64 =
         caller.Invoke(contextPtr)
     finally
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+
+/// Managed-callable helper that reads str/sep from context and invokes method_str_split.
+let private compileManagedMethodStrSplitCaller (jit: JitCompiler) : int64 =
+    let splitAddr = Js.Runtime.BuiltinRegistry.getAddress "method_str_split"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let strDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let sepDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 strDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 sepDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 splitAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedMethodStrSplitCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeMethodStrSplitManaged (jit: JitCompiler) (strBits: int64) (sepBits: int64) : int64 =
+    let caller =
+        match managedMethodStrSplitCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedMethodStrSplitCaller jit |> ignore
+            managedMethodStrSplitCallerDelegate.Value
+    let savedStr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedSep = readCtx64 (int ContextOffsets.AccessorThisObj)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) strBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) sepBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedStr
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedSep
 
 /// Managed-callable helper that reads arr/value from context and invokes method_arr_unshift.
 let private compileManagedMethodArrUnshiftCaller (jit: JitCompiler) : int64 =

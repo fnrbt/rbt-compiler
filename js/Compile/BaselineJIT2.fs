@@ -8,14 +8,16 @@ open Js.Runtime.HostInterop
 open Js.Runtime.HostInteropRegistry
 open Js.Runtime.HostObjectRegistry
 
-/// Baseline-v2 entry point scaffold.
+/// Frozen baseline-v2 scaffolding.
 /// Contract:
 /// - input is BaselineIR.Program, not JsIR
 /// - names are already resolved to locals/captures/globals
 /// - lexical scope layout is explicit
 /// - codegen should be mechanical and near-linear
 ///
-/// This module is intentionally not wired into execution yet.
+/// This module is not the active implementation path.
+/// New baseline-v2 execution work belongs in BaselineRuntimeExec or shared runtime/bridge code.
+/// Target end state remains: BaselineIR -> baseline-v2 codegen -> existing runtime ABI.
 
 let lowerProgram (program: Js.Lang.Ast.Program) : Program =
     let resolved = Js.Compile.BaselineResolve.compileProgram program
