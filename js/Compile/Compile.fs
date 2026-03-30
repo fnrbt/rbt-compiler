@@ -7070,6 +7070,7 @@ let mutable private managedMethodArrShiftCallerDelegate: CompiledFuncWithHeap op
 let mutable private managedMethodArrUnshiftCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjGetByNameCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjSetPropCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedArrAllocCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrGetCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrLenCallerDelegate: CompiledFuncWithHeap option = None
 
@@ -7618,6 +7619,63 @@ let invokeObjSetPropManaged (jit: JitCompiler) (objBits: int64) (nameBits: int64
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedName
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
+
+let private compileManagedArrAllocCaller (jit: JitCompiler) : int64 =
+    let allocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let lenDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 lenDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 allocAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedArrAllocCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeArrAllocManaged (jit: JitCompiler) (length: int) : int64 =
+    let caller =
+        match managedArrAllocCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedArrAllocCaller jit |> ignore
+            managedArrAllocCallerDelegate.Value
+    let savedLen = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let lenBits = int64 (Js.Value.Tagged.mkSmi length)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) lenBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedLen
 
 let private compileManagedArrGetCaller (jit: JitCompiler) : int64 =
     let getAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_get"

@@ -1,6 +1,7 @@
 module Js.Compile.BaselineRuntimeExec
 
 open System
+open Js.Asm.Jit
 open Js.Compile.BaselineIR
 open Js.Lang.Parser
 open Js.Runtime.Context
@@ -26,6 +27,12 @@ type private Frame = {
     Locals: int64 array
     ThisValue: int64
 }
+
+type RuntimeExecContext = {
+    Jit: JitCompiler option
+}
+
+let emptyContext = { Jit = None }
 
 type private Control =
     | ExecNormal
@@ -103,36 +110,36 @@ let private isTruthyBits (bits: int64) =
 
 let private strictEqBits (a: int64) (b: int64) = a = b
 
-let rec private evalExpr (frame: Frame) = function
+let rec private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
     | Literal lit -> boxLiteral lit
     | This -> frame.ThisValue
     | Read nameRef -> readName frame nameRef
     | LoadProp(obj, Named name) ->
-        let objBits = evalExpr frame obj
+        let objBits = evalExpr ctx frame obj
         getNamedProperty objBits name
     | LoadProp(obj, Computed key) ->
-        let objBits = evalExpr frame obj
-        let keyBits = evalExpr frame key
+        let objBits = evalExpr ctx frame obj
+        let keyBits = evalExpr ctx frame key
         getNamedProperty objBits (valueToStringBits keyBits)
     | AssignName(nameRef, valueExpr) ->
-        let valueBits = evalExpr frame valueExpr
+        let valueBits = evalExpr ctx frame valueExpr
         writeName frame nameRef valueBits
         valueBits
     | StoreProp(obj, Named name, valueExpr) ->
-        let objBits = evalExpr frame obj
-        let valueBits = evalExpr frame valueExpr
+        let objBits = evalExpr ctx frame obj
+        let valueBits = evalExpr ctx frame valueExpr
         setNamedProperty objBits name valueBits
         valueBits
     | StoreProp(obj, Computed key, valueExpr) ->
-        let objBits = evalExpr frame obj
-        let keyBits = evalExpr frame key
-        let valueBits = evalExpr frame valueExpr
+        let objBits = evalExpr ctx frame obj
+        let keyBits = evalExpr ctx frame key
+        let valueBits = evalExpr ctx frame valueExpr
         setNamedProperty objBits (valueToStringBits keyBits) valueBits
         valueBits
     | Unary(Not, inner) ->
-        if isTruthyBits (evalExpr frame inner) then int64 jsFalse else int64 jsTrue
+        if isTruthyBits (evalExpr ctx frame inner) then int64 jsFalse else int64 jsTrue
     | Unary(TypeOf, inner) ->
-        let value = evalExpr frame inner |> int32 |> JsValue.FromBits
+        let value = evalExpr ctx frame inner |> int32 |> JsValue.FromBits
         let text =
             if value.IsUndefined then "undefined"
             elif value.IsBool then "boolean"
@@ -142,13 +149,13 @@ let rec private evalExpr (frame: Frame) = function
             else "object"
         boxString text
     | Unary(Void, inner) ->
-        evalExpr frame inner |> ignore
+        evalExpr ctx frame inner |> ignore
         int64 jsUndefined
     | Unary(op, _) ->
         unsupported "runtime-backed scaffold does not yet implement unary op %A" op
     | Binary(Add, a, b) ->
-        let av = evalExpr frame a
-        let bv = evalExpr frame b
+        let av = evalExpr ctx frame a
+        let bv = evalExpr ctx frame b
         let aVal = JsValue.FromBits(int32 av)
         let bVal = JsValue.FromBits(int32 bv)
         if aVal.IsString || bVal.IsString then
@@ -158,24 +165,24 @@ let rec private evalExpr (frame: Frame) = function
         else
             unsupported "runtime-backed scaffold only supports Add on strings and int32 smis"
     | Binary(StrictEq, a, b) ->
-        if strictEqBits (evalExpr frame a) (evalExpr frame b) then int64 jsTrue else int64 jsFalse
+        if strictEqBits (evalExpr ctx frame a) (evalExpr ctx frame b) then int64 jsTrue else int64 jsFalse
     | Binary(StrictNe, a, b) ->
-        if strictEqBits (evalExpr frame a) (evalExpr frame b) then int64 jsFalse else int64 jsTrue
+        if strictEqBits (evalExpr ctx frame a) (evalExpr ctx frame b) then int64 jsFalse else int64 jsTrue
     | Binary(And, a, b) ->
-        let av = evalExpr frame a
-        if isTruthyBits av then evalExpr frame b else av
+        let av = evalExpr ctx frame a
+        if isTruthyBits av then evalExpr ctx frame b else av
     | Binary(Or, a, b) ->
-        let av = evalExpr frame a
-        if isTruthyBits av then av else evalExpr frame b
+        let av = evalExpr ctx frame a
+        if isTruthyBits av then av else evalExpr ctx frame b
     | Binary(NullCoalesce, a, b) ->
-        let av = evalExpr frame a
-        if av = int64 jsUndefined || av = int64 jsNull then evalExpr frame b else av
+        let av = evalExpr ctx frame a
+        if av = int64 jsUndefined || av = int64 jsNull then evalExpr ctx frame b else av
     | Binary(op, _, _) ->
         unsupported "runtime-backed scaffold does not yet implement binary op %A" op
     | Conditional(cond, thn, els) ->
-        if isTruthyBits (evalExpr frame cond) then evalExpr frame thn else evalExpr frame els
+        if isTruthyBits (evalExpr ctx frame cond) then evalExpr ctx frame thn else evalExpr ctx frame els
     | Sequence exprs ->
-        exprs |> List.fold (fun _ expr -> evalExpr frame expr) (int64 jsUndefined)
+        exprs |> List.fold (fun _ expr -> evalExpr ctx frame expr) (int64 jsUndefined)
     | ObjectLit props ->
         let objBits =
             defineObjectRaw {
@@ -188,55 +195,65 @@ let rec private evalExpr (frame: Frame) = function
             let keyName =
                 match key with
                 | Named name -> name
-                | Computed keyExpr -> valueToStringBits (evalExpr frame keyExpr)
-            let valueBits = evalExpr frame valueExpr
+                | Computed keyExpr -> valueToStringBits (evalExpr ctx frame keyExpr)
+            let valueBits = evalExpr ctx frame valueExpr
             defineProperty objBits {
                 Name = keyName
                 Value = valueBits
                 Flags = PropertyFlags.data
             }
         objBits
+    | ArrayLit items ->
+        match ctx.Jit with
+        | Some jit ->
+            let arrBits = Js.Compile.Compile.invokeArrAllocManaged jit 0
+            for itemExpr in items do
+                let valueBits = evalExpr ctx frame itemExpr
+                Js.Compile.Compile.invokeMethodArrPushManaged jit arrBits valueBits |> ignore
+            arrBits
+        | None ->
+            unsupported "runtime-backed scaffold needs a JIT context for array literals"
     | unsupportedExpr ->
         unsupported "runtime-backed scaffold does not yet implement expr shape %A" unsupportedExpr
 
 let rec private hoistFunctionDecls (_frame: Frame) (_stmts: Stmt list) =
     ()
 
-let rec private evalStmtList (frame: Frame) (stmts: Stmt list) =
+let rec private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt list) =
     let stmtArr = List.toArray stmts
     let mutable control = ExecNormal
     let mutable idx = 0
     while idx < stmtArr.Length && control = ExecNormal do
-        control <- evalStmt frame stmtArr.[idx]
+        control <- evalStmt ctx frame stmtArr.[idx]
         idx <- idx + 1
     control
 
-and private evalStmt (frame: Frame) = function
+and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
     | Empty -> ExecNormal
     | ExprStmt expr ->
-        evalExpr frame expr |> ignore
+        evalExpr ctx frame expr |> ignore
         ExecNormal
     | VarDecls decls ->
         for decl in decls do
             let value =
                 decl.Init
-                |> Option.map (evalExpr frame)
+                |> Option.map (evalExpr ctx frame)
                 |> Option.defaultValue (int64 jsUndefined)
             frame.Locals.[decl.Slot] <- value
         ExecNormal
     | Block(scope, body) ->
         let inner = allocFrame scope (Some frame) frame.ThisValue
         hoistFunctionDecls inner body
-        evalStmtList inner body
+        evalStmtList ctx inner body
     | If(cond, thn, els) ->
-        if isTruthyBits (evalExpr frame cond) then evalStmtList frame thn
-        else els |> Option.map (evalStmtList frame) |> Option.defaultValue ExecNormal
+        if isTruthyBits (evalExpr ctx frame cond) then evalStmtList ctx frame thn
+        else els |> Option.map (evalStmtList ctx frame) |> Option.defaultValue ExecNormal
     | Stmt.Return exprOpt ->
-        ExecReturn (exprOpt |> Option.map (evalExpr frame) |> Option.defaultValue (int64 jsUndefined))
+        ExecReturn (exprOpt |> Option.map (evalExpr ctx frame) |> Option.defaultValue (int64 jsUndefined))
     | Stmt.Break label -> ExecBreak label
     | Stmt.Continue label -> ExecContinue label
     | Label(_, body) ->
-        match evalStmtList frame body with
+        match evalStmtList ctx frame body with
         | ExecBreak None -> ExecNormal
         | other -> other
     | While _
@@ -250,22 +267,37 @@ and private evalStmt (frame: Frame) = function
     | Switch _ ->
         unsupported "runtime-backed scaffold does not yet implement stmt shape %A" (box 0)
 
-let evalProgram (program: Program) : int64 =
+let evalProgramWithContext (ctx: RuntimeExecContext) (program: Program) : int64 =
     initGlobalThis () |> ignore
     let globalThis = getGlobalThis ()
     let frame = allocFrame program.TopScope None globalThis
     hoistFunctionDecls frame program.Body
-    match evalStmtList frame program.Body with
+    match evalStmtList ctx frame program.Body with
     | ExecReturn value -> value
     | ExecNormal -> int64 jsUndefined
     | ExecBreak label -> unsupported "top-level break escaped with label %A" label
     | ExecContinue label -> unsupported "top-level continue escaped with label %A" label
 
+let evalProgramWithJit (jit: JitCompiler) (program: Program) : int64 =
+    evalProgramWithContext { Jit = Some jit } program
+
+let evalProgram (program: Program) : int64 =
+    evalProgramWithContext emptyContext program
+
 let evalProgramText (program: Js.Lang.Ast.Program) : int64 =
     program |> Js.Compile.BaselineResolve.compileProgram |> evalProgram
+
+let evalProgramTextWithJit (jit: JitCompiler) (program: Js.Lang.Ast.Program) : int64 =
+    program |> Js.Compile.BaselineResolve.compileProgram |> evalProgramWithJit jit
 
 let evalSourceText (source: string) : int64 =
     source |> parse |> evalProgramText
 
+let evalSourceTextWithJit (jit: JitCompiler) (source: string) : int64 =
+    source |> parse |> evalProgramTextWithJit jit
+
 let evalSourceTextToDisplayString (source: string) : string =
     valueToStringBits (evalSourceText source)
+
+let evalSourceTextToDisplayStringWithJit (jit: JitCompiler) (source: string) : string =
+    valueToStringBits (evalSourceTextWithJit jit source)
