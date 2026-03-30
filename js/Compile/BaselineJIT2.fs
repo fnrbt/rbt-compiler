@@ -317,7 +317,49 @@ let makeBrowserHostContext () : BrowserHostContext =
                     EUndefined
                 | [] -> EUndefined)
         EObject { Props = props }
-    let rec makeNodeList (ownerHandle: int) (selector: string) : ExecValue =
+    let mutable elementPrototypeCache : ExecValue option = None
+    let rec getElementPrototype () =
+        match elementPrototypeCache with
+        | Some value -> value
+        | None ->
+            let props = Dictionary<string, ExecValue>()
+            props["querySelector"] <-
+                mkNativeMethod "querySelector" (fun _ thisValue args ->
+                    match thisValue, hooks.QuerySelectorAllNth, args with
+                    | ENativeObj obj, Some qsaNth, [arg] when obj.Ref.Kind = "node" ->
+                        let next = qsaNth (int obj.Ref.Id) (ExecValue.toString arg) 0
+                        if next > 0 then wrapNode next else EUndefined
+                    | _ -> EUndefined)
+            props["querySelectorAll"] <-
+                mkNativeMethod "querySelectorAll" (fun _ thisValue args ->
+                    match thisValue, args with
+                    | ENativeObj obj, [arg] when obj.Ref.Kind = "node" -> makeNodeList (int obj.Ref.Id) (ExecValue.toString arg)
+                    | ENativeObj obj, _ when obj.Ref.Kind = "node" -> makeNodeList (int obj.Ref.Id) ""
+                    | _ -> EUndefined)
+            props["matches"] <-
+                mkNativeMethod "matches" (fun _ thisValue args ->
+                    match thisValue, hooks.Matches, args with
+                    | ENativeObj obj, Some matches, [arg] when obj.Ref.Kind = "node" -> EBool(matches (int obj.Ref.Id) (ExecValue.toString arg))
+                    | _ -> EBool false)
+            props["getAttribute"] <-
+                mkNativeMethod "getAttribute" (fun _ thisValue args ->
+                    match thisValue, hooks.GetAttribute, args with
+                    | ENativeObj obj, Some getter, [arg] when obj.Ref.Kind = "node" ->
+                        getter (int obj.Ref.Id) (ExecValue.toString arg)
+                        |> Option.map EString
+                        |> Option.defaultValue EUndefined
+                    | _ -> EUndefined)
+            props["setAttribute"] <-
+                mkNativeMethod "setAttribute" (fun _ thisValue args ->
+                    match thisValue, hooks.SetAttribute, args with
+                    | ENativeObj obj, Some setter, [nameArg; valueArg] when obj.Ref.Kind = "node" ->
+                        setter (int obj.Ref.Id) (ExecValue.toString nameArg) (ExecValue.toString valueArg) |> ignore
+                        EUndefined
+                    | _ -> EUndefined)
+            let value = EObject { Props = props }
+            elementPrototypeCache <- Some value
+            value
+    and makeNodeList (ownerHandle: int) (selector: string) : ExecValue =
         let hostRef = { Kind = sprintf "nodelist:%d:%s" ownerHandle selector; Id = 0L }
         hostRegistry.GetOrAdd(hostRef, fun () ->
                 ENativeObj {
@@ -364,44 +406,12 @@ let makeBrowserHostContext () : BrowserHostContext =
                     Name = Some (sprintf "node#%d" handle)
                     TryGet = (fun key ->
                         match key with
-                        | "querySelector" ->
-                            Some(mkNativeMethod "querySelector" (fun _ _ args ->
-                                match hooks.QuerySelectorAllNth, args with
-                                | Some qsaNth, [arg] ->
-                                    let next = qsaNth handle (ExecValue.toString arg) 0
-                                    if next > 0 then wrapNode next else EUndefined
-                                | _ -> EUndefined))
-                        | "querySelectorAll" ->
-                            Some(mkNativeMethod "querySelectorAll" (fun _ _ args ->
-                                match args with
-                                | [arg] -> makeNodeList handle (ExecValue.toString arg)
-                                | _ -> makeNodeList handle ""))
-                        | "matches" ->
-                            Some(mkNativeMethod "matches" (fun _ _ args ->
-                                match hooks.Matches, args with
-                                | Some matches, [arg] -> EBool(matches handle (ExecValue.toString arg))
-                                | _ -> EBool false))
-                        | "getAttribute" ->
-                            Some(mkNativeMethod "getAttribute" (fun _ _ args ->
-                                match hooks.GetAttribute, args with
-                                | Some getter, [arg] ->
-                                    getter handle (ExecValue.toString arg)
-                                    |> Option.map EString
-                                    |> Option.defaultValue EUndefined
-                                | _ -> EUndefined))
-                        | "setAttribute" ->
-                            Some(mkNativeMethod "setAttribute" (fun _ _ args ->
-                                match hooks.SetAttribute, args with
-                                | Some setter, [nameArg; valueArg] ->
-                                    setter handle (ExecValue.toString nameArg) (ExecValue.toString valueArg) |> ignore
-                                    EUndefined
-                                | _ -> EUndefined))
                         | "textContent" ->
                             match hooks.GetTextContent with
                             | Some getter -> Some(EString(getter handle))
                             | None -> Some EUndefined
                         | _ -> None)
-                    Prototype = None
+                    Prototype = Some(getElementPrototype ())
                     Set = Some(fun key value ->
                         match key, hooks.SetTextContent with
                         | "textContent", Some setter -> setter handle (ExecValue.toString value) |> ignore
