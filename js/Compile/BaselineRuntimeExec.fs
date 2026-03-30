@@ -3,8 +3,10 @@ module Js.Compile.BaselineRuntimeExec
 open System
 open Js.Compile.BaselineIR
 open Js.Lang.Parser
+open Js.Runtime.Context
 open Js.Runtime.Heap
 open Js.Runtime.NetRuntime
+open Js.Runtime.ObjectDef
 open Js.Value.Tagged
 
 /// Runtime-backed baseline-v2 scaffold.
@@ -75,6 +77,9 @@ let private valueToStringBits (bits: int64) =
 let private keyNameOf = function
     | Named name -> name
     | Computed _ -> failwith "computed property key must be evaluated first"
+
+let private objectPrototypeBits () =
+    readCtx64 (int ContextOffsets.ObjectProtoAddr)
 
 let private readName (frame: Frame) = function
     | Local slot -> frame.Locals.[slot]
@@ -171,6 +176,26 @@ let rec private evalExpr (frame: Frame) = function
         if isTruthyBits (evalExpr frame cond) then evalExpr frame thn else evalExpr frame els
     | Sequence exprs ->
         exprs |> List.fold (fun _ expr -> evalExpr frame expr) (int64 jsUndefined)
+    | ObjectLit props ->
+        let objBits =
+            defineObjectRaw {
+                DebugName = Some "BaselineRuntimeExec.ObjectLit"
+                Prototype = Some (objectPrototypeBits ())
+                SlotCapacity = Some (max 8 (props.Length + 2))
+                Properties = []
+            }
+        for key, valueExpr in props do
+            let keyName =
+                match key with
+                | Named name -> name
+                | Computed keyExpr -> valueToStringBits (evalExpr frame keyExpr)
+            let valueBits = evalExpr frame valueExpr
+            defineProperty objBits {
+                Name = keyName
+                Value = valueBits
+                Flags = PropertyFlags.data
+            }
+        objBits
     | unsupportedExpr ->
         unsupported "runtime-backed scaffold does not yet implement expr shape %A" unsupportedExpr
 

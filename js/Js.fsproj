@@ -49,7 +49,6 @@
     <Compile Include="Compile\BaselineIR.fs" />
     <Compile Include="Compile\BaselineResolve.fs" />
     <Compile Include="Compile\BaselineValidate.fs" />
-    <Compile Include="Compile\BaselineRuntimeExec.fs" />
     <Compile Include="Compile\BaselineJIT2.fs" />
     <Compile Include="Compile\ModuleLoader.fs" />
     <Compile Include="Compile\JsIR.fs" />
@@ -60,6 +59,7 @@
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
     <Compile Include="Runtime\ObjectDef.fs" />
+    <Compile Include="Compile\BaselineRuntimeExec.fs" />
 
     <!-- Prelude: bootstrap global objects -->
 
