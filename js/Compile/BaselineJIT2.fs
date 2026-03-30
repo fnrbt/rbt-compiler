@@ -321,6 +321,25 @@ let makeBrowserHostContext () : BrowserHostContext =
                                     let next = qsaNth ownerHandle selector idx
                                     if next > 0 then wrapNode next else EUndefined
                                 | _ -> EUndefined)
+                        | "forEach", Some qsaNth ->
+                            mkNativeMethod "forEach" (fun hostCtx thisValue args ->
+                                match args with
+                                | callback :: rest ->
+                                    let thisArg =
+                                        match rest with
+                                        | value :: _ -> value
+                                        | [] -> EUndefined
+                                    let mutable idx = 0
+                                    let mutable keepGoing = true
+                                    while keepGoing do
+                                        let next = qsaNth ownerHandle selector idx
+                                        if next > 0 then
+                                            hostCtx.InvokeJs thisArg callback [ wrapNode next; ENumber(float idx); thisValue ] |> ignore
+                                            idx <- idx + 1
+                                        else
+                                            keepGoing <- false
+                                    EUndefined
+                                | [] -> EUndefined)
                         | _, Some qsaNth ->
                             match tryParseArrayIndex key with
                             | Some idx ->
