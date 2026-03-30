@@ -230,7 +230,7 @@ let private tryParseArrayIndex (key: string) =
     | true, idx when idx >= 0 -> Some idx
     | _ -> None
 
-let private readPropValue (objValue: ExecValue) (key: string) =
+let rec private readPropValue (objValue: ExecValue) (key: string) =
     match objValue with
     | EObject obj ->
         match obj.Props.TryGetValue key with
@@ -248,7 +248,12 @@ let private readPropValue (objValue: ExecValue) (key: string) =
                 | true, value -> value
                 | _ -> EUndefined
     | ENativeObj obj ->
-        obj.Get key
+        match obj.TryGet key with
+        | Some value -> value
+        | None ->
+            match obj.Prototype with
+            | Some proto -> readPropValue proto key
+            | None -> EUndefined
     | _ -> unsupportedExec "property read on non-object value %s" (ExecValue.toDebugString objValue)
 
 let private writePropValue (objValue: ExecValue) (key: string) (value: ExecValue) =
@@ -292,13 +297,33 @@ let makeBrowserHostContext () : BrowserHostContext =
             Call = impl
             Construct = None
         }
+    let nodeListPrototype =
+        let props = Dictionary<string, ExecValue>()
+        props["forEach"] <-
+            mkNativeMethod "forEach" (fun hostCtx thisValue args ->
+                match args with
+                | callback :: rest ->
+                    let thisArg =
+                        match rest with
+                        | value :: _ -> value
+                        | [] -> EUndefined
+                    let length =
+                        match readPropValue thisValue "length" with
+                        | ENumber n -> int n
+                        | _ -> 0
+                    for idx in 0 .. length - 1 do
+                        let item = readPropValue thisValue (string idx)
+                        hostCtx.InvokeJs thisArg callback [ item; ENumber(float idx); thisValue ] |> ignore
+                    EUndefined
+                | [] -> EUndefined)
+        EObject { Props = props }
     let rec makeNodeList (ownerHandle: int) (selector: string) : ExecValue =
         let hostRef = { Kind = sprintf "nodelist:%d:%s" ownerHandle selector; Id = 0L }
         hostRegistry.GetOrAdd(hostRef, fun () ->
                 ENativeObj {
                     Ref = hostRef
                     Name = Some (sprintf "nodelist(%d,%s)" ownerHandle selector)
-                    Get = (fun key ->
+                    TryGet = (fun key ->
                         match key, hooks.QuerySelectorAllNth with
                         | "length", Some qsaNth ->
                             let mutable count = 0
@@ -309,9 +334,9 @@ let makeBrowserHostContext () : BrowserHostContext =
                                     count <- count + 1
                                 else
                                     keepGoing <- false
-                            ENumber(float count)
+                            Some(ENumber(float count))
                         | "item", Some qsaNth ->
-                            mkNativeMethod "item" (fun _ _ args ->
+                            Some(mkNativeMethod "item" (fun _ _ args ->
                                 match args with
                                 | [arg] ->
                                     let idx =
@@ -320,14 +345,15 @@ let makeBrowserHostContext () : BrowserHostContext =
                                         | _ -> ExecValue.toString arg |> int
                                     let next = qsaNth ownerHandle selector idx
                                     if next > 0 then wrapNode next else EUndefined
-                                | _ -> EUndefined)
+                                | _ -> EUndefined))
                         | _, Some qsaNth ->
                             match tryParseArrayIndex key with
                             | Some idx ->
                                 let next = qsaNth ownerHandle selector idx
-                                if next > 0 then wrapNode next else EUndefined
-                            | None -> EUndefined
-                        | _ -> EUndefined)
+                                if next > 0 then Some(wrapNode next) else Some EUndefined
+                            | None -> None
+                        | _ -> None)
+                    Prototype = Some nodeListPrototype
                     Set = None
                 })
     and wrapNode (handle: int) : ExecValue =
@@ -336,45 +362,46 @@ let makeBrowserHostContext () : BrowserHostContext =
                 ENativeObj {
                     Ref = hostRef
                     Name = Some (sprintf "node#%d" handle)
-                    Get = (fun key ->
+                    TryGet = (fun key ->
                         match key with
                         | "querySelector" ->
-                            mkNativeMethod "querySelector" (fun _ _ args ->
+                            Some(mkNativeMethod "querySelector" (fun _ _ args ->
                                 match hooks.QuerySelectorAllNth, args with
                                 | Some qsaNth, [arg] ->
                                     let next = qsaNth handle (ExecValue.toString arg) 0
                                     if next > 0 then wrapNode next else EUndefined
-                                | _ -> EUndefined)
+                                | _ -> EUndefined))
                         | "querySelectorAll" ->
-                            mkNativeMethod "querySelectorAll" (fun _ _ args ->
+                            Some(mkNativeMethod "querySelectorAll" (fun _ _ args ->
                                 match args with
                                 | [arg] -> makeNodeList handle (ExecValue.toString arg)
-                                | _ -> makeNodeList handle "")
+                                | _ -> makeNodeList handle ""))
                         | "matches" ->
-                            mkNativeMethod "matches" (fun _ _ args ->
+                            Some(mkNativeMethod "matches" (fun _ _ args ->
                                 match hooks.Matches, args with
                                 | Some matches, [arg] -> EBool(matches handle (ExecValue.toString arg))
-                                | _ -> EBool false)
+                                | _ -> EBool false))
                         | "getAttribute" ->
-                            mkNativeMethod "getAttribute" (fun _ _ args ->
+                            Some(mkNativeMethod "getAttribute" (fun _ _ args ->
                                 match hooks.GetAttribute, args with
                                 | Some getter, [arg] ->
                                     getter handle (ExecValue.toString arg)
                                     |> Option.map EString
                                     |> Option.defaultValue EUndefined
-                                | _ -> EUndefined)
+                                | _ -> EUndefined))
                         | "setAttribute" ->
-                            mkNativeMethod "setAttribute" (fun _ _ args ->
+                            Some(mkNativeMethod "setAttribute" (fun _ _ args ->
                                 match hooks.SetAttribute, args with
                                 | Some setter, [nameArg; valueArg] ->
                                     setter handle (ExecValue.toString nameArg) (ExecValue.toString valueArg) |> ignore
                                     EUndefined
-                                | _ -> EUndefined)
+                                | _ -> EUndefined))
                         | "textContent" ->
                             match hooks.GetTextContent with
-                            | Some getter -> EString(getter handle)
-                            | None -> EUndefined
-                        | _ -> EUndefined)
+                            | Some getter -> Some(EString(getter handle))
+                            | None -> Some EUndefined
+                        | _ -> None)
+                    Prototype = None
                     Set = Some(fun key value ->
                         match key, hooks.SetTextContent with
                         | "textContent", Some setter -> setter handle (ExecValue.toString value) |> ignore
@@ -384,34 +411,35 @@ let makeBrowserHostContext () : BrowserHostContext =
         ENativeObj {
             Ref = { Kind = "document"; Id = 1L }
             Name = Some "document"
-            Get = (fun key ->
+            TryGet = (fun key ->
                 match key with
                 | "querySelector" ->
-                    mkNativeMethod "querySelector" (fun _ _ args ->
+                    Some(mkNativeMethod "querySelector" (fun _ _ args ->
                         match hooks.QuerySelector, args with
                         | Some query, [arg] ->
                             let handle = query (ExecValue.toString arg)
                             if handle > 0 then wrapNode handle else EUndefined
-                        | _ -> EUndefined)
+                        | _ -> EUndefined))
                 | "querySelectorAll" ->
-                    mkNativeMethod "querySelectorAll" (fun _ _ args ->
+                    Some(mkNativeMethod "querySelectorAll" (fun _ _ args ->
                         match args with
                         | [arg] -> makeNodeList 0 (ExecValue.toString arg)
-                        | _ -> makeNodeList 0 "")
+                        | _ -> makeNodeList 0 ""))
                 | "getElementById" ->
-                    mkNativeMethod "getElementById" (fun _ _ args ->
+                    Some(mkNativeMethod "getElementById" (fun _ _ args ->
                         match hooks.GetElementById, args with
                         | Some getById, [arg] ->
                             let handle = getById (ExecValue.toString arg)
                             if handle > 0 then wrapNode handle else EUndefined
-                        | _ -> EUndefined)
+                        | _ -> EUndefined))
                 | "body" ->
                     match hooks.GetBody with
                     | Some getBody ->
                         let handle = getBody ()
-                        if handle > 0 then wrapNode handle else EUndefined
-                    | None -> EUndefined
-                | _ -> EUndefined)
+                        if handle > 0 then Some(wrapNode handle) else Some EUndefined
+                    | None -> Some EUndefined
+                | _ -> None)
+            Prototype = None
             Set = None
         }
     let documentValue = makeDocument ()
@@ -419,13 +447,14 @@ let makeBrowserHostContext () : BrowserHostContext =
         ENativeObj {
             Ref = { Kind = "window"; Id = 1L }
             Name = Some "window"
-            Get = (fun key ->
+            TryGet = (fun key ->
                 match key with
-                | "document" -> documentValue
+                | "document" -> Some documentValue
                 | "window"
                 | "self"
-                | "globalThis" -> globals.["window"]
-                | _ -> EUndefined)
+                | "globalThis" -> Some globals.["window"]
+                | _ -> None)
+            Prototype = None
             Set = Some(fun key value ->
                 match key with
                 | "document" -> globals.["document"] <- value

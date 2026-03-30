@@ -23,6 +23,7 @@ type HostCallable<'Value> = {
 type HostObject<'Value> = {
     Ref: HostRef
     Name: string option
-    Get: string -> 'Value
+    TryGet: string -> 'Value option
+    Prototype: 'Value option
     Set: (string -> 'Value -> unit) option
 }
