@@ -38,6 +38,9 @@ let mutable useBaselineJIT = false
 let private directOptimizingEntryEnabled () =
     System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
 
+let private baselineRuntimeExecEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1"
+
 // ============================================================================
 // Builtin Registry Bridge
 // ============================================================================
@@ -317,6 +320,8 @@ type CompiledFuncWithHeap = delegate of nativeint -> int64
 /// Legacy signature for compatibility (no heap)
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type CompiledFunc = delegate of unit -> int64
+
+let mutable baselineRuntimeExecCompileHook : (JitCompiler -> string -> CompiledFuncWithHeap) option = None
 
 // ============================================================================
 // Full Compilation Pipeline
@@ -2970,6 +2975,8 @@ let setDomQuerySelectorAllCountHandler (handler: (int -> string -> int) option) 
 let setDomMatchesHandler (handler: (int -> string -> bool) option) =
     domMatchesHandler <- handler
     Js.Runtime.HostInteropRegistry.getDomHooks().Matches <- handler
+let setDomComputedStyleHandler (handler: (int -> string -> string option) option) =
+    Js.Runtime.HostInteropRegistry.getDomHooks().GetComputedStyle <- handler
 let setDomQuerySelectorAllNthHandler (handler: (int -> string -> int -> int) option) =
     domQuerySelectorAllNthHandler <- handler
     Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelectorAllNth <- handler
@@ -4073,13 +4080,15 @@ let initNumToStrTrampoline (jit: JitCompiler) =
 ///   [frame+8]  = return address
 ///   [frame+16] = thisArg
 ///   [frame+24] = argCount
-///   [frame+32] = arg 0
-///   [frame+40] = arg 1
-///   [frame+48] = arg 2
+///   [frame+32] = hidden closure/env arg
+///   [frame+40] = arg 0
+///   [frame+48] = arg 1
+///   [frame+56] = arg 2
 ///   ...
 module MethodFrame =
     let thisArg (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 16n)
     let argCount (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 24n) - 1L  // subtract 1 for env/closure
+    let closure (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 32n)
     let arg (frame: nativeint) (i: int) : int64 = Marshal.ReadInt64(frame + nativeint (40 + i * 8))
 
 /// Convert a JIT compressed value (int64) to float64.
@@ -5399,7 +5408,12 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
     let prev = useBaselineJIT
     useBaselineJIT <- true
     try
-        compileWithFunctionsCore false jit source
+        if baselineRuntimeExecEnabled() then
+            match baselineRuntimeExecCompileHook with
+            | Some compile -> compile jit source
+            | None -> failwith "JS_BASELINE_RUNTIME_EXEC=1 but baseline runtime exec compile hook is not installed"
+        else
+            compileWithFunctionsCore false jit source
     finally
         useBaselineJIT <- prev
 
@@ -7070,9 +7084,11 @@ let mutable private managedMethodArrShiftCallerDelegate: CompiledFuncWithHeap op
 let mutable private managedMethodArrUnshiftCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjGetByNameCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedObjSetPropCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedObjSetByValCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrAllocCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrGetCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrLenCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedInvokeAccessorGetterDelegate: CompiledFuncWithHeap option = None
 
 /// Hand-assembled call_microtask(contextPtr) trampoline
 /// Sets up R14/R12 from contextPtr, then calls invoke_accessor_getter to dispatch
@@ -7206,6 +7222,10 @@ let private compileManagedFnApplyCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
     // Push builtin args for fn_apply: fn, thisArg, argsArray
+    // SysV requires RSP to be 16-byte aligned before CALL. This helper's
+    // prologue leaves RSP aligned, and the 3 builtin args would misalign it,
+    // so add one dummy pad push before the call.
+    buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RCX)
     buf.Emit(X64.push Reg.RBX)
@@ -7249,6 +7269,54 @@ let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64)
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArgs
 
+let invokeAccessorGetterManaged (jit: JitCompiler) : int64 =
+    let caller =
+        match managedInvokeAccessorGetterDelegate with
+        | Some d -> d
+        | None ->
+            compileInvokeAccessorGetter jit |> ignore
+            let addr = Js.Runtime.BuiltinRegistry.getAddress "invoke_accessor_getter"
+            let d = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint addr)
+            managedInvokeAccessorGetterDelegate <- Some d
+            d
+    caller.Invoke(contextPtr)
+
+let invokeBridgeAddClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
+    domAddClassCallback handleBits classBits
+
+let invokeBridgeHasClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
+    domHasClassCallback handleBits classBits
+
+let invokeBridgeRemoveClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
+    domRemoveClassCallback handleBits classBits
+
+let invokeBridgeToggleClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
+    domToggleClassCallback handleBits classBits
+
+let invokeBridgeSetStyleManaged (_jit: JitCompiler) (handleBits: int64) (nameBits: int64) (valueBits: int64) : int64 =
+    domSetStyleCallback handleBits nameBits valueBits
+
+let invokeBridgeGetClassNameManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
+    domGetClassNameCallback handleBits
+
+let invokeBridgeSetClassNameManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
+    domSetClassNameCallback handleBits classBits
+
+let invokeBridgeGetTextContentManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
+    domGetTextContentCallback handleBits
+
+let invokeBridgeSetTextContentManaged (_jit: JitCompiler) (handleBits: int64) (textBits: int64) : int64 =
+    domSetTextContentCallback handleBits textBits
+
+let invokeBridgeFirstChildManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
+    domGetFirstChildCallback handleBits
+
+let invokeBridgeNextSiblingManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
+    domGetNextSiblingCallback handleBits
+
+let invokeBridgeIsElementManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
+    domIsElementCallback handleBits
+
 /// Managed-callable helper that reads arr/value from context and invokes method_arr_push.
 /// Uses AccessorGetterFn=arr, AccessorThisObj=value.
 let private compileManagedMethodArrPushCaller (jit: JitCompiler) : int64 =
@@ -7270,12 +7338,13 @@ let private compileManagedMethodArrPushCaller (jit: JitCompiler) : int64 =
     let valueDisp = int ContextOffsets.AccessorThisObj - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 valueDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 pushAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7332,10 +7401,11 @@ let private compileManagedMethodArrPopCaller (jit: JitCompiler) : int64 =
     let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 popAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7389,10 +7459,11 @@ let private compileManagedMethodArrShiftCaller (jit: JitCompiler) : int64 =
     let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 shiftAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7447,12 +7518,13 @@ let private compileManagedMethodArrUnshiftCaller (jit: JitCompiler) : int64 =
     let valueDisp = int ContextOffsets.AccessorThisObj - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 valueDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 unshiftAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7509,12 +7581,12 @@ let private compileManagedObjGetByNameCaller (jit: JitCompiler) : int64 =
     let nameDisp = int ContextOffsets.AccessorThisObj - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 objDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 nameDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7572,14 +7644,15 @@ let private compileManagedObjSetPropCaller (jit: JitCompiler) : int64 =
     let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 objDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 nameDisp)
     buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7620,6 +7693,75 @@ let invokeObjSetPropManaged (jit: JitCompiler) (objBits: int64) (nameBits: int64
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedName
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
 
+let private compileManagedObjSetByValCaller (jit: JitCompiler) : int64 =
+    let setAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_set_by_val"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let keyDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 keyDisp)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedObjSetByValCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeObjSetByValManaged (jit: JitCompiler) (objBits: int64) (keyBits: int64) (valueBits: int64) : int64 =
+    let caller =
+        match managedObjSetByValCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedObjSetByValCaller jit |> ignore
+            managedObjSetByValCallerDelegate.Value
+    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedKey = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let savedValue = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) keyBits
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) valueBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedKey
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
+
 let private compileManagedArrAllocCaller (jit: JitCompiler) : int64 =
     let allocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
     let buf = CodeBuffer()
@@ -7638,10 +7780,11 @@ let private compileManagedArrAllocCaller (jit: JitCompiler) : int64 =
     let lenDisp = int ContextOffsets.AccessorGetterFn - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 lenDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 lenDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 allocAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7696,12 +7839,12 @@ let private compileManagedArrGetCaller (jit: JitCompiler) : int64 =
     let idxDisp = int ContextOffsets.AccessorThisObj - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 idxDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7758,10 +7901,11 @@ let private compileManagedArrLenCaller (jit: JitCompiler) : int64 =
     let valueDisp = int ContextOffsets.AccessorGetterFn - ctxSize
     let allocDisp = int ContextOffsets.AllocPtr - ctxSize
 
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 valueDisp)
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 valueDisp)
 
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 lengthAddr))
     buf.Emit(X64.callReg Reg.RAX)
 
@@ -7802,7 +7946,7 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
         [ (Js.Runtime.Builtins.createGcCollectBuiltin ctxAddr, 2) ]
     let gcCollectAddr = Js.Runtime.BuiltinRegistry.getAddress "gc_collect_minor"
     let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
     // The compiled builtin expects stack args: [ret][arg1=currentRbp][arg2=currentRsp].
     buf.Emit(X64.push Reg.RSI)
