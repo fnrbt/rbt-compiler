@@ -187,6 +187,20 @@ let private getPropertyNative (objPtr: nativeint) (propertyName: string) : int64
 
     value
 
+let getNamedProperty (objBits: int64) (name: string) : int64 =
+    let bits = int32 objBits
+    if Js.Value.Tagged.isHeap bits then
+        let objPtr = nativeint (Js.Value.Tagged.heapAbsolute bits)
+        getPropertyNative objPtr name
+    else
+        int64 jsUndefined
+
+let setNamedProperty (objBits: int64) (name: string) (value: int64) : unit =
+    let bits = int32 objBits
+    if Js.Value.Tagged.isHeap bits then
+        let objPtr = nativeint (Js.Value.Tagged.heapAbsolute bits)
+        setPropertyNative objPtr name (int32 value)
+
 /// Get a property from globalThis (called from F# for global lookup)
 let getGlobalProperty (name: string) : int64 =
     let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
