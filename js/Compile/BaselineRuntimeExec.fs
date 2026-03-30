@@ -62,10 +62,31 @@ let private stmtKindName = function
     | While _ -> "While"
     | DoWhile _ -> "DoWhile"
     | For _ -> "For"
+    | ForIn _ -> "ForIn"
+    | ForOf _ -> "ForOf"
     | Switch _ -> "Switch"
     | FunctionDecl _ -> "FunctionDecl"
     | Throw _ -> "Throw"
     | Try _ -> "Try"
+
+let rec private exprKindName = function
+    | Literal _ -> "Literal"
+    | Read _ -> "Read"
+    | AssignName _ -> "AssignName"
+    | LoadProp(_, Named _) -> "LoadProp.Named"
+    | LoadProp(_, Computed _) -> "LoadProp.Computed"
+    | StoreProp(_, Named _, _) -> "StoreProp.Named"
+    | StoreProp(_, Computed _, _) -> "StoreProp.Computed"
+    | Call(_, None, _) -> "Call"
+    | Call(_, Some _, _) -> "MethodCall"
+    | Construct _ -> "Construct"
+    | Unary(op, _) -> sprintf "Unary.%A" op
+    | Binary(op, _, _) -> sprintf "Binary.%A" op
+    | Conditional _ -> "Conditional"
+    | Sequence _ -> "Sequence"
+    | Function _ -> "Function"
+    | ObjectLit _ -> "ObjectLit"
+    | ArrayLit _ -> "ArrayLit"
 
 type private Control =
     | ExecNormal
@@ -98,7 +119,8 @@ let private boxNumber (n: float) =
     if Double.IsFinite n && Math.Floor n = n && n >= float Int32.MinValue && n <= float Int32.MaxValue then
         int64 (mkSmi (int n))
     else
-        unsupported "runtime-backed scaffold only supports Smi-range integer literals for now: %s" (n.ToString("R"))
+        let bits = Js.Runtime.Heap.allocNumber n
+        int64 bits.Bits
 
 let private boxString (s: string) =
     int64 (allocStringValue s).Bits
@@ -150,6 +172,33 @@ let private getRuntimeGlobalValue (name: string) =
     match tryGetGlobal name with
     | Some stored when stored <> 0L -> stored
     | _ -> getGlobalProperty name
+
+let private isCallableBits (bits: int64) =
+    Js.Value.Tagged.isHeap (int32 bits)
+    && int (Js.Value.Tagged.readHeapTagVal (int32 bits)) = 3
+
+let private makeTypeErrorValue (message: string) =
+    let typeErrorProto =
+        let ctorBits = getRuntimeGlobalValue "TypeError"
+        let protoBits = getNamedProperty ctorBits "prototype"
+        if Js.Value.Tagged.isHeap (int32 protoBits) then protoBits else objectPrototypeBits ()
+    let errBits =
+        defineObjectRaw {
+            DebugName = Some "BaselineRuntimeExec.TypeError"
+            Prototype = Some typeErrorProto
+            SlotCapacity = Some 4
+            Properties = []
+        }
+    defineProperty errBits { Name = "name"; Value = boxString "TypeError"; Flags = PropertyFlags.data }
+    defineProperty errBits { Name = "message"; Value = boxString message; Flags = PropertyFlags.data }
+    errBits
+
+let private throwNonCallable (calleeBits: int64) : unit =
+    let message =
+        if calleeBits = int64 jsUndefined then "undefined is not a function"
+        elif calleeBits = int64 jsNull then "null is not a function"
+        else "value is not a function"
+    raise (RuntimeThrow (makeTypeErrorValue message))
 
 let private tryGetOwnNamedProperty (ctx: RuntimeExecContext) (objBits: int64) (name: string) =
     let valueBits =
@@ -230,6 +279,71 @@ let private tryArrayIndexKey (keyBits: int64) =
     else
         None
 
+let private lengthBitsToInt (bits: int64) =
+    let v = JsValue.FromBits(int32 bits)
+    if v.IsNumber then
+        let n =
+            if v.IsInt32 then float (v.ToInt32())
+            else v.AsDouble
+        if Double.IsNaN n || Double.IsInfinity n || n <= 0.0 then
+            0
+        else
+            int (Math.Floor n)
+    else
+        -1
+
+let private getArrayLikeLength (ctx: RuntimeExecContext) (objBits: int64) =
+    match tryResolveArrayAbsAndLen objBits with
+    | Some(_, len) -> len
+    | None ->
+        let lenBits =
+            match ctx.Jit with
+            | Some jit -> Js.Compile.Compile.invokeObjGetByNameManaged jit objBits (boxString "length")
+            | None -> getNamedProperty objBits "length"
+        let lenBits =
+            match ctx.Jit with
+            | Some jit when lenBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
+            | _ -> lenBits
+        let len = lengthBitsToInt lenBits
+        if len >= 0 then
+            len
+        else
+            let mutable idx = 0
+            let mutable doneScan = false
+            while not doneScan && idx < 65536 do
+                let keyName = string idx
+                let itemBits =
+                    match ctx.Jit with
+                    | Some jit -> Js.Compile.Compile.invokeObjGetByNameManaged jit objBits (boxString keyName)
+                    | None -> getNamedProperty objBits keyName
+                let itemBits =
+                    match ctx.Jit with
+                    | Some jit when itemBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
+                    | _ -> itemBits
+                if itemBits = int64 jsUndefined then
+                    doneScan <- true
+                else
+                    idx <- idx + 1
+            idx
+
+let private getArrayLikeItem (ctx: RuntimeExecContext) (objBits: int64) (idx: int) =
+    match tryResolveArrayAbsAndLen objBits with
+    | Some(absPtr, len) ->
+        if idx >= 0 && idx < len then
+            int64 (Marshal.ReadInt32(absPtr + nativeint (8 + idx * 4)))
+        else
+            int64 jsUndefined
+    | None ->
+        let keyName = string idx
+        let keyBits = boxString keyName
+        let itemBits =
+            match ctx.Jit with
+            | Some jit -> Js.Compile.Compile.invokeObjGetByNameManaged jit objBits keyBits
+            | None -> getNamedProperty objBits keyName
+        match ctx.Jit with
+        | Some jit when itemBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
+        | _ -> itemBits
+
 let private isObjectLikeBits (bits: int64) =
     let value = JsValue.FromBits(int32 bits)
     value.IsObject || value.IsArray || value.IsFunction
@@ -238,6 +352,17 @@ let private materializeAccessorIfNeeded (ctx: RuntimeExecContext) (valueBits: in
     match ctx.Jit with
     | Some jit when valueBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
     | _ -> valueBits
+
+let private getPrototypeBitsDirect (ctx: RuntimeExecContext) (objBits: int64) =
+    if not (isObjectLikeBits objBits) then
+        int64 jsNull
+    else
+        let protoBits =
+            match ctx.Jit with
+            | Some jit -> Js.Compile.Compile.invokeObjGetByNameManaged jit objBits (boxString "__proto__")
+            | None -> getNamedProperty objBits "__proto__"
+        let protoBits = materializeAccessorIfNeeded ctx protoBits
+        if protoBits = 3L || protoBits = int64 jsUndefined then int64 jsNull else protoBits
 
 let private makeManagedClosureValue (jit: JitCompiler) (debugName: string) (handler: nativeint -> int64) : int64 =
     let codeAddr = Js.Compile.Compile.registerJsCallTrampoline jit debugName handler
@@ -508,13 +633,36 @@ let private isTruthyBits (bits: int64) =
 
 let private strictEqBits (a: int64) (b: int64) = a = b
 
-let private expectInt32SmiOp name (aBits: int64) (bBits: int64) =
+let private jsToInt32 (bits: int64) =
+    let v = JsValue.FromBits(int32 bits)
+    if not v.IsNumber then
+        unsupported "runtime-backed scaffold only supports bitwise coercion on numbers"
+    let d = v.AsDouble
+    if Double.IsNaN d || Double.IsInfinity d || d = 0.0 then
+        0
+    else
+        let sign = if d < 0.0 then -1.0 else 1.0
+        let posInt = sign * Math.Floor(Math.Abs d)
+        let two32 = 4294967296.0
+        let int32bit = posInt % two32
+        let normalized = if int32bit < 0.0 then int32bit + two32 else int32bit
+        if normalized >= 2147483648.0 then int (normalized - two32) else int normalized
+
+let private expectInt32Op name (aBits: int64) (bBits: int64) =
     let aVal = JsValue.FromBits(int32 aBits)
     let bVal = JsValue.FromBits(int32 bBits)
-    if aVal.IsNumber && bVal.IsNumber && aVal.IsInt32 && bVal.IsInt32 then
-        aVal.ToInt32(), bVal.ToInt32()
+    if aVal.IsNumber && bVal.IsNumber then
+        jsToInt32 aBits, jsToInt32 bBits
     else
-        unsupported "runtime-backed scaffold only supports %s on int32 smis" name
+        unsupported "runtime-backed scaffold only supports %s on numbers" name
+
+let private expectNumberOp name (aBits: int64) (bBits: int64) =
+    let aVal = JsValue.FromBits(int32 aBits)
+    let bVal = JsValue.FromBits(int32 bBits)
+    if aVal.IsNumber && bVal.IsNumber then
+        aVal.AsDouble, bVal.AsDouble
+    else
+        unsupported "runtime-backed scaffold only supports %s on numbers" name
 
 let rec private evalFunctionBody (ctx: RuntimeExecContext) (parentFrame: Frame option) (selfBits: int64) (thisBits: int64) (fn: FunctionDef) (argValues: int64 list) =
     let callFrame = allocFrame fn.Scope parentFrame thisBits
@@ -724,36 +872,53 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         let bVal = JsValue.FromBits(int32 bv)
         if aVal.IsString || bVal.IsString then
             boxString (valueToString aVal + valueToString bVal)
-        elif aVal.IsNumber && bVal.IsNumber && aVal.IsInt32 && bVal.IsInt32 then
-            int64 (mkSmi (aVal.ToInt32() + bVal.ToInt32()))
+        elif aVal.IsNumber && bVal.IsNumber then
+            boxNumber (aVal.AsDouble + bVal.AsDouble)
         else
-            unsupported "runtime-backed scaffold only supports Add on strings and int32 smis"
+            unsupported "runtime-backed scaffold only supports Add on strings and numbers"
     | Binary(Js.Lang.Ast.BinOp.Sub, a, b) ->
-        let ai, bi = expectInt32SmiOp "Sub" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        int64 (mkSmi (ai - bi))
+        let af, bf = expectNumberOp "Sub" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        boxNumber (af - bf)
     | Binary(Js.Lang.Ast.BinOp.Mul, a, b) ->
-        let ai, bi = expectInt32SmiOp "Mul" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        int64 (mkSmi (ai * bi))
+        let af, bf = expectNumberOp "Mul" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        boxNumber (af * bf)
     | Binary(Js.Lang.Ast.BinOp.Div, a, b) ->
-        let ai, bi = expectInt32SmiOp "Div" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if bi = 0 then unsupported "runtime-backed scaffold does not yet implement division by zero"
-        int64 (mkSmi (ai / bi))
+        let af, bf = expectNumberOp "Div" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        boxNumber (af / bf)
     | Binary(Js.Lang.Ast.BinOp.Mod, a, b) ->
-        let ai, bi = expectInt32SmiOp "Mod" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if bi = 0 then unsupported "runtime-backed scaffold does not yet implement modulo by zero"
-        int64 (mkSmi (ai % bi))
+        let af, bf = expectNumberOp "Mod" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        boxNumber (af % bf)
+    | Binary(Js.Lang.Ast.BinOp.BitAnd, a, b) ->
+        let ai, bi = expectInt32Op "BitAnd" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        int64 (mkSmi (ai &&& bi))
+    | Binary(Js.Lang.Ast.BinOp.BitOr, a, b) ->
+        let ai, bi = expectInt32Op "BitOr" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        int64 (mkSmi (ai ||| bi))
+    | Binary(Js.Lang.Ast.BinOp.BitXor, a, b) ->
+        let ai, bi = expectInt32Op "BitXor" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        int64 (mkSmi (ai ^^^ bi))
+    | Binary(Js.Lang.Ast.BinOp.Shl, a, b) ->
+        let ai, bi = expectInt32Op "Shl" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        int64 (mkSmi (ai <<< (bi &&& 31)))
+    | Binary(Js.Lang.Ast.BinOp.Shr, a, b) ->
+        let ai, bi = expectInt32Op "Shr" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        int64 (mkSmi (ai >>> (bi &&& 31)))
+    | Binary(Js.Lang.Ast.BinOp.UShr, a, b) ->
+        let ai, bi = expectInt32Op "UShr" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        let result = (uint32 ai) >>> (bi &&& 31)
+        boxNumber (float result)
     | Binary(Js.Lang.Ast.BinOp.Lt, a, b) ->
-        let ai, bi = expectInt32SmiOp "Lt" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if ai < bi then int64 jsTrue else int64 jsFalse
+        let af, bf = expectNumberOp "Lt" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        if af < bf then int64 jsTrue else int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Gt, a, b) ->
-        let ai, bi = expectInt32SmiOp "Gt" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if ai > bi then int64 jsTrue else int64 jsFalse
+        let af, bf = expectNumberOp "Gt" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        if af > bf then int64 jsTrue else int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Le, a, b) ->
-        let ai, bi = expectInt32SmiOp "Le" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if ai <= bi then int64 jsTrue else int64 jsFalse
+        let af, bf = expectNumberOp "Le" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        if af <= bf then int64 jsTrue else int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Ge, a, b) ->
-        let ai, bi = expectInt32SmiOp "Ge" (evalExpr ctx frame a) (evalExpr ctx frame b)
-        if ai >= bi then int64 jsTrue else int64 jsFalse
+        let af, bf = expectNumberOp "Ge" (evalExpr ctx frame a) (evalExpr ctx frame b)
+        if af >= bf then int64 jsTrue else int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Eq, a, b) ->
         if strictEqBits (evalExpr ctx frame a) (evalExpr ctx frame b) then int64 jsTrue else int64 jsFalse
     | Binary(Js.Lang.Ast.BinOp.Ne, a, b) ->
@@ -771,6 +936,43 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
     | Binary(Js.Lang.Ast.BinOp.NullCoalesce, a, b) ->
         let av = evalExpr ctx frame a
         if av = int64 jsUndefined || av = int64 jsNull then evalExpr ctx frame b else av
+    | Binary(Js.Lang.Ast.BinOp.In, a, b) ->
+        match ctx.Jit with
+        | Some jit ->
+            let helperBits = getRuntimeGlobalValue "__js_in"
+            let leftBits = evalExpr ctx frame a
+            let rightBits = evalExpr ctx frame b
+            let argsArrayBits = allocArgsArray jit [leftBits; rightBits]
+            Js.Compile.Compile.invokeFnApplyManaged jit helperBits (getGlobalThis ()) argsArrayBits
+        | None ->
+            unsupported "runtime-backed scaffold needs a JIT context for in"
+    | Binary(Js.Lang.Ast.BinOp.InstanceOf, a, b) ->
+        let leftBits = evalExpr ctx frame a
+        let rightBits = evalExpr ctx frame b
+        if leftBits = int64 jsNull || leftBits = int64 jsUndefined then
+            int64 jsFalse
+        elif not (isObjectLikeBits leftBits) then
+            int64 jsFalse
+        elif rightBits = int64 jsNull || rightBits = int64 jsUndefined || not (isObjectLikeBits rightBits) then
+            int64 jsFalse
+        else
+            let ctorProtoBits =
+                match tryGetOwnNamedProperty ctx rightBits "prototype" with
+                | Some proto when proto <> int64 jsNull && proto <> int64 jsUndefined -> proto
+                | _ -> int64 jsNull
+            if ctorProtoBits = int64 jsNull || ctorProtoBits = int64 jsUndefined then
+                int64 jsFalse
+            else
+                let mutable cur = getPrototypeBitsDirect ctx leftBits
+                let mutable found = false
+                let mutable guard = 0
+                while not found && cur <> int64 jsNull && cur <> int64 jsUndefined && guard < 1024 do
+                    if strictEqBits cur ctorProtoBits then
+                        found <- true
+                    else
+                        cur <- getPrototypeBitsDirect ctx cur
+                        guard <- guard + 1
+                if found then int64 jsTrue else int64 jsFalse
     | Binary(op, _, _) ->
         unsupported "runtime-backed scaffold does not yet implement binary op %A" op
     | Conditional(cond, thn, els) ->
@@ -882,6 +1084,8 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         match ctx.Jit with
         | Some jit ->
             let calleeBits = evalExpr ctx frame calleeExpr
+            if not (isCallableBits calleeBits) then
+                throwNonCallable calleeBits
             let thisBits =
                 match thisArgOpt with
                 | Some thisExpr -> evalExpr ctx frame thisExpr
@@ -907,6 +1111,8 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         match ctx.Jit with
         | Some jit ->
             let calleeBits = evalExpr ctx frame calleeExpr
+            if not (isCallableBits calleeBits) then
+                throwNonCallable calleeBits
             let prototypeBits =
                 let proto = getNamedProperty calleeBits "prototype"
                 if isObjectLikeBits proto then proto else objectPrototypeBits ()
@@ -948,6 +1154,152 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
         idx <- idx + 1
     control
 
+and private evalWhileLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: string option) (cond: Expr) (body: Stmt list) =
+    let mutable finished = false
+    let mutable result = ExecNormal
+    let mutable iter = 0
+    while not finished && isTruthyBits (evalExpr ctx frame cond) do
+        iter <- iter + 1
+        if runtimeExecTraceStmtsEnabled() && iter % 1000 = 0 then
+            eprintfn "[bre-loop] while scope=%d iter=%d" frame.Scope.ScopeId iter
+        match evalStmtList ctx frame body with
+        | ExecNormal
+        | ExecContinue None -> ()
+        | ExecContinue(Some label) when loopLabel = Some label -> ()
+        | ExecBreak None ->
+            finished <- true
+            result <- ExecNormal
+        | ExecBreak(Some label) when loopLabel = Some label ->
+            finished <- true
+            result <- ExecNormal
+        | other ->
+            finished <- true
+            result <- other
+    result
+
+and private evalDoWhileLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: string option) (body: Stmt list) (cond: Expr) =
+    let mutable first = true
+    let mutable finished = false
+    let mutable result = ExecNormal
+    let mutable iter = 0
+    while not finished && (first || isTruthyBits (evalExpr ctx frame cond)) do
+        first <- false
+        iter <- iter + 1
+        if runtimeExecTraceStmtsEnabled() && iter % 1000 = 0 then
+            eprintfn "[bre-loop] do-while scope=%d iter=%d" frame.Scope.ScopeId iter
+        match evalStmtList ctx frame body with
+        | ExecNormal
+        | ExecContinue None -> ()
+        | ExecContinue(Some label) when loopLabel = Some label -> ()
+        | ExecBreak None ->
+            finished <- true
+            result <- ExecNormal
+        | ExecBreak(Some label) when loopLabel = Some label ->
+            finished <- true
+            result <- ExecNormal
+        | other ->
+            finished <- true
+            result <- other
+    result
+
+and private evalForLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: string option) (init: Stmt option) (cond: Expr option) (step: Expr option) (body: Stmt list) =
+    init |> Option.iter (fun stmt -> evalStmt ctx frame stmt |> ignore)
+    let testCond () = cond |> Option.map (evalExpr ctx frame >> isTruthyBits) |> Option.defaultValue true
+    let mutable finished = false
+    let mutable result = ExecNormal
+    let mutable iter = 0
+    while not finished && testCond() do
+        iter <- iter + 1
+        if runtimeExecTraceStmtsEnabled() && iter % 1000 = 0 then
+            eprintfn "[bre-loop] for scope=%d iter=%d" frame.Scope.ScopeId iter
+        match evalStmtList ctx frame body with
+        | ExecNormal ->
+            step |> Option.iter (evalExpr ctx frame >> ignore)
+        | ExecContinue None ->
+            step |> Option.iter (evalExpr ctx frame >> ignore)
+        | ExecContinue(Some label) when loopLabel = Some label ->
+            step |> Option.iter (evalExpr ctx frame >> ignore)
+        | ExecBreak None ->
+            finished <- true
+            result <- ExecNormal
+        | ExecBreak(Some label) when loopLabel = Some label ->
+            finished <- true
+            result <- ExecNormal
+        | other ->
+            finished <- true
+            result <- other
+    result
+
+and private evalForEachValueLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: string option) (binding: NameRef) (itemsBits: int64) (body: Stmt list) =
+    let len = getArrayLikeLength ctx itemsBits
+    let mutable idx = 0
+    let mutable finished = false
+    let mutable result = ExecNormal
+    while not finished && idx < len do
+        if runtimeExecTraceStmtsEnabled() && idx > 0 && idx % 1000 = 0 then
+            eprintfn "[bre-loop] foreach scope=%d iter=%d" frame.Scope.ScopeId idx
+        writeName frame binding (getArrayLikeItem ctx itemsBits idx)
+        match evalStmtList ctx frame body with
+        | ExecNormal
+        | ExecContinue None ->
+            idx <- idx + 1
+        | ExecContinue(Some label) when loopLabel = Some label ->
+            idx <- idx + 1
+        | ExecBreak None ->
+            finished <- true
+            result <- ExecNormal
+        | ExecBreak(Some label) when loopLabel = Some label ->
+            finished <- true
+            result <- ExecNormal
+        | other ->
+            finished <- true
+            result <- other
+    result
+
+and private collectForInKeys (ctx: RuntimeExecContext) (sourceBits: int64) =
+    if sourceBits = int64 jsNull || sourceBits = int64 jsUndefined then
+        unsupported "runtime-backed scaffold cannot iterate null/undefined with for-in"
+    let seen = HashSet<string>()
+    let keys = ResizeArray<int64>()
+    let addKeyBits (keyBits: int64) =
+        let name = valueToStringBits keyBits
+        if name <> "__proto__" && seen.Add name then
+            keys.Add keyBits
+    let mutable cur = sourceBits
+    let mutable guard = 0
+    while cur <> int64 jsNull && cur <> int64 jsUndefined && guard < 1024 do
+        guard <- guard + 1
+        for keyBits in Js.Runtime.NetRuntime.enumerateEnumerableKeys cur do
+            addKeyBits keyBits
+        cur <- getPrototypeBitsDirect ctx cur
+    keys |> Seq.toList
+
+and private evalForInLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: string option) (binding: NameRef) (source: Expr) (body: Stmt list) =
+    let sourceBits = evalExpr ctx frame source
+    let keyItemsBits = Js.Runtime.ObjectDef.arrayValue (collectForInKeys ctx sourceBits |> List.toArray)
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_FORIN") = "1" then
+        let keys =
+            [ for idx in 0 .. max 0 (getArrayLikeLength ctx keyItemsBits) - 1 do
+                  yield valueToStringBits (getArrayLikeItem ctx keyItemsBits idx) ]
+        eprintfn "[bre-forin-src] bits=%d keys=%A" sourceBits keys
+        let keyLen =
+            match tryResolveArrayAbsAndLen keyItemsBits with
+            | Some(_, len) -> len
+            | None -> -1
+        eprintfn "[bre-forin] source=%d keys=%d array-len=%d" sourceBits keyItemsBits keyLen
+    evalForEachValueLoop ctx frame loopLabel binding keyItemsBits body
+
+and private evalForOfLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: string option) (binding: NameRef) (source: Expr) (body: Stmt list) =
+    match ctx.Jit with
+    | Some jit ->
+        let helperBits = getRuntimeGlobalValue "__forOf"
+        let sourceBits = evalExpr ctx frame source
+        let argsArrayBits = allocArgsArray jit [sourceBits]
+        let itemsBits = Js.Compile.Compile.invokeFnApplyManaged jit helperBits (getGlobalThis ()) argsArrayBits
+        evalForEachValueLoop ctx frame loopLabel binding itemsBits body
+    | None ->
+        unsupported "runtime-backed scaffold needs a JIT context for for-of"
+
 and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
     | Empty -> ExecNormal
     | ExprStmt expr ->
@@ -972,70 +1324,30 @@ and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
         ExecReturn (exprOpt |> Option.map (evalExpr ctx frame) |> Option.defaultValue (int64 jsUndefined))
     | Stmt.Break label -> ExecBreak label
     | Stmt.Continue label -> ExecContinue label
-    | Label(_, body) ->
+    | Label(label, [While(cond, body)]) ->
+        evalWhileLoop ctx frame (Some label) cond body
+    | Label(label, [DoWhile(body, cond)]) ->
+        evalDoWhileLoop ctx frame (Some label) body cond
+    | Label(label, [For(init, cond, step, body)]) ->
+        evalForLoop ctx frame (Some label) init cond step body
+    | Label(label, [ForIn(binding, source, body)]) ->
+        evalForInLoop ctx frame (Some label) binding source body
+    | Label(label, [ForOf(binding, source, body)]) ->
+        evalForOfLoop ctx frame (Some label) binding source body
+    | Label(label, body) ->
         match evalStmtList ctx frame body with
-        | ExecBreak None -> ExecNormal
+        | ExecBreak(Some target) when target = label -> ExecNormal
         | other -> other
     | While(cond, body) ->
-        let mutable finished = false
-        let mutable result = ExecNormal
-        let mutable iter = 0
-        while not finished && isTruthyBits (evalExpr ctx frame cond) do
-            iter <- iter + 1
-            if runtimeExecTraceStmtsEnabled() && iter % 1000 = 0 then
-                eprintfn "[bre-loop] while scope=%d iter=%d" frame.Scope.ScopeId iter
-            match evalStmtList ctx frame body with
-            | ExecNormal
-            | ExecContinue None -> ()
-            | ExecBreak None ->
-                finished <- true
-                result <- ExecNormal
-            | other ->
-                finished <- true
-                result <- other
-        result
+        evalWhileLoop ctx frame None cond body
     | DoWhile(body, cond) ->
-        let mutable first = true
-        let mutable finished = false
-        let mutable result = ExecNormal
-        let mutable iter = 0
-        while not finished && (first || isTruthyBits (evalExpr ctx frame cond)) do
-            first <- false
-            iter <- iter + 1
-            if runtimeExecTraceStmtsEnabled() && iter % 1000 = 0 then
-                eprintfn "[bre-loop] do-while scope=%d iter=%d" frame.Scope.ScopeId iter
-            match evalStmtList ctx frame body with
-            | ExecNormal
-            | ExecContinue None -> ()
-            | ExecBreak None ->
-                finished <- true
-                result <- ExecNormal
-            | other ->
-                finished <- true
-                result <- other
-        result
+        evalDoWhileLoop ctx frame None body cond
     | For(init, cond, step, body) ->
-        init |> Option.iter (fun stmt -> evalStmt ctx frame stmt |> ignore)
-        let testCond () = cond |> Option.map (evalExpr ctx frame >> isTruthyBits) |> Option.defaultValue true
-        let mutable finished = false
-        let mutable result = ExecNormal
-        let mutable iter = 0
-        while not finished && testCond() do
-            iter <- iter + 1
-            if runtimeExecTraceStmtsEnabled() && iter % 1000 = 0 then
-                eprintfn "[bre-loop] for scope=%d iter=%d" frame.Scope.ScopeId iter
-            match evalStmtList ctx frame body with
-            | ExecNormal ->
-                step |> Option.iter (evalExpr ctx frame >> ignore)
-            | ExecContinue None ->
-                step |> Option.iter (evalExpr ctx frame >> ignore)
-            | ExecBreak None ->
-                finished <- true
-                result <- ExecNormal
-            | other ->
-                finished <- true
-                result <- other
-        result
+        evalForLoop ctx frame None init cond step body
+    | ForIn(binding, source, body) ->
+        evalForInLoop ctx frame None binding source body
+    | ForOf(binding, source, body) ->
+        evalForOfLoop ctx frame None binding source body
     | Switch(discrExpr, cases) ->
         let discr = evalExpr ctx frame discrExpr
         let defaultIdx = cases |> List.tryFindIndex (fun c -> c.Test.IsNone)
@@ -1061,7 +1373,12 @@ and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
             control
     | FunctionDecl _ -> ExecNormal
     | Throw expr ->
-        raise (RuntimeThrow (evalExpr ctx frame expr))
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_THROW") = "1" then
+            eprintfn "[bre-throw-expr] scope=%d kind=%s" frame.Scope.ScopeId (exprKindName expr)
+        let thrown = evalExpr ctx frame expr
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_THROW") = "1" then
+            eprintfn "[bre-throw] scope=%d value=%d display=%s" frame.Scope.ScopeId thrown (valueToStringBits thrown)
+        raise (RuntimeThrow thrown)
     | Try(body, catchClause, finallyBody) ->
         let mutable pendingThrow : int64 option = None
         let mutable control = ExecNormal
@@ -1093,9 +1410,6 @@ and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
             match pendingThrow with
             | Some thrown -> raise (RuntimeThrow thrown)
             | None -> control
-    | ForIn _
-    | ForOf _ ->
-        unsupported "runtime-backed scaffold does not yet implement for-in/of"
 
 let private evalProgramWithContext (ctx: RuntimeExecContext) (program: Program) : int64 =
     initGlobalThis () |> ignore

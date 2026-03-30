@@ -113,6 +113,15 @@ let private actualTargetPtr (objBits: int64) =
     else
         ptr
 
+let private resolveForwardedPtr (ptr: nativeint) =
+    let mutable cur = ptr
+    let mutable headerTag = int64 (Marshal.ReadInt32(cur)) &&& 0xFFL
+    while headerTag = 7L do
+        let forwarded = int64 (Marshal.ReadInt32(cur + 4n))
+        cur <- nativeint (heapAbsolute (int32 forwarded))
+        headerTag <- int64 (Marshal.ReadInt32(cur)) &&& 0xFFL
+    cur
+
 let hasOwnNamedProperty (objBits: int64) (propertyName: string) =
     let objPtr = actualTargetPtr objBits
     let ctx = Context.contextPtr
@@ -638,6 +647,46 @@ let arrayValue (items: int64 array) =
     syncAllocPtrToContext ()
     bits
 
+let arrayPushValue (arrBits: int64) (valueBits: int64) =
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_PUSH") = "1" then
+        eprintfn "[bre-push] arr=%d value=%d" arrBits valueBits
+    syncHeapFromContext ()
+    let heap = Heap.get()
+    let mutable arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
+    let headerTag = int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL
+    if headerTag <> int64 HeapTag.Array then
+        invalidArg "arrBits" "arrayPushValue requires an array value"
+
+    let oldHeader = Marshal.ReadInt32(arrPtr)
+    let oldLen = (oldHeader >>> 16) &&& 0xFFFF
+    let newLen = oldLen + 1
+    let writePos = arrPtr + nativeint (8 + oldLen * 4)
+    let alignedEnd = nativeint ((int64 writePos + 4L + 7L) &&& -8L)
+    let cur = heap.FreePtr()
+    let allocEnd = heap.FromSpaceLimit()
+
+    if writePos < cur || alignedEnd > allocEnd then
+        let newCap = if oldLen < 4 then 8 else oldLen * 2
+        let newPtr = heap.AllocRaw(8 + newCap * 4)
+        let companion = Marshal.ReadInt32(arrPtr + 4n)
+        let newHeader = (oldHeader &&& 0xFFFF) ||| (newLen <<< 16)
+        Marshal.WriteInt32(newPtr, newHeader)
+        Marshal.WriteInt32(newPtr + 4n, companion)
+        for i = 0 to oldLen - 1 do
+            let value = Marshal.ReadInt32(arrPtr + nativeint (8 + i * 4))
+            Marshal.WriteInt32(newPtr + nativeint (8 + i * 4), value)
+        Marshal.WriteInt32(newPtr + nativeint (8 + oldLen * 4), int32 valueBits)
+        Marshal.WriteInt32(arrPtr, 7)
+        let newOffset = int32 (int64 newPtr - int64 (heap.FromSpaceBase()))
+        Marshal.WriteInt32(arrPtr + 4n, newOffset)
+    else
+        Marshal.WriteInt32(writePos, int32 valueBits)
+        Marshal.WriteInt32(arrPtr, (oldHeader &&& 0xFFFF) ||| (newLen <<< 16))
+        heap.SyncWithJitAllocPtr(alignedEnd)
+
+    syncAllocPtrToContext ()
+    int64 (mkSmi newLen)
+
 let invokeMethod (jit: Js.Asm.Jit.JitCompiler) (fnBits: int64) (thisBits: int64) (args: int64 array) =
     let argsArrayBits = arrayValue args
     Compile.invokeFnApplyManaged jit fnBits thisBits argsArrayBits
@@ -674,7 +723,7 @@ type JsArgs(values: int64 array) =
 type JsArrayHandle(jit: Js.Asm.Jit.JitCompiler, bits: int64) =
     member _.Bits = bits
     member _.Push(valueBits: int64) =
-        JsVal.FromBits (Compile.invokeMethodArrPushManaged jit bits valueBits)
+        JsVal.FromBits (arrayPushValue bits valueBits)
     member this.Push(value: JsVal) = this.Push(value.Bits)
     member _.Pop() =
         JsVal.FromBits (Compile.invokeMethodArrPopManaged jit bits)

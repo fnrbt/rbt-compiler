@@ -8,6 +8,8 @@ open Js.Object.JsObject
 open Js.Runtime.Heap
 open Js.Runtime.Context
 
+let private propertyHashToName = Collections.Generic.Dictionary<int64, string>()
+
 // ============================================================================
 // Global Object (globalThis)
 // ============================================================================
@@ -45,6 +47,7 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
     let ctx = Js.Runtime.Context.contextPtr
     let heap = Js.Runtime.Heap.get()
     let hash = Js.Runtime.Builtins.hashPropertyName propertyName
+    propertyHashToName.[hash] <- propertyName
     let nameStr = int32 (heap.AllocPermanentString(propertyName))
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
     let maxPB = MaxPropsPerBlock
@@ -209,6 +212,94 @@ let getGlobalProperty (name: string) : int64 =
         getPropertyNative objPtr name
     else
         Tag.Undefined
+
+let enumerateEnumerableKeys (obj: int64) : int64 array =
+    let resolveOrdinaryObject (objBits: int64) =
+        let tag = objBits &&& 7L
+        if tag = 0L && objBits <> 0L then
+            let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 objBits))
+            let mutable headerTag = int64 (Marshal.ReadInt32(absPtr)) &&& 0xFFL
+            while headerTag = 7L do
+                let forwarded = int64 (Marshal.ReadInt32(absPtr + 4n))
+                absPtr <- nativeint (Js.Value.Tagged.heapAbsolute (int32 forwarded))
+                headerTag <- int64 (Marshal.ReadInt32(absPtr)) &&& 0xFFL
+            let heapTag = Marshal.ReadByte(absPtr) |> int64
+            if heapTag = int64 HeapTag.Function then
+                let companionRaw = int64 (Marshal.ReadInt32(absPtr + 8n))
+                if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                    let mutable actualAbsPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 companionRaw))
+                    let mutable actualHeaderTag = int64 (Marshal.ReadInt32(actualAbsPtr)) &&& 0xFFL
+                    while actualHeaderTag = 7L do
+                        let forwarded = int64 (Marshal.ReadInt32(actualAbsPtr + 4n))
+                        actualAbsPtr <- nativeint (Js.Value.Tagged.heapAbsolute (int32 forwarded))
+                        actualHeaderTag <- int64 (Marshal.ReadInt32(actualAbsPtr)) &&& 0xFFL
+                    if Marshal.ReadByte(actualAbsPtr) = byte HeapTag.Object then Some actualAbsPtr else None
+                else None
+            elif heapTag = int64 HeapTag.Object then
+                Some absPtr
+            else
+                None
+        else
+            None
+
+    let tag = obj &&& 7L
+    if tag <> 0L || obj = 0L then
+        [||]
+    else
+        let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 obj))
+        let mutable heapTag = Marshal.ReadByte(absPtr) |> int64
+        while heapTag = 7L do
+            let forwarded = int64 (Marshal.ReadInt32(absPtr + 4n))
+            absPtr <- nativeint (Js.Value.Tagged.heapAbsolute (int32 forwarded))
+            heapTag <- Marshal.ReadByte(absPtr) |> int64
+        if heapTag = int64 HeapTag.Array then
+            let arrLen = (int64 (Marshal.ReadInt32(absPtr))) >>> 16
+            [| for idx in 0L .. arrLen - 1L do
+                   let elemVal = int64 (Marshal.ReadInt32(absPtr + nativeint (8L + idx * 4L)))
+                   if elemVal <> 3L && elemVal <> 7L then
+                       yield int64 (allocStringValue (string idx)).Bits |]
+        else
+            match resolveOrdinaryObject obj with
+            | None -> [||]
+            | Some actualAbsPtr ->
+                let shapeId = int64 (Marshal.ReadInt32(actualAbsPtr + 4n))
+                let tableIdx = shapeId >>> 8
+                let ctxBase = contextPtr
+                let shapeTableBase = Marshal.ReadInt64(ctxBase + nativeint (int ContextOffsets.ShapeTableBase))
+                if shapeTableBase = 0L || tableIdx < 0L then
+                    [||]
+                else
+                    let shapeDescSize = int64 ShapeDescriptorSize
+                    let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
+                    let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
+                    let maxPB = MaxPropsPerBlock
+                    let descHdr = nativeint (shapeTableBase + tableIdx * shapeDescSize)
+                    let propCount = Marshal.ReadInt32(descHdr)
+                    let keys = ResizeArray<int64>()
+                    let mutable blk = descHdr
+                    let mutable bj = 0
+                    let mutable i = 0
+                    while i < propCount do
+                        if bj >= maxPB then
+                            blk <- nativeint (Marshal.ReadInt64(blk + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize)))
+                            bj <- 0
+                        let pd = blk + shapeHeaderSize + nativeint (bj * int propDescSize)
+                        let rawSI = int64 (Marshal.ReadInt32(pd + 8n))
+                        let si = int (rawSI &&& 0xFFFFL)
+                        let slotVal = int64 (Marshal.ReadInt32(actualAbsPtr + nativeint (8 + si * 4)))
+                        if slotVal <> 7L then
+                            let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                            let isEnum =
+                                if (rawFlags &&& 0x80L) <> 0L then (rawFlags &&& 0x2L) <> 0L
+                                else true
+                            if isEnum then
+                                let hash = Marshal.ReadInt64(pd)
+                                match propertyHashToName.TryGetValue hash with
+                                | true, name -> keys.Add (int64 (allocStringValue name).Bits)
+                                | _ -> ()
+                        bj <- bj + 1
+                        i <- i + 1
+                    keys.ToArray()
 
 // ============================================================================
 // Global Store (for compiler access to prelude globals)

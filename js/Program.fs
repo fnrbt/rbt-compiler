@@ -73,6 +73,8 @@ let ensureJitInitialized() =
     | Some jit -> jit
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
+        if Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1" then
+            Js.Compile.BaselineRuntimeExec.ensureInstalled()
         let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
         if Js.Runtime.Heap.globalHeap.IsNone then
             // Larger default heap reduces GC pressure in large benchmark programs.
