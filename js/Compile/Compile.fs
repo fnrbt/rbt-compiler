@@ -2965,6 +2965,8 @@ let setDomSetInnerHtmlHandler (handler: (int -> string -> bool) option) =
 let setDomQuerySelectorHandler (handler: (string -> int) option) =
     domQuerySelectorHandler <- handler
     Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelector <- handler
+let setDomQuerySelectorAllCountHandler (handler: (int -> string -> int) option) =
+    Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelectorAllCount <- handler
 let setDomMatchesHandler (handler: (int -> string -> bool) option) =
     domMatchesHandler <- handler
     Js.Runtime.HostInteropRegistry.getDomHooks().Matches <- handler

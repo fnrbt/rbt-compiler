@@ -4,6 +4,7 @@ type DomHooks = {
     mutable GetElementById: (string -> int) option
     mutable GetBody: (unit -> int) option
     mutable QuerySelector: (string -> int) option
+    mutable QuerySelectorAllCount: (int -> string -> int) option
     mutable QuerySelectorAllNth: (int -> string -> int -> int) option
     mutable Matches: (int -> string -> bool) option
     mutable GetAttribute: (int -> string -> string option) option
@@ -16,6 +17,7 @@ let private domHooks = {
     GetElementById = None
     GetBody = None
     QuerySelector = None
+    QuerySelectorAllCount = None
     QuerySelectorAllNth = None
     Matches = None
     GetAttribute = None
@@ -30,6 +32,7 @@ let clearDomHooks () =
     domHooks.GetElementById <- None
     domHooks.GetBody <- None
     domHooks.QuerySelector <- None
+    domHooks.QuerySelectorAllCount <- None
     domHooks.QuerySelectorAllNth <- None
     domHooks.Matches <- None
     domHooks.GetAttribute <- None

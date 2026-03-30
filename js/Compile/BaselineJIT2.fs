@@ -366,18 +366,10 @@ let makeBrowserHostContext () : BrowserHostContext =
                     Ref = hostRef
                     Name = Some (sprintf "nodelist(%d,%s)" ownerHandle selector)
                     TryGet = (fun key ->
-                        match key, hooks.QuerySelectorAllNth with
-                        | "length", Some qsaNth ->
-                            let mutable count = 0
-                            let mutable keepGoing = true
-                            while keepGoing do
-                                let next = qsaNth ownerHandle selector count
-                                if next > 0 then
-                                    count <- count + 1
-                                else
-                                    keepGoing <- false
-                            Some(ENumber(float count))
-                        | "item", Some qsaNth ->
+                        match key, hooks.QuerySelectorAllCount, hooks.QuerySelectorAllNth with
+                        | "length", Some qsaCount, _ ->
+                            Some(ENumber(float (qsaCount ownerHandle selector)))
+                        | "item", _, Some qsaNth ->
                             Some(mkNativeMethod "item" (fun _ _ args ->
                                 match args with
                                 | [arg] ->
@@ -388,7 +380,7 @@ let makeBrowserHostContext () : BrowserHostContext =
                                     let next = qsaNth ownerHandle selector idx
                                     if next > 0 then wrapNode next else EUndefined
                                 | _ -> EUndefined))
-                        | _, Some qsaNth ->
+                        | _, _, Some qsaNth ->
                             match tryParseArrayIndex key with
                             | Some idx ->
                                 let next = qsaNth ownerHandle selector idx
