@@ -39,9 +39,31 @@ let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap
 let mutable private cachedBridgePreludeMode: string option = None
 let private builtinAccessSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
 let private pageSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
+let private jsExecutionGate = obj()
+
+let private baselineRuntimeExecEnabled () =
+    match Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") with
+    | "1" -> true
+    | _ -> false
+
+let private withSerializedJsExecution (body: unit -> 'T) : 'T =
+    if baselineRuntimeExecEnabled() then
+        lock jsExecutionGate body
+    else
+        body()
 
 let private browserDebugEnabled () =
     match Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
+
+let private shouldTraceRunPageScriptTiming () =
+    match Environment.GetEnvironmentVariable("JS_TRACE_RUNPAGESCRIPT_TIMING") with
     | null
     | ""
     | "0"
@@ -149,6 +171,7 @@ let ensureJitInitialized() =
         Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
         Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
         Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+        Js.Runtime.ObjectDef.installArrayCallbackOverrides jit
         if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_ARRAY_PUSH") = "1" then
             Js.Runtime.ObjectDef.installArrayPushOverride jit
         if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_ERGONOMIC") = "1" then
@@ -311,6 +334,7 @@ let ensureJitInitialized() =
 
 /// Run JavaScript code and return the result as JsValue
 let run (code: string) : JsValue =
+    withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func = compileWithFunctions jit code
     // Ensure shape table has room for runtime shape allocation
@@ -321,30 +345,33 @@ let run (code: string) : JsValue =
     let throwCount = Js.IR.LowCodeGen.throwCallbackCount
     if abortFT > 0L || throwCount > 0 then
         eprintfn "[post-run] icAbortFallthroughs=%d throwCallbackCount=%d typeErrorDiagCount=%d" abortFT throwCount Js.IR.LowCodeGen.typeErrorDiagCount
-    JsValue.FromBits(int32 result)
+    JsValue.FromBits(int32 result))
 
 /// Run a JS module file (with import/export) and its dependency graph.
 /// Resolves relative imports from the filesystem.
 let runModule (entryPath: string) : JsValue =
+    withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func = Js.Compile.Compile.compileModuleFile jit entryPath
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
-    JsValue.FromBits(int32 result)
+    JsValue.FromBits(int32 result))
 
 /// Run a pre-resolved module graph (for browser-side URL-based modules).
 let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
+    withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func = Js.Compile.Compile.compileModuleGraph jit modules
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
-    JsValue.FromBits(int32 result)
+    JsValue.FromBits(int32 result))
 
 /// Run JS code with builtin-call rewrite enabled.
 /// Used by privileged runtime shims that intentionally call $builtins.
 let runWithBuiltinAccess (code: string) : JsValue =
+    withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func =
         if code.Length <= 8192 then
@@ -361,11 +388,16 @@ let runWithBuiltinAccess (code: string) : JsValue =
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "builtin-access len=%d" code.Length) func
-    JsValue.FromBits(int32 result)
+    JsValue.FromBits(int32 result))
 
 /// Run a page script (no $builtin rewriting, safe for user code with $ variables).
 let runPageScript (code: string) : JsValue =
+    withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
+    let traceTiming = shouldTraceRunPageScriptTiming()
+    let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+    if traceTiming then
+        eprintfn "[runPageScript] compile-start len=%d" code.Length
     let func =
         if code.Length <= 8192 then
             match pageSnippetCache.TryGetValue(code) with
@@ -376,15 +408,24 @@ let runPageScript (code: string) : JsValue =
                 compiled
         else
             compilePageScript jit code
+    if traceTiming then
+        let ms = sw.Value.ElapsedMilliseconds
+        eprintfn "[runPageScript] compile-done len=%d elapsed=%dms" code.Length ms
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    if traceTiming then
+        let ms = sw.Value.ElapsedMilliseconds
+        eprintfn "[runPageScript] exec-start len=%d elapsed=%dms" code.Length ms
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "page-script len=%d" code.Length) func
-    JsValue.FromBits(int32 result)
+    if traceTiming then
+        let ms = sw.Value.ElapsedMilliseconds
+        eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
+    JsValue.FromBits(int32 result))
 
 /// Run the bridge prelude (compiled once, cached, re-executed on each navigation).
 /// Must call resetForNavigation() before this to reset heap state.
 /// Accepts a list of JS sections that are compiled independently for speed.
-let runBridgePrelude (sections: string list) : JsValue =
+let private runBridgePreludeCore (sections: string list) : JsValue =
     let jit = ensureJitInitialized()
     if Js.Runtime.NetRuntime.hasGlobal "Object" then
         Js.Runtime.NetRuntime.syncGlobalStoreToGlobalThis()
@@ -417,7 +458,18 @@ try {
             | None -> "<none>"
         eprintfn "[bridge-prelude-run] pre-probe %s store.Object=%s" preProbeDesc preStoreDesc
     let funcs =
-        let optimizingBridge = System.Environment.GetEnvironmentVariable("BRIDGE_PRELUDE_OPTIMIZING") = "1"
+        let runtimeExecActive = System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1"
+        let optimizingBridge =
+            System.Environment.GetEnvironmentVariable("BRIDGE_PRELUDE_OPTIMIZING") = "1"
+            || runtimeExecActive
+        // Code-sharing note:
+        // when baseline-v2 runtime exec is active, bridge bootstrap still goes
+        // through the optimizing path on purpose. window/document/builtin
+        // globals and prototype setup should come from one shared runtime
+        // surface, not separate baseline-v2 bootstrap semantics.
+        // Strategy note:
+        // this is the intended direction for baseline-v2 generally: consume the
+        // precompiled/shared runtime surface rather than growing a second one.
         let baselineBridge = not optimizingBridge
         let mode = if baselineBridge then "baseline" else "optimizing"
         match cachedBridgePrelude, cachedBridgePreludeMode with
@@ -538,8 +590,145 @@ try {
             eprintfn "[bridge-prelude-run] section %d/%d create-probe1 %s" (i + 1) funcs.Length (probeDesc createProbe1)
             eprintfn "[bridge-prelude-run] section %d/%d create-probe2 %s" (i + 1) funcs.Length (probeDesc createProbe2)
             eprintfn "[bridge-prelude-run] section %d/%d create-probe3 %s" (i + 1) funcs.Length (probeDesc createProbe3)
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] syncSelectedGlobalsToGlobalThis start"
+    Js.Runtime.NetRuntime.syncSelectedGlobalsToGlobalThis
+        [ "Object"
+          "Array"
+          "Function"
+          "String"
+          "Number"
+          "Boolean"
+          "RegExp"
+          "Date"
+          "AsyncFunction"
+          "Symbol"
+          "JSON"
+          "Promise"
+          "Map"
+          "Set"
+          "WeakMap"
+          "WeakSet"
+          "Proxy"
+          "Reflect"
+          "Math"
+          "parseFloat"
+          "parseInt"
+          "isNaN"
+          "isFinite"
+          "queueMicrotask"
+          "console"
+          "MessageChannel"
+          "requestAnimationFrame"
+          "cancelAnimationFrame"
+          "requestIdleCallback"
+          "cancelIdleCallback"
+          "__js_instanceof"
+          "__js_in"
+          "__obj_delete_by_name"
+          "__obj_delete_by_key"
+          "__forOf"
+          "__forin_keys"
+          "__TypeErrorNullObj"
+          "__TypeErrorUndefinedObj" ]
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] syncSelectedGlobalsToGlobalThis done"
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] relinkCoreConstructorsToIntrinsicPrototypes start"
+    Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] relinkCoreConstructorsToIntrinsicPrototypes done"
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] JS relink snippet start"
+    runPageScript """
+try {
+  if (typeof Object === "function" && typeof __ObjectProto !== "undefined") { Object.prototype = __ObjectProto; __ObjectProto.constructor = Object; }
+  if (typeof Function === "function" && typeof __FunctionProto !== "undefined") { Function.prototype = __FunctionProto; __FunctionProto.constructor = Function; }
+  if (typeof Array === "function" && typeof __ArrayProto !== "undefined") { Array.prototype = __ArrayProto; __ArrayProto.constructor = Array; }
+  if (typeof String === "function" && typeof __StringProto !== "undefined") { String.prototype = __StringProto; __StringProto.constructor = String; }
+  if (typeof Number === "function" && typeof __NumberProto !== "undefined") { Number.prototype = __NumberProto; __NumberProto.constructor = Number; }
+  if (typeof Boolean === "function" && typeof __BooleanProto !== "undefined") { Boolean.prototype = __BooleanProto; __BooleanProto.constructor = Boolean; }
+  if (typeof RegExp === "function" && typeof __RegExpProto !== "undefined") { RegExp.prototype = __RegExpProto; __RegExpProto.constructor = RegExp; }
+  if (typeof Date === "function" && typeof __DateProto !== "undefined") { Date.prototype = __DateProto; __DateProto.constructor = Date; }
+  if (typeof __PromiseCtor === "function") {
+    if (typeof globalThis.Promise !== "function" || typeof globalThis.Promise.resolve !== "function") globalThis.Promise = __PromiseCtor;
+    if (__PromiseCtor.prototype) __PromiseCtor.prototype.constructor = __PromiseCtor;
+  }
+  if (typeof __MapCtor === "function") { globalThis.Map = __MapCtor; if (__MapCtor.prototype) __MapCtor.prototype.constructor = __MapCtor; }
+  if (typeof __SetCtor === "function") { globalThis.Set = __SetCtor; if (__SetCtor.prototype) __SetCtor.prototype.constructor = __SetCtor; }
+  if (typeof __WeakMapCtor === "function") { globalThis.WeakMap = __WeakMapCtor; if (__WeakMapCtor.prototype) __WeakMapCtor.prototype.constructor = __WeakMapCtor; }
+  if (typeof __WeakSetCtor === "function") { globalThis.WeakSet = __WeakSetCtor; if (__WeakSetCtor.prototype) __WeakSetCtor.prototype.constructor = __WeakSetCtor; }
+} catch (e) {}
+""" |> ignore
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] JS relink snippet done"
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] syncMissingGlobalStoreToGlobalThis start"
     Js.Runtime.NetRuntime.syncMissingGlobalStoreToGlobalThis()
+    Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
+    runPageScript """
+try {
+  if (typeof __PromiseCtor === "function") {
+    if (typeof globalThis.Promise !== "function" || typeof globalThis.Promise.resolve !== "function") globalThis.Promise = __PromiseCtor;
+    if (__PromiseCtor.prototype) __PromiseCtor.prototype.constructor = __PromiseCtor;
+  }
+  if (typeof __MapCtor === "function") { globalThis.Map = __MapCtor; if (__MapCtor.prototype) __MapCtor.prototype.constructor = __MapCtor; }
+  if (typeof __SetCtor === "function") { globalThis.Set = __SetCtor; if (__SetCtor.prototype) __SetCtor.prototype.constructor = __SetCtor; }
+  if (typeof __WeakMapCtor === "function") { globalThis.WeakMap = __WeakMapCtor; if (__WeakMapCtor.prototype) __WeakMapCtor.prototype.constructor = __WeakMapCtor; }
+  if (typeof __WeakSetCtor === "function") { globalThis.WeakSet = __WeakSetCtor; if (__WeakSetCtor.prototype) __WeakSetCtor.prototype.constructor = __WeakSetCtor; }
+} catch (e) {}
+""" |> ignore
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
+        eprintfn "[post-prelude-sync] syncMissingGlobalStoreToGlobalThis done"
+        let describeBits (bits: int64) =
+            let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+            if v.IsUndefined then "undefined"
+            elif v.IsNull then "null"
+            elif v.IsFunction then "function"
+            elif v.IsString then "string"
+            elif v.IsArray then "array"
+            elif v.IsObject then "object"
+            else sprintf "bits=0x%X" (uint64 bits)
+        let objectBits = Js.Runtime.NetRuntime.getGlobalProperty "Object"
+        let intrinsicObjectBits = Js.Runtime.NetRuntime.getGlobalProperty "__ObjectCtor"
+        let objectDefineProperty = Js.Runtime.NetRuntime.getNamedProperty objectBits "defineProperty"
+        let intrinsicDefineProperty = Js.Runtime.NetRuntime.getNamedProperty intrinsicObjectBits "defineProperty"
+        let objectAssign = Js.Runtime.NetRuntime.getNamedProperty objectBits "assign"
+        let intrinsicAssign = Js.Runtime.NetRuntime.getNamedProperty intrinsicObjectBits "assign"
+        eprintfn "[post-prelude-sync-fsharp] Object=%d %s __ObjectCtor=%d %s same=%b Object.defineProperty=%d %s __ObjectCtor.defineProperty=%d %s Object.assign=%d %s __ObjectCtor.assign=%d %s"
+            objectBits
+            (describeBits objectBits)
+            intrinsicObjectBits
+            (describeBits intrinsicObjectBits)
+            (objectBits = intrinsicObjectBits)
+            objectDefineProperty
+            (describeBits objectDefineProperty)
+            intrinsicDefineProperty
+            (describeBits intrinsicDefineProperty)
+            objectAssign
+            (describeBits objectAssign)
+            intrinsicAssign
+            (describeBits intrinsicAssign)
+        let postProbe =
+            runPageScript """
+try {
+  "to=" + (typeof Object) +
+  " tk=" + ((typeof Object !== "undefined" && Object) ? typeof Object.keys : "no-Object") +
+  " tv=" + ((typeof Object !== "undefined" && Object) ? typeof Object.values : "no-Object") +
+  " te=" + ((typeof Object !== "undefined" && Object) ? typeof Object.entries : "no-Object");
+} catch (e) {
+  "ERR:" + (e && e.message ? e.message : e);
+}
+"""
+        let postProbeDesc =
+            if postProbe.IsUndefined then "undefined"
+            elif postProbe.IsString then Js.Runtime.NetRuntime.valueToString postProbe
+            else sprintf "bits=0x%X" (uint64 postProbe.Bits)
+        eprintfn "[post-prelude-sync] probe %s" postProbeDesc
     JsValue.FromBits(int32 lastResult)
+
+let runBridgePrelude (sections: string list) : JsValue =
+    withSerializedJsExecution (fun () -> runBridgePreludeCore sections)
 
 let private safeTopLevelDisplay (v: JsValue) : string option =
     let bits = v.Bits
@@ -3280,6 +3469,8 @@ let testLevel45() =
     test "Array values" "var a = [10,20,30]; var v = a.values(); v[0] + v[1] + v[2]" "60"
     test "Array entries" "var a = [10,20]; var e = a.entries(); e.length" "2"
     test "Array entries length" "var a = [10,20]; var e = a.entries(); e.length" "2"
+    test "Array sym iter fn" "typeof [1,2][Symbol.iterator]" "function"
+    test "Array sym iter next" "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); '' + a.value + ',' + a.done + ';' + b.value + ',' + b.done" "10,false;20,false"
 
     // Map.forEach (tested separately, can loop)
     // Set.forEach (tested separately, can loop)

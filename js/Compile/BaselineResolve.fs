@@ -21,6 +21,7 @@ type private ScopeFrame = {
     Ordered: ResizeArray<string * BIR.SlotId * BIR.BindingKind>
     mutable NextSlot: int
     mutable NeedsEnvironment: bool
+    IsVarScope: bool
 }
 
 type private ResolverState = {
@@ -32,7 +33,7 @@ let private freshScopeId (state: ResolverState) =
     state.NextScopeId <- state.NextScopeId + 1
     id
 
-let private mkScope scopeId parent needsEnvironment =
+let private mkScope scopeId parent needsEnvironment isVarScope =
     {
         ScopeId = scopeId
         Parent = parent
@@ -40,6 +41,7 @@ let private mkScope scopeId parent needsEnvironment =
         Ordered = ResizeArray()
         NextSlot = 0
         NeedsEnvironment = needsEnvironment
+        IsVarScope = isVarScope
     }
 
 let private defineSlot (scope: ScopeFrame) (name: string) (kind: BIR.BindingKind) =
@@ -77,6 +79,16 @@ let rec private resolveName (scope: ScopeFrame) (name: string) : BIR.NameRef =
                 loop (depth + 1) visited' parent
             | None -> BIR.Global name
     loop 0 [] scope
+
+let private findVarScope (scope: ScopeFrame) =
+    let rec loop cur =
+        if cur.IsVarScope then
+            cur
+        else
+            match cur.Parent with
+            | Some parent -> loop parent
+            | None -> cur
+    loop scope
 
 let private splitParameters (parameters: string list) =
     let rest =
@@ -157,6 +169,10 @@ let rec private lowerExpr (state: ResolverState) (scope: ScopeFrame) (expr: AST.
     | AST.EThis -> BIR.This
     | AST.EVar name -> BIR.Read(resolveName scope name)
     | AST.EBinary(op, a, b) -> BIR.Binary(op, lowerExpr state scope a, lowerExpr state scope b)
+    | AST.EUnary(AST.UnaryOp.PreInc, inner) -> lowerCompoundAssign state scope AST.CompoundOp.AddAssign inner (AST.ENumber 1.0)
+    | AST.EUnary(AST.UnaryOp.PreDec, inner) -> lowerCompoundAssign state scope AST.CompoundOp.SubAssign inner (AST.ENumber 1.0)
+    | AST.EUnary(AST.UnaryOp.PostInc, inner) -> BIR.Update(AST.UnaryOp.PostInc, lowerExpr state scope inner)
+    | AST.EUnary(AST.UnaryOp.PostDec, inner) -> BIR.Update(AST.UnaryOp.PostDec, lowerExpr state scope inner)
     | AST.EUnary(op, inner) -> BIR.Unary(op, lowerExpr state scope inner)
     | AST.EProperty(obj, name) -> BIR.LoadProp(lowerExpr state scope obj, BIR.Named name)
     | AST.EIndex(obj, key) -> BIR.LoadProp(lowerExpr state scope obj, BIR.Computed(lowerExpr state scope key))
@@ -172,7 +188,7 @@ let rec private lowerExpr (state: ResolverState) (scope: ScopeFrame) (expr: AST.
         BIR.ObjectLit(props |> List.map (fun (k, v) -> lowerPropKey state scope k, lowerExpr state scope v))
     | AST.EArray items -> BIR.ArrayLit(items |> List.map (lowerExpr state scope))
     | AST.EAssign(lhs, rhs) -> lowerAssign state scope lhs rhs
-    | AST.ECompoundAssign(_, _, _) -> unsupported "compound assignment not yet implemented in BaselineResolve"
+    | AST.ECompoundAssign(op, lhs, rhs) -> lowerCompoundAssign state scope op lhs rhs
     | AST.ETernary(cond, thn, els) -> BIR.Conditional(lowerExpr state scope cond, lowerExpr state scope thn, lowerExpr state scope els)
     | AST.EFunction(name, parameters, body) -> BIR.Function(lowerFunction state scope false false name parameters body)
     | AST.EArrowFunction(parameters, body) -> BIR.Function(lowerFunction state scope false false None parameters body)
@@ -212,9 +228,46 @@ and private lowerAssign (state: ResolverState) (scope: ScopeFrame) (lhs: AST.Exp
     | AST.EIndex(obj, key) -> BIR.StoreProp(lowerExpr state scope obj, BIR.Computed(lowerExpr state scope key), lowerExpr state scope rhs)
     | _ -> unsupported "unsupported assignment lhs in BaselineResolve: %A" lhs
 
+and private lowerCompoundAssign (state: ResolverState) (scope: ScopeFrame) (op: AST.CompoundOp) (lhs: AST.Expr) (rhs: AST.Expr) : BIR.Expr =
+    let lowerReadOnlyLhs () =
+        match lhs with
+        | AST.EVar name -> BIR.Read(resolveName scope name)
+        | AST.EProperty(obj, name) -> BIR.LoadProp(lowerExpr state scope obj, BIR.Named name)
+        | AST.EIndex(obj, key) -> BIR.LoadProp(lowerExpr state scope obj, BIR.Computed(lowerExpr state scope key))
+        | _ -> unsupported "unsupported compound assignment lhs in BaselineResolve: %A" lhs
+
+    let lowerSimpleAssign (binOp: AST.BinOp) =
+        lowerAssign state scope lhs (AST.EBinary(binOp, lhs, rhs))
+
+    match op with
+    | AST.AddAssign -> lowerSimpleAssign AST.BinOp.Add
+    | AST.SubAssign -> lowerSimpleAssign AST.BinOp.Sub
+    | AST.MulAssign -> lowerSimpleAssign AST.BinOp.Mul
+    | AST.DivAssign -> lowerSimpleAssign AST.BinOp.Div
+    | AST.ModAssign -> lowerSimpleAssign AST.BinOp.Mod
+    | AST.BitAndAssign -> lowerSimpleAssign AST.BinOp.BitAnd
+    | AST.BitOrAssign -> lowerSimpleAssign AST.BinOp.BitOr
+    | AST.BitXorAssign -> lowerSimpleAssign AST.BinOp.BitXor
+    | AST.ShlAssign -> lowerSimpleAssign AST.BinOp.Shl
+    | AST.ShrAssign -> lowerSimpleAssign AST.BinOp.Shr
+    | AST.UShrAssign -> lowerSimpleAssign AST.BinOp.UShr
+    | AST.ExpAssign -> lowerSimpleAssign AST.BinOp.Exp
+    | AST.AndAssign ->
+        let lhsRead = lowerReadOnlyLhs()
+        BIR.Conditional(lhsRead, lowerAssign state scope lhs rhs, lhsRead)
+    | AST.OrAssign ->
+        let lhsRead = lowerReadOnlyLhs()
+        BIR.Conditional(lhsRead, lhsRead, lowerAssign state scope lhs rhs)
+    | AST.NullCoalesceAssign ->
+        let lhsRead = lowerReadOnlyLhs()
+        let isNull = BIR.Binary(AST.BinOp.StrictEq, lhsRead, BIR.Literal BIR.Null)
+        let isUndefined = BIR.Binary(AST.BinOp.StrictEq, lhsRead, BIR.Literal BIR.Undefined)
+        let needsAssign = BIR.Binary(AST.BinOp.Or, isNull, isUndefined)
+        BIR.Conditional(needsAssign, lowerAssign state scope lhs rhs, lhsRead)
+
 and private lowerFunction (state: ResolverState) (enclosingScope: ScopeFrame) (isAsync: bool) (isGenerator: bool) (name: string option) (parameters: string list) (body: AST.Stmt list) : BIR.FunctionDef =
     let positional, rest = splitParameters parameters
-    let scope = mkScope (freshScopeId state) (Some enclosingScope) false
+    let scope = mkScope (freshScopeId state) (Some enclosingScope) false true
     name |> Option.iter (fun fn -> defineSlot scope fn BIR.FunctionName |> ignore)
     let paramSlots = positional |> List.map (fun p -> p, defineSlot scope p BIR.Parameter)
     let restSlot = rest |> Option.map (fun p -> p, defineSlot scope p BIR.Parameter)
@@ -236,9 +289,13 @@ and private lowerFunction (state: ResolverState) (enclosingScope: ScopeFrame) (i
     }
 
 and private lowerVarDecl (state: ResolverState) (scope: ScopeFrame) (kind: BIR.BindingKind) (name: string) (init: AST.Expr option) : BIR.VarDecl =
+    let ownerScope =
+        match kind with
+        | BIR.Var -> findVarScope scope
+        | _ -> scope
     {
         Name = name
-        Slot = defineSlot scope name kind
+        Slot = defineSlot ownerScope name kind
         Kind = kind
         Init = init |> Option.map (lowerExpr state scope)
     }
@@ -262,7 +319,7 @@ and private lowerStmt (state: ResolverState) (scope: ScopeFrame) (stmt: AST.Stmt
     | AST.SExpr expr -> BIR.ExprStmt(lowerExpr state scope expr)
     | AST.SBlock body
     | AST.SSeq body ->
-        let blockScope = mkScope (freshScopeId state) (Some scope) false
+        let blockScope = mkScope (freshScopeId state) (Some scope) false false
         for (name, kind) in collectDirectLexicalNames true body do defineSlot blockScope name kind |> ignore
         let loweredBody = lowerStmtList state blockScope body
         BIR.Block(toScopeLayout blockScope, loweredBody)
@@ -274,8 +331,8 @@ and private lowerStmt (state: ResolverState) (scope: ScopeFrame) (stmt: AST.Stmt
         BIR.For(lowerForInit state scope init, cond |> Option.map (lowerExpr state scope), step |> Option.map (lowerExpr state scope), [lowerStmt state scope body])
     | AST.SForIn(AST.ForExisting name, source, body) -> BIR.ForIn(resolveName scope name, lowerExpr state scope source, [lowerStmt state scope body])
     | AST.SForOf(AST.ForExisting name, source, body) -> BIR.ForOf(resolveName scope name, lowerExpr state scope source, [lowerStmt state scope body])
-    | AST.SForIn(AST.ForVar name, source, body) -> BIR.ForIn(BIR.Local(defineSlot scope name BIR.Var), lowerExpr state scope source, [lowerStmt state scope body])
-    | AST.SForOf(AST.ForVar name, source, body) -> BIR.ForOf(BIR.Local(defineSlot scope name BIR.Var), lowerExpr state scope source, [lowerStmt state scope body])
+    | AST.SForIn(AST.ForVar name, source, body) -> BIR.ForIn(BIR.Local(defineSlot (findVarScope scope) name BIR.Var), lowerExpr state scope source, [lowerStmt state scope body])
+    | AST.SForOf(AST.ForVar name, source, body) -> BIR.ForOf(BIR.Local(defineSlot (findVarScope scope) name BIR.Var), lowerExpr state scope source, [lowerStmt state scope body])
     | AST.SForIn(AST.ForLet _, _, _)
     | AST.SForOf(AST.ForLet _, _, _)
     | AST.SForIn(AST.ForConst _, _, _)
@@ -297,7 +354,7 @@ and private lowerStmt (state: ResolverState) (scope: ScopeFrame) (stmt: AST.Stmt
     | AST.SEmpty -> BIR.Empty
     | AST.SThrow expr -> BIR.Throw(lowerExpr state scope expr)
     | AST.STry(body, exnVar, catchBody, finallyBody) ->
-        let catchScope = mkScope (freshScopeId state) (Some scope) false
+        let catchScope = mkScope (freshScopeId state) (Some scope) false false
         let catchSlot = defineSlot catchScope exnVar BIR.Catch
         let loweredCatchBody = lowerStmtList state catchScope catchBody
         let catchClause : BIR.CatchClause =
@@ -324,7 +381,7 @@ and private lowerStmtList (state: ResolverState) (scope: ScopeFrame) (stmts: AST
 
 let compileProgram (program: AST.Program) : BIR.Program =
     let state = { NextScopeId = 1 }
-    let topScope = mkScope 0 None true
+    let topScope = mkScope 0 None true true
     let hoistedVars = HashSet<string>()
     collectHoistedVarNames program hoistedVars
     for name in hoistedVars do defineSlot topScope name BIR.Var |> ignore

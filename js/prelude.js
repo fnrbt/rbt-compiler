@@ -28,12 +28,30 @@ Object.values = function(obj) {
 // Array
 // ============================================================================
 
-var Array = {};
+var __setArrayProto = function(arr) {
+    if (typeof Object === "function" && typeof Object.setPrototypeOf === "function") {
+        Object.setPrototypeOf(arr, Array.prototype);
+    } else {
+        arr.__proto__ = Array.prototype;
+    }
+    return arr;
+};
+
+var Array = function Array() {
+    if (arguments.length === 1 && typeof arguments[0] === "number") {
+        return __setArrayProto(__arr_alloc(arguments[0] >>> 0));
+    }
+    var arr = __setArrayProto(__arr_alloc(0));
+    for (var i = 0; i < arguments.length; i = i + 1) {
+        __arr_push(arr, arguments[i]);
+    }
+    return arr;
+};
 
 // Array constructor - creates a new array
 Array.of = function() {
     var len = arguments.length;
-    var arr = __arr_alloc(len);
+    var arr = __setArrayProto(__arr_alloc(len));
     for (var i = 0; i < len; i = i + 1) {
         __arr_set(arr, i, arguments[i]);
     }
@@ -49,7 +67,7 @@ Array.isArray = function(value) {
 };
 
 // Array.prototype methods
-Array.prototype = {};
+Array.prototype = (typeof __ArrayProto !== "undefined") ? __ArrayProto : {};
 
 Array.prototype.push = function() {
     for (var __i = 0; __i < arguments.length; __i++) {
@@ -66,7 +84,7 @@ Array.prototype.length = 0; // Getter will be handled specially
 
 Array.prototype.map = function(callback) {
     var len = __arr_len(this);
-    var result = __arr_alloc(len);
+    var result = __setArrayProto(__arr_alloc(len));
     for (var i = 0; i < len; i = i + 1) {
         var elem = __arr_get(this, i);
         var mapped = callback(elem, i, this);
@@ -77,7 +95,7 @@ Array.prototype.map = function(callback) {
 
 Array.prototype.filter = function(callback) {
     var len = __arr_len(this);
-    var result = __arr_alloc(0);
+    var result = __setArrayProto(__arr_alloc(0));
     for (var i = 0; i < len; i = i + 1) {
         var elem = __arr_get(this, i);
         if (callback(elem, i, this)) {
@@ -169,7 +187,7 @@ Array.prototype.slice = function(start, end) {
 
     var newLen = end - start;
     if (newLen < 0) newLen = 0;
-    var result = __arr_alloc(newLen);
+    var result = __setArrayProto(__arr_alloc(newLen));
     for (var i = 0; i < newLen; i = i + 1) {
         __arr_set(result, i, __arr_get(this, start + i));
     }
@@ -177,7 +195,7 @@ Array.prototype.slice = function(start, end) {
 };
 
 Array.prototype.concat = function() {
-    var result = __arr_alloc(0);
+    var result = __setArrayProto(__arr_alloc(0));
     var thisLen = __arr_len(this);
     for (var i = 0; i < thisLen; i = i + 1) {
         __arr_push(result, __arr_get(this, i));

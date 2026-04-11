@@ -58,6 +58,7 @@ let createObject (slots: int) : int32 =
     let heap = Heap.get()
     let ptr = heap.AllocObject(slots)
     let offset = int32 (int64 ptr - int64 heapBase)
+    syncAllocPtr()
     offset  // tag=0 (heap pointer, low 3 bits = 0 due to 8-byte alignment)
 
 /// Create a function value from a FuncTable index.
@@ -80,7 +81,9 @@ let createFunctionFromIndex (funcTableIdx: int) : int32 =
     // Pad at offset 12
     Marshal.WriteInt32(ptr + 12n, 0)
     // Return compressed pointer
-    int32 (int64 ptr - int64 heapBase)
+    let offset = int32 (int64 ptr - int64 heapBase)
+    syncAllocPtr()
+    offset
 
 /// Create a function value by registering a code address in FuncTable.
 /// Returns compressed heap offset.

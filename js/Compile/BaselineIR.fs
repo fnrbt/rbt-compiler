@@ -57,6 +57,7 @@ and Expr =
     | ArrayLit of Expr list
     | AssignName of NameRef * Expr
     | StoreProp of Expr * PropertyKey * Expr
+    | Update of UnaryOp * Expr
     | Conditional of Expr * Expr * Expr
     | Function of FunctionDef
     | Sequence of Expr list
@@ -163,6 +164,7 @@ module Pretty =
         | AssignName(target, value) -> sprintf "%s = %s" (nameRef target) (expr value)
         | StoreProp(obj, Named name, value) -> sprintf "%s.%s = %s" (expr obj) name (expr value)
         | StoreProp(obj, Computed key, value) -> sprintf "%s[%s] = %s" (expr obj) (expr key) (expr value)
+        | Update(op, target) -> sprintf "%A %s" op (expr target)
         | Conditional(cond, thn, els) -> sprintf "(%s ? %s : %s)" (expr cond) (expr thn) (expr els)
         | Function fn -> sprintf "<function %s>" (fn.Name |> Option.defaultValue "<anon>")
         | Sequence exprs -> sprintf "(%s)" (exprs |> List.map expr |> String.concat ", ")
@@ -252,3 +254,6 @@ module Pretty =
             prog.IsStrict
             (scope prog.TopScope)
             (stmtList "  " prog.Body)
+
+    let exprDebug (value: Expr) = expr value
+    let stmtDebug indent (value: Stmt) = stmt indent value

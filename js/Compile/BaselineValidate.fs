@@ -28,7 +28,8 @@ let private collectScopes (prog: BIR.Program) =
         scopes.[layout.ScopeId] <- mkScopeInfo layout
 
     let rec walkExpr = function
-        | BIR.Unary(_, e) -> walkExpr e
+        | BIR.Unary(_, e)
+        | BIR.Update(_, e) -> walkExpr e
         | BIR.Binary(_, a, b) -> walkExpr a; walkExpr b
         | BIR.LoadProp(obj, BIR.Named _) -> walkExpr obj
         | BIR.LoadProp(obj, BIR.Computed key) -> walkExpr obj; walkExpr key
@@ -127,7 +128,8 @@ let validateProgram (prog: BIR.Program) : unit =
         | BIR.AssignName(BIR.Capture(depth, slot), value) -> validateCapture scopeId depth slot "assign"; validateExpr scopeId value
         | BIR.Read(BIR.Global _) -> ()
         | BIR.AssignName(BIR.Global _, value) -> validateExpr scopeId value
-        | BIR.Unary(_, e) -> validateExpr scopeId e
+        | BIR.Unary(_, e)
+        | BIR.Update(_, e) -> validateExpr scopeId e
         | BIR.Binary(_, a, b) -> validateExpr scopeId a; validateExpr scopeId b
         | BIR.LoadProp(obj, BIR.Named _) -> validateExpr scopeId obj
         | BIR.LoadProp(obj, BIR.Computed key) -> validateExpr scopeId obj; validateExpr scopeId key

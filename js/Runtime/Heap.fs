@@ -39,9 +39,10 @@ type Heap(size: int) =
     do for i in 0..CONTEXT_SIZE-1 do Marshal.WriteByte(rawMemory + nativeint i, 0uy)
     // Heap memory starts after context
     let memory = rawMemory + nativeint CONTEXT_SIZE
-    // Keep enough nursery space to avoid pathological minor-GC frequency
-    // under small debug heaps while still reserving room for old-gen.
-    let youngSpaceSize = max 4096 (size / 4)
+    // Baseline YouTube bring-up still runs mostly collection-free. Use the
+    // configured heap as two large semispaces instead of reserving old-gen
+    // space that is not useful until GC promotion is fully hardened.
+    let youngSpaceSize = max 4096 (size / 2)
     let oldGenSize = size - (youngSpaceSize * 2)
 
     // Permanent space starts after both semispaces
@@ -126,7 +127,7 @@ type Heap(size: int) =
 
     /// Allocate a JavaScript object with given initial slot capacity
     member this.AllocObject(initialSlots: int) : nativeint =
-        let actualSlots = max initialSlots MAX_SLOTS
+        let actualSlots = max 64 initialSlots
         let size = objectSize actualSlots
         let ptr = this.AllocRaw(size)
         // gcSlotCount = (size - 4) / 4: everything after the 4-byte uniform header, measured in 4-byte units

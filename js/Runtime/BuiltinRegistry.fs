@@ -1682,7 +1682,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
-            let mutable from' = int64 (decodeSmi fromIdx)
+            let mutable from' =
+                if (fromIdx &&& 7) = 1 then
+                    int64 (decodeSmi fromIdx)
+                else
+                    0L
             if from' < 0L then from' <- 0L
             let searchLen = Str.length sr
             if searchLen = 0L then mkSmi (int32 from')
@@ -6140,7 +6144,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "js_object_get_prototype" <@ fun (_this: Val) (obj: Val) ->
             let tag = obj &&& 7
             if tag = 0 && obj <> 0 then
-                let absObj = toAbsolute obj
+                let mutable absObj = toAbsolute obj
+                let mutable heapTag0 = load8i absObj
+                while heapTag0 = 7L do
+                    let fwd = load32i (absObj + 4L)
+                    absObj <- toAbsolute fwd
+                    heapTag0 <- load8i absObj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
@@ -6195,7 +6204,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "js_object_set_prototype" <@ fun (_this: Val) (obj: Val) (proto: Val) ->
             let tag = obj &&& 7
             if tag = 0 && obj <> 0 then
-                let absObj = toAbsolute obj
+                let mutable absObj = toAbsolute obj
+                let mutable heapTag0 = load8i absObj
+                while heapTag0 = 7L do
+                    let fwd = load32i (absObj + 4L)
+                    absObj <- toAbsolute fwd
+                    heapTag0 <- load8i absObj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
                     store32i (absObj + 8L) proto |> ignore
@@ -6481,18 +6495,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let js_object_freeze (_this: Val) (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
-                    copyWithPatchedProps absPtr (shapeHeaderAddrFor absPtr) 1L
-                    obj
-                else
-                    obj
+                    let curHdrAddr = shapeHeaderAddrFor absPtr
+                    if curHdrAddr <> 0L then
+                        let alreadyFrozen = checkFrozenLike absPtr 0L = 5
+                        if not alreadyFrozen then
+                            copyWithPatchedProps absPtr curHdrAddr 1L
+                obj
 
             let js_object_seal (_this: Val) (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
-                    copyWithPatchedProps absPtr (shapeHeaderAddrFor absPtr) 2L
-                    obj
-                else
-                    obj
+                    let curHdrAddr = shapeHeaderAddrFor absPtr
+                    if curHdrAddr <> 0L then
+                        let alreadySealed = checkFrozenLike absPtr 1L = 5
+                        if not alreadySealed then
+                            copyWithPatchedProps absPtr curHdrAddr 0L
+                obj
 
             let js_object_is_frozen (_this: Val) (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj

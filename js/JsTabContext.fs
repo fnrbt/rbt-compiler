@@ -89,6 +89,7 @@ type JsTabContext(heapSize: int) =
         Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
         Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
         Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+        Js.Runtime.ObjectDef.installArrayCallbackOverrides jit
         Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
         Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
         // Save checkpoint

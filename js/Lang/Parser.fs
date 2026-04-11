@@ -1416,7 +1416,9 @@ and private parseVarDecl state =
             | Some name ->
                 let init = optional state TAssign (fun () -> parseAssignment state)
                 decls.Add(SVar(name, init))
-            | None -> failwith "Expected variable name"
+            | None ->
+                let info = state.Tokens.[state.Pos]
+                failwithf "parseVarDecl: expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
     parseOneVarDeclarator ()
     while matchTok state TComma do
         parseOneVarDeclarator ()
@@ -1437,7 +1439,9 @@ and private parseLetDecl state =
             | Some name ->
                 let init = optional state TAssign (fun () -> parseAssignment state)
                 decls.Add(SLet(name, init))
-            | None -> failwith "Expected variable name"
+            | None ->
+                let info = state.Tokens.[state.Pos]
+                failwithf "parseLetDecl: expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
     parseOneLetDeclarator ()
     while matchTok state TComma do
         parseOneLetDeclarator ()
@@ -1459,7 +1463,9 @@ and private parseConstDecl state =
                 expect state TAssign  // const must have initializer
                 let init = parseAssignment state
                 decls.Add(SConst(name, init))
-            | _ -> failwith "Expected variable name"
+            | _ ->
+                let info = state.Tokens.[state.Pos]
+                failwithf "parseConstDecl: expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
     parseOneConstDeclarator ()
     while matchTok state TComma do
         parseOneConstDeclarator ()
@@ -1627,8 +1633,8 @@ and private parseFor state =
                 SIf(isArrayCheck, arrayLoop, Some iterLoop)
             ]
         | _ ->
-        match advance state with
-        | TIdent name ->
+        match tryConsumeIdent state with
+        | Some name ->
             // Now check: is this for-in, for-of, or regular for?
             match peek state with
             | TIn ->
@@ -1720,6 +1726,12 @@ and private parseFor state =
                         | Some e -> SConst(n, e)
                         | None -> failwith "const requires initializer"
                     | _ -> failwith "unreachable"
+                let makeDestructDecl n expr =
+                    match declKind with
+                    | TVar -> SVar(n, Some expr)
+                    | TLet -> SLet(n, Some expr)
+                    | TConst -> SConst(n, expr)
+                    | _ -> failwith "unreachable"
                 let initExpr = optional state TAssign (fun () -> parseAssignment state)
                 let firstDecl = makeDecl name initExpr
                 let init =
@@ -1728,11 +1740,21 @@ and private parseFor state =
                         let decls = ResizeArray<Stmt>()
                         decls.Add(firstDecl)
                         while matchTok state TComma do
-                            match advance state with
-                            | TIdent n2 ->
-                                let init2 = optional state TAssign (fun () -> parseAssignment state)
-                                decls.Add(makeDecl n2 init2)
-                            | _ -> failwith "Expected variable name"
+                            match peek state with
+                            | TLBracket
+                            | TLBrace ->
+                                // Support mixed declaration lists like:
+                                // for (var a = 0, {b} = obj; ...; ...)
+                                let destruct = desugarDestructuring state makeDestructDecl
+                                decls.Add(destruct)
+                            | _ ->
+                                match tryConsumeIdent state with
+                                | Some n2 ->
+                                    let init2 = optional state TAssign (fun () -> parseAssignment state)
+                                    decls.Add(makeDecl n2 init2)
+                                | _ ->
+                                    let info = state.Tokens.[state.Pos]
+                                    failwithf "parseFor(decl-list): expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
                         SSeq(List.ofSeq decls)
                     else
                         firstDecl
@@ -1743,7 +1765,9 @@ and private parseFor state =
                 expect state TRParen
                 let body = parseStmt state
                 SFor(Some init, cond, incr, body)
-        | _ -> failwith "Expected variable name"
+        | None ->
+            let info = state.Tokens.[state.Pos]
+            failwithf "parseFor(first-decl): expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
     | TSemi ->
         // for (; cond; incr)
         advance state |> ignore
@@ -1847,7 +1871,11 @@ and private parseClassExpr state =
         | _ -> "__ClassExpr_" + string (destructTmpCounter <- destructTmpCounter + 1; destructTmpCounter)
     let body = parseClassBody state className
     // Wrap in IIFE that declares the class and returns the constructor
-    let stmts = match body with SBlock ss -> ss | s -> [s]
+    let stmts =
+        match body with
+        | SBlock ss
+        | SSeq ss -> ss
+        | s -> [s]
     ECall(EFunction(None, [], stmts @ [SReturn(Some (EVar className))]), [])
 
 and private parseClassDecl state =
