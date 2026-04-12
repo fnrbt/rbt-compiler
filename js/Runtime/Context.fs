@@ -213,6 +213,7 @@ type RuntimeContext =
     val mutable GcRootSpillCount: int64        // [400:8] Number of 64-bit root entries in spill buffer
     val mutable RegexScratchBase: int64        // [408:8] Base address of regex scratch buffer
     val mutable RegexScratchSize: int64        // [416:8] Size of regex scratch buffer in bytes
+    val mutable CurrentBaselineFtIdx: int64    // [424:8] Last entered baseline function table index (-1 = main/unknown)
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -287,6 +288,7 @@ module ContextOffsets =
     // Regex VM scratch buffer (native, not GC-managed)
     let RegexScratchBase = 408L
     let RegexScratchSize = 416L
+    let CurrentBaselineFtIdx = 424L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =

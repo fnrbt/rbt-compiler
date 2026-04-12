@@ -2184,192 +2184,21 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 
             // Check if target is a function (tag=3) — redirect to companion object
             elif headerTag = 3L then
-                // Function: get or create companion object, then set property on it
+                // Route function static properties through a normal companion object so
+                // construct identity stays on the function header rather than bespoke companion logic.
                 let companionRaw = int64 (load32i(rawAbsPtr + 8L))
                 let companionOff =
                     if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
                     else
-                        // Allocate companion with the runtime default object slot capacity.
-                        let allocPtr = load64i(ctxAddr + allocPtrOffset)
-                        let companionSize = (8L + companionSlots * 4L + 7L) &&& ~~~7L
-                        let newAllocPtr = allocPtr + companionSize
-                        store64i(ctxAddr + allocPtrOffset) newAllocPtr |> ignore
-                        let companionHeader = 2L ||| (0x42L <<< 8) ||| (companionSlots <<< 16)
-                        store32i(allocPtr) (int32 companionHeader) |> ignore
-                        store32i(allocPtr + 4L) 0 |> ignore
-                        // Zero-initialize all slots so GC doesn't scan garbage
-                        let mutable czi = 8L
-                        while czi < companionSize do
-                            store64i (allocPtr + czi) 0L |> ignore
-                            czi <- czi + 8L
-                        let heapBase = load64i(ctxAddr + heapBaseOffset)
-                        let cOff = allocPtr - heapBase
-                        store32i(rawAbsPtr + 8L) (int32 cOff) |> ignore
-                        cOff
-                let heapBaseF = load64i(ctxAddr + heapBaseOffset)
-                let allocPtrF = load64i(ctxAddr + allocPtrOffset)
-                let compAbs = companionOff + heapBaseF
-                if companionOff = 0L || compAbs < heapBaseF || compAbs + 8L > allocPtrF then
-                    value
-                else
-                // Hash property name
-                let s2 = Str.open_ (int32 nameStr)
-                let strLen2 = Str.length s2
-                let rec hashLoop2 (i2: int64) (h2: int64) : int64 =
-                    if i2 < strLen2 then hashLoop2 (i2 + 1L) ((h2 ^^^ (Str.get s2 i2)) * 0x100000001b3L)
-                    else h2
-                let hash2 = hashLoop2 0L (~~~0x340d631b7bdddcdaL)
-                // Set property on companion
-                let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
-                let shapeCount2 = load64i(ctxAddr + shapeCountOffset)
-                let compShapeId = int64 (load32i(compAbs + 4L))
-                let compShapeIdx = compShapeId >>> 8
-                if compShapeIdx < 0L || compShapeIdx >= shapeCount2 then
-                    value
-                else
-                let compDescHdr = Shape.header (shapeTableBase2 + (compShapeIdx * shapeDescSize))
-                let compPropCount = int64 (Shape.propCountPtr compDescHdr |> deref)
-                // Check if property exists on companion
-                let rec scanComp (blk: Ptr<NativeShapeHeader>) (bj: int64) (j: int64) : int64 =
-                    if j < compPropCount then
-                        if bj >= int64 Sizes.ShapePropsPerBlock then
-                            let nextBlk = Shape.nextBlockPtr blk |> deref |> Shape.header
-                            scanComp nextBlk 0L j
+                        let companionObj = obj_create 2L
+                        if (companionObj &&& 7L) = 0L && companionObj <> 0L then
+                            store32i(rawAbsPtr + 8L) (int32 companionObj) |> ignore
+                            companionObj
                         else
-                            let desc = Shape.propPtr blk bj
-                            if ShapeProp.nameHashPtr desc |> deref = hash2 then
-                                let rawSI2 = int64 (ShapeProp.slotIndexPtr desc |> deref)
-                                let si = rawSI2 &&& 0xFFFFL
-                                let pFlags2 = (rawSI2 >>> 16) &&& 0xFFL
-                                if (pFlags2 &&& 16L) <> 0L then
-                                    // Setter on companion: compute __set_ hash and find setter fn
-                                    let sph2 =
-                                        let hh0 = (~~~0x340d631b7bdddcdaL ^^^ 95L) * 0x100000001b3L
-                                        let hh1 = (hh0 ^^^ 95L) * 0x100000001b3L
-                                        let hh2 = (hh1 ^^^ 115L) * 0x100000001b3L
-                                        let hh3 = (hh2 ^^^ 101L) * 0x100000001b3L
-                                        let hh4 = (hh3 ^^^ 116L) * 0x100000001b3L
-                                        (hh4 ^^^ 95L) * 0x100000001b3L
-                                    let s5 = Str.open_ (int32 nameStr)
-                                    let sl5 = Str.length s5
-                                    let rec shl5 (i5: int64) (h5: int64) : int64 =
-                                        if i5 < sl5 then shl5 (i5 + 1L) ((h5 ^^^ (Str.get s5 i5)) * 0x100000001b3L)
-                                        else h5
-                                    let sHash2 = shl5 0L sph2
-                                    let rec findSetterComp (sb: Ptr<NativeShapeHeader>) (sbj: int64) (sj: int64) : int64 =
-                                        if sj < compPropCount then
-                                            if sbj >= int64 Sizes.ShapePropsPerBlock then
-                                                findSetterComp (Shape.nextBlockPtr sb |> deref |> Shape.header) 0L sj
-                                            else
-                                                let sd2 = Shape.propPtr sb sbj
-                                                if ShapeProp.nameHashPtr sd2 |> deref = sHash2 then
-                                                    let sSI2 = (int64 (ShapeProp.slotIndexPtr sd2 |> deref)) &&& 0xFFFFL
-                                                    int64 (load32i(compAbs + 8L + sSI2 * 4L))
-                                                else findSetterComp sb (sbj + 1L) (sj + 1L)
-                                        else int64 (load32i(compAbs + 8L + si * 4L))
-                                    let setterFn2 = findSetterComp compDescHdr 0L 0L
-                                    store64i(ctxAddr + accessorSetterFnOffset) setterFn2 |> ignore
-                                    store64i(ctxAddr + accessorSetterThisObjOffset) obj |> ignore
-                                    store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
-                                    0x7L
-                                else
-                                    maybeMarkWrite compAbs value |> ignore
-                                    store32i(compAbs + 8L + si * 4L) (int32 value) |> ignore
-                                    value
-                            else scanComp blk (bj + 1L) (j + 1L)
-                    else -1L
-                let existingComp = scanComp compDescHdr 0L 0L
-                if existingComp >= 0L then existingComp
+                            0L
+                if companionOff <> 0L && (companionOff &&& 7L) = 0L then
+                    objSetNamedObjectProp companionOff nameStr value
                 else
-                    // Check transition cache on companion's parent shape
-                    let transAreaBase3 = raw compDescHdr + transitionAreaOffsetL
-                    let transCount3 = int64 (load32i transAreaBase3)
-                    let cachedCompIdx =
-                        if compPropCount > maxPropsForTransCacheL then -1L
-                        else
-                        let rec findTransComp (ti3: int64) : int64 =
-                            if ti3 < transCount3 && ti3 < maxTransitionsL then
-                                if load64i(transAreaBase3 + 8L + ti3 * 16L) = hash2 then
-                                    load64i(transAreaBase3 + 8L + ti3 * 16L + 8L)
-                                else findTransComp (ti3 + 1L)
-                            else -1L
-                        findTransComp 0L
-                    if cachedCompIdx >= 0L then
-                        // Transition cache hit on companion
-                        let childShapeId3 = (cachedCompIdx <<< 8) ||| heapTagObject
-                        store32i(compAbs + 4L) (int32 childShapeId3) |> ignore
-                        let hasProtoSlot3c = int64 (Shape.flagsPtr compDescHdr |> deref) &&& 1L
-                        let slotIdx3c = compPropCount + hasProtoSlot3c
-                        maybeMarkWrite compAbs value |> ignore
-                        store32i(compAbs + 8L + slotIdx3c * 4L) (int32 value) |> ignore
-                        value
-                    else
-                    // Add new property to companion (cache miss)
-                    let newShapeCounter2 = load64i(ctxAddr + shapeCountOffset)
-                    store64i(ctxAddr + shapeCountOffset) (newShapeCounter2 + 1L) |> ignore
-                    let newShapeId2 = (newShapeCounter2 <<< 8) ||| heapTagObject
-                    let newDescHdr2 = Shape.header (shapeTableBase2 + newShapeCounter2 * shapeDescSize)
-                    let newPropCount2 = compPropCount + 1L
-                    store (Shape.propCountPtr newDescHdr2) (int32 newPropCount2)
-                    let hasProtoSlot2 = int64 (Shape.flagsPtr compDescHdr |> deref) &&& 1L
-                    let rawSize2 = 8L + (newPropCount2 + hasProtoSlot2) * 4L
-                    store (Shape.objectSizePtr newDescHdr2) (int32 ((rawSize2 + 7L) &&& ~~~7L))
-                    let oldFlags2 = int64 (Shape.flagsPtr compDescHdr |> deref)
-                    let newFlags2 = oldFlags2  // propagate parent flags only
-                    store (Shape.flagsPtr newDescHdr2) (int32 newFlags2)
-                    let oldCellIdx2 = int64 (Shape.validityCellIdxPtr compDescHdr |> deref)
-                    if oldCellIdx2 > 0L then
-                        store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdx2) 0 |> ignore
-                        ()
-                    store (Shape.validityCellIdxPtr newDescHdr2) 0
-                    // Copy existing descriptors
-                    let mutable srcBlk2 = compDescHdr
-                    let mutable srcJ2 = 0L
-                    let mutable dstBlk2 = newDescHdr2
-                    let mutable dstJ2 = 0L
-                    let mutable ci2 = 0L
-                    while ci2 < compPropCount do
-                        if srcJ2 >= int64 Sizes.ShapePropsPerBlock then
-                            srcBlk2 <- Shape.nextBlockPtr srcBlk2 |> deref |> Shape.header
-                            srcJ2 <- 0L
-                        if dstJ2 >= int64 Sizes.ShapePropsPerBlock then
-                            let ovIdx = load64i(ctxAddr + shapeCountOffset)
-                            store64i(ctxAddr + shapeCountOffset) (ovIdx + 1L) |> ignore
-                            let ovAddr = load64i(ctxAddr + shapeTableOffset) + ovIdx * shapeDescSize
-                            store (Shape.nextBlockPtr dstBlk2) ovAddr
-                            dstBlk2 <- Shape.header ovAddr
-                            dstJ2 <- 0L
-                        let srcDesc2 = Shape.propPtr srcBlk2 srcJ2
-                        let dstDesc2 = Shape.propPtr dstBlk2 dstJ2
-                        store (ShapeProp.nameHashPtr dstDesc2) (ShapeProp.nameHashPtr srcDesc2 |> deref)
-                        store (ShapeProp.slotIndexPtr dstDesc2) (ShapeProp.slotIndexPtr srcDesc2 |> deref)
-                        store (ShapeProp.nameStrPtr dstDesc2) (ShapeProp.nameStrPtr srcDesc2 |> deref)
-                        srcJ2 <- srcJ2 + 1L
-                        dstJ2 <- dstJ2 + 1L
-                        ci2 <- ci2 + 1L
-                    // Add new property descriptor
-                    if dstJ2 >= int64 Sizes.ShapePropsPerBlock then
-                        let ovIdx2 = load64i(ctxAddr + shapeCountOffset)
-                        store64i(ctxAddr + shapeCountOffset) (ovIdx2 + 1L) |> ignore
-                        let ovAddr2 = load64i(ctxAddr + shapeTableOffset) + ovIdx2 * shapeDescSize
-                        store (Shape.nextBlockPtr dstBlk2) ovAddr2
-                        dstBlk2 <- Shape.header ovAddr2
-                        dstJ2 <- 0L
-                    let newPropDesc2 = Shape.propPtr dstBlk2 dstJ2
-                    let newSlotIdx2 = compPropCount + hasProtoSlot2
-                    store (ShapeProp.nameHashPtr newPropDesc2) hash2
-                    store (ShapeProp.slotIndexPtr newPropDesc2) (int32 newSlotIdx2)
-                    store (ShapeProp.nameStrPtr newPropDesc2) (int32 nameStr)
-                    // Update companion's shape
-                    store32i(compAbs + 4L) (int32 newShapeId2) |> ignore
-                    // Write value to new slot on companion
-                    maybeMarkWrite compAbs value |> ignore
-                    store32i(compAbs + 8L + newSlotIdx2 * 4L) (int32 value) |> ignore
-                    // Store transition in companion parent's cache
-                    if transCount3 < maxTransitionsL && compPropCount <= maxPropsForTransCacheL then
-                        store64i(transAreaBase3 + 8L + transCount3 * 16L) hash2 |> ignore
-                        store64i(transAreaBase3 + 8L + transCount3 * 16L + 8L) newShapeCounter2 |> ignore
-                        store32i transAreaBase3 (int32 (transCount3 + 1L)) |> ignore
                     value
             else
 

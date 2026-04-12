@@ -38,9 +38,6 @@ let mutable useBaselineJIT = false
 let private directOptimizingEntryEnabled () =
     System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
 
-let private baselineRuntimeExecEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1"
-
 // ============================================================================
 // Builtin Registry Bridge
 // ============================================================================
@@ -320,8 +317,6 @@ type CompiledFuncWithHeap = delegate of nativeint -> int64
 /// Legacy signature for compatibility (no heap)
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type CompiledFunc = delegate of unit -> int64
-
-let mutable baselineRuntimeExecCompileHook : (JitCompiler -> string -> CompiledFuncWithHeap) option = None
 
 // ============================================================================
 // Full Compilation Pipeline
@@ -4917,6 +4912,71 @@ let private resetCompileWithFunctionsState () =
     if lazyCompileCounterAddr <> 0n then
         Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
 
+let private compileBaselineJsIrDirect
+    (jit: JitCompiler)
+    (compileShapes: Js.Object.Shape.ShapeRegistry)
+    (largeSource: bool)
+    (jsIr: Js.Compile.JsIR.Program)
+    : CompiledFuncWithHeap =
+    eprintfn "[jsir-wrapper] branch=%s baseline=%b large=%b"
+        (if largeSource then "large-direct" else "direct")
+        useBaselineJIT
+        largeSource
+    syncShapeTable compileShapes
+    resetCompileWithFunctionsState ()
+    if largeSource then
+        registerArrayAccessBuiltins jit
+    lazyCompilations <- lazyCompilations + 1
+    initTierUp jit
+    lazyJit <- Some jit
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let builtins = getBuiltinRegistry()
+    let (addr, pendingFns) =
+        if largeSource then
+            let (code, labelOffsets, pending) = Js.Compile.BaselineJIT.compileProgramMainOnlyFromJsIR builtins jsIr
+            let addr = jit.WriteCode(code)
+            registerCodeBlock (int64 addr) code.Length labelOffsets
+            installDeferredBaselineFunctionsImpl jit pending
+            eprintfn "[compile-baseline-main-only-jsir-direct] total=%dms code=%d bytes pending=%d"
+                sw.ElapsedMilliseconds code.Length pending.Length
+            (addr, pending)
+        else
+            let (code, labelOffsets) = Js.Compile.BaselineJIT.compileProgramFromJsIR builtins jsIr
+            let addr = jit.WriteCode(code)
+            Js.Compile.BaselineJIT.patchFuncTable (int64 addr) labelOffsets
+            registerCodeBlock (int64 addr) code.Length labelOffsets
+            let pending = Js.Compile.BaselineJIT.getPendingFunctionsSnapshot()
+            (addr, pending)
+    let pendingFns = pendingFns |> List.sortBy (fun (_, idx, _, _, _, _) -> idx)
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_RUNTIME_SOURCE_FUNCS") = "1" then
+        for (name, ftIdx, _, _, _, _) in pendingFns do
+            eprintfn "[runtime-funcs]   ftIdx=%d name=%s" ftIdx name
+    match System.Environment.GetEnvironmentVariable("JS_TRACE_RUNTIME_SOURCE_BODY_FTIDX"), System.Environment.GetEnvironmentVariable("JS_TRACE_RUNTIME_SOURCE_BODY_PREFIX") with
+    | rawIdx, bodyPrefix when not (System.String.IsNullOrWhiteSpace rawIdx) && not (System.String.IsNullOrWhiteSpace bodyPrefix) ->
+        match System.Int32.TryParse(rawIdx) with
+        | true, targetFtIdx ->
+            match pendingFns |> List.tryFind (fun (_, ftIdx, _, _, _, _) -> ftIdx = targetFtIdx) with
+            | Some (name, ftIdx, _, _, body, _) ->
+                let suffix =
+                    match body with
+                    | Js.Compile.BaselineJIT.PendingHL _ -> "hl"
+                    | Js.Compile.BaselineJIT.PendingJsIR _ -> "jsir"
+                let bodyPath = sprintf "%s-ft%d-%s.%s.txt" bodyPrefix ftIdx name suffix
+                System.IO.File.WriteAllText(bodyPath, sprintf "%A" body)
+                eprintfn "[runtime-funcs] wrote body %s" bodyPath
+            | None -> ()
+        | _ -> ()
+    | _ -> ()
+    lazyTotalIRFunctions <- 0
+    lazyEagerCount <- 0
+    lazyDeferrableCount <- 0
+    lazyEagerBytes <- 0
+    lazyDeferredBytes <- 0
+    lazyDeferredModules <- 0
+    if not largeSource then
+        eprintfn "[compile-baseline-jsir-direct] total=%dms" sw.ElapsedMilliseconds
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     activeLazyJit <- Some jit
     let compileShapes = createCompileShapeRegistry ()
@@ -4929,45 +4989,8 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
         eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
     let largeSource = source.Length >= 500_000
     match jsIrProgOpt with
-    | Some jsIr when useBaselineJIT && largeSource ->
-        eprintfn "[jsir-wrapper] branch=large-direct baseline=%b large=%b" useBaselineJIT largeSource
-        syncShapeTable compileShapes
-        resetCompileWithFunctionsState ()
-        registerArrayAccessBuiltins jit
-        lazyCompilations <- lazyCompilations + 1
-        initTierUp jit
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let builtins = getBuiltinRegistry()
-        let (code, labelOffsets, pending) = Js.Compile.BaselineJIT.compileProgramMainOnlyFromJsIR builtins jsIr
-        let codeBase = jit.WriteCode(code)
-        registerCodeBlock (int64 codeBase) code.Length labelOffsets
-        lazyTotalIRFunctions <- pending.Length
-        lazyEagerCount <- 0
-        lazyDeferrableCount <- pending.Length
-        lazyEagerBytes <- 0
-        lazyDeferredBytes <- 0
-        lazyDeferredModules <- 0
-        installDeferredBaselineFunctionsImpl jit pending
-        lazyJit <- Some jit
-        eprintfn "[compile-baseline-main-only-jsir-direct] total=%dms code=%d bytes pending=%d" sw.ElapsedMilliseconds code.Length pending.Length
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(codeBase)
-    | Some jsIr when useBaselineJIT && not largeSource ->
-        eprintfn "[jsir-wrapper] branch=direct baseline=%b large=%b" useBaselineJIT largeSource
-        syncShapeTable compileShapes
-        resetCompileWithFunctionsState ()
-        lazyCompilations <- lazyCompilations + 1
-        initTierUp jit
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let builtins = getBuiltinRegistry()
-        let (code, labelOffsets) = Js.Compile.BaselineJIT.compileProgramFromJsIR builtins jsIr
-        let addr = jit.WriteCode(code)
-        Js.Compile.BaselineJIT.patchFuncTable (int64 addr) labelOffsets
-        registerCodeBlock (int64 addr) code.Length labelOffsets
-        lazyEagerBytes <- 0
-        lazyDeferredBytes <- 0
-        lazyDeferredModules <- 0
-        eprintfn "[compile-baseline-jsir-direct] total=%dms code=%d bytes" sw.ElapsedMilliseconds code.Length
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    | Some jsIr when useBaselineJIT ->
+        compileBaselineJsIrDirect jit compileShapes largeSource jsIr
     | _ ->
         eprintfn "[jsir-wrapper] branch=legacy baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
         compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
@@ -5455,22 +5478,31 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
     let directOptimizing = directOptimizingEntryEnabled ()
     useBaselineJIT <- not directOptimizing
     try
-        let compileShapes = createCompileShapeRegistry ()
         let sw0 = System.Diagnostics.Stopwatch.StartNew()
         let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
         let tParse = sw0.ElapsedMilliseconds
-        let prog =
-            Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-                true
-                directOptimizing
-                compileShapes
-                ast
-        let tIR = sw0.ElapsedMilliseconds
-        eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
         if useBaselineJIT then
-            let addr = compileBaselineToMachineCode jit prog
-            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+            let compileShapes = createCompileShapeRegistry ()
+            let jsIr =
+                try
+                    ast |> Js.Compile.JsAstToJsIR.compileProgram
+                with
+                | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                    failwithf "baseline builtin-access compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+            let tIR = sw0.ElapsedMilliseconds
+            eprintfn "[compileWithBuiltinAccess] parse=%dms JsIR=%dms" tParse (tIR - tParse)
+            let largeSource = source.Length >= 500_000
+            compileBaselineJsIrDirect jit compileShapes largeSource jsIr
         else
+            let compileShapes = createCompileShapeRegistry ()
+            let prog =
+                Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
+                    true
+                    directOptimizing
+                    compileShapes
+                    ast
+            let tIR = sw0.ElapsedMilliseconds
+            eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
             let backend = X64Backend() :> IBackend
             syncShapeTable compileShapes
             let addr = compileProgramToMachineCode backend jit prog
@@ -5485,40 +5517,142 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
     let prev = useBaselineJIT
     useBaselineJIT <- true
     try
-        let useRuntimeExec =
-            baselineRuntimeExecEnabled()
-        eprintfn "[compilePageScript] len=%d runtimeExecEnabled=%b useRuntimeExec=%b" source.Length (baselineRuntimeExecEnabled()) useRuntimeExec
-        if useRuntimeExec then
-            match baselineRuntimeExecCompileHook with
-            | Some compile -> compile jit source
-            | None -> failwith "JS_BASELINE_RUNTIME_EXEC=1 but baseline runtime exec compile hook is not installed"
-        else
-            compileWithFunctionsCore false jit source
+        activeLazyJit <- Some jit
+        let compileShapes = createCompileShapeRegistry ()
+        let ast = parse source
+        let jsIr =
+            try
+                ast |> Js.Compile.JsAstToJsIR.compileProgram
+            with
+            | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                failwithf "baseline page-script compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+        let preview =
+            if source.Length <= 220 then source
+            else source.Substring(0, 220) + "..."
+        eprintfn "[page-jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+        let largeSource = source.Length >= 500_000
+        compileBaselineJsIrDirect jit compileShapes largeSource jsIr
     finally
         useBaselineJIT <- prev
 
+let private buildDirectBaselineModuleProgram (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Js.Lang.Ast.Program =
+    let moduleIndex = modules |> List.mapi (fun i m -> (m.Path, i)) |> Map.ofList
+    let modVar (idx: int) = sprintf "__mod%d" idx
+
+    let resolvedExportNames = Array.create modules.Length Set.empty<string>
+    for i in 0 .. modules.Length - 1 do
+        let m = modules.[i]
+        let mutable names = m.Exports |> Map.toList |> List.map fst |> Set.ofList
+        for (_, specs) in m.ReExportFrom do
+            for (_, exported) in specs do
+                names <- Set.add exported names
+        for depPath in m.ReExportStar do
+            if moduleIndex.ContainsKey(depPath) then
+                let depIdx = moduleIndex.[depPath]
+                for name in resolvedExportNames.[depIdx] do
+                    if name <> "default" then
+                        names <- Set.add name names
+        resolvedExportNames.[i] <- names
+
+    let buildExportProps (m: Js.Compile.ModuleLoader.ResolvedModule) =
+        let mutable props =
+            m.Exports
+            |> Map.toList
+            |> List.map (fun (exported, internalName) ->
+                let varName = if exported = "default" && internalName = "default" then "__default" else internalName
+                (Js.Lang.Ast.PropName exported, Js.Lang.Ast.EVar varName))
+        for (depPath, names) in m.ReExportFrom do
+            if moduleIndex.ContainsKey(depPath) then
+                let depIdx = moduleIndex.[depPath]
+                let depVar = modVar depIdx
+                for (local, exported) in names do
+                    props <- (Js.Lang.Ast.PropName exported, Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, local)) :: props
+        for depPath in m.ReExportStar do
+            if moduleIndex.ContainsKey(depPath) then
+                let depIdx = moduleIndex.[depPath]
+                let depVar = modVar depIdx
+                for name in resolvedExportNames.[depIdx] do
+                    if name <> "default" then
+                        props <- (Js.Lang.Ast.PropName name, Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, name)) :: props
+        props
+
+    let synthBody =
+        modules
+        |> List.collect (fun m ->
+            let idx = moduleIndex.[m.Path]
+            let isEntry = idx = modules.Length - 1
+            let importBindings =
+                m.Imports
+                |> List.collect (fun (depPath, clause) ->
+                    let depIdx = moduleIndex.[depPath]
+                    let depVar = modVar depIdx
+                    match clause with
+                    | Js.Lang.Ast.ImportNamed specs ->
+                        specs |> List.map (fun (imported, local) -> Js.Lang.Ast.SVar(local, Some(Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, imported))))
+                    | Js.Lang.Ast.ImportDefault local ->
+                        [Js.Lang.Ast.SVar(local, Some(Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar depVar, "default")))]
+                    | Js.Lang.Ast.ImportNamespace local ->
+                        [Js.Lang.Ast.SVar(local, Some(Js.Lang.Ast.EVar depVar))]
+                    | Js.Lang.Ast.ImportSideEffect -> [])
+
+            let bodyStmts =
+                m.Ast
+                |> List.choose (fun stmt ->
+                    match stmt with
+                    | Js.Lang.Ast.SImport _ -> None
+                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> Some decl
+                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportNames _) -> None
+                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportFrom _) -> None
+                    | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportAllFrom _) -> None
+                    | Js.Lang.Ast.SExportDefault expr -> Some(Js.Lang.Ast.SVar("__default", Some expr))
+                    | other -> Some other)
+
+            if isEntry then
+                let exportProps = buildExportProps m
+                let namespaceReturn =
+                    if exportProps.IsEmpty then []
+                    else [Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EObject exportProps))]
+                importBindings @ bodyStmts @ namespaceReturn
+            else
+                let exportProps = buildExportProps m
+                let returnStmt = Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EObject exportProps))
+                let iifeBody = importBindings @ bodyStmts @ [returnStmt]
+                let iife = Js.Lang.Ast.ECall(Js.Lang.Ast.EFunction(None, [], iifeBody), [])
+                let cacheKey = Js.Lang.Ast.EString m.Path
+                let cacheRead = Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "__esmCache", cacheKey)
+                let cacheWrite = Js.Lang.Ast.EAssign(Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "__esmCache", cacheKey), iife)
+                [Js.Lang.Ast.SVar(modVar idx, Some(Js.Lang.Ast.EBinary(Js.Lang.Ast.BinOp.Or, cacheRead, cacheWrite)))]
+        )
+    synthBody
+
 /// Compile an ES module file (with import/export) through the module graph
 let compileModuleFile (jit: JitCompiler) (entryPath: string) : CompiledFuncWithHeap =
-    if not (directOptimizingEntryEnabled ()) then
-        failwith "compileModuleFile requires JS_DIRECT_OPTIMIZING=1; direct optimizing entry is disabled by default"
-    let compileShapes = createCompileShapeRegistry ()
-    let backend = X64Backend() :> IBackend
     let modules = Js.Compile.ModuleLoader.resolveModules entryPath
-    let prog = Js.Compile.JsToHL.compileModuleGraphWithRegistry compileShapes modules
-    syncShapeTable compileShapes
-    let addr = compileProgramToMachineCode backend jit prog
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    let prev = useBaselineJIT
+    useBaselineJIT <- true
+    try
+        activeLazyJit <- Some jit
+        let compileShapes = createCompileShapeRegistry ()
+        let jsIr =
+            buildDirectBaselineModuleProgram modules
+            |> Js.Compile.JsAstToJsIR.compileProgram
+        compileBaselineJsIrDirect jit compileShapes false jsIr
+    finally
+        useBaselineJIT <- prev
 
 /// Compile a pre-resolved module graph (from URL-based resolution)
 let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : CompiledFuncWithHeap =
-    if not (directOptimizingEntryEnabled ()) then
-        failwith "compileModuleGraph requires JS_DIRECT_OPTIMIZING=1; direct optimizing entry is disabled by default"
-    let compileShapes = createCompileShapeRegistry ()
-    let backend = X64Backend() :> IBackend
-    let prog = Js.Compile.JsToHL.compileModuleGraphWithRegistry compileShapes modules
-    syncShapeTable compileShapes
-    let addr = compileProgramToMachineCode backend jit prog
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    let prev = useBaselineJIT
+    useBaselineJIT <- true
+    try
+        activeLazyJit <- Some jit
+        let compileShapes = createCompileShapeRegistry ()
+        let jsIr =
+            buildDirectBaselineModuleProgram modules
+            |> Js.Compile.JsAstToJsIR.compileProgram
+        compileBaselineJsIrDirect jit compileShapes false jsIr
+    finally
+        useBaselineJIT <- prev
 
 // Wire up the dynamic import compilation function reference
 do dynImportCompileFunc <- Some compileModuleGraph
@@ -5561,49 +5695,43 @@ let private compileManagedICSlowPathCaller (jit: JitCompiler) : int64 =
 /// Must be called before compiling any code that uses ICs
 /// The slow path scans shape descriptors to find property by hash
 let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
-    if baselineRuntimeExecEnabled() then
-        let funcAddr = compileManagedICSlowPathCaller jit
-        Js.IR.LowCodeGen.setICSlowPath funcAddr
-        eprintfn "[ic-slow-path] using managed obj_get_by_name trampoline @ 0x%X" funcAddr
-        funcAddr
-    else
-        let backend = X64Backend() :> IBackend
+    let backend = X64Backend() :> IBackend
 
-        // Create the IC slow path intrinsic with baked context address
-        let intrinsic = createICSlowPathBuiltin ctxAddr
+    // Create the IC slow path intrinsic with baked context address
+    let intrinsic = createICSlowPathBuiltin ctxAddr
 
-        // The intrinsic body is Expr - wrap in a LetRec function and compile
-        // Slow path signature: (obj, propHash, icDataAddr) -> value
-        let prog : HL.Module = {
-            Main = HL.LetRec([(Id.gen "ic_slow_get", intrinsic.Parameters |> List.map Id.gen, None, intrinsic.Body)],
-                             HL.Return [HL.Const 0L])
-        }
-        let cpsProg = Pipeline.compile prog
-        let linearProg = Linearity.linearizeProgram cpsProg
-        let lowProg = LowerToLowIR.lowerProgram linearProg false false
+    // The intrinsic body is Expr - wrap in a LetRec function and compile
+    // Slow path signature: (obj, propHash, icDataAddr) -> value
+    let prog : HL.Module = {
+        Main = HL.LetRec([(Id.gen "ic_slow_get", intrinsic.Parameters |> List.map Id.gen, None, intrinsic.Body)],
+                         HL.Return [HL.Const 0L])
+    }
+    let cpsProg = Pipeline.compile prog
+    let linearProg = Linearity.linearizeProgram cpsProg
+    let lowProg = LowerToLowIR.lowerProgram linearProg false false
 
-        // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
-        let builtins = getBuiltinRegistry()
-        let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
-        eprintfn "[ic-slow-path] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
-        for f in lowProg.Functions do
-            eprintfn "[ic-func] name='%s' params=%d" f.Name f.Params
-        let baseAddr = jit.WriteCode(code)
-        eprintfn "[ic-slow-path] baseAddr = 0x%X, size = %d" baseAddr code.Length
+    // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
+    let builtins = getBuiltinRegistry()
+    let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    eprintfn "[ic-slow-path] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
+    for f in lowProg.Functions do
+        eprintfn "[ic-func] name='%s' params=%d" f.Name f.Params
+    let baseAddr = jit.WriteCode(code)
+    eprintfn "[ic-slow-path] baseAddr = 0x%X, size = %d" baseAddr code.Length
 
-        // Dump IC slow path function labels only
-        let sortedLabels = labels |> Map.toList |> List.sortBy snd
-        let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || name = "ic_slow_get$1" || name.StartsWith("scanComp"))
-        for (name, offset) in funcLabels do
-            eprintfn "[ic-func-label] %s @ +0x%X (%d)" name offset offset
-        eprintfn "[ic-labels] total=%d, first 3: %A, last 3: %A" sortedLabels.Length (sortedLabels |> List.take (min 3 sortedLabels.Length)) (sortedLabels |> List.rev |> List.take (min 3 sortedLabels.Length))
-        let icCrashOffset = 0x7D7F
-        let labelsBeforeCrash = sortedLabels |> List.takeWhile (fun (_, offset) -> offset <= icCrashOffset)
-        match List.tryLast labelsBeforeCrash with
-        | Some (name, offset) ->
-            eprintfn "[ic-crash-area] containing label: %s @ +0x%X, crash is +%d bytes into this block" name offset (icCrashOffset - offset)
-            match sortedLabels |> List.tryFind (fun (_, nextOffset) -> nextOffset > icCrashOffset) with
-            | Some (nextName, nextOffset) ->
+    // Dump IC slow path function labels only
+    let sortedLabels = labels |> Map.toList |> List.sortBy snd
+    let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || name = "ic_slow_get$1" || name.StartsWith("scanComp"))
+    for (name, offset) in funcLabels do
+        eprintfn "[ic-func-label] %s @ +0x%X (%d)" name offset offset
+    eprintfn "[ic-labels] total=%d, first 3: %A, last 3: %A" sortedLabels.Length (sortedLabels |> List.take (min 3 sortedLabels.Length)) (sortedLabels |> List.rev |> List.take (min 3 sortedLabels.Length))
+    let icCrashOffset = 0x7D7F
+    let labelsBeforeCrash = sortedLabels |> List.takeWhile (fun (_, offset) -> offset <= icCrashOffset)
+    match List.tryLast labelsBeforeCrash with
+    | Some (name, offset) ->
+        eprintfn "[ic-crash-area] containing label: %s @ +0x%X, crash is +%d bytes into this block" name offset (icCrashOffset - offset)
+        match sortedLabels |> List.tryFind (fun (_, nextOffset) -> nextOffset > icCrashOffset) with
+        | Some (nextName, nextOffset) ->
                 eprintfn "[ic-crash-area] next label: %s @ +0x%X (%d bytes after crash)" nextName nextOffset (nextOffset - icCrashOffset)
             | None -> ()
         | None -> ()
@@ -6602,8 +6730,6 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
 /// Calls fn with thisArg as the JsCall 'this' slot and argsArray elements as arguments
 /// Supports arbitrary argument count (dynamic JsCall frame setup)
 let private compileFnApply (jit: JitCompiler) : int64 =
-    let baselineRuntimeExecBringup =
-        System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1"
     let buf = CodeBuffer()
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
     // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
@@ -6849,24 +6975,20 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.PatchInt32(jneBadFnTagPos + 2, badFnPos - (jneBadFnTagPos + 6))
     buf.PatchInt32(jneBadFnFuncIdxPos + 2, badFnPos - (jneBadFnFuncIdxPos + 6))
     buf.PatchInt32(jzBadFnCodePtrPos + 2, badFnPos - (jzBadFnCodePtrPos + 6))
-    if not baselineRuntimeExecBringup then
-        // Call typeErrorThrow trampoline with the non-callable value on the stack.
-        let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
-        if teAddr <> 0L then
-            let diagReasonAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)
-            let diagAuxAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)
-            buf.Emit(X64.movImm64 Reg.RDX diagReasonAddr)
-            buf.Emit(X64.movImm64 Reg.RAX 3UL)
-            buf.Emit(movMemReg Reg.RDX Reg.RAX)
-            buf.Emit(X64.movImm64 Reg.RDX diagAuxAddr)
-            buf.Emit(movMemReg Reg.RDX Reg.RBX)
-            buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
-            buf.Emit(X64.callReg Reg.RAX)
-            buf.Emit(X64.addImm32 Reg.RSP 8)
-    // Baseline-v2 bring-up guard: returning `undefined` here avoids aborting
-    // inside shared runtime feature-detection probes that speculatively call a
-    // candidate value. That lets us continue driving the next semantic boundary.
+    // Call typeErrorThrow trampoline with the non-callable value on the stack.
+    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    if teAddr <> 0L then
+        let diagReasonAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)
+        let diagAuxAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)
+        buf.Emit(X64.movImm64 Reg.RDX diagReasonAddr)
+        buf.Emit(X64.movImm64 Reg.RAX 3UL)
+        buf.Emit(movMemReg Reg.RDX Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX diagAuxAddr)
+        buf.Emit(movMemReg Reg.RDX Reg.RBX)
+        buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
     let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
@@ -8599,11 +8721,12 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             let dTwu = twuNow - lastTwu
             let dAbort = abortNow - lastAbort
             let activeScopeId, activeStmtIdx, activeStmtKind = Js.Runtime.NetRuntime.getActiveBaselineExecPosition ()
+            let activeFtIdx = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
             lastPerf <- perfNow
             lastTwu <- twuNow
             lastAbort <- abortNow
-            eprintfn "[jit-exec] still running after %dms: %s (active scope=%d stmt=%d kind=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
-                sw.ElapsedMilliseconds label activeScopeId activeStmtIdx activeStmtKind dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue hot0 hot1 hot2 hot3 dTwu dAbort
+            eprintfn "[jit-exec] still running after %dms: %s (active ft=%d scope=%d stmt=%d kind=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
+                sw.ElapsedMilliseconds label activeFtIdx activeScopeId activeStmtIdx activeStmtKind dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue hot0 hot1 hot2 hot3 dTwu dAbort
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result

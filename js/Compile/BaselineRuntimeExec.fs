@@ -11806,8 +11806,3 @@ let compileWithJit (jit: JitCompiler) (source: string) : Js.Compile.Compile.Comp
             | None -> ()
             eprintfn "[baseline-runtime-exec] top-level script failed: %s" (ex.ToString())
             raise ex)
-
-let ensureInstalled () =
-    Js.Compile.Compile.baselineRuntimeExecCompileHook <- Some compileWithJit
-
-do ensureInstalled ()

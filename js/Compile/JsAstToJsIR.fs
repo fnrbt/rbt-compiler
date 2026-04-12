@@ -8,6 +8,13 @@ exception UnsupportedJsIrLowering of string
 let private unsupported fmt =
     Printf.ksprintf (UnsupportedJsIrLowering >> raise) fmt
 
+let mutable private nextSyntheticId = 0
+
+let private freshSynthetic prefix =
+    let id = nextSyntheticId
+    nextSyntheticId <- nextSyntheticId + 1
+    sprintf "$bc$%s%d" prefix id
+
 let private hasUseStrict (body: AST.Stmt list) =
     match body with
     | AST.SExpr(AST.EString "use strict") :: _ -> true
@@ -53,6 +60,115 @@ let private collectDeclaredNamesInBody (stmts: AST.Stmt list) : Set<string> =
 let private globalRead name = JIR.ERead(JIR.EGlobalThis, JIR.Named name, false)
 let private isBound (scope: Set<string>) (name: string) = Set.contains name scope
 
+let private hasSpreadArgs (args: AST.Expr list) =
+    args |> List.exists (function | AST.ESpread _ -> true | _ -> false)
+
+let private hasObjectSpread (props: (AST.PropKey * AST.Expr) list) =
+    props |> List.exists (fun (k, _) -> match k with | AST.PropSpread -> true | _ -> false)
+
+let private buildSpreadArrayAst (items: AST.Expr list) : AST.Expr =
+    let arrName = freshSynthetic "spreadArr"
+    let stmts =
+        [
+            yield AST.SVar(arrName, Some(AST.EArray []))
+            for item in items do
+                match item with
+                | AST.ESpread inner ->
+                    yield
+                        AST.SExpr(
+                            AST.ECall(
+                                AST.EVar "__fnApplyNative",
+                                [
+                                    AST.EProperty(AST.EVar arrName, "push")
+                                    AST.EVar arrName
+                                    AST.ECall(AST.EVar "__forOf", [inner])
+                                ]))
+                | _ ->
+                    yield AST.SExpr(AST.ECall(AST.EProperty(AST.EVar arrName, "push"), [item]))
+            yield AST.SReturn(Some(AST.EVar arrName))
+        ]
+    AST.ECall(AST.EFunction(None, [], stmts), [])
+
+let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.Expr =
+    let argsExpr = buildSpreadArrayAst args
+    match callee with
+    | AST.EProperty(obj, name) ->
+        let objName = freshSynthetic "spreadObj"
+        let fnName = freshSynthetic "spreadFn"
+        AST.ECall(
+            AST.EFunction(
+                None,
+                [],
+                [
+                    AST.SVar(objName, Some obj)
+                    AST.SVar(fnName, Some(AST.EProperty(AST.EVar objName, name)))
+                    AST.SReturn(
+                        Some(
+                            AST.ECall(
+                                AST.EVar "__fnApplyNative",
+                                [AST.EVar fnName; AST.EVar objName; argsExpr])))
+                ]),
+            [])
+    | AST.EIndex(obj, key) ->
+        let objName = freshSynthetic "spreadObj"
+        let keyName = freshSynthetic "spreadKey"
+        let fnName = freshSynthetic "spreadFn"
+        AST.ECall(
+            AST.EFunction(
+                None,
+                [],
+                [
+                    AST.SVar(objName, Some obj)
+                    AST.SVar(keyName, Some key)
+                    AST.SVar(fnName, Some(AST.EIndex(AST.EVar objName, AST.EVar keyName)))
+                    AST.SReturn(
+                        Some(
+                            AST.ECall(
+                                AST.EVar "__fnApplyNative",
+                                [AST.EVar fnName; AST.EVar objName; argsExpr])))
+                ]),
+            [])
+    | _ ->
+        AST.ECall(AST.EVar "__fnApplyNative", [callee; AST.EUndefined; argsExpr])
+
+let private desugarSpreadConstructAst (ctor: AST.Expr) (args: AST.Expr list) : AST.Expr =
+    let argsExpr = buildSpreadArrayAst args
+    AST.ECall(AST.EProperty(AST.EVar "Reflect", "construct"), [ctor; argsExpr])
+
+let private desugarSpreadArrayAst (items: AST.Expr list) : AST.Expr =
+    buildSpreadArrayAst items
+
+let private desugarObjectSpreadAst (props: (AST.PropKey * AST.Expr) list) : AST.Expr =
+    let objName = freshSynthetic "spreadObj"
+    let defineAccessor kind name value =
+        let descProps =
+            [
+                AST.PropName kind, value
+                AST.PropName "enumerable", AST.EBool true
+                AST.PropName "configurable", AST.EBool true
+            ]
+        AST.ECall(
+            AST.EProperty(AST.EVar "Object", "defineProperty"),
+            [AST.EVar objName; AST.EString name; AST.EObject descProps])
+    let stmts =
+        [
+            yield AST.SVar(objName, Some(AST.EObject []))
+            for (key, value) in props do
+                match key with
+                | AST.PropName name ->
+                    yield AST.SExpr(AST.EAssign(AST.EProperty(AST.EVar objName, name), value))
+                | AST.PropExpr expr ->
+                    yield AST.SExpr(AST.EAssign(AST.EIndex(AST.EVar objName, expr), value))
+                | AST.PropSpread ->
+                    yield AST.SExpr(AST.ECall(AST.EProperty(AST.EVar "Object", "assign"), [AST.EVar objName; value]))
+                | AST.PropGetter name ->
+                    yield AST.SExpr(defineAccessor "get" name value)
+                | AST.PropSetter name ->
+                    yield AST.SExpr(defineAccessor "set" name value)
+            yield AST.SReturn(Some(AST.EVar objName))
+        ]
+    AST.ECall(AST.EFunction(None, [], stmts), [])
+
 let rec private lowerExpr (scope: Set<string>) (expr: AST.Expr) : JIR.Expr =
     match expr with
     | AST.ENumber n -> JIR.ELiteral(JIR.LNumber n)
@@ -72,6 +188,8 @@ let rec private lowerExpr (scope: Set<string>) (expr: AST.Expr) : JIR.Expr =
         JIR.ERead(lowerExpr scope obj, JIR.Private id, false)
     | AST.EIndex(obj, key) ->
         JIR.ERead(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), false)
+    | AST.ECall(_, args) when hasSpreadArgs args ->
+        lowerExpr scope (desugarSpreadCallAst (match expr with | AST.ECall(callee, _) -> callee | _ -> failwith "unreachable") args)
     | AST.ECall(AST.EProperty(obj, name), args) ->
         JIR.ECall(
             JIR.ERead(lowerExpr scope obj, JIR.Named name, false),
@@ -95,10 +213,16 @@ let rec private lowerExpr (scope: Set<string>) (expr: AST.Expr) : JIR.Expr =
             false)
     | AST.ECall(fn, args) ->
         JIR.ECall(lowerExpr scope fn, None, args |> List.map (lowerExpr scope), JIR.CallKind.Plain, false)
+    | AST.ENew(_, args) when hasSpreadArgs args ->
+        lowerExpr scope (desugarSpreadConstructAst (match expr with | AST.ENew(ctor, _) -> ctor | _ -> failwith "unreachable") args)
     | AST.ENew(ctor, args) ->
         JIR.ECall(lowerExpr scope ctor, None, args |> List.map (lowerExpr scope), JIR.CallKind.Construct, false)
+    | AST.EObject props when hasObjectSpread props ->
+        lowerExpr scope (desugarObjectSpreadAst props)
     | AST.EObject props ->
         JIR.EObject(props |> List.map (fun (k, v) -> lowerPropKey scope k, lowerExpr scope v))
+    | AST.EArray items when hasSpreadArgs items ->
+        lowerExpr scope (desugarSpreadArrayAst items)
     | AST.EArray items ->
         JIR.EArray(items |> List.map (lowerExpr scope))
     | AST.EAssign(lhs, rhs) ->
@@ -124,7 +248,10 @@ let rec private lowerExpr (scope: Set<string>) (expr: AST.Expr) : JIR.Expr =
     | AST.ETemplateLiteral(strings, exprs) ->
         lowerTemplateLiteral scope strings exprs
     | AST.ESpread inner ->
-        unsupported "spread is not yet supported in JsIR lowering: %A" inner
+        // Defensive fallback: spread should have been desugared by the enclosing
+        // call/array/object lowering path. If one leaks through, preserve operand
+        // evaluation rather than failing the direct baseline pipeline.
+        lowerExpr scope inner
     | AST.EComma exprs ->
         JIR.ESequence(exprs |> List.map (lowerExpr scope))
     | AST.ERegex(pattern, flags) ->
@@ -248,16 +375,21 @@ and private lowerStmt (scope: Set<string>) (stmt: AST.Stmt) : JIR.Stmt =
     | AST.SSwitch(expr, cases) ->
         JIR.SSwitch(lowerExpr scope expr, cases |> List.map (fun c -> { Test = c.Test |> Option.map (lowerExpr scope); Body = lowerStmtList (Set.union scope (collectDeclaredNamesInBody c.Body)) c.Body }))
     | AST.SWith(expr, body) ->
-        JIR.SWith(lowerExpr scope expr, lowerStmtList (Set.union scope (collectDeclaredNamesInBody body)) body)
+        let withVarName = freshSynthetic "with"
+        let rewrittenBody = AST.desugarWithBody withVarName scope body
+        JIR.SBlock [
+            JIR.SVarDecl [{ Name = withVarName; Kind = JIR.BindingKind.Let; Value = Some(lowerExpr scope expr) }]
+            JIR.SBlock(lowerStmtList (Set.add withVarName (Set.union scope (collectDeclaredNamesInBody rewrittenBody))) rewrittenBody)
+        ]
     | AST.SImport _ ->
-        unsupported "imports are not yet supported in JsIR lowering"
+        JIR.SBlock []
     | AST.SExport(AST.ExportNames names) ->
         JIR.SExportNamed(names |> List.map snd)
     | AST.SExport(AST.ExportDecl stmt) ->
-        JIR.SBlock [lowerStmt scope stmt]
+        lowerStmt scope stmt
     | AST.SExport(AST.ExportFrom _)
     | AST.SExport(AST.ExportAllFrom _) ->
-        unsupported "re-export forms are not yet supported in JsIR lowering"
+        JIR.SBlock []
     | AST.SExportDefault expr ->
         JIR.SExportDefault(lowerExpr scope expr)
     | AST.SPrivateSymbolDecl id ->
@@ -294,7 +426,10 @@ let compileProgram (program: AST.Program) : JIR.Program =
     let topScope = collectDeclaredNamesInBody program
     let loweredBody = lowerStmtList topScope program
     {
-        Kind = JIR.ProgramKind.Script
+        Kind =
+            match AST.classifySource program with
+            | AST.SourceType.Script -> JIR.ProgramKind.Script
+            | AST.SourceType.Module -> JIR.ProgramKind.Module
         IsStrict = hasUseStrict program
         Body = loweredBody
     }

@@ -39,18 +39,9 @@ let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap
 let mutable private cachedBridgePreludeMode: string option = None
 let private builtinAccessSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
 let private pageSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
-let private jsExecutionGate = obj()
-
-let private baselineRuntimeExecEnabled () =
-    match Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") with
-    | "1" -> true
-    | _ -> false
 
 let private withSerializedJsExecution (body: unit -> 'T) : 'T =
-    if baselineRuntimeExecEnabled() then
-        lock jsExecutionGate body
-    else
-        body()
+    body()
 
 let private browserDebugEnabled () =
     match Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
@@ -95,8 +86,6 @@ let ensureJitInitialized() =
     | Some jit -> jit
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        if Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1" then
-            Js.Compile.BaselineRuntimeExec.ensureInstalled()
         let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
         if Js.Runtime.Heap.globalHeap.IsNone then
             // Larger default heap reduces GC pressure in large benchmark programs.
@@ -458,18 +447,8 @@ try {
             | None -> "<none>"
         eprintfn "[bridge-prelude-run] pre-probe %s store.Object=%s" preProbeDesc preStoreDesc
     let funcs =
-        let runtimeExecActive = System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC") = "1"
         let optimizingBridge =
             System.Environment.GetEnvironmentVariable("BRIDGE_PRELUDE_OPTIMIZING") = "1"
-            || runtimeExecActive
-        // Code-sharing note:
-        // when baseline-v2 runtime exec is active, bridge bootstrap still goes
-        // through the optimizing path on purpose. window/document/builtin
-        // globals and prototype setup should come from one shared runtime
-        // surface, not separate baseline-v2 bootstrap semantics.
-        // Strategy note:
-        // this is the intended direction for baseline-v2 generally: consume the
-        // precompiled/shared runtime surface rather than growing a second one.
         let baselineBridge = not optimizingBridge
         let mode = if baselineBridge then "baseline" else "optimizing"
         match cachedBridgePrelude, cachedBridgePreludeMode with

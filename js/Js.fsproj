@@ -59,8 +59,6 @@
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
     <Compile Include="Runtime\ObjectDef.fs" />
-    <Compile Include="Compile\BaselineRuntimeExec.fs" />
-
     <!-- Prelude: bootstrap global objects -->
 
     <!-- DOM integration (WIP) -->

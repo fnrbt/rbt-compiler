@@ -28,6 +28,7 @@ let private blDebugICAlign = System.Environment.GetEnvironmentVariable("BL_DEBUG
 let private blDebugNullish = System.Environment.GetEnvironmentVariable("BL_DEBUG_NULLISH") <> null
 let private blProfileMainOnly = System.Environment.GetEnvironmentVariable("BL_PROFILE_MAIN_ONLY") <> null
 let private blProfileDeferred = System.Environment.GetEnvironmentVariable("BL_PROFILE_DEFERRED") <> null
+let private blNoHlFallback = System.Environment.GetEnvironmentVariable("JS_BASELINE_NO_HL_FALLBACK") = "1"
 let private blTraceFtIdx =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_DEBUG_TRACE_FTIDX") with
     | null
@@ -256,6 +257,8 @@ type BaselineCtx = {
     mutable PendingLabel: string option
     /// Optional precomputed outer-scope bindings available for closure capture.
     VisibleCaptureCandidates: Set<string> option
+    /// Cached available-captures set keyed by (localsCount, captureCount).
+    AvailableCapturesCache: (int * int * Set<string>) option ref
 }
 
 type private PreparedCtorBatch = {
@@ -290,6 +293,9 @@ type private StmtBatchMatch =
     /// Consecutive `obj.prop = function ...` installs on the same safe receiver expression.
     /// Invariant: receiver chain may be loaded once; each function body is still compiled independently.
     | FunctionInstallBatch of baseExpr: Js.Compile.JsIR.Expr * items: (string * Js.Compile.JsIR.FuncDef) list
+    /// Consecutive `obj.prop = value` writes on the same safe receiver expression.
+    /// Invariant: receiver chain may be loaded once; only RHS expressions vary per stmt.
+    | NamedPropWriteBatch of baseExpr: Js.Compile.JsIR.Expr * items: (string * Js.Compile.JsIR.Expr) list
     /// Consecutive `x = function ...` assignments in the same surrounding scope.
     /// Invariant: available outer captures are shared for the run; each function body is still distinct.
     | AssignedFunctionBatch of items: (string * Js.Compile.JsIR.FuncDef) list
@@ -305,6 +311,7 @@ let private allocPtrOffset = 0
 let private allocEndOffset = 8
 let private heapBaseOffset = 48
 let private exnValueOffset = 192
+let private currentBaselineFtIdxOffset = 424
 let private globalThisOffset = 136
 let private accessorGetterFnCtxOffset = 256
 let private accessorThisObjCtxOffset = 264
@@ -358,6 +365,10 @@ let private emitStoreCtx (ctx: BaselineCtx) (block: int) (offset: int) (src: Reg
         emit ctx block (movMemDisp8Reg Reg.R14 (int8 disp) src)
     else
         emit ctx block (movMemDisp32Reg Reg.R14 disp src)
+
+let private emitStoreCurrentBaselineFtIdx (ctx: BaselineCtx) (block: int) (ftIdx: int) =
+    emit ctx block (X64.movImm64 Reg.RAX (uint64 (int64 ftIdx)))
+    emitStoreCtx ctx block currentBaselineFtIdxOffset Reg.RAX
 
 /// Load from stack slot [RBP + offset] into reg
 let private emitLoadSlot (ctx: BaselineCtx) (block: int) (dst: Reg) (offset: int) =
@@ -631,13 +642,91 @@ exception UnsupportedJsIrBaseline of string
 let private unsupportedJsIr fmt =
     Printf.ksprintf (UnsupportedJsIrBaseline >> raise) fmt
 
+let private jsIrDirectFallbackMessage (ctx: BaselineCtx) (kind: string) (reason: string) (shape: string) =
+    sprintf "baseline direct JsIR fallback disallowed: ft=%d kind=%s reason=%s shape=%s" ctx.FtIdx kind reason shape
+
+let private jsIrDirectFallbackTrace (ctx: BaselineCtx) (kind: string) (reason: string) (shape: string) =
+    match blTraceFtIdx with
+    | Some traceFtIdx when traceFtIdx = ctx.FtIdx ->
+        eprintfn "[baseline-jsir-fallback] ft=%d kind=%s reason=%s shape=%s" ctx.FtIdx kind reason shape
+    | _ -> ()
+
+let private guardJsIrDirectFallback (ctx: BaselineCtx) (kind: string) (reason: string) (shape: string) =
+    jsIrDirectFallbackTrace ctx kind reason shape
+    if blNoHlFallback then
+        raise (UnsupportedJsIrBaseline(jsIrDirectFallbackMessage ctx kind reason shape))
+
 let private registerBaselineFunction (_ctx: BaselineCtx) (name: string) (ftIdx: int) (parms: Ident list) (rest: Ident option) (body: HL.Expr) (captureNames: string list) =
     pendingFunctions.Add((name, ftIdx, parms, rest, PendingHL body, captureNames))
     storeBodyForTierUp ftIdx name parms rest body captureNames
 
+let private jsIrMutableLocalsCache =
+    Dictionary<Js.Compile.JsIR.Stmt list, Set<string>>(HashIdentity.Reference)
+
 let private registerBaselineJsIrFunction (_ctx: BaselineCtx) (name: string) (ftIdx: int) (parms: Ident list) (rest: Ident option) (stmts: Js.Compile.JsIR.Stmt list) (captureNames: string list) =
-    pendingFunctions.Add((name, ftIdx, parms, rest, PendingJsIR(stmts, None), captureNames))
-    storeJsIrBodyForTierUp ftIdx name parms rest stmts None captureNames
+    let mutableLocals =
+        match jsIrMutableLocalsCache.TryGetValue(stmts) with
+        | true, cached -> cached
+        | _ ->
+            let rec expr acc = function
+                | EAssign(EVar varName, rhs) -> expr (Set.add varName acc) rhs
+                | EAssign(lhs, rhs) -> expr (expr acc lhs) rhs
+                | EWrite(baseExpr, Computed key, value, _) -> expr (expr (expr acc baseExpr) key) value
+                | EWrite(baseExpr, _, value, _) -> expr (expr acc baseExpr) value
+                | ERead(baseExpr, Computed key, _) -> expr (expr acc baseExpr) key
+                | ERead(baseExpr, _, _) -> expr acc baseExpr
+                | EDelete(baseExpr, Computed key) -> expr (expr acc baseExpr) key
+                | EDelete(baseExpr, _) -> expr acc baseExpr
+                | ECall(target, thisArg, args, _, _) ->
+                    let acc = expr acc target
+                    let acc =
+                        match thisArg with
+                        | Some t -> expr acc t
+                        | None -> acc
+                    args |> List.fold expr acc
+                | EObject props ->
+                    props |> List.fold (fun acc (_, v) -> expr acc v) acc
+                | EArray items
+                | ESequence items ->
+                    items |> List.fold expr acc
+                | EFunction _ ->
+                    acc
+                | EAwait inner
+                | ETypeOf inner
+                | EUnary(_, inner) -> expr acc inner
+                | EYield inner ->
+                    match inner with
+                    | Some e -> expr acc e
+                    | None -> acc
+                | EBinary(_, a, b)
+                | EInstanceOf(a, b)
+                | EIn(a, b) -> expr (expr acc a) b
+                | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
+                | _ -> acc
+            and stmt acc = function
+                | SExpr e -> expr acc e
+                | SBlock body
+                | SLabel(_, body) -> stmtList acc body
+                | SVarDecl decls ->
+                    decls |> List.fold (fun acc d -> d.Value |> Option.map (expr acc) |> Option.defaultValue acc) acc
+                | SFunctionDecl _ -> acc
+                | SReturn value -> value |> Option.map (expr acc) |> Option.defaultValue acc
+                | SThrow e -> expr acc e
+                | SIf(cond, thn, els) ->
+                    let acc = expr acc cond
+                    let acc = stmtList acc thn
+                    els |> Option.map (stmtList acc) |> Option.defaultValue acc
+                | STry(body, catchClause, finallyBody) ->
+                    let acc = stmtList acc body
+                    let acc = catchClause |> Option.map (fun c -> stmtList acc c.Body) |> Option.defaultValue acc
+                    finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
+                | _ -> acc
+            and stmtList acc body = body |> List.fold stmt acc
+            let computed = stmtList Set.empty stmts
+            jsIrMutableLocalsCache.[stmts] <- computed
+            computed
+    pendingFunctions.Add((name, ftIdx, parms, rest, PendingJsIR(stmts, Some mutableLocals), captureNames))
+    storeJsIrBodyForTierUp ftIdx name parms rest stmts (Some mutableLocals) captureNames
 
 let clearPendingFunctions () =
     pendingFunctions.Clear()
@@ -650,97 +739,216 @@ let getPendingFunctionsSnapshot () : PendingFunctionInfo list =
 // Transitional direct JsIR compilation
 // ============================================================================
 
+let private jsIrDeclaredNamesCache =
+    Dictionary<Js.Compile.JsIR.Stmt list, Set<string>>(HashIdentity.Reference)
+
+let private jsIrFuncFreeVarsCache =
+    Dictionary<Js.Compile.JsIR.FuncDef, Set<string>>(HashIdentity.Reference)
+
 let private jsIrCollectMutableLocals (stmts: Js.Compile.JsIR.Stmt list) =
-    let rec expr acc = function
-        | EAssign(EVar name, rhs) -> expr (Set.add name acc) rhs
-        | EAssign(lhs, rhs) -> expr (expr acc lhs) rhs
-        | EWrite(baseExpr, Computed key, value, _) -> expr (expr (expr acc baseExpr) key) value
-        | EWrite(baseExpr, _, value, _) -> expr (expr acc baseExpr) value
-        | ERead(baseExpr, Computed key, _) -> expr (expr acc baseExpr) key
-        | ERead(baseExpr, _, _) -> expr acc baseExpr
-        | EDelete(baseExpr, Computed key) -> expr (expr acc baseExpr) key
-        | EDelete(baseExpr, _) -> expr acc baseExpr
-        | ECall(target, thisArg, args, _, _) ->
-            let acc = expr acc target
-            let acc =
-                match thisArg with
-                | Some t -> expr acc t
+    match jsIrMutableLocalsCache.TryGetValue(stmts) with
+    | true, cached -> cached
+    | _ ->
+        let rec expr acc = function
+            | EAssign(EVar name, rhs) -> expr (Set.add name acc) rhs
+            | EAssign(lhs, rhs) -> expr (expr acc lhs) rhs
+            | EWrite(baseExpr, Computed key, value, _) -> expr (expr (expr acc baseExpr) key) value
+            | EWrite(baseExpr, _, value, _) -> expr (expr acc baseExpr) value
+            | ERead(baseExpr, Computed key, _) -> expr (expr acc baseExpr) key
+            | ERead(baseExpr, _, _) -> expr acc baseExpr
+            | EDelete(baseExpr, Computed key) -> expr (expr acc baseExpr) key
+            | EDelete(baseExpr, _) -> expr acc baseExpr
+            | ECall(target, thisArg, args, _, _) ->
+                let acc = expr acc target
+                let acc =
+                    match thisArg with
+                    | Some t -> expr acc t
+                    | None -> acc
+                args |> List.fold expr acc
+            | EObject props ->
+                props |> List.fold (fun acc (_, v) -> expr acc v) acc
+            | EArray items
+            | ESequence items ->
+                items |> List.fold expr acc
+            | EFunction _ ->
+                acc
+            | EAwait inner
+            | ETypeOf inner
+            | EUnary(_, inner) -> expr acc inner
+            | EYield inner ->
+                match inner with
+                | Some e -> expr acc e
                 | None -> acc
-            args |> List.fold expr acc
-        | EObject props ->
-            props |> List.fold (fun acc (_, v) -> expr acc v) acc
-        | EArray items
-        | ESequence items ->
-            items |> List.fold expr acc
-        | EFunction _ ->
-            acc
-        | EAwait inner
-        | ETypeOf inner
-        | EUnary(_, inner) -> expr acc inner
-        | EYield inner ->
-            match inner with
-            | Some e -> expr acc e
-            | None -> acc
-        | EBinary(_, a, b)
-        | EInstanceOf(a, b)
-        | EIn(a, b) -> expr (expr acc a) b
-        | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
-        | _ -> acc
-    and stmt acc = function
-        | SExpr e -> expr acc e
-        | SBlock body
-        | SLabel(_, body) -> stmtList acc body
-        | SVarDecl decls ->
-            decls |> List.fold (fun acc d -> d.Value |> Option.map (expr acc) |> Option.defaultValue acc) acc
-        | SFunctionDecl _ -> acc
-        | SReturn value -> value |> Option.map (expr acc) |> Option.defaultValue acc
-        | SThrow e -> expr acc e
-        | SIf(cond, thn, els) ->
-            let acc = expr acc cond
-            let acc = stmtList acc thn
-            els |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | STry(body, catchClause, finallyBody) ->
-            let acc = stmtList acc body
-            let acc = catchClause |> Option.map (fun c -> stmtList acc c.Body) |> Option.defaultValue acc
-            finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | _ -> acc
-    and stmtList acc body = body |> List.fold stmt acc
-    stmtList Set.empty stmts
+            | EBinary(_, a, b)
+            | EInstanceOf(a, b)
+            | EIn(a, b) -> expr (expr acc a) b
+            | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
+            | _ -> acc
+        and stmt acc = function
+            | SExpr e -> expr acc e
+            | SBlock body
+            | SLabel(_, body) -> stmtList acc body
+            | SVarDecl decls ->
+                decls |> List.fold (fun acc d -> d.Value |> Option.map (expr acc) |> Option.defaultValue acc) acc
+            | SFunctionDecl _ -> acc
+            | SReturn value -> value |> Option.map (expr acc) |> Option.defaultValue acc
+            | SThrow e -> expr acc e
+            | SIf(cond, thn, els) ->
+                let acc = expr acc cond
+                let acc = stmtList acc thn
+                els |> Option.map (stmtList acc) |> Option.defaultValue acc
+            | STry(body, catchClause, finallyBody) ->
+                let acc = stmtList acc body
+                let acc = catchClause |> Option.map (fun c -> stmtList acc c.Body) |> Option.defaultValue acc
+                finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
+            | _ -> acc
+        and stmtList acc body = body |> List.fold stmt acc
+        let mutableLocals = stmtList Set.empty stmts
+        jsIrMutableLocalsCache.[stmts] <- mutableLocals
+        mutableLocals
 
 let private jsIrCollectDeclaredNames (stmts: Js.Compile.JsIR.Stmt list) =
-    let rec stmt acc = function
-        | SVarDecl decls ->
-            decls |> List.fold (fun s d -> Set.add d.Name s) acc
-        | SFunctionDecl(name, _) ->
-            Set.add name acc
-        | SBlock body
-        | SLabel(_, body) ->
-            stmtList acc body
-        | SIf(_, thn, els) ->
-            let acc = stmtList acc thn
-            els |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | STry(body, catchClause, finallyBody) ->
-            let acc = stmtList acc body
-            let acc =
-                match catchClause with
-                | Some c ->
-                    let acc =
-                        match c.Binding with
-                        | Some name -> Set.add name acc
-                        | None -> acc
-                    stmtList acc c.Body
-                | None -> acc
-            finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
-        | SSwitch(_, cases) ->
-            cases |> List.fold (fun s c -> stmtList s c.Body) acc
-        | SLoop(_, init, _, _, body) ->
-            let acc = init |> Option.map (stmt acc) |> Option.defaultValue acc
-            stmtList acc body
-        | SWith(_, body) ->
-            stmtList acc body
-        | _ -> acc
-    and stmtList acc body = body |> List.fold stmt acc
-    stmtList Set.empty stmts
+    match jsIrDeclaredNamesCache.TryGetValue(stmts) with
+    | true, cached -> cached
+    | _ ->
+        let rec stmt acc = function
+            | SVarDecl decls ->
+                decls |> List.fold (fun s d -> Set.add d.Name s) acc
+            | SFunctionDecl(name, _) ->
+                Set.add name acc
+            | SBlock body
+            | SLabel(_, body) ->
+                stmtList acc body
+            | SIf(_, thn, els) ->
+                let acc = stmtList acc thn
+                els |> Option.map (stmtList acc) |> Option.defaultValue acc
+            | STry(body, catchClause, finallyBody) ->
+                let acc = stmtList acc body
+                let acc =
+                    match catchClause with
+                    | Some c ->
+                        let acc =
+                            match c.Binding with
+                            | Some name -> Set.add name acc
+                            | None -> acc
+                        stmtList acc c.Body
+                    | None -> acc
+                finallyBody |> Option.map (stmtList acc) |> Option.defaultValue acc
+            | SSwitch(_, cases) ->
+                cases |> List.fold (fun s c -> stmtList s c.Body) acc
+            | SLoop(_, init, _, _, body) ->
+                let acc = init |> Option.map (stmt acc) |> Option.defaultValue acc
+                stmtList acc body
+            | SWith(_, body) ->
+                stmtList acc body
+            | _ -> acc
+        and stmtList acc body = body |> List.fold stmt acc
+        let declared = stmtList Set.empty stmts
+        jsIrDeclaredNamesCache.[stmts] <- declared
+        declared
+
+let rec private jsIrCollectFreeVarsOfFunc (fn: Js.Compile.JsIR.FuncDef) =
+    match jsIrFuncFreeVarsCache.TryGetValue(fn) with
+    | true, cached -> cached
+    | _ ->
+        let fnDecls = jsIrCollectDeclaredNames fn.Body
+        let paramSet = fn.Parameters |> Set.ofList
+        let restSet = fn.RestParameter |> Option.map Set.singleton |> Option.defaultValue Set.empty
+        let nameSet = fn.Name |> Option.map Set.singleton |> Option.defaultValue Set.empty
+        let fnBound = Set.unionMany [fnDecls; paramSet; restSet; nameSet]
+        let rec expr (bound: Set<string>) (acc: Set<string>) = function
+            | ELiteral _
+            | EThis
+            | EGlobalThis -> acc
+            | EVar name ->
+                if Set.contains name bound then acc else Set.add name acc
+            | EObject props ->
+                props |> List.fold (fun s (_, v) -> expr bound s v) acc
+            | EArray items
+            | ESequence items ->
+                items |> List.fold (expr bound) acc
+            | EFunction nestedFn ->
+                let nestedFree = jsIrCollectFreeVarsOfFunc nestedFn
+                Set.union acc (Set.difference nestedFree bound)
+            | ERead(baseExpr, PropertyKey.Computed key, _)
+            | EDelete(baseExpr, PropertyKey.Computed key) ->
+                expr bound (expr bound acc baseExpr) key
+            | ERead(baseExpr, _, _)
+            | EDelete(baseExpr, _) ->
+                expr bound acc baseExpr
+            | EWrite(baseExpr, PropertyKey.Computed key, value, _) ->
+                expr bound (expr bound (expr bound acc baseExpr) key) value
+            | EWrite(baseExpr, _, value, _) ->
+                expr bound (expr bound acc baseExpr) value
+            | ECall(target, thisArg, args, _, _) ->
+                let acc = expr bound acc target
+                let acc = thisArg |> Option.map (expr bound acc) |> Option.defaultValue acc
+                args |> List.fold (expr bound) acc
+            | EAwait inner
+            | ETypeOf inner
+            | EUnary(_, inner) ->
+                expr bound acc inner
+            | EYield inner ->
+                inner |> Option.map (expr bound acc) |> Option.defaultValue acc
+            | EBinary(_, a, b)
+            | EAssign(a, b)
+            | EInstanceOf(a, b)
+            | EIn(a, b) ->
+                expr bound (expr bound acc a) b
+            | EConditional(c, t, e) ->
+                expr bound (expr bound (expr bound acc c) t) e
+        and stmt (bound: Set<string>) (acc: Set<string>) = function
+            | SExpr e
+            | SThrow e
+            | SExportDefault e ->
+                expr bound acc e
+            | SBlock body
+            | SLabel(_, body) ->
+                stmtList bound acc body
+            | SVarDecl decls ->
+                decls |> List.fold (fun s d -> d.Value |> Option.map (expr bound s) |> Option.defaultValue s) acc
+            | SFunctionDecl(_, nestedFn) ->
+                let nestedFree = jsIrCollectFreeVarsOfFunc nestedFn
+                Set.union acc (Set.difference nestedFree bound)
+            | SReturn value ->
+                value |> Option.map (expr bound acc) |> Option.defaultValue acc
+            | SIf(cond, thn, els) ->
+                let acc = expr bound acc cond
+                let acc = stmtList bound acc thn
+                els |> Option.map (stmtList bound acc) |> Option.defaultValue acc
+            | SBreak _
+            | SContinue _
+            | SExportNamed _ -> acc
+            | STry(body, catchClause, finallyBody) ->
+                let acc = stmtList bound acc body
+                let acc =
+                    match catchClause with
+                    | Some c ->
+                        let catchBound =
+                            match c.Binding with
+                            | Some name -> Set.add name bound
+                            | None -> bound
+                        stmtList catchBound acc c.Body
+                    | None -> acc
+                finallyBody |> Option.map (stmtList bound acc) |> Option.defaultValue acc
+            | SSwitch(test, cases) ->
+                let acc = expr bound acc test
+                cases
+                |> List.fold (fun s c ->
+                    let s = c.Test |> Option.map (expr bound s) |> Option.defaultValue s
+                    stmtList bound s c.Body) acc
+            | SLoop(_, init, cond, step, body) ->
+                let acc = init |> Option.map (stmt bound acc) |> Option.defaultValue acc
+                let acc = cond |> Option.map (expr bound acc) |> Option.defaultValue acc
+                let acc = step |> Option.map (expr bound acc) |> Option.defaultValue acc
+                stmtList bound acc body
+            | SWith(objExpr, body) ->
+                stmtList bound (expr bound acc objExpr) body
+        and stmtList bound acc body =
+            body |> List.fold (stmt bound) acc
+        let freeVars = stmtList fnBound Set.empty fn.Body
+        jsIrFuncFreeVarsCache.[fn] <- freeVars
+        freeVars
 
 let private collectJsIrClosureCapturesWithInterest (interesting: Set<string>) (initialBound: Set<string>) (stmts: Js.Compile.JsIR.Stmt list) =
     let rec expr (bound: Set<string>) (acc: Set<string>) = function
@@ -755,12 +963,8 @@ let private collectJsIrClosureCapturesWithInterest (interesting: Set<string>) (i
         | ESequence items ->
             items |> List.fold (expr bound) acc
         | EFunction fn ->
-            let fnDecls = jsIrCollectDeclaredNames fn.Body
-            let paramSet = fn.Parameters |> Set.ofList
-            let restSet = fn.RestParameter |> Option.map Set.singleton |> Option.defaultValue Set.empty
-            let nameSet = fn.Name |> Option.map Set.singleton |> Option.defaultValue Set.empty
-            let nestedBound = Set.unionMany [fnDecls; paramSet; restSet; nameSet]
-            stmtList nestedBound acc fn.Body
+            let nestedFree = jsIrCollectFreeVarsOfFunc fn
+            Set.union acc (Set.intersect interesting (Set.difference nestedFree bound))
         | ERead(baseExpr, PropertyKey.Computed key, _)
         | EDelete(baseExpr, PropertyKey.Computed key) ->
             expr bound (expr bound acc baseExpr) key
@@ -799,12 +1003,8 @@ let private collectJsIrClosureCapturesWithInterest (interesting: Set<string>) (i
         | SVarDecl decls ->
             decls |> List.fold (fun s d -> d.Value |> Option.map (expr bound s) |> Option.defaultValue s) acc
         | SFunctionDecl(_, fn) ->
-            let fnDecls = jsIrCollectDeclaredNames fn.Body
-            let paramSet = fn.Parameters |> Set.ofList
-            let restSet = fn.RestParameter |> Option.map Set.singleton |> Option.defaultValue Set.empty
-            let nameSet = fn.Name |> Option.map Set.singleton |> Option.defaultValue Set.empty
-            let nestedBound = Set.unionMany [fnDecls; paramSet; restSet; nameSet]
-            stmtList nestedBound acc fn.Body
+            let nestedFree = jsIrCollectFreeVarsOfFunc fn
+            Set.union acc (Set.intersect interesting (Set.difference nestedFree bound))
         | SReturn value ->
             value |> Option.map (expr bound acc) |> Option.defaultValue acc
         | SIf(cond, thn, els) ->
@@ -843,16 +1043,26 @@ let private collectJsIrClosureCapturesWithInterest (interesting: Set<string>) (i
     stmtList initialBound Set.empty stmts
 
 let private getAvailableCapturesSet (ctx: BaselineCtx) =
-    match ctx.VisibleCaptureCandidates with
-    | Some names when ctx.CaptureIndices.Count = 0 ->
-        names
+    let localsCount = ctx.Locals.Count
+    let captureCount = ctx.CaptureIndices.Count
+    match !(ctx.AvailableCapturesCache) with
+    | Some(cachedLocals, cachedCaptures, cached)
+        when cachedLocals = localsCount && cachedCaptures = captureCount ->
+        cached
     | _ ->
-        let s = HashSet<string>()
-        for kv in ctx.Locals do
-            s.Add(kv.Key) |> ignore
-        for kv in ctx.CaptureIndices do
-            s.Add(kv.Key) |> ignore
-        s |> Set.ofSeq
+        let computed =
+            match ctx.VisibleCaptureCandidates with
+            | Some names when captureCount = 0 ->
+                names
+            | _ ->
+                let s = HashSet<string>()
+                for kv in ctx.Locals do
+                    s.Add(kv.Key) |> ignore
+                for kv in ctx.CaptureIndices do
+                    s.Add(kv.Key) |> ignore
+                s |> Set.ofSeq
+        ctx.AvailableCapturesCache := Some(localsCount, captureCount, computed)
+        computed
 
 let private jsIrCallThisArg = HL.Builtin("load_global_this", [])
 
@@ -1044,6 +1254,7 @@ let rec private jsIrExprToHL (mutableLocals: Set<string>) (expr: Js.Compile.JsIR
         | Js.Lang.Ast.BinOp.Mul -> HL.JsOp(JsMul, [l; r])
         | Js.Lang.Ast.BinOp.Div -> HL.JsOp(JsDiv, [l; r])
         | Js.Lang.Ast.BinOp.Mod -> HL.JsOp(JsMod, [l; r])
+        | Js.Lang.Ast.BinOp.Exp -> HL.Builtin("math_pow", [l; r])
         | Js.Lang.Ast.BinOp.Eq -> HL.JsOp(JsEq, [l; r])
         | Js.Lang.Ast.BinOp.Ne -> HL.JsOp(JsNe, [l; r])
         | Js.Lang.Ast.BinOp.StrictEq -> HL.JsOp(JsStrictEq, [l; r])
@@ -1664,17 +1875,26 @@ let private collectClosureCaptures (expr: HL.Expr) : Set<string> =
 // Variable boxing helpers — for captured variables shared between scopes
 // ============================================================================
 
-/// Allocate a box (8-byte heap cell) for a variable. Reads current value from
-/// the local slot, writes it into the box, replaces the slot with the box ptr.
+/// Allocate a box as a tiny heap object:
+/// [header:4][shape/pad:4][value:8].
+/// Raw 8-byte cells are not visible to normal heap semantics and can be
+/// corrupted once captured closures participate in richer object graphs.
 let private emitBoxVar (ctx: BaselineCtx) (block: int) (localOff: int) =
     // Save current alloc ptr as box address
     emitMovRR ctx block Reg.RCX Reg.R12
+    // Header: heapTag=2 (Object), magic=0x42, slotCount=1
+    let boxHeader = 0x02L ||| (0x42L <<< 8) ||| (1L <<< 16)
+    emit ctx block (X64.movImm32 Reg.RAX (uint32 boxHeader))
+    emit ctx block (movMemReg32 Reg.R12 Reg.RAX)
+    // Shape/pad field is intentionally zero; boxes are engine-private.
+    emit ctx block (X64.xorRegReg Reg.RAX Reg.RAX)
+    emit ctx block (movMemDisp8Reg32 Reg.R12 4y Reg.RAX)
     // Load current value from local slot
     emitLoadSlot ctx block Reg.RAX localOff
-    // Store value into box at [R12]
-    emit ctx block (movMemReg Reg.R12 Reg.RAX)
-    // Bump alloc ptr by 8
-    emit ctx block (X64.addImm32 Reg.R12 8)
+    // Store value into box payload at [R12+8]
+    emit ctx block (movMemDisp8Reg Reg.R12 8y Reg.RAX)
+    // Bump alloc ptr by 16
+    emit ctx block (X64.addImm32 Reg.R12 16)
     // Compute compressed box ptr: RCX - R14
     emit ctx block (X64.movRegReg Reg.RAX Reg.RCX)
     emit ctx block (x64Sub Reg.RAX Reg.R14)
@@ -1687,8 +1907,8 @@ let private emitBoxDeref (ctx: BaselineCtx) (block: int) =
     emit ctx block (X64.movImm64 Reg.RCX (uint64 -8L))
     emit ctx block (x64And Reg.RAX Reg.RCX)
     emit ctx block (X64.addRegReg Reg.RAX Reg.R14)
-    // Load value from box
-    emit ctx block (movRegMem Reg.RAX Reg.RAX)
+    // Load value from box payload
+    emit ctx block (movRegMemDisp32 Reg.RAX Reg.RAX 8)
 
 /// Write a value through a box pointer. Box ptr on stack (pushed), value in RAX.
 /// After: box ptr consumed, RAX = the stored value.
@@ -1701,9 +1921,9 @@ let private emitBoxWrite (ctx: BaselineCtx) (block: int) (boxSlotOff: int) =
     emit ctx block (X64.movImm64 Reg.RDX (uint64 -8L))
     emit ctx block (x64And Reg.RCX Reg.RDX)
     emit ctx block (X64.addRegReg Reg.RCX Reg.R14)
-    // Pop value and store into box
+    // Pop value and store into box payload
     emitPop ctx block Reg.RAX
-    emit ctx block (movMemReg Reg.RCX Reg.RAX)
+    emit ctx block (movMemDisp32Reg Reg.RCX 8 Reg.RAX)
 
 // ============================================================================
 // Expression compilation — result always in RAX
@@ -1831,22 +2051,15 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
         | false, _ ->
             match ctx.Locals.TryGetValue(name) with
             | true, off ->
-                if name = "c" || name = "z" then
-                    eprintfn "[bl-local-read] func=%s name=%s off=%d boxed=%b implicitUndef=%b"
-                        ctx.FuncName name off (ctx.BoxedVars.Contains(name)) (ctx.ImplicitUndefinedLocals.Contains(name))
                 emitLoadSlot ctx block Reg.RAX off
                 // If this local is boxed, deref the box to get the value
                 if ctx.BoxedVars.Contains(name) then
                     emitBoxDeref ctx block
                 block
             | false, _ when ctx.ImplicitUndefinedLocals.Contains(name) ->
-                if name = "c" || name = "z" then
-                    eprintfn "[bl-local-read] func=%s name=%s implicit-undefined" ctx.FuncName name
                 emitMovImm64 ctx block Reg.RAX tagUndefined
                 block
             | false, _ ->
-                if name = "c" || name = "z" then
-                    eprintfn "[bl-local-read] func=%s name=%s global-fallback" ctx.FuncName name
                 if name = "document" then
                     let disp = globalThisOffset - contextSize
                     let gtTmp = freshJsIrTempName()
@@ -1912,9 +2125,9 @@ let rec compileExpr (ctx: BaselineCtx) (block: int) (expr: HL.Expr) : int =
             emit ctx b1 (X64.movImm64 Reg.RDX (uint64 -8L))
             emit ctx b1 (x64And Reg.RCX Reg.RDX)
             emit ctx b1 (X64.addRegReg Reg.RCX Reg.R14)
-            // Store value into box
+            // Store value into box payload
             emitPop ctx b1 Reg.RAX
-            emit ctx b1 (movMemReg Reg.RCX Reg.RAX)
+            emit ctx b1 (movMemDisp32Reg Reg.RCX 8 Reg.RAX)
             b1
         | false, _ ->
             ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
@@ -4046,7 +4259,12 @@ and private compileJsIrNewArrayDirect (ctx: BaselineCtx) (block: int) (mutableLo
         emitMovImm64 ctx curBlock Reg.RAX tagUndefined
         curBlock
 
-and private compileJsIrNewObjectDirect (ctx: BaselineCtx) (block: int) (mutableLocals: Set<string>) (props: (string * Js.Compile.JsIR.Expr) list) : int =
+and private compileJsIrNewObjectDirect
+    (ctx: BaselineCtx)
+    (block: int)
+    (mutableLocals: Set<string>)
+    (props: (Js.Compile.JsIR.PropertyKey * Js.Compile.JsIR.Expr) list)
+    : int =
     let mutable curBlock = block
     let traceObjectProps =
         match blTraceFtIdx with
@@ -4062,12 +4280,12 @@ and private compileJsIrNewObjectDirect (ctx: BaselineCtx) (block: int) (mutableL
         let objSlot = allocSlot ctx
         emitStoreSlot ctx curBlock objSlot Reg.RAX
 
-        for (name, value) in props do
+        for (key, value) in props do
             let blocksBefore = if traceObjectProps then ctx.Cfg.Blocks.Count else 0
             let localsBefore = if traceObjectProps then ctx.Locals.Count else 0
             let pendingBefore = if traceObjectProps then pendingFunctions.Count else 0
             let tempsBefore = if traceObjectProps then jsIrTempAllocCounter else 0
-            curBlock <-
+            let valueBlock =
                 match value with
                 | ((ERead(_, Named _, _)) as rhsRead) ->
                     match tryCompileJsIrNamedReadChainViaFallback ctx curBlock rhsRead with
@@ -4075,11 +4293,36 @@ and private compileJsIrNewObjectDirect (ctx: BaselineCtx) (block: int) (mutableL
                     | None -> compileJsIrExprDirect ctx curBlock mutableLocals value
                 | _ ->
                     compileJsIrExprDirect ctx curBlock mutableLocals value
-            curBlock <- compileNamedPropSetFromValueInRax ctx curBlock objSlot name
+            let valTmp = freshJsIrTempName()
+            let valTmpOff = getOrAllocLocal ctx valTmp
+            emitStoreSlot ctx valueBlock valTmpOff Reg.RAX
+            curBlock <-
+                match key with
+                | Named name ->
+                    emitLoadSlot ctx valueBlock Reg.RAX valTmpOff
+                    compileNamedPropSetFromValueInRax ctx valueBlock objSlot name
+                | Computed keyExpr ->
+                    let objTmp = freshJsIrTempName()
+                    let objTmpOff = getOrAllocLocal ctx objTmp
+                    emitLoadSlot ctx valueBlock Reg.RAX objSlot
+                    emitStoreSlot ctx valueBlock objTmpOff Reg.RAX
+                    let (bKey, keyHl) = compileJsIrExprToTempLocal ctx valueBlock mutableLocals keyExpr
+                    compileDynPropSet ctx bKey (HL.Var(src objTmp)) keyHl (HL.Var(src valTmp))
+                | Private pid ->
+                    let objTmp = freshJsIrTempName()
+                    let objTmpOff = getOrAllocLocal ctx objTmp
+                    emitLoadSlot ctx valueBlock Reg.RAX objSlot
+                    emitStoreSlot ctx valueBlock objTmpOff Reg.RAX
+                    compileDynPropSet
+                        ctx
+                        valueBlock
+                        (HL.Var(src objTmp))
+                        (HL.Lit(HL.LFloat(float pid)))
+                        (HL.Var(src valTmp))
             if traceObjectProps then
                 eprintfn "[baseline-jsir-object-prop] ft=%d name=%s shape=%s dBlocks=%d dLocals=%d dPending=%d dTemps=%d"
                     ctx.FtIdx
-                    name
+                    (match key with | Named name -> name | Computed _ -> "[computed]" | Private pid -> sprintf "[#%d]" pid)
                     (Js.Compile.JsIR.Pretty.exprShape 10 value)
                     (ctx.Cfg.Blocks.Count - blocksBefore)
                     (ctx.Locals.Count - localsBefore)
@@ -4893,9 +5136,9 @@ and private compileJsIrFunctionValueWithCapturesDirect (ctx: BaselineCtx) (avail
         if Set.isEmpty availableCaptures then
             []
         else
-            let declared = jsIrCollectDeclaredNames fn.Body
-            let boundInBody = Set.unionMany [paramSet; restSet; declared]
-            collectJsIrClosureCapturesWithInterest availableCaptures boundInBody fn.Body |> Set.toList
+            jsIrCollectFreeVarsOfFunc fn
+            |> Set.intersect availableCaptures
+            |> Set.toList
     let captureNames = captures
 
     let ftIdx = Js.Runtime.FuncTable.allocSlot()
@@ -5158,11 +5401,6 @@ and private compileJsIrMethodCallDirect (ctx: BaselineCtx) (block: int) (mutable
         match target with
         | ERead(_, Named name, _) -> Some name
         | _ -> None
-    match traceName with
-    | Some name when name = "querySelector" || name = "querySelectorAll" || name = "getElementById" ->
-        eprintfn "[baseline-jsir-method-shape] ft=%d func=%s name=%s this=%A target=%A"
-            ctx.FtIdx ctx.FuncName name thisExpr target
-    | _ -> ()
     let traceBlocksBefore = if traceMethodDelta then ctx.Cfg.Blocks.Count else 0
     let traceLocalsBefore = if traceMethodDelta then ctx.Locals.Count else 0
     let callEnd =
@@ -5895,6 +6133,12 @@ and private tryGetFunctionInstallStmtBatchItem (stmt: Js.Compile.JsIR.Stmt) =
         Some(baseExpr, prop, fn)
     | _ -> None
 
+and private tryGetNamedPropWriteStmtBatchItem (stmt: Js.Compile.JsIR.Stmt) =
+    match stmt with
+    | SExpr(EWrite(baseExpr, Named prop, value, _)) ->
+        Some(baseExpr, prop, value)
+    | _ -> None
+
 and private tryGetAssignedFunctionStmtBatchItem (stmt: Js.Compile.JsIR.Stmt) =
     match stmt with
     | SExpr(EAssign(EVar name, EFunction fn)) ->
@@ -5957,10 +6201,20 @@ and private tryMatchStmtBatchAt
                     let installItems = items |> List.map (fun (_, prop, fn) -> prop, fn)
                     Some(FunctionInstallBatch(firstBaseExpr, installItems))
                 | _ ->
-                    match tryScanStmtBatchRun stmtsArr stmtIdx tryGetAssignedFunctionStmtBatchItem (fun _ _ -> true) with
-                    | Some(_ :: _ as items) when items.Length >= 2 ->
-                        Some(AssignedFunctionBatch(items))
+                    match
+                        tryScanStmtBatchRun stmtsArr stmtIdx tryGetNamedPropWriteStmtBatchItem (fun (firstBaseExpr, _, _) (baseExpr, _, _) -> baseExpr = firstBaseExpr)
+                    with
+                    | Some((firstBaseExpr, _, _) :: _ as items) when items.Length >= 2 ->
+                        let writeItems = items |> List.map (fun (_, prop, value) -> prop, value)
+                        Some(NamedPropWriteBatch(firstBaseExpr, writeItems))
                     | _ -> None
+                    |> function
+                        | Some batch -> Some batch
+                        | None ->
+                            match tryScanStmtBatchRun stmtsArr stmtIdx tryGetAssignedFunctionStmtBatchItem (fun _ _ -> true) with
+                            | Some(_ :: _ as items) when items.Length >= 2 ->
+                                Some(AssignedFunctionBatch(items))
+                            | _ -> None
 
 and private tryCompileStmtBatchAt
     (ctx: BaselineCtx)
@@ -5981,6 +6235,9 @@ and private tryCompileStmtBatchAt
         |> Option.map (fun batchEnd -> batchEnd, decls.Length)
     | Some(FunctionInstallBatch(baseExpr, items)) ->
         tryCompileFunctionInstallStmtBatchDirect ctx curBlock baseExpr items
+        |> Option.map (fun batchEnd -> batchEnd, items.Length)
+    | Some(NamedPropWriteBatch(baseExpr, items)) ->
+        tryCompileNamedPropWriteStmtBatchDirect ctx curBlock mutableLocals baseExpr items
         |> Option.map (fun batchEnd -> batchEnd, items.Length)
     | Some(AssignedFunctionBatch(items)) ->
         tryCompileAssignedFunctionStmtBatchDirect ctx curBlock items
@@ -6137,6 +6394,34 @@ and private tryCompileFunctionInstallStmtBatchDirect
                 curBlock <- compileNamedPropSetFromValueInRax ctx curBlock objSlot prop
             Some curBlock
 
+and private tryCompileNamedPropWriteStmtBatchDirect
+    (ctx: BaselineCtx)
+    (block: int)
+    (mutableLocals: Set<string>)
+    (baseExpr: Js.Compile.JsIR.Expr)
+    (items: (string * Js.Compile.JsIR.Expr) list)
+    : int option =
+    if items.Length < 2 then
+        None
+    else
+        match tryCompileJsIrNamedReadChainViaFallback ctx block baseExpr with
+        | None -> None
+        | Some baseBlock ->
+            let objSlot = allocSlot ctx
+            emitStoreSlot ctx baseBlock objSlot Reg.RAX
+            let mutable curBlock = baseBlock
+            for (prop, valueExpr) in items do
+                curBlock <-
+                    match valueExpr with
+                    | ((ERead(_, Named _, _)) as rhsRead) ->
+                        match tryCompileJsIrNamedReadChainViaFallback ctx curBlock rhsRead with
+                        | Some fastBlock -> fastBlock
+                        | None -> compileJsIrExprDirect ctx curBlock mutableLocals valueExpr
+                    | _ ->
+                        compileJsIrExprDirect ctx curBlock mutableLocals valueExpr
+                curBlock <- compileNamedPropSetFromValueInRax ctx curBlock objSlot prop
+            Some curBlock
+
 and private tryCompileAssignedFunctionStmtBatchDirect
     (ctx: BaselineCtx)
     (block: int)
@@ -6254,37 +6539,52 @@ and private compileJsIrWriteToLocalObjectDirect
     (key: Js.Compile.JsIR.PropertyKey)
     (value: Js.Compile.JsIR.Expr)
     : int =
-    let objSlot = getOrAllocLocal ctx objName
+    let objLocalSlot = getOrAllocLocal ctx objName
     let objHl = HL.Var(src objName)
+    let materializeObjSlot (curBlock: int) =
+        if ctx.BoxedVars.Contains(objName) then
+            let objValueSlot = allocSlot ctx
+            emitLoadSlot ctx curBlock Reg.RAX objLocalSlot
+            emitBoxDeref ctx curBlock
+            emitStoreSlot ctx curBlock objValueSlot Reg.RAX
+            curBlock, objValueSlot
+        else
+            curBlock, objLocalSlot
     match key with
     | Named name ->
         match value with
         | EFunction fn ->
             let b1 = compileJsIrFunctionValueDirect ctx block None fn.Name fn
-            compileNamedPropSetFromValueInRax ctx b1 objSlot name
+            let (b2, objSlot) = materializeObjSlot b1
+            compileNamedPropSetFromValueInRax ctx b2 objSlot name
         | ((ERead(_, Named _, _)) as rhsRead) ->
             let b1 =
                 match tryCompileJsIrNamedReadChainViaFallback ctx block rhsRead with
                 | Some fastBlock -> fastBlock
                 | None -> compileJsIrExprDirect ctx block mutableLocals rhsRead
-            compileNamedPropSetFromValueInRax ctx b1 objSlot name
+            let (b2, objSlot) = materializeObjSlot b1
+            compileNamedPropSetFromValueInRax ctx b2 objSlot name
         | _ ->
             let b1 = compileJsIrExprDirect ctx block mutableLocals value
-            compileNamedPropSetFromValueInRax ctx b1 objSlot name
+            let (b2, objSlot) = materializeObjSlot b1
+            compileNamedPropSetFromValueInRax ctx b2 objSlot name
     | Computed(ELiteral(LString name)) ->
         match value with
         | EFunction fn ->
             let b1 = compileJsIrFunctionValueDirect ctx block None fn.Name fn
-            compileNamedPropSetFromValueInRax ctx b1 objSlot name
+            let (b2, objSlot) = materializeObjSlot b1
+            compileNamedPropSetFromValueInRax ctx b2 objSlot name
         | ((ERead(_, Named _, _)) as rhsRead) ->
             let b1 =
                 match tryCompileJsIrNamedReadChainViaFallback ctx block rhsRead with
                 | Some fastBlock -> fastBlock
                 | None -> compileJsIrExprDirect ctx block mutableLocals rhsRead
-            compileNamedPropSetFromValueInRax ctx b1 objSlot name
+            let (b2, objSlot) = materializeObjSlot b1
+            compileNamedPropSetFromValueInRax ctx b2 objSlot name
         | _ ->
             let b1 = compileJsIrExprDirect ctx block mutableLocals value
-            compileNamedPropSetFromValueInRax ctx b1 objSlot name
+            let (b2, objSlot) = materializeObjSlot b1
+            compileNamedPropSetFromValueInRax ctx b2 objSlot name
     | Computed keyExpr ->
         let (b1, keyHl) = compileJsIrExprToTempLocal ctx block mutableLocals keyExpr
         let (b2, valueHl) = compileJsIrExprToTempLocal ctx b1 mutableLocals value
@@ -6303,15 +6603,13 @@ and private tryCompileObjectAliasSequenceVarInitDirect
     | Some initExpr ->
         match tryMatchObjectAliasSequence initExpr with
         | Some(objName, writes) ->
-            let objSlot = getOrAllocLocal ctx objName
             let mutable curBlock = block
             for writeExpr in writes do
                 match writeExpr with
                 | EWrite(EVar _, key, value, _) ->
                     curBlock <- compileJsIrWriteToLocalObjectDirect ctx curBlock mutableLocals objName key value
                 | _ -> ()
-            emitLoadSlot ctx curBlock Reg.RAX objSlot
-            Some curBlock
+            Some (compileExpr ctx curBlock (HL.Var(src objName)))
         | None -> None
     | None -> None
 
@@ -6691,115 +6989,80 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
         emitStmtDelta "try-catch" traceBlocksBefore traceLocalsBefore tracePendingBefore
         joinBlock
     let compileSwitchStmtDirect fromBlock expr (cases: Js.Compile.JsIR.SwitchCase list) =
-        let rec hasSwitchScopedBindingsInStmt (stmt: Js.Compile.JsIR.Stmt) =
-            match stmt with
-            | SVarDecl decls ->
-                decls |> List.exists (fun d -> d.Kind <> BindingKind.Var)
-            | SBlock body
-            | SLabel(_, body) ->
-                body |> List.exists hasSwitchScopedBindingsInStmt
-            | SIf(_, thn, els) ->
-                (thn |> List.exists hasSwitchScopedBindingsInStmt)
-                || (els |> Option.map (List.exists hasSwitchScopedBindingsInStmt) |> Option.defaultValue false)
-            | STry(body, catchClause, finallyBody) ->
-                (body |> List.exists hasSwitchScopedBindingsInStmt)
-                || (catchClause |> Option.map (fun c -> c.Body |> List.exists hasSwitchScopedBindingsInStmt) |> Option.defaultValue false)
-                || (finallyBody |> Option.map (List.exists hasSwitchScopedBindingsInStmt) |> Option.defaultValue false)
-            | SSwitch(_, innerCases) ->
-                innerCases |> List.exists (fun c -> c.Body |> List.exists hasSwitchScopedBindingsInStmt)
-            | SLoop(_, init, _, _, body) ->
-                (init |> Option.map hasSwitchScopedBindingsInStmt |> Option.defaultValue false)
-                || (body |> List.exists hasSwitchScopedBindingsInStmt)
-            | SFunctionDecl _
-            | SWith _
-            | SExportDefault _
-            | SExportNamed _
-            | SExpr _
-            | SReturn _
-            | SThrow _
-            | SBreak _
-            | SContinue _ -> false
+        let (b1, switchHl) = compileJsIrExprToTempLocal ctx fromBlock mutableLocals expr
+        let matchName = freshJsIrTempName()
+        let matchOff = getOrAllocLocal ctx matchName
+        let matchHl = HL.Var(src matchName)
+        let defaultIdx = cases |> List.tryFindIndex (fun (c: Js.Compile.JsIR.SwitchCase) -> c.Test.IsNone)
+        let numCases = List.length cases
+        let noMatchVal = int64 numCases <<< 1 ||| 1L
+        emitMovImm64 ctx b1 Reg.RAX (uint64 noMatchVal)
+        emitStoreSlot ctx b1 matchOff Reg.RAX
 
-        let hasSwitchScopedBindings =
-            cases |> List.exists (fun (c: Js.Compile.JsIR.SwitchCase) -> c.Body |> List.exists hasSwitchScopedBindingsInStmt)
+        let mutable checkBlock = b1
+        for i, case in cases |> List.indexed do
+            match case.Test with
+            | Some testExpr ->
+                let skipSetBlock = jitNewBlock ctx.Cfg
+                let evalTestBlock = jitNewBlock ctx.Cfg
 
-        if hasSwitchScopedBindings then
-            compileExpr ctx fromBlock (jsIrStmtToHL mutableLocals (SSwitch(expr, cases)))
-        else
-            let (b1, switchHl) = compileJsIrExprToTempLocal ctx fromBlock mutableLocals expr
-            let matchName = freshJsIrTempName()
-            let matchOff = getOrAllocLocal ctx matchName
-            let matchHl = HL.Var(src matchName)
-            let defaultIdx = cases |> List.tryFindIndex (fun (c: Js.Compile.JsIR.SwitchCase) -> c.Test.IsNone)
-            let numCases = List.length cases
-            let noMatchVal = int64 numCases <<< 1 ||| 1L
-            emitMovImm64 ctx b1 Reg.RAX (uint64 noMatchVal)
-            emitStoreSlot ctx b1 matchOff Reg.RAX
+                let matchUnset =
+                    compileExpr ctx checkBlock (HL.Op(ICmp(W64, Eq), [matchHl; HL.Const noMatchVal]))
+                emitJsTruthyBranchFromRax ctx matchUnset evalTestBlock skipSetBlock
 
-            let mutable checkBlock = b1
-            for i, case in cases |> List.indexed do
-                match case.Test with
-                | Some testExpr ->
-                    let skipSetBlock = jitNewBlock ctx.Cfg
-                    let evalTestBlock = jitNewBlock ctx.Cfg
+                let (testBlock, testHl) = compileJsIrExprToTempLocal ctx evalTestBlock mutableLocals testExpr
+                let eqBlock = compileExpr ctx testBlock (HL.JsOp(JsStrictEq, [switchHl; testHl]))
+                let setMatchBlock = jitNewBlock ctx.Cfg
+                let nextCheckBlock = jitNewBlock ctx.Cfg
+                emitJsTruthyBranchFromRax ctx eqBlock setMatchBlock nextCheckBlock
 
-                    let matchUnset =
-                        compileExpr ctx checkBlock (HL.Op(ICmp(W64, Eq), [matchHl; HL.Const noMatchVal]))
-                    emitJsTruthyBranchFromRax ctx matchUnset evalTestBlock skipSetBlock
+                emitMovImm64 ctx setMatchBlock Reg.RAX (uint64 (int64 i <<< 1 ||| 1L))
+                emitStoreSlot ctx setMatchBlock matchOff Reg.RAX
+                jitTerm ctx.Cfg setMatchBlock (CJmp nextCheckBlock)
 
-                    let (testBlock, testHl) = compileJsIrExprToTempLocal ctx evalTestBlock mutableLocals testExpr
-                    let eqBlock = compileExpr ctx testBlock (HL.JsOp(JsStrictEq, [switchHl; testHl]))
-                    let setMatchBlock = jitNewBlock ctx.Cfg
-                    let nextCheckBlock = jitNewBlock ctx.Cfg
-                    emitJsTruthyBranchFromRax ctx eqBlock setMatchBlock nextCheckBlock
-
-                    emitMovImm64 ctx setMatchBlock Reg.RAX (uint64 (int64 i <<< 1 ||| 1L))
-                    emitStoreSlot ctx setMatchBlock matchOff Reg.RAX
-                    jitTerm ctx.Cfg setMatchBlock (CJmp nextCheckBlock)
-
-                    jitTerm ctx.Cfg skipSetBlock (CJmp nextCheckBlock)
-                    checkBlock <- nextCheckBlock
-                | None -> ()
-
-            let afterDefaultBlock =
-                match defaultIdx with
-                | Some di ->
-                    let setDefaultBlock = jitNewBlock ctx.Cfg
-                    let nextBlock = jitNewBlock ctx.Cfg
-                    let matchUnset = compileExpr ctx checkBlock (HL.Op(ICmp(W64, Eq), [matchHl; HL.Const noMatchVal]))
-                    emitJsTruthyBranchFromRax ctx matchUnset setDefaultBlock nextBlock
-                    emitMovImm64 ctx setDefaultBlock Reg.RAX (uint64 (int64 di <<< 1 ||| 1L))
-                    emitStoreSlot ctx setDefaultBlock matchOff Reg.RAX
-                    jitTerm ctx.Cfg setDefaultBlock (CJmp nextBlock)
-                    nextBlock
-                | None -> checkBlock
-
-            let breakBlock = jitNewBlock ctx.Cfg
-            let pushedPendingLabel = ctx.PendingLabel
-            match pushedPendingLabel with
-            | Some label ->
-                ctx.LabelTargets.Push((label, (None, breakBlock)))
-                ctx.PendingLabel <- None
+                jitTerm ctx.Cfg skipSetBlock (CJmp nextCheckBlock)
+                checkBlock <- nextCheckBlock
             | None -> ()
-            ctx.BlockStack.Push(breakBlock)
 
-            let mutable phaseBlock = afterDefaultBlock
-            for i, case in cases |> List.indexed do
-                let execBlock = jitNewBlock ctx.Cfg
-                let nextBlock = if i = numCases - 1 then breakBlock else jitNewBlock ctx.Cfg
-                let leBlock = compileExpr ctx phaseBlock (HL.Op(ICmp(W64, Le), [matchHl; HL.Const(int64 i <<< 1 ||| 1L)]))
-                emitJsTruthyBranchFromRax ctx leBlock execBlock nextBlock
-                let execEnd = compileJsIrStmtListDirect ctx execBlock mutableLocals case.Body
-                if ctx.Cfg.Blocks.[execEnd].Term.IsNone then
-                    jitTerm ctx.Cfg execEnd (CJmp nextBlock)
-                phaseBlock <- nextBlock
+        let afterDefaultBlock =
+            match defaultIdx with
+            | Some di ->
+                let setDefaultBlock = jitNewBlock ctx.Cfg
+                let nextBlock = jitNewBlock ctx.Cfg
+                let matchUnset = compileExpr ctx checkBlock (HL.Op(ICmp(W64, Eq), [matchHl; HL.Const noMatchVal]))
+                emitJsTruthyBranchFromRax ctx matchUnset setDefaultBlock nextBlock
+                emitMovImm64 ctx setDefaultBlock Reg.RAX (uint64 (int64 di <<< 1 ||| 1L))
+                emitStoreSlot ctx setDefaultBlock matchOff Reg.RAX
+                jitTerm ctx.Cfg setDefaultBlock (CJmp nextBlock)
+                nextBlock
+            | None -> checkBlock
 
-            ctx.BlockStack.Pop() |> ignore
-            match pushedPendingLabel with
-            | Some _ -> ctx.LabelTargets.Pop() |> ignore
-            | None -> ()
-            emitMovImm64 ctx breakBlock Reg.RAX tagUndefined
-            breakBlock
+        let breakBlock = jitNewBlock ctx.Cfg
+        let pushedPendingLabel = ctx.PendingLabel
+        match pushedPendingLabel with
+        | Some label ->
+            ctx.LabelTargets.Push((label, (None, breakBlock)))
+            ctx.PendingLabel <- None
+        | None -> ()
+        ctx.BlockStack.Push(breakBlock)
+
+        let mutable phaseBlock = afterDefaultBlock
+        for i, case in cases |> List.indexed do
+            let execBlock = jitNewBlock ctx.Cfg
+            let nextBlock = if i = numCases - 1 then breakBlock else jitNewBlock ctx.Cfg
+            let leBlock = compileExpr ctx phaseBlock (HL.Op(ICmp(W64, Le), [matchHl; HL.Const(int64 i <<< 1 ||| 1L)]))
+            emitJsTruthyBranchFromRax ctx leBlock execBlock nextBlock
+            let execEnd = compileJsIrStmtListDirect ctx execBlock mutableLocals case.Body
+            if ctx.Cfg.Blocks.[execEnd].Term.IsNone then
+                jitTerm ctx.Cfg execEnd (CJmp nextBlock)
+            phaseBlock <- nextBlock
+
+        ctx.BlockStack.Pop() |> ignore
+        match pushedPendingLabel with
+        | Some _ -> ctx.LabelTargets.Pop() |> ignore
+        | None -> ()
+        emitMovImm64 ctx breakBlock Reg.RAX tagUndefined
+        breakBlock
     let compileForInOrOfLoopStmtDirect fromBlock loopKind init cond body =
         let tryGetLoopVarName =
             match init with
@@ -6871,7 +7134,7 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
             emitMovImm64 ctx breakBlock Reg.RAX tagUndefined
             breakBlock
         | _ ->
-            compileExpr ctx fromBlock (jsIrStmtToHL mutableLocals (SLoop(loopKind, init, cond, None, body)))
+            unsupportedJsIr "loops are not yet supported in baseline direct JsIR path: kind=%A init=%A cond=%A step=%A bodyLen=%d" loopKind init cond None body.Length
     let compileGeneralLoopStmtDirect fromBlock loopKind init cond step body =
         let mutable loopBlock = fromBlock
         match init with
@@ -7101,6 +7364,20 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
             ctx.LabelTargets.Pop() |> ignore
             emitMovImm64 ctx breakBlock Reg.RAX tagUndefined
             breakBlock
+    let reserveUninitializedVar name =
+        let off = getOrAllocLocal ctx name
+        if ctx.BoxedVars.Contains(name) || ctx.NeedsBoxing.Contains(name) then
+            emitMovImm64 ctx curBlock Reg.RAX tagUndefined
+            ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
+            if ctx.BoxedVars.Contains(name) then
+                emitBoxWrite ctx curBlock off
+            else
+                emitStoreSlot ctx curBlock off Reg.RAX
+                if ctx.NeedsBoxing.Contains(name) && not (ctx.BoxedVars.Contains(name)) then
+                    emitBoxVar ctx curBlock off
+                    ctx.BoxedVars.Add(name) |> ignore
+        else
+            ctx.ImplicitUndefinedLocals.Add(name) |> ignore
     let mutable stmtIdx = 0
     while stmtIdx < stmtsArr.Length do
         let stmt = stmtsArr.[stmtIdx]
@@ -7147,12 +7424,16 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
                         | SVarDecl [decl] -> Some decl
                         | _ -> None)
                 if singletonDecls.Length = body.Length && body.Length >= 2 then
-                    match tryCompileCtorVarInitBatchDirect ctx curBlock mutableLocals singletonDecls with
-                    | Some batchEnd -> curBlock <- batchEnd
-                    | None ->
-                        match tryCompilePlainCallVarInitBatchDirect ctx curBlock mutableLocals singletonDecls with
+                    if singletonDecls |> List.forall (fun decl -> decl.Value.IsNone) then
+                        for decl in singletonDecls do
+                            reserveUninitializedVar decl.Name
+                    else
+                        match tryCompileCtorVarInitBatchDirect ctx curBlock mutableLocals singletonDecls with
                         | Some batchEnd -> curBlock <- batchEnd
-                        | None -> curBlock <- compileJsIrStmtListDirect ctx curBlock mutableLocals body
+                        | None ->
+                            match tryCompilePlainCallVarInitBatchDirect ctx curBlock mutableLocals singletonDecls with
+                            | Some batchEnd -> curBlock <- batchEnd
+                            | None -> curBlock <- compileJsIrStmtListDirect ctx curBlock mutableLocals body
                 else
                     curBlock <- compileJsIrStmtListDirect ctx curBlock mutableLocals body
         | false, SLabel(label, body) ->
@@ -7194,26 +7475,34 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
                     curBlock <- batchEnd
                 | None ->
                     for decl in decls do
-                        let b1 =
-                            match tryCompileObjectAliasSequenceVarInitDirect ctx curBlock mutableLocals decl with
-                            | Some aliasEnd -> aliasEnd
-                            | None ->
-                                match decl.Value with
-                                | Some initExpr -> compileJsIrExprDirect ctx curBlock mutableLocals initExpr
-                                | None ->
-                                    emitMovImm64 ctx curBlock Reg.RAX tagUndefined
-                                    curBlock
                         let name = decl.Name
-                        ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
                         let off = getOrAllocLocal ctx name
-                        if ctx.BoxedVars.Contains(name) then
-                            emitBoxWrite ctx b1 off
-                        else
-                            emitStoreSlot ctx b1 off Reg.RAX
-                            if ctx.NeedsBoxing.Contains(name) && not (ctx.BoxedVars.Contains(name)) then
-                                emitBoxVar ctx b1 off
-                                ctx.BoxedVars.Add(name) |> ignore
-                        curBlock <- b1
+                        match tryCompileObjectAliasSequenceVarInitDirect ctx curBlock mutableLocals decl with
+                        | Some aliasEnd ->
+                            ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
+                            if ctx.BoxedVars.Contains(name) then
+                                emitBoxWrite ctx aliasEnd off
+                            else
+                                emitStoreSlot ctx aliasEnd off Reg.RAX
+                                if ctx.NeedsBoxing.Contains(name) && not (ctx.BoxedVars.Contains(name)) then
+                                    emitBoxVar ctx aliasEnd off
+                                    ctx.BoxedVars.Add(name) |> ignore
+                            curBlock <- aliasEnd
+                        | None ->
+                            match decl.Value with
+                            | Some initExpr ->
+                                let b1 = compileJsIrExprDirect ctx curBlock mutableLocals initExpr
+                                ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
+                                if ctx.BoxedVars.Contains(name) then
+                                    emitBoxWrite ctx b1 off
+                                else
+                                    emitStoreSlot ctx b1 off Reg.RAX
+                                    if ctx.NeedsBoxing.Contains(name) && not (ctx.BoxedVars.Contains(name)) then
+                                        emitBoxVar ctx b1 off
+                                        ctx.BoxedVars.Add(name) |> ignore
+                                curBlock <- b1
+                            | None ->
+                                reserveUninitializedVar name
         | false, SFunctionDecl(name, fn) when fn.Name.IsNone || fn.Name = Some name ->
             let availableCaptures =
                 match cachedFunctionDeclCaptures with
@@ -7224,18 +7513,14 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
                     captures
             curBlock <- compileJsIrFunctionValueWithCapturesDirect ctx availableCaptures curBlock (Some name) (Some name) fn
         | false, SFunctionDecl(name, fn) ->
-            cachedFunctionDeclCaptures <- None
-            let b1 = compileExpr ctx curBlock (jsIrFuncToHL mutableLocals fn)
-            ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
-            let off = getOrAllocLocal ctx name
-            if ctx.BoxedVars.Contains(name) then
-                emitBoxWrite ctx b1 off
-            else
-                emitStoreSlot ctx b1 off Reg.RAX
-                if ctx.NeedsBoxing.Contains(name) && not (ctx.BoxedVars.Contains(name)) then
-                    emitBoxVar ctx b1 off
-                    ctx.BoxedVars.Add(name) |> ignore
-            curBlock <- b1
+            let availableCaptures =
+                match cachedFunctionDeclCaptures with
+                | Some captures -> captures
+                | None ->
+                    let captures = getAvailableCapturesSet ctx
+                    cachedFunctionDeclCaptures <- Some captures
+                    captures
+            curBlock <- compileJsIrFunctionValueWithCapturesDirect ctx availableCaptures curBlock (Some name) fn.Name fn
         | false, SReturn value ->
             cachedFunctionDeclCaptures <- None
             curBlock <-
@@ -7280,15 +7565,6 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
         | false, STry(body, Some catchClause, Some finallyBody) ->
             cachedFunctionDeclCaptures <- None
             curBlock <- compileTryCatchFinallyStmtDirect curBlock body catchClause finallyBody
-        | false, STry(body, catchClause, finallyBody) ->
-            cachedFunctionDeclCaptures <- None
-            let catches =
-                catchClause
-                |> Option.map (fun c ->
-                    let ids = c.Binding |> Option.map (fun b -> [src b]) |> Option.defaultValue []
-                    [0, ids, jsIrStmtListToHL mutableLocals c.Body])
-                |> Option.defaultValue []
-            curBlock <- compileExpr ctx curBlock (HL.Try(jsIrStmtListToHL mutableLocals body, catches, finallyBody |> Option.map (jsIrStmtListToHL mutableLocals)))
         | false, SThrow expr ->
             cachedFunctionDeclCaptures <- None
             curBlock <- compileJsIrExprDirect ctx curBlock mutableLocals expr
@@ -7310,7 +7586,7 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
                     jitTerm ctx.Cfg curBlock (CJmp breakTarget)
                     curBlock <- jitNewBlock ctx.Cfg
                 | None ->
-                    curBlock <- compileExpr ctx curBlock (jsIrStmtToHL mutableLocals stmt)
+                    unsupportedJsIr "unknown labeled break in baseline direct JsIR path: %s" label
             | _ -> ()
         | false, SContinue None ->
             cachedFunctionDeclCaptures <- None
@@ -7329,7 +7605,7 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
                     jitTerm ctx.Cfg curBlock (CJmp continueTarget)
                     curBlock <- jitNewBlock ctx.Cfg
                 | _ ->
-                    curBlock <- compileExpr ctx curBlock (jsIrStmtToHL mutableLocals stmt)
+                    unsupportedJsIr "unknown labeled continue in baseline direct JsIR path: %s" label
             | _ -> ()
         | false, SBlock body ->
             cachedFunctionDeclCaptures <- None
@@ -7349,7 +7625,12 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
         | false, SLoop _
         | false, SWith _ ->
             cachedFunctionDeclCaptures <- None
-            curBlock <- compileExpr ctx curBlock (jsIrStmtToHL mutableLocals stmt)
+            match stmt with
+            | SWith _ ->
+                unsupportedJsIr "with is not yet supported in baseline direct JsIR path"
+            | SLoop(kind, init, cond, step, body) ->
+                unsupportedJsIr "loops are not yet supported in baseline direct JsIR path: kind=%A init=%A cond=%A step=%A bodyLen=%d" kind init cond step body.Length
+            | _ -> failwith "unreachable"
         | false, SExportDefault _ ->
             cachedFunctionDeclCaptures <- None
             match stmt with
@@ -7358,9 +7639,6 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
         | false, SExportNamed _ ->
             cachedFunctionDeclCaptures <- None
             emitMovImm64 ctx curBlock Reg.RAX tagUndefined
-        | false, _ ->
-            cachedFunctionDeclCaptures <- None
-            curBlock <- compileExpr ctx curBlock (jsIrStmtToHL mutableLocals stmt)
         if traceFineThisStmt then
             emitFineStmtPost stmtIdx fineBeforeBlocks fineBeforeLocals fineBeforePending fineBeforeTemps
         stmtIdx <- stmtIdx + advance
@@ -7368,11 +7646,7 @@ and private compileJsIrStmtListDirect (ctx: BaselineCtx) (block: int) (mutableLo
 
 and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals: Set<string>) (expr: Js.Compile.JsIR.Expr) : int =
     let compileFallback reason =
-        match blTraceFtIdx with
-        | Some traceFtIdx when traceFtIdx = ctx.FtIdx ->
-            eprintfn "[baseline-jsir-fallback] ft=%d reason=%s expr=%s"
-                ctx.FtIdx reason (Js.Compile.JsIR.Pretty.exprShape 4 expr)
-        | _ -> ()
+        guardJsIrDirectFallback ctx "expr" reason (Js.Compile.JsIR.Pretty.exprShape 4 expr)
         compileExpr ctx block (jsIrExprToHL mutableLocals expr)
     let tryLiteralTruthy lit =
         match lit with
@@ -7502,17 +7776,7 @@ and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals
     | EArray items ->
         compileJsIrNewArrayDirect ctx block mutableLocals items
     | EObject props ->
-        let allNamed = props |> List.forall (fun (k, _) -> match k with | Named _ -> true | _ -> false)
-        if allNamed then
-            let namedProps =
-                props
-                |> List.map (fun (k, v) ->
-                    match k with
-                    | Named name -> (name, v)
-                    | _ -> failwith "guarded above")
-            compileJsIrNewObjectDirect ctx block mutableLocals namedProps
-        else
-            compileFallback "object-non-named"
+        compileJsIrNewObjectDirect ctx block mutableLocals props
     | EFunction fn ->
         compileJsIrFunctionValueDirect ctx block None fn.Name fn
     | EVar name ->
@@ -7563,26 +7827,22 @@ and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals
         let (b1, objHl) = compileJsIrExprToTempLocal ctx block mutableLocals baseExpr
         compileDynPropGet ctx b1 objHl (HL.Lit(HL.LFloat(float pid)))
     | EWrite(baseExpr, Named name, EFunction fn, _) ->
-        let b1 =
-            match tryCompileJsIrNamedReadChainViaFallback ctx block baseExpr with
-            | Some fastBlock -> fastBlock
-            | None -> compileJsIrExprDirect ctx block mutableLocals baseExpr
-        let objSlot = allocSlot ctx
-        emitStoreSlot ctx b1 objSlot Reg.RAX
+        let (b1, objHl) = compileJsIrExprToTempLocal ctx block mutableLocals baseExpr
         let b2 = compileJsIrFunctionValueDirect ctx b1 None fn.Name fn
-        compileNamedPropSetFromValueInRax ctx b2 objSlot name
+        let fnTmp = freshJsIrTempName()
+        let fnOff = getOrAllocLocal ctx fnTmp
+        emitStoreSlot ctx b2 fnOff Reg.RAX
+        compilePropSet ctx b2 objHl name (HL.Var(src fnTmp))
     | EWrite(baseExpr, Named name, ((ERead(_, Named _, _)) as rhsRead), _) ->
-        let b1 =
-            match tryCompileJsIrNamedReadChainViaFallback ctx block baseExpr with
-            | Some fastBlock -> fastBlock
-            | None -> compileJsIrExprDirect ctx block mutableLocals baseExpr
-        let objSlot = allocSlot ctx
-        emitStoreSlot ctx b1 objSlot Reg.RAX
+        let (b1, objHl) = compileJsIrExprToTempLocal ctx block mutableLocals baseExpr
         let b2 =
             match tryCompileJsIrNamedReadChainViaFallback ctx b1 rhsRead with
             | Some fastBlock -> fastBlock
             | None -> compileJsIrExprDirect ctx b1 mutableLocals rhsRead
-        compileNamedPropSetFromValueInRax ctx b2 objSlot name
+        let valueTmp = freshJsIrTempName()
+        let valueOff = getOrAllocLocal ctx valueTmp
+        emitStoreSlot ctx b2 valueOff Reg.RAX
+        compilePropSet ctx b2 objHl name (HL.Var(src valueTmp))
     | EWrite(baseExpr, Named name, value, _) ->
         let (b1, objHl) = compileJsIrExprToTempLocal ctx block mutableLocals baseExpr
         let (b2, valueHl) = compileJsIrExprToTempLocal ctx b1 mutableLocals value
@@ -7612,7 +7872,7 @@ and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals
             emit ctx b1 (x64And Reg.RCX Reg.RDX)
             emit ctx b1 (X64.addRegReg Reg.RCX Reg.R14)
             emitPop ctx b1 Reg.RAX
-            emit ctx b1 (movMemReg Reg.RCX Reg.RAX)
+            emit ctx b1 (movMemDisp32Reg Reg.RCX 8 Reg.RAX)
             b1
         | false, _ ->
             ctx.ImplicitUndefinedLocals.Remove(name) |> ignore
@@ -7674,6 +7934,18 @@ and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals
     | ETypeOf inner ->
         let (b1, innerHl) = compileJsIrExprToTempLocal ctx block mutableLocals inner
         compileExpr ctx b1 (HL.JsOp(JsTypeOf, [innerHl]))
+    | EAwait inner ->
+        let (b1, innerHl) = compileJsIrExprToTempLocal ctx block mutableLocals inner
+        compileExpr ctx b1 (HL.Await(innerHl, src "__asyncPromise"))
+    | EYield inner ->
+        let (b1, innerHl) =
+            match inner with
+            | Some value ->
+                let (b1, valueHl) = compileJsIrExprToTempLocal ctx block mutableLocals value
+                b1, valueHl
+            | None ->
+                block, HL.Lit HL.LUndefined
+        compileExpr ctx b1 (HL.Yield(innerHl, src "__generatorState"))
     | EInstanceOf(a, b) ->
         let (b1, aHl) = compileJsIrExprToTempLocal ctx block mutableLocals a
         let (b2, bHl) = compileJsIrExprToTempLocal ctx b1 mutableLocals b
@@ -7804,36 +8076,34 @@ and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals
                     | _ -> failwith "unreachable"
                 compileDirectEquality jsOp a b
         | _ ->
-            if jsIrExprContainsTypeOf a || jsIrExprContainsTypeOf b then
-                compileFallback "binary-typeof"
-            else
-                let (b1, aHl) = compileJsIrExprToTempLocal ctx block mutableLocals a
-                let (b2, bHl) = compileJsIrExprToTempLocal ctx b1 mutableLocals b
-                match op with
-                | Js.Lang.Ast.BinOp.Add -> compileExpr ctx b2 (HL.JsOp(JsAdd, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Sub -> compileExpr ctx b2 (HL.JsOp(JsSub, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Mul -> compileExpr ctx b2 (HL.JsOp(JsMul, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Div -> compileExpr ctx b2 (HL.JsOp(JsDiv, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Mod -> compileExpr ctx b2 (HL.JsOp(JsMod, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Lt -> compileExpr ctx b2 (HL.JsOp(JsLt, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Le -> compileExpr ctx b2 (HL.JsOp(JsLe, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Gt -> compileExpr ctx b2 (HL.JsOp(JsGt, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Ge -> compileExpr ctx b2 (HL.JsOp(JsGe, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.BitAnd -> compileExpr ctx b2 (HL.Builtin("js_bitand", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.BitOr -> compileExpr ctx b2 (HL.Builtin("js_bitor", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.BitXor -> compileExpr ctx b2 (HL.Builtin("js_bitxor", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Shl -> compileExpr ctx b2 (HL.Builtin("js_shl", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Shr -> compileExpr ctx b2 (HL.Builtin("js_shr", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.UShr -> compileExpr ctx b2 (HL.Builtin("js_ushr", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.And -> compileExpr ctx b2 (HL.JsOp(JsAnd, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.Or -> compileExpr ctx b2 (HL.JsOp(JsOr, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.NullCoalesce -> compileExpr ctx b2 (HL.JsOp(JsNullCoalesce, [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.In -> compileExpr ctx b2 (HL.Builtin("js_in", [aHl; bHl]))
-                | Js.Lang.Ast.BinOp.InstanceOf -> compileExpr ctx b2 (HL.Builtin("js_instanceof", [aHl; bHl]))
-                | _ ->
-                    compileFallback (sprintf "binary-%A" op)
+            let (b1, aHl) = compileJsIrExprToTempLocal ctx block mutableLocals a
+            let (b2, bHl) = compileJsIrExprToTempLocal ctx b1 mutableLocals b
+            match op with
+            | Js.Lang.Ast.BinOp.Add -> compileExpr ctx b2 (HL.JsOp(JsAdd, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Sub -> compileExpr ctx b2 (HL.JsOp(JsSub, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Mul -> compileExpr ctx b2 (HL.JsOp(JsMul, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Div -> compileExpr ctx b2 (HL.JsOp(JsDiv, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Mod -> compileExpr ctx b2 (HL.JsOp(JsMod, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Exp -> compileExpr ctx b2 (HL.Builtin("math_pow", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Lt -> compileExpr ctx b2 (HL.JsOp(JsLt, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Le -> compileExpr ctx b2 (HL.JsOp(JsLe, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Gt -> compileExpr ctx b2 (HL.JsOp(JsGt, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Ge -> compileExpr ctx b2 (HL.JsOp(JsGe, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.BitAnd -> compileExpr ctx b2 (HL.Builtin("js_bitand", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.BitOr -> compileExpr ctx b2 (HL.Builtin("js_bitor", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.BitXor -> compileExpr ctx b2 (HL.Builtin("js_bitxor", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Shl -> compileExpr ctx b2 (HL.Builtin("js_shl", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Shr -> compileExpr ctx b2 (HL.Builtin("js_shr", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.UShr -> compileExpr ctx b2 (HL.Builtin("js_ushr", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.And -> compileExpr ctx b2 (HL.JsOp(JsAnd, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.Or -> compileExpr ctx b2 (HL.JsOp(JsOr, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.NullCoalesce -> compileExpr ctx b2 (HL.JsOp(JsNullCoalesce, [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.In -> compileExpr ctx b2 (HL.Builtin("js_in", [aHl; bHl]))
+            | Js.Lang.Ast.BinOp.InstanceOf -> compileExpr ctx b2 (HL.Builtin("js_instanceof", [aHl; bHl]))
+            | _ ->
+                compileFallback (sprintf "binary-%A" op)
     | _ ->
-        compileFallback "expr-default"
+        unsupportedJsIr "unsupported JsIR expression in baseline direct path: %s" (Js.Compile.JsIR.Pretty.exprShape 3 expr)
 
 // ============================================================================
 // Top-level compilation
@@ -7866,6 +8136,7 @@ let private createCtx (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcName: str
         DebugThrowSeq = 0
         PendingLabel = None
         VisibleCaptureCandidates = None
+        AvailableCapturesCache = ref None
     }
 
 /// Compile a single function body for baseline JIT
@@ -7886,8 +8157,8 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     for i in 0..captureNames.Length-1 do
         captures.[captureNames.[i]] <- i
 
-    let ctx = createCtx cfg builtins funcName false initialStackOffset captures (parms |> List.map identName) (rest |> Option.map identName)
-    let ctx = { ctx with FtIdx = ftIdx }
+    let mutable ctx = createCtx cfg builtins funcName false initialStackOffset captures (parms |> List.map identName) (rest |> Option.map identName)
+    ctx <- { ctx with FtIdx = ftIdx }
     let usesJsIrParamConvention =
         match body with
         | PendingJsIR _ -> true
@@ -7933,15 +8204,10 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
             if paramSet.Contains(capName) then
                 ctx.BoxedVars.Add(capName) |> ignore
     | PendingJsIR(stmts, bodyMutableOpt) ->
-        let declared = jsIrCollectDeclaredNames stmts
-        let interesting = Set.union paramSet declared
-        let boundInBody = interesting
-        let allCaptures = collectJsIrClosureCapturesWithInterest interesting boundInBody stmts
-        mark (sprintf "collect-captures-jsir count=%d" allCaptures.Count)
-        for capName in allCaptures do
-            ctx.NeedsBoxing.Add(capName) |> ignore
-            if paramSet.Contains(capName) then
-                ctx.BoxedVars.Add(capName) |> ignore
+        // JsIR closure creation already boxes captured locals/parameters on demand.
+        // Avoid a full-body upfront capture walk here; on giant deferred roots that
+        // scan dominates lazy startup and duplicates work done at function creation.
+        mark "collect-captures-jsir skipped"
 
     // Exn chain slot is at InitialStackOffset
     let exnSlot = initialStackOffset
@@ -7993,6 +8259,7 @@ let private compileFunction (cfg: BLJitCfg) (builtins: BuiltinRegistry) (funcNam
     // Save exception chain
     emitLoadCtx ctx funcEntryBlock Reg.RDX exnChainOffset
     emitStoreSlot ctx funcEntryBlock exnSlot Reg.RDX
+    emitStoreCurrentBaselineFtIdx ctx funcEntryBlock ftIdx
 
     // Load parameters from JsCall frame into local slots.
     // [RBP+16] = thisArg
@@ -8361,6 +8628,7 @@ let compileProgramMainOnly (builtins: BuiltinRegistry) (prog: HL.Module) : byte[
             emitStoreSlot mainCtx mainEntryBlock off Reg.RAX
     emitLoadCtx mainCtx mainEntryBlock Reg.RDX exnChainOffset
     emitStoreSlot mainCtx mainEntryBlock mainInitialStackOffset Reg.RDX
+    emitStoreCurrentBaselineFtIdx mainCtx mainEntryBlock -1
     jitTerm cfg mainEntryBlock (CJmp mainBodyStartBlock)
 
     for i = 0 to cfg.Blocks.Count - 1 do
@@ -8572,13 +8840,11 @@ let compilePendingFunctionsOnly (builtins: BuiltinRegistry) (funcs: PendingFunct
     for f in funcs do
         pendingFunctions.Add(f)
         let (name, ftIdx, parms, rest, body, captures) = f
-        let tierUpBody =
-            match body with
-            | PendingHL hlBody -> hlBody
-            | PendingJsIR(stmts, mutableLocalsOpt) ->
-                let mutableLocals = mutableLocalsOpt |> Option.defaultWith (fun () -> jsIrCollectMutableLocals stmts)
-                jsIrStmtListToHL mutableLocals stmts
-        storeBodyForTierUp ftIdx name parms rest tierUpBody captures
+        match body with
+        | PendingHL hlBody ->
+            storeBodyForTierUp ftIdx name parms rest hlBody captures
+        | PendingJsIR(stmts, mutableLocalsOpt) ->
+            storeJsIrBodyForTierUp ftIdx name parms rest stmts mutableLocalsOpt captures
     mark (sprintf "seed-pending roots=%d" pendingFunctions.Count)
     let rootCount = pendingFunctions.Count
 

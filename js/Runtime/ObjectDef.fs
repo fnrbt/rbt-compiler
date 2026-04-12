@@ -556,9 +556,15 @@ let applyDefinePropertyDirect (targetBits: int64) (keyBits: int64) (descBits: in
         let getterIsCallable = JsValue.FromBits(int32 getterBits).IsFunction
         let setterIsCallable = JsValue.FromBits(int32 setterBits).IsFunction
         if hasGetterValue && not getterIsCallable then
-            raise (System.Exception("TypeError: Getter must be a function"))
+            let getterText =
+                try JsValue.FromBits(int32 getterBits).ToString()
+                with _ -> sprintf "bits=%d" getterBits
+            raise (System.Exception(sprintf "TypeError: Getter must be a function (prop=%s getter=%s bits=%d desc=%d)" name getterText getterBits descBits))
         if hasSetterValue && not setterIsCallable then
-            raise (System.Exception("TypeError: Setter must be a function"))
+            let setterText =
+                try JsValue.FromBits(int32 setterBits).ToString()
+                with _ -> sprintf "bits=%d" setterBits
+            raise (System.Exception(sprintf "TypeError: Setter must be a function (prop=%s setter=%s bits=%d desc=%d)" name setterText setterBits descBits))
         let hasGetter = hasGetterValue && getterIsCallable
         let hasSetter = hasSetterValue && setterIsCallable
         let writable = flagValue writableBits
@@ -2996,18 +3002,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let promiseProto = NetRuntime.getGlobalProperty "_PromProto"
     let promResBits = NetRuntime.getGlobalProperty "_promRes"
     let promRejBits = NetRuntime.getGlobalProperty "_promRej"
-    let tryGetRuntimeThrowBits (ex: exn) =
-        let ty = ex.GetType()
-        let fullName = ty.FullName
-        if fullName = "Js.Compile.BaselineRuntimeExec+RuntimeThrow" then
-            let data0 = ty.GetProperty("Data0")
-            if obj.ReferenceEquals(data0, null) then None
-            else
-                match data0.GetValue(ex, [||]) with
-                | :? int64 as bits -> Some bits
-                | _ -> None
-        else
-            None
     ignore (
         defineMethodProperty jit promiseProto "then" PropertyFlags.method_ (fun selfBits args ->
             let onFulfilledBits = if args.Length > 0 then args.[0] else int64 jsUndefined
@@ -3038,9 +3032,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                                 let mapped = invokeMethod jit onFulfilledBits (int64 jsUndefined) [| valueBits |]
                                 invokeMethod jit promResBits (int64 jsUndefined) [| childBits; mapped |]
                             with ex ->
-                                match tryGetRuntimeThrowBits ex with
-                                | Some thrownBits -> invokeMethod jit promRejBits (int64 jsUndefined) [| childBits; thrownBits |]
-                                | None -> reraise()
+                                raise ex
                         else
                             invokeMethod jit promResBits (int64 jsUndefined) [| childBits; valueBits |])
                 let enqueueBits = NetRuntime.getGlobalProperty "__microtaskEnqueue"
@@ -3054,9 +3046,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                                 let mapped = invokeMethod jit onRejectedBits (int64 jsUndefined) [| reasonBits |]
                                 invokeMethod jit promResBits (int64 jsUndefined) [| childBits; mapped |]
                             with ex ->
-                                match tryGetRuntimeThrowBits ex with
-                                | Some thrownBits -> invokeMethod jit promRejBits (int64 jsUndefined) [| childBits; thrownBits |]
-                                | None -> reraise()
+                                raise ex
                         else
                             invokeMethod jit promRejBits (int64 jsUndefined) [| childBits; reasonBits |])
                 let enqueueBits = NetRuntime.getGlobalProperty "__microtaskEnqueue"

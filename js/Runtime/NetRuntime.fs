@@ -9,6 +9,21 @@ open Js.Runtime.Heap
 open Js.Runtime.Context
 
 let private propertyHashToName = Collections.Generic.Dictionary<int64, string>()
+
+let private descriptorNameMatches (expectedName: string) (nameHash: int64) (rawNameBits: int32) : bool =
+    if rawNameBits <> 0
+       && Js.Value.Tagged.isHeap rawNameBits
+       && Js.Value.Tagged.readHeapTagVal rawNameBits = HeapTag.String then
+        try
+            let actualName = Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits))
+            actualName = expectedName
+        with _ ->
+            false
+    else
+        match propertyHashToName.TryGetValue nameHash with
+        | true, knownName -> knownName = expectedName
+        | _ -> false
+
 let private hiddenCarrierByObjectBits = Collections.Generic.Dictionary<int64, int64>()
 let mutable private activeBaselineScopeId = -1
 let mutable private activeBaselineStmtIdx = -1
@@ -139,7 +154,7 @@ let private syncHeapFromContext () =
 let private syncAllocPtrToContext () =
     Marshal.WriteInt64(Context.contextPtr, int64 (Heap.get().FreePtr()))
 
-let private setPropertyNativeCore (initialObjPtr: nativeint) (hash: int64) (nameStr: int32) (value: int32) : unit =
+let private setPropertyNativeCore (initialObjPtr: nativeint) (propertyName: string) (hash: int64) (nameStr: int32) (value: int32) : unit =
     let ctx = Js.Runtime.Context.contextPtr
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
     let maxPB = MaxPropsPerBlock
@@ -199,7 +214,8 @@ let private setPropertyNativeCore (initialObjPtr: nativeint) (hash: int64) (name
             bj <- 0
         let pdAddr = propDescAddr blkAddr bj
         let h = Marshal.ReadInt64(pdAddr)
-        if h = hash then
+        let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
+        if h = hash && descriptorNameMatches propertyName h rawNameBits then
             let rawSlotAndFlags = Marshal.ReadInt32(pdAddr + 8n)
             let rawFlags = (rawSlotAndFlags >>> 16) &&& 0xFF
             let writable =
@@ -288,7 +304,7 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
     let hash = Js.Runtime.Builtins.hashPropertyName propertyName
     propertyHashToName.[hash] <- propertyName
     let nameStr = heap.AllocPermanentStringValue(propertyName).Bits
-    setPropertyNativeCore objPtr hash nameStr value
+    setPropertyNativeCore objPtr propertyName hash nameStr value
 
 /// Set a property on globalThis (called from F# during prelude setup)
 /// Uses native shape table directly so JIT IC can find the properties.
@@ -323,7 +339,8 @@ let private getPropertyNative (objPtr: nativeint) (propertyName: string) : int64
             bj <- 0
         let pdAddr = blkAddr + shapeHeaderSize + nativeint (bj * int propDescSize)
         let h = Marshal.ReadInt64(pdAddr)
-        if h = hash then
+        let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
+        if h = hash && descriptorNameMatches propertyName h rawNameBits then
             let si = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
             value <- int64 (Marshal.ReadInt32(objPtr + nativeint (8 + si * 4)))
             found <- true
@@ -1606,7 +1623,7 @@ let setNamedPropertySafe (objBits: int64) (name: string) (value: int64) : unit =
             let liveObjBits = rooted[0]
             let liveValue = int32 rooted[1]
             match resolveOrdinaryObject liveObjBits with
-            | Some objPtr -> setPropertyNativeCore objPtr hash nameStr liveValue
+            | Some objPtr -> setPropertyNativeCore objPtr name hash nameStr liveValue
             | None ->
                 let bits = int32 liveObjBits
                 if Js.Value.Tagged.isHeap bits then
@@ -1614,7 +1631,7 @@ let setNamedPropertySafe (objBits: int64) (name: string) (value: int64) : unit =
                     let heapTag = Marshal.ReadByte(objPtr) |> int64
                     if heapTag = int64 HeapTag.Function then
                         match ensureFunctionCompanionObjectPtr liveObjBits with
-                        | Some compPtr -> setPropertyNativeCore compPtr hash nameStr liveValue
+                        | Some compPtr -> setPropertyNativeCore compPtr name hash nameStr liveValue
                         | None -> ()
                     elif heapTag = int64 HeapTag.RegExp && name = "lastIndex" then
                         let normalized = rooted[1]
@@ -1627,10 +1644,10 @@ let setNamedPropertySafe (objBits: int64) (name: string) (value: int64) : unit =
                         Marshal.WriteInt32(objPtr + 4n, idx)
                     elif heapTag = int64 HeapTag.Array then
                         match ensureArrayCompanionObjectPtr liveObjBits with
-                        | Some compPtr -> setPropertyNativeCore compPtr hash nameStr liveValue
+                        | Some compPtr -> setPropertyNativeCore compPtr name hash nameStr liveValue
                         | None -> ()
                     elif heapTag = int64 HeapTag.Object || heapTag = int64 HeapTag.RegExp || heapTag = int64 HeapTag.Symbol then
-                        setPropertyNativeCore objPtr hash nameStr liveValue
+                        setPropertyNativeCore objPtr name hash nameStr liveValue
                     else
                         ()
         finally
