@@ -294,6 +294,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         jit <- Some jitCompiler
         backend <- Some (X64Backend() :> IBackend)
 
+        // Register Quotation stubs BEFORE any define calls so all builtins can call them
+        QLang.registerBuiltinMethod (getMethodInfo <@ regexVmRun @>)
+        QLang.registerBuiltinMethod (getMethodInfo <@ regex_linear_exec @>)
+
         printfn "Compiling builtins..."
 
         // =========================================================================
@@ -2347,58 +2351,119 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         define "method_str_split" <@ fun (str: Val) (sep: Val) ->
             let s = Str.open_ str
-            let sp = Str.open_ sep
-            let len = Str.length s
-            let sepLen = Str.length sp
-            if sepLen = 0L then
-                // Split into individual characters
-                // Reserve array space first (8 header + len*4 elements, aligned to 8)
-                let newArr = Arr.create len
+            let sepTag = sep &&& 7
+            let isRegex =
+                if sepTag = 0 && sep <> 0 then
+                    let absP = toAbsolute sep
+                    load8i absP = 6L
+                else false
+            if isRegex then
+                let sLen = Str.length s
+                let reOff = sep
+                let reAbs = toAbsolute reOff
+                let flags = load8i (reAbs + 1L)
+                let numGroups = load8i (reAbs + 2L) + load8i (reAbs + 3L) * 256L
+                let isGlobal = flags &&& 1L <> 0L
+                let maxMatches = if isGlobal then -1L else 1L
+                let mutable pos = 0L
+                let mutable totalElems = 1L
+                let mutable matchesDone = 0L
+                let mutable searching1 = 1L
+                while searching1 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
+                    let result = regex_linear_exec reOff (int32 str) (int32 (pos <<< 3))
+                    if result = 2 then searching1 <- 0L
+                    else
+                        totalElems <- totalElems + 1L + int64 numGroups
+                        let matchArr = Arr.open_ result
+                        let matchedStr = Arr.get matchArr 0L
+                        if matchedStr <> 3 then
+                            let mLen = Str.length (Str.open_ (int32 matchedStr))
+                            pos <- pos + mLen
+                            if mLen = 0L then pos <- pos + 1L
+                        else pos <- pos + 1L
+                        matchesDone <- matchesDone + 1L
+                let newArr = Arr.create totalElems
                 let newArrOff = toOffset newArr
-                let totalBytes = 8L + len * 4L
+                let totalBytes = 8L + totalElems * 4L
                 let aligned = (totalBytes + 7L) &&& -8L
                 allocPtrSet (newArr + aligned) |> ignore
-                for i = 0 to int len - 1 do
-                    let curArr = Arr.open_ newArrOff
-                    Arr.set curArr (int64 i) (Str.char (Str.get s (int64 i)))
-                // Return array offset (already space-reserved)
+                pos <- 0L
+                let mutable arrIdx = 0L
+                matchesDone <- 0L
+                let mutable searching2 = 1L
+                while searching2 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
+                    let result = regex_linear_exec reOff (int32 str) (int32 (pos <<< 3))
+                    if result = 2 then searching2 <- 0L
+                    else
+                        let matchArr = Arr.open_ result
+                        let matchedStr = Arr.get matchArr 0L
+                        let matchText = if matchedStr <> 3 then Str.open_ (int32 matchedStr) else 0L
+                        let mLen = if matchText <> 0L then Str.length matchText else 0L
+                        let matchPos = if mLen > 0L then Str.find s matchText pos else pos
+                        let prefixLen = if matchPos >= 0L then matchPos - pos else 0L
+                        let prefix = Str.sub s pos prefixLen
+                        let curArr = Arr.open_ newArrOff
+                        Arr.set curArr arrIdx prefix
+                        arrIdx <- arrIdx + 1L
+                        let mutable gi = 0L
+                        while gi <= int64 numGroups do
+                            let gv = Arr.get matchArr gi
+                            let curArr = Arr.open_ newArrOff
+                            Arr.set curArr arrIdx gv
+                            arrIdx <- arrIdx + 1L
+                            gi <- gi + 1L
+                        pos <- if matchPos >= 0L then matchPos + mLen else pos + 1L
+                        if mLen = 0L then pos <- pos + 1L
+                        matchesDone <- matchesDone + 1L
+                let suffix = Str.sub s pos (sLen - pos)
+                let curArr = Arr.open_ newArrOff
+                Arr.set curArr arrIdx suffix
                 Arr.finish (Arr.open_ newArrOff)
             else
-                // Count occurrences first
-                let mutable count = 1L
-                let mutable pos = 0L
-                let mutable counting = 1L
-                while counting = 1L do
-                    let idx = Str.find s sp pos
-                    if idx = -1L then counting <- 0L
-                    else
-                        count <- count + 1L
-                        pos <- idx + sepLen
-                // Allocate array and reserve space for elements
-                let newArr = Arr.create count
-                let newArrOff = toOffset newArr
-                let totalBytes = 8L + count * 4L
-                let aligned = (totalBytes + 7L) &&& -8L
-                allocPtrSet (newArr + aligned) |> ignore
-                // Now split and store substrings (alloc ptr is past the array)
-                let mutable segStart = 0L
-                let mutable arrIdx = 0L
-                let mutable splitting = 1L
-                while splitting = 1L do
-                    let idx = Str.find s sp segStart
-                    if idx = -1L then splitting <- 0L
-                    else
-                        let piece = Str.sub s segStart (idx - segStart)
+                let sp = Str.open_ sep
+                let len = Str.length s
+                let sepLen = Str.length sp
+                if sepLen = 0L then
+                    let newArr = Arr.create len
+                    let newArrOff = toOffset newArr
+                    let totalBytes = 8L + len * 4L
+                    let aligned = (totalBytes + 7L) &&& -8L
+                    allocPtrSet (newArr + aligned) |> ignore
+                    for i = 0 to int len - 1 do
                         let curArr = Arr.open_ newArrOff
-                        Arr.set curArr arrIdx piece
-                        arrIdx <- arrIdx + 1L
-                        segStart <- idx + sepLen
-                // Last segment
-                let lastPiece = Str.sub s segStart (len - segStart)
-                let curArr = Arr.open_ newArrOff
-                Arr.set curArr arrIdx lastPiece
-                // Return array offset (space already reserved)
-                Arr.finish (Arr.open_ newArrOff)
+                        Arr.set curArr (int64 i) (Str.char (Str.get s (int64 i)))
+                    Arr.finish (Arr.open_ newArrOff)
+                else
+                    let mutable count = 1L
+                    let mutable p = 0L
+                    let mutable counting = 1L
+                    while counting = 1L do
+                        let idx = Str.find s sp p
+                        if idx = -1L then counting <- 0L
+                        else
+                            count <- count + 1L
+                            p <- idx + sepLen
+                    let newArr = Arr.create count
+                    let newArrOff = toOffset newArr
+                    let totalBytes = 8L + count * 4L
+                    let aligned = (totalBytes + 7L) &&& -8L
+                    allocPtrSet (newArr + aligned) |> ignore
+                    let mutable segStart = 0L
+                    let mutable arrIdx = 0L
+                    let mutable splitting = 1L
+                    while splitting = 1L do
+                        let idx = Str.find s sp segStart
+                        if idx = -1L then splitting <- 0L
+                        else
+                            let piece = Str.sub s segStart (idx - segStart)
+                            let curArr = Arr.open_ newArrOff
+                            Arr.set curArr arrIdx piece
+                            arrIdx <- arrIdx + 1L
+                            segStart <- idx + sepLen
+                    let lastPiece = Str.sub s segStart (len - segStart)
+                    let curArr = Arr.open_ newArrOff
+                    Arr.set curArr arrIdx lastPiece
+                    Arr.finish (Arr.open_ newArrOff)
         @>
 
         // String equality: compare byte-by-byte, return tagged bool
@@ -4701,10 +4766,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             toOffset regexpAddr  // return as heap offset
         @>
-
-        // Register regex markers so callers' quotations compile them as HL.Builtin
-        QLang.registerBuiltinMethod (getMethodInfo <@ regexVmRun @>)
-        QLang.registerBuiltinMethod (getMethodInfo <@ regex_linear_exec @>)
         let regexStepLimit =
             match System.Environment.GetEnvironmentVariable("JS_REGEX_STEP_LIMIT") with
             | null
