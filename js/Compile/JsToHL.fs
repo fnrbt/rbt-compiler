@@ -490,15 +490,19 @@ let private emitGlobalVarSet (ctx: CompileCtx) (name: string) : HL.Expr list =
 let private emitPromiseAlloc (ctx: CompileCtx) : HL.Expr * HL.Expr list =
     let ptrTmp = fresh ctx "promptr"
     let newPtrTmp = fresh ctx "newptr"
-    let size = 24L
-    let headerVal = 2L ||| (4L <<< 16)
+    let size = Js.Runtime.Promise.PromiseSize
+    let headerVal = Js.Runtime.Promise.PromiseHeaderVal
     let stmts = [
         HL.Set(ptrTmp, HL.AllocPtr)
         HL.Set(fresh ctx "_", HL.Store(W32, HL.Var ptrTmp, HL.Const headerVal))
         HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 4L]), HL.Const 0L))
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 8L]), HL.Const 1L))
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 12L]), HL.Const 0L))
-        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const 16L]), HL.Const 0L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseStateOffset]), HL.Const 1L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseValueOffset]), HL.Const 0L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseContinuationOffset]), HL.Const 0L))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseChildrenOffset]), jsUndefined))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseOnFulfilledOffset]), jsUndefined))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseOnRejectedOffset]), jsUndefined))
+        HL.Set(fresh ctx "_", HL.Store(W32, HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const Js.Runtime.Promise.PromiseMarkerOffset]), HL.Const (int64 Js.Runtime.Promise.PromiseMarkerVal)))
         HL.Set(newPtrTmp, HL.AllocPtrSet(HL.Op(IAdd W64, [HL.Var ptrTmp; HL.Const size])))
     ]
     (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
@@ -651,8 +655,8 @@ let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: 
               HL.Const 3L))]
 
 /// Emit key-to-string conversion for dynamic property access.
-/// JS semantics: obj[expr] stringifies the key, except for symbols
-/// which are converted to internal "@@N" or "@@s<ptr>" keys by to_string.
+/// JS semantics: obj[expr] stringifies non-symbol keys. Symbol keys are handled
+/// by the runtime get/set-by-value path so user strings cannot alias them.
 let private emitKeyToString (ctx: CompileCtx) (key: HL.Expr) : HL.Expr * HL.Expr list =
     let strKey = fresh ctx "skey"
     (HL.Var strKey, [HL.Set(strKey, HL.Builtin("to_string", [key]))])
@@ -832,11 +836,11 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
                                    && isGcStableGlobalConst value ->
                     (HL.Const value, [])
                 | _ ->
-                    if Set.contains name ctx.FunctionScopeVars || Set.contains name ctx.DeclaredVars then
-                        (HL.Var (Id.src name), [])
-                    elif Set.contains name ctx.GlobalVarNames then
+                    if Set.contains name ctx.GlobalVarNames then
                         // Global variable: read from globalThis
                         emitGlobalVarRead ctx name
+                    elif Set.contains name ctx.FunctionScopeVars || Set.contains name ctx.DeclaredVars then
+                        (HL.Var (Id.src name), [])
                     else
                         // Free variable: read from globalThis
                         emitGlobalVarRead ctx name
@@ -1258,7 +1262,7 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let (r, rpre) = compileExpr ctx right
         let instofFnTmp = fresh ctx "iinstof_fn"
         let resultTmp = fresh ctx "iinstof_res"
-        let helperKey = getPermanentPropString "__js_instanceof"
+        let helperKey = getPermanentPropString "jsInstanceOfOp"
         let globalThisObj =
             if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
             else HL.Var ctx.GlobalThisIdent
@@ -1661,7 +1665,7 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
     | BinOp.InstanceOf ->
         let instofFnTmp = fresh ctx "iinstof_fn"
         let resultTmp = fresh ctx "iinstof_res"
-        let helperKey = getPermanentPropString "__js_instanceof"
+        let helperKey = getPermanentPropString "jsInstanceOfOp"
         let globalThisObj =
             if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
             else HL.Var ctx.GlobalThisIdent
@@ -2204,246 +2208,7 @@ and private compileFunctionExpr (ctx: CompileCtx) (name: string option) (parms: 
 
 /// Compile generator function: creates outer wrapper that returns {next, return, throw} iterator
 and private compileGeneratorFunction (ctx: CompileCtx) (funcName: Ident) (allParams: Ident list) (cleanParms: string list) (restParam: Ident option) (body: Stmt list) : HL.Expr * HL.Expr list =
-    let gsVar = fresh ctx "genState"
-    let bodyFuncName = fresh ctx "gen_body"
-    let nextFuncName = fresh ctx "gen_next"
-    let returnFuncName = fresh ctx "gen_return"
-    let throwFuncName = fresh ctx "gen_throw"
-
-    // Collect declared names in function body (var + functions only — they hoist)
-    let bodyDeclared = collectAllDeclaredNames body
-    let bodyLetConst = collectDirectLetConst body |> Set.ofList
-
-    // The body function needs its OWN genState variable name, distinct from gsVar.
-    let bodyGsVar = fresh ctx "bodyGS"
-    let bodyExtraParams : Ident list = bodyGsVar :: (cleanParms |> List.map Id.src)
-    let bodyThisParam = Id.gen "this"
-    let bodyGenInputParam = Id.gen "genInput"
-    let bodyParams : Ident list = [bodyThisParam; bodyGenInputParam] @ bodyExtraParams
-    let bodyParamJsNames = bodyParams |> List.map Id.name |> Set.ofList
-    let ownVarJsNames = Set.union bodyParamJsNames (Set.union bodyDeclared bodyLetConst)
-    let capturedRenames = ctx.Renames |> Map.filter (fun k _ -> not (Set.contains k ownVarJsNames))
-    let bodyRenames = capturedRenames
-    let capturedHlNames = bodyRenames |> Map.toList |> List.map (snd >> Id.toLabel) |> Set.ofList
-    let bodyOwnVars = Set.union ownVarJsNames capturedHlNames
-    let bodyFuncScope = Set.union ctx.FunctionScopeVars bodyOwnVars
-    let bodyGsLabel = Id.toLabel bodyGsVar
-    let bodyCtx = { ctx with
-                      DeclaredVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
-                      Renames = bodyRenames
-                      FunctionScopeVars = Set.union bodyFuncScope (Set.singleton bodyGsLabel)
-                      GlobalVarNames = Set.difference ctx.GlobalVarNames bodyOwnVars
-                      ThisIdent = bodyThisParam
-                      LoopDepth = 0
-                      BlockNestingInLoop = 0
-                      Labels = Map.empty
-                      ForLoopIncr = None
-                      Functions = ResizeArray()
-                      AsyncPromiseVar = None
-                      GeneratorStateVar = Some bodyGsVar }
-
-    // Compile body function (without generator prologue - genState is set by outer function)
-    let bodyExpr = compileBody bodyCtx body restParam cleanParms.Length false false
-
-    let bodyInnerFuncs = List.ofSeq bodyCtx.Functions
-    let varHoistNames = collectVarHoistNames body
-    let bodyLetNames2 = collectDirectLetConst body
-    let bodyWithFuncs =
-        if List.isEmpty bodyInnerFuncs then bodyExpr
-        else HL.LetRec(bodyInnerFuncs |> List.rev, bodyExpr)
-    let bodyWithLetConst =
-        List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) bodyLetNames2 bodyWithFuncs
-    let fullBodyExpr =
-        HL.seqList [
-            List.foldBack (fun name acc -> HL.Let([Id.src name], jsUndefined, acc)) varHoistNames bodyWithLetConst
-        ]
-
-    // Helpers for building {value, done} iterator result objects
-    let valuePropOff = getPermanentPropString "value"
-    let donePropOff = getPermanentPropString "done"
-    let emitIterResult valExpr doneExpr =
-        let objTmp = fresh ctx "iterRes"
-        let vsTmp = fresh ctx "_vs"
-        let dsTmp = fresh ctx "_ds"
-        (HL.Var objTmp,
-         [HL.Set(objTmp, HL.Builtin("obj_create_default", [HL.Const 0L]))
-          HL.Set(vsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const valuePropOff; valExpr]))
-          HL.Set(dsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const donePropOff; doneExpr]))])
-
-    // Build done check: read status from genState, convert to boolean
-    let emitDoneCheck () =
-        let genPtrTmp = fresh ctx "gp"
-        let statusTmp = fresh ctx "gs"
-        let doneBoolTmp = fresh ctx "db"
-        (HL.Var doneBoolTmp,
-         [HL.Set(genPtrTmp, HL.Op(IAdd W64, [HL.Var gsVar; HL.HeapBase]))
-          HL.Set(statusTmp, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrTmp; HL.Const 8L])))
-          HL.Set(doneBoolTmp,
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var statusTmp; HL.Const 1L]),
-                  HL.Const(SpecialValues.falseValue()),
-                  HL.Const(SpecialValues.trueValue())))])
-
-    // === Build next function body ===
-    let nextBody =
-        let genPtrVar = fresh ctx "gnp"
-        let statusVar = fresh ctx "gns"
-        let contOffVar = fresh ctx "gnc"
-        let resultVar = fresh ctx "gnr"
-        let resultVar2 = fresh ctx "gnr2"
-
-        // Helper: emit continuation resume code
-        // Call continuation closure directly — pipeline's LClosureCall handles
-        // extracting funcIdx from the closure and passing it as __env
-        let resumeCode =
-            let (doneExpr, doneStmts) = emitDoneCheck()
-            let (irObj, irStmts) = emitIterResult (HL.Var resultVar) doneExpr
-            HL.seqList ([
-                // Tentatively mark done
-                HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L]), HL.Const 9L)
-                HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L]), HL.Const 0L)
-                // Call continuation closure — [thisArg, resumeValue]
-                // LClosureCall inserts closure as __env automatically
-                HL.Set(resultVar, HL.Call(HL.Var contOffVar, [jsUndefined; HL.Var (Id.gen "nextInput")]))
-            ] @ doneStmts @ irStmts @ [HL.Return [irObj]])
-
-        // Helper: emit first-call code (call body function)
-        // Pass gsVar and outer params as explicit arguments so body has no free vars
-        // Note: pass gsVar (outer scope) as the value for bodyGsVar (body's param)
-        let firstCallCode =
-            let (doneExpr, doneStmts) = emitDoneCheck()
-            let (irObj, irStmts) = emitIterResult (HL.Var resultVar2) doneExpr
-            let bodyCallArgs = [jsUndefined; jsUndefined; HL.Var gsVar] @ (cleanParms |> List.map (fun p -> HL.Var (Id.src p)))
-            HL.seqList ([
-                // Tentatively mark done before calling body.
-                // If body yields, gen_save_cont restores active status.
-                // If body returns without yielding, done stays set.
-                HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L]), HL.Const 9L)
-                HL.Set(resultVar2, HL.Call(HL.Var bodyFuncName, bodyCallArgs))
-            ] @ doneStmts @ irStmts @ [HL.Return [irObj]])
-
-        // Done result
-        let (doneObj, doneObjStmts) = emitIterResult jsUndefined (HL.Const(SpecialValues.trueValue()))
-
-        HL.seqList [
-            HL.Set(genPtrVar, HL.Op(IAdd W64, [HL.Var gsVar; HL.HeapBase]))
-            HL.Set(statusVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L])))
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var statusVar; HL.Const 1L]),
-                // Active
-                HL.seqList [
-                    HL.Set(contOffVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L])))
-                    HL.If(HL.Var contOffVar,
-                        resumeCode,
-                        firstCallCode)
-                ],
-                // Done
-                HL.seqList (doneObjStmts @ [HL.Return [doneObj]]))
-        ]
-
-    // === Build return function body ===
-    let returnBody =
-        let (irObj, irStmts) = emitIterResult (HL.Var (Id.gen "retVal")) (HL.Const(SpecialValues.trueValue()))
-        let doneTmp = fresh ctx "_grd"
-        HL.seqList ([
-            HL.Set(doneTmp, HL.Builtin("gen_set_done", [HL.Var gsVar]))
-        ] @ irStmts @ [HL.Return [irObj]])
-
-    // === Build throw function body ===
-    let throwBody =
-        let genPtrVar = fresh ctx "gtp"
-        let statusVar = fresh ctx "gts"
-        let contOffVar = fresh ctx "gtc"
-        let resultVar = fresh ctx "gtr"
-
-        // Done result
-        let (doneObj, doneObjStmts) = emitIterResult jsUndefined (HL.Const(SpecialValues.trueValue()))
-
-        HL.seqList [
-            HL.Set(genPtrVar, HL.Op(IAdd W64, [HL.Var gsVar; HL.HeapBase]))
-            HL.Set(statusVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L])))
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var statusVar; HL.Const 1L]),
-                // Active
-                HL.seqList [
-                    HL.Set(contOffVar, HL.Load(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L])))
-                    HL.If(HL.Var contOffVar,
-                        // Has continuation: store error, resume
-                        HL.seqList [
-                            // Store error in throwPending (offset 16)
-                            HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 16L]),
-                                     HL.Op(IAnd W64, [HL.Var (Id.gen "throwErr"); HL.Const 0xFFFFFFFFL]))
-                            // Tentatively mark done
-                            HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L]), HL.Const 9L)
-                            HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 12L]), HL.Const 0L)
-                            // Resume continuation closure directly
-                            HL.Set(resultVar, HL.Call(HL.Var contOffVar, [jsUndefined; jsUndefined]))
-                            // Build result object
-                            (let (doneExpr, doneStmts) = emitDoneCheck()
-                             let (irObj, irStmts) = emitIterResult (HL.Var resultVar) doneExpr
-                             HL.seqList (doneStmts @ irStmts @ [HL.Return [irObj]]))
-                        ],
-                        // No continuation: mark done, return {value: undefined, done: true}
-                        HL.seqList [
-                            HL.Store(W32, HL.Op(IAdd W64, [HL.Var genPtrVar; HL.Const 8L]), HL.Const 9L)
-                            (HL.seqList (doneObjStmts @ [HL.Return [doneObj]]))
-                        ])
-                ],
-                // Already done
-                (let (dObj2, dStmts2) = emitIterResult jsUndefined (HL.Const(SpecialValues.trueValue()))
-                 HL.seqList (dStmts2 @ [HL.Return [dObj2]])))
-        ]
-
-    // === Build outer function body ===
-    // Creates genState, defines inner functions, returns iterator object
-    let nextPropOff = getPermanentPropString "next"
-    let returnPropOff = getPermanentPropString "return"
-    let throwPropOff = getPermanentPropString "throw"
-    let objTmp = fresh ctx "genObj"
-    let nsTmp = fresh ctx "_gns"
-    let rsTmp = fresh ctx "_grs"
-    let tsTmp = fresh ctx "_gts"
-
-    // Register param counts for inner functions
-    // body takes _genInput + gsVar + cleanParms as non-this params
-    ctx.FunctionParamCounts.[Id.toLabel bodyFuncName] <- 1 + bodyExtraParams.Length
-    ctx.FunctionParamCounts.[Id.toLabel nextFuncName] <- 1
-    ctx.FunctionParamCounts.[Id.toLabel returnFuncName] <- 1
-    ctx.FunctionParamCounts.[Id.toLabel throwFuncName] <- 1
-
-    // [Symbol.iterator]() => this — makes generators conformant iterator protocol
-    let symIterFuncName = fresh ctx "gen_symIter"
-    let nextThisParam = Id.gen "this"
-    let nextInputParam = Id.gen "nextInput"
-    let returnThisParam = Id.gen "this"
-    let returnValParam = Id.gen "retVal"
-    let throwThisParam = Id.gen "this"
-    let throwErrParam = Id.gen "throwErr"
-    let symIterThisParam = Id.gen "this"
-    let symIterBody = HL.Return [HL.Var symIterThisParam]
-    ctx.FunctionParamCounts.[Id.toLabel symIterFuncName] <- 0
-    let symIterPropOff = getPermanentPropString "@@1"  // Symbol.iterator internal key
-
-    let outerBody = HL.seqList [
-        HL.Set(gsVar, HL.Builtin("gen_create", [HL.Const 0L]))
-        HL.LetRec([
-            (bodyFuncName, bodyParams, None, fullBodyExpr)
-            (nextFuncName, [nextThisParam; nextInputParam], None, nextBody)
-            (returnFuncName, [returnThisParam; returnValParam], None, returnBody)
-            (throwFuncName, [throwThisParam; throwErrParam], None, throwBody)
-            (symIterFuncName, [symIterThisParam], None, symIterBody)
-        ],
-        HL.seqList [
-            HL.Set(objTmp, HL.Builtin("obj_create_default", [HL.Const 0L]))
-            HL.Set(nsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const nextPropOff; HL.Var nextFuncName]))
-            HL.Set(rsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const returnPropOff; HL.Var returnFuncName]))
-            HL.Set(tsTmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const throwPropOff; HL.Var throwFuncName]))
-            HL.Set(fresh ctx "_gsi", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const symIterPropOff; HL.Var symIterFuncName]))
-            HL.Return [HL.Var objTmp]
-        ])
-    ]
-
-    // Add outer function to parent's LetRec bindings
-    ctx.Functions.Add((funcName, allParams, restParam, outerBody))
-
-    (HL.Var funcName, [])
+    failwith "JsToHL: generator functions must bail out before HL optimizing emission"
 
 /// Compile function body statements
 and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: Ident option) (normalParamCount: int) (isAsync: bool) (isGenerator: bool) : HL.Expr =
@@ -2767,9 +2532,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 [HL.Set(valTmp, valExpr)] @ emitGlobalVarWrite ctx varName (HL.Var valTmp)
             else
                 [HL.Set(hlVarName, valExpr)]
-        // Call __forin_keys(obj) which walks the prototype chain
+        // Call forInKeysIter(obj) which walks the prototype chain
         let forinFnTmp = fresh ctx "fifn"
-        let (forinFnExpr, forinPre) = emitGlobalVarRead ctx "__forin_keys"
+        let (forinFnExpr, forinPre) = emitGlobalVarRead ctx "forInKeysIter"
         let result = HL.seqList (opre @ forinPre @ [
             HL.Set(forinFnTmp, forinFnExpr)
             HL.Set(iterTmp, HL.Call(HL.Var forinFnTmp, [jsUndefined; o]))
@@ -2830,7 +2595,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             else
                 [HL.Set(hlVarName, valExpr)]
         let result = HL.seqList (ipre @ [
-            HL.Set(arrTmp, HL.Call(HL.Var(Id.src "__forOf"), [iter]))
+            HL.Set(arrTmp, HL.Call(HL.Var(Id.src "forOfIter"), [iter]))
         ] @ lenPre @ [
             HL.Set(lenTmp, lenExpr)
             HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
@@ -3550,10 +3315,12 @@ let compileProgramToIRWithRegistryWithOptions
     let topLetConst = collectDirectLetConst mainStmts |> Set.ofList
     let declaredVars = Set.union declaredVars topLetConst
 
-    // Collect top-level var names that live on globalThis
-    // Must recurse into all compound statements (try/if/for/while/switch)
-    // because var declarations hoist to function scope in JS
-    let globalVarNames = collectVarHoistNames mainStmts |> Set.ofList
+    // Collect top-level var names that live on globalThis.
+    // Direct-optimizing unit snippets are compiled as isolated programs, not
+    // browser page scripts, so keep their top-level vars as local HL bindings.
+    let globalVarNames =
+        if System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1" then Set.empty
+        else collectVarHoistNames mainStmts |> Set.ofList
 
     // DEBUG: dump top-level scope info for module graph
     if declaredVars.Count > 10 then
@@ -3858,8 +3625,8 @@ let compileModuleGraphWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry
                 // Cache module namespace by URL so shared deps aren't re-executed:
                 // var __modN = __esmCache[url] || (__esmCache[url] = (function(){...})());
                 let cacheKey = EString m.Path
-                let cacheRead = EIndex(EVar "__esmCache", cacheKey)
-                let cacheWrite = EAssign(EIndex(EVar "__esmCache", cacheKey), iife)
+                let cacheRead = EIndex(EVar "esmCache", cacheKey)
+                let cacheWrite = EAssign(EIndex(EVar "esmCache", cacheKey), iife)
                 [SVar(modVar idx, Some (EBinary(Or, cacheRead, cacheWrite)))])
 
     compileProgramToIRWithRegistry shapeRegistry allStmts

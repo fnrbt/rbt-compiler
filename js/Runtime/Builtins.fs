@@ -319,9 +319,6 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let regexpProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RegExpProtoAddr"))
     let lengthHash = hashPropertyName "length"
     let protoNameHash = hashPropertyName "__proto__"
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
     let prototypeHash = hashPropertyName "prototype"
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset1 = 0L  // ContextOffsets.AllocPtr
@@ -1379,7 +1376,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descSlotsPerShapeBlock = int64 (MaxPropsPerBlock + 1)
     let shapeDescSize = int64 ShapeDescriptorSize
-    let forwardMarker = 0x7FFFFFFFL
+    let forwardMarker = 7L
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
             let youngFromBase = load64i (ctxAddr + youngFromBaseOffset)
@@ -1407,7 +1404,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     (16L + bcLen + 7L) &&& ~~~7L
                 elif tag = 0L then 16L
                 elif tag = 1L then (4L + slotCount * 2L + 7L) &&& ~~~7L
-                elif tag = 4L then (8L + slotCount * 4L + 7L) &&& ~~~7L
+                elif tag = 4L then
+                    let capOrCompanion = load32i (absPtr + 4L)
+                    let capacity =
+                        if (capOrCompanion &&& 7) = 1 then
+                            let rawCapacity = int64 (decodeSmi capOrCompanion)
+                            if rawCapacity > slotCount then rawCapacity else slotCount
+                        else slotCount
+                    (8L + capacity * 4L + 7L) &&& ~~~7L
                 elif tag = 5L then 8L
                 else (4L + slotCount * 4L + 7L) &&& ~~~7L
 
@@ -1672,20 +1676,35 @@ let createAddPropDescBuiltin () : Builtin =
 
 let private builtinStub name = failwithf "builtin:%s" name
 
+let private resolveForwardedHeapBits (bits: int64) =
+    let mutable resolved = bits
+    if (resolved &&& 7L) = 0L && resolved <> 0L then
+        let mutable ptr = (JsValue.FromBits(int32 resolved)).ToPointer()
+        let mutable heapTag = int64 (Marshal.ReadByte ptr)
+        while heapTag = 7L do
+            resolved <- int64 (Marshal.ReadInt32(ptr + 4n))
+            ptr <- (JsValue.FromBits(int32 resolved)).ToPointer()
+            heapTag <- int64 (Marshal.ReadByte ptr)
+    resolved
+
 let private arrayLengthBits (arrBits: int64) =
-    let v = JsValue.FromBits(int32 arrBits)
+    let v = JsValue.FromBits(int32 (resolveForwardedHeapBits arrBits))
     if v.IsArray then
         let ptr = v.ToPointer()
-        Some (Marshal.ReadInt32(ptr + 4n))
+        let packed = Marshal.ReadInt32(ptr)
+        Some ((packed >>> 16) &&& 0xFFFF)
     else
         None
 
 let private arrayGetIndexBits (arrBits: int64) (index: int) =
     match arrayLengthBits arrBits with
     | Some len when index >= 0 && index < len ->
-        let v = JsValue.FromBits(int32 arrBits)
+        let v = JsValue.FromBits(int32 (resolveForwardedHeapBits arrBits))
         let ptr = v.ToPointer()
-        int64 (Marshal.ReadInt32(ptr + 8n + nativeint (index * 4)))
+        let mutable valueBits = int64 (Marshal.ReadInt32(ptr + 8n + nativeint (index * 4)))
+        if (valueBits &&& 7L) = 0L && valueBits <> 0L then
+            valueBits <- resolveForwardedHeapBits valueBits
+        valueBits
     | _ -> int64 jsUndefined
 
 let private tryIntegralIndexBits (key: int64) =
@@ -1723,7 +1742,7 @@ let private symbolKeyToStringBits (sym: int64) =
 let objSetNamedObjectProp (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectProp"
 let obj_get_by_name (obj: int64) (nameStr: int64) : int64 = builtinStub "obj_get_by_name"
 let obj_get_by_val (obj: int64) (key: int64) : int64 =
-    let objVal = JsValue.FromBits(int32 obj)
+    let objVal = JsValue.FromBits(int32 (resolveForwardedHeapBits obj))
     let keyTag = key &&& 7L
     if keyTag = 1L then
         match tryIntegralIndexBits key with
@@ -1742,7 +1761,7 @@ let obj_get_by_val (obj: int64) (key: int64) : int64 =
             | Some idx -> obj_get_by_name obj (intKeyToStringBits (int64 idx))
             | None -> int64 jsUndefined
         elif isHeap (int32 key) && readHeapTagVal (int32 key) = HeapTag.Symbol then
-            obj_get_by_name obj (symbolKeyToStringBits key)
+            obj_get_by_name obj key
         else
             int64 jsUndefined
     else
@@ -1791,7 +1810,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock
     let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
     let protoNameHash = hashPropertyName "__proto__"
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
     let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
     let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
@@ -2186,18 +2204,39 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             elif headerTag = 3L then
                 // Route function static properties through a normal companion object so
                 // construct identity stays on the function header rather than bespoke companion logic.
+                store64i(ctxAddr + accessorSetterFnOffset) nameStr |> ignore
+                store64i(ctxAddr + accessorSetterThisObjOffset) liveObjOff |> ignore
+                store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
                 let companionRaw = int64 (load32i(rawAbsPtr + 8L))
                 let companionOff =
-                    if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
+                    if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                        let mutable compAbs = companionRaw + QMarkers.heapBase()
+                        let mutable compTag = int64 (load32i compAbs) &&& 0xFFL
+                        let mutable compOff = companionRaw
+                        while compTag = 7L do
+                            compOff <- int64 (load32i(compAbs + 4L))
+                            compAbs <- compOff + QMarkers.heapBase()
+                            compTag <- int64 (load32i compAbs) &&& 0xFFL
+                        if compOff <> companionRaw then
+                            store32i(rawAbsPtr + 8L) (int32 compOff) |> ignore
+                        compOff
                     else
                         let companionObj = obj_create 2L
                         if (companionObj &&& 7L) = 0L && companionObj <> 0L then
-                            store32i(rawAbsPtr + 8L) (int32 companionObj) |> ignore
+                            let mutable liveAbsPtr = load64i(ctxAddr + accessorSetterThisObjOffset) + QMarkers.heapBase()
+                            let mutable liveHeaderTag = int64 (load32i liveAbsPtr) &&& 0xFFL
+                            while liveHeaderTag = 7L do
+                                let fwd = int64 (load32i(liveAbsPtr + 4L))
+                                liveAbsPtr <- fwd + QMarkers.heapBase()
+                                liveHeaderTag <- int64 (load32i liveAbsPtr) &&& 0xFFL
+                            store32i(liveAbsPtr + 8L) (int32 companionObj) |> ignore
                             companionObj
                         else
                             0L
                 if companionOff <> 0L && (companionOff &&& 7L) = 0L then
-                    objSetNamedObjectProp companionOff nameStr value
+                    let liveNameStr = load64i(ctxAddr + accessorSetterFnOffset)
+                    let liveValue = load64i(ctxAddr + accessorSetterValueOffset)
+                    objSetNamedObjectProp companionOff liveNameStr liveValue
                 else
                     value
             else
@@ -2296,8 +2335,12 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
     let protoHash = hashPropertyName "__proto__"
+    let dataDescriptorShapeId = int64 Js.Object.Shape.registry.DataDescriptorShape.Id
+    let enumerableHash = hashPropertyName "enumerable"
+    let configurableHash = hashPropertyName "configurable"
+    let valueHash = hashPropertyName "value"
+    let writableHash = hashPropertyName "writable"
 
     let quot = <@
         fun (startAbs: int64) (nameHash: int64) (receiver: int64) ->
@@ -2309,64 +2352,72 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
             let mutable walking = 1L
             while walking > 0L do
                 let shapeId = int64 (load32i(curAbs + 4L))
-                let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
-                let propCount = int64 (load32i descHdr)
-                let mutable found = -1L
-                let mutable blk = descHdr
-                let mutable bj = 0L
-                let mutable pi = 0L
-                while pi < propCount && found < 0L do
-                    if bj >= maxPB then
-                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                        bj <- 0L
-                    let pd = blk + shapeHeaderSize + bj * propDescSize
-                    if load64i pd = nameHash then
-                        let rawSI = int64 (load32i(pd + 8L))
-                        let si = rawSI &&& 0xFFFFL
-                        let propFlags = (rawSI >>> 16) &&& 0xFFL
-                        let sv = int64 (load32i(curAbs + 8L + si * 4L))
-                        if sv = 7L then
-                            found <- 3L
-                        else
-                            found <- sv
-                            if (propFlags &&& 8L) <> 0L then
-                                isGetter <- 1L
-                    else
-                        bj <- bj + 1L
-                        pi <- pi + 1L
-                if found >= 0L then
-                    result <- found
+                if shapeId = dataDescriptorShapeId then
+                    if nameHash = enumerableHash then result <- int64 (load32i(curAbs + 12L))
+                    elif nameHash = configurableHash then result <- int64 (load32i(curAbs + 16L))
+                    elif nameHash = valueHash then result <- int64 (load32i(curAbs + 20L))
+                    elif nameHash = writableHash then result <- int64 (load32i(curAbs + 24L))
+                    else result <- 3L
                     walking <- 0L
                 else
-                    let curFlags = int64 (load32i(descHdr + 8L))
-                    if (curFlags &&& 1L) <> 1L then
+                    let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
+                    let propCount = int64 (load32i descHdr)
+                    let mutable found = -1L
+                    let mutable blk = descHdr
+                    let mutable bj = 0L
+                    let mutable pi = 0L
+                    while pi < propCount && found < 0L do
+                        if bj >= maxPB then
+                            blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                            bj <- 0L
+                        let pd = blk + shapeHeaderSize + bj * propDescSize
+                        if load64i pd = nameHash then
+                            let rawSI = int64 (load32i(pd + 8L))
+                            let si = rawSI &&& 0xFFFFL
+                            let propFlags = (rawSI >>> 16) &&& 0xFFL
+                            let sv = int64 (load32i(curAbs + 8L + si * 4L))
+                            if sv = 7L then
+                                found <- 3L
+                            else
+                                found <- sv
+                                if (propFlags &&& 8L) <> 0L then
+                                    isGetter <- 1L
+                        else
+                            bj <- bj + 1L
+                            pi <- pi + 1L
+                    if found >= 0L then
+                        result <- found
                         walking <- 0L
                     else
-                        let mutable foundProtoProp = 3L
-                        let mutable pblk = descHdr
-                        let mutable pbj = 0L
-                        let mutable ppi = 0L
-                        while ppi < propCount && foundProtoProp = 3L do
-                            if pbj >= maxPB then
-                                pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
-                                pbj <- 0L
-                            let ppd = pblk + shapeHeaderSize + pbj * propDescSize
-                            let protoNameHash = load64i ppd
-                            if protoNameHash = protoShadowHash || protoNameHash = protoHash then
-                                let rawPSI = int64 (load32i(ppd + 8L))
-                                let psi = rawPSI &&& 0xFFFFL
-                                foundProtoProp <- int64 (load32i(curAbs + 8L + psi * 4L))
-                            pbj <- pbj + 1L
-                            ppi <- ppi + 1L
-                        let rawP =
-                            if foundProtoProp <> 3L then foundProtoProp
-                            else int64 (load32i(curAbs + 8L))
-                        let signBit = rawP &&& 0x80000000L
-                        let pVal = if signBit > 0L then rawP ||| 0xFFFFFFFF00000000L else rawP
-                        if (pVal &&& 7L) <> 0L || pVal = 0L then
+                        let curFlags = int64 (load32i(descHdr + 8L))
+                        if (curFlags &&& 1L) <> 1L then
                             walking <- 0L
                         else
-                            curAbs <- pVal + hb
+                            let mutable foundProtoProp = 3L
+                            let mutable pblk = descHdr
+                            let mutable pbj = 0L
+                            let mutable ppi = 0L
+                            while ppi < propCount && foundProtoProp = 3L do
+                                if pbj >= maxPB then
+                                    pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
+                                    pbj <- 0L
+                                let ppd = pblk + shapeHeaderSize + pbj * propDescSize
+                                let protoNameHash = load64i ppd
+                                if protoNameHash = protoHash then
+                                    let rawPSI = int64 (load32i(ppd + 8L))
+                                    let psi = rawPSI &&& 0xFFFFL
+                                    foundProtoProp <- int64 (load32i(curAbs + 8L + psi * 4L))
+                                pbj <- pbj + 1L
+                                ppi <- ppi + 1L
+                            let rawP =
+                                if foundProtoProp <> 3L then foundProtoProp
+                                else int64 (load32i(curAbs + 8L))
+                            let signBit = rawP &&& 0x80000000L
+                            let pVal = if signBit > 0L then rawP ||| 0xFFFFFFFF00000000L else rawP
+                            if (pVal &&& 7L) <> 0L || pVal = 0L then
+                                walking <- 0L
+                            else
+                                curAbs <- pVal + hb
             if isGetter <> 0L then
                 store64i(ctxAddr + accessorGetterFnOffset) result |> ignore
                 store64i(ctxAddr + accessorThisObjOffset) receiver |> ignore
@@ -2434,8 +2485,17 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                     else valid <- 0L
                     pi <- pi + 1L
                 if valid = 1L && idx < arrLen then
-                    let elemVal = int64 (Arr.get arrObj idx)
-                    if elemVal = 7L then 3L else elemVal
+                    let mutable elemVal = int64 (Arr.get arrObj idx)
+                    if elemVal = 7L then 3L
+                    else
+                        if (elemVal &&& 7L) = 0L && elemVal <> 0L then
+                            let mutable elemAbs = toAbsolute (int32 elemVal)
+                            let mutable elemTag = load8i elemAbs
+                            while elemTag = 7L do
+                                elemVal <- int64 (load32i (elemAbs + 4L))
+                                elemAbs <- toAbsolute (int32 elemVal)
+                                elemTag <- load8i elemAbs
+                        elemVal
                 else
                     let rec hashLoop2 (i: int64) (h: int64) : int64 =
                         if i < strLen then
@@ -2459,7 +2519,7 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let arrProtoOff = load64i(ctxAddr + arrayProtoOffset)
                         if arrProtoOff <> 0L && (arrProtoOff &&& 7L) = 0L then
-                            objGetShapeChain (arrProtoOff + QMarkers.heapBase()) hash2 liveObj
+                            objGetProtoByName arrProtoOff liveObj nameStr
                         else 3L
     @>
     defineBuiltin "objGetArrayByName" quot.Raw
@@ -2467,9 +2527,13 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
 let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
+    let allocPtrOffset = 0L
+    let protoCtorShapeId = int64 (Js.Object.Shape.registry.ProtoCtorShape.Id)
+    let funcProtoCompShapeId = int64 (Js.Object.Shape.registry.FuncProtoCompanionShape.Id)
+    let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
+    let companionObjSize = (8L + companionSlots * 4L + 7L) &&& ~~~7L
     let prototypeHash = hashPropertyName "prototype"
     let prototypeName = int64 (Str.literal "prototype")
-    let constructorName = int64 (Str.literal "constructor")
     let quot = <@
         fun (obj: int64) ->
             let hb = load64i(ctxAddr + heapBaseOffset)
@@ -2494,16 +2558,48 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 existingProto
             else
                 let objProtoVal = load64i(ctxAddr + objectProtoOffset)
-                // Temporary bring-up path: build function.prototype via the
-                // shared object creation / property write helpers instead of
-                // the old handwritten shape allocator path.
-                let protoObj =
-                    if objProtoVal <> 0L && (objProtoVal &&& 7L) = 0L then
-                        obj_create objProtoVal
+                let mutable ctorAbs = obj + hb
+                let mutable ctorTag = int64 (load32i ctorAbs) &&& 0xFFL
+                while ctorTag = 7L do
+                    let fwd = int64 (load32i(ctorAbs + 4L))
+                    ctorAbs <- fwd + hb
+                    ctorTag <- int64 (load32i ctorAbs) &&& 0xFFL
+                let ctorObj = ctorAbs - hb
+                let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
+                store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+                store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
+                let mutable pzi = 8L
+                while pzi < 512L do
+                    store64i (protoAllocPtr + pzi) 0L |> ignore
+                    pzi <- pzi + 8L
+                if objProtoVal <> 0L && (objProtoVal &&& 7L) = 0L then
+                    store32i (protoAllocPtr + 8L) (int32 objProtoVal) |> ignore
+                else
+                    store32i (protoAllocPtr + 8L) 2 |> ignore
+                store32i (protoAllocPtr + 12L) (int32 ctorObj) |> ignore
+                let protoObj = protoAllocPtr - hb
+                let companionObj =
+                    let existingCompanion = int64 (load32i(ctorAbs + 8L))
+                    if (existingCompanion &&& 7L) = 0L && existingCompanion <> 0L then
+                        store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + 512L) |> ignore
+                        existingCompanion
                     else
-                        obj_create 2L
-                objSetNamedObjectProp protoObj constructorName obj |> ignore
-                objSetNamedObjectProp obj prototypeName protoObj |> ignore
+                        let compAllocPtr = protoAllocPtr + 512L
+                        store32i compAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (companionSlots <<< 16))) |> ignore
+                        store32i (compAllocPtr + 4L) (int32 funcProtoCompShapeId) |> ignore
+                        let mutable czi = 8L
+                        while czi < companionObjSize do
+                            store64i (compAllocPtr + czi) 0L |> ignore
+                            czi <- czi + 8L
+                        store32i (compAllocPtr + 8L) (int32 protoObj) |> ignore
+                        let compObj = compAllocPtr - hb
+                        store32i(ctorAbs + 8L) (int32 compObj) |> ignore
+                        store64i(ctxAddr + allocPtrOffset) (compAllocPtr + companionObjSize) |> ignore
+                        compObj
+                if companionObj <> 0L && (companionObj &&& 7L) = 0L && companionObj = int64 (load32i(ctorAbs + 8L)) && companionObj <> companionRaw then
+                    ()
+                elif companionObj <> 0L && (companionObj &&& 7L) = 0L then
+                    objSetNamedObjectProp companionObj prototypeName protoObj |> ignore
                 protoObj
     @>
     defineBuiltin "objGetFunctionPrototype" quot.Raw
@@ -2512,7 +2608,7 @@ let createObjGetFunctionFallbackByHashBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let functionProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
+    let protoNameHash = hashPropertyName "__proto__"
     let quot = <@
         fun (obj: int64) (nameHash: int64) ->
             let hb = load64i(ctxAddr + heapBaseOffset)
@@ -2527,7 +2623,7 @@ let createObjGetFunctionFallbackByHashBuiltin (ctxAddr: int64) : Builtin =
                 if (companionRaw &&& 7L) <> 0L || companionRaw = 0L then
                     3L
                 else
-                    let companionRes = objGetShapeChain (companionRaw + hb) protoShadowHash obj
+                    let companionRes = objGetShapeChain (companionRaw + hb) protoNameHash obj
                     if companionRes = 3L || companionRes = 0L || (companionRes &&& 7L) <> 0L then
                         3L
                     else
@@ -2588,7 +2684,6 @@ let createObjGetFunctionByNameBuiltin (ctxAddr: int64) : Builtin =
     let callHash = hashPropertyName "call"
     let nameHash = hashPropertyName "name"
     let promiseHash = hashPropertyName "Promise"
-    let hiddenPromiseHash = hashPropertyName "__PromiseCtor"
     let resolveHash = hashPropertyName "resolve"
     let rejectHash = hashPropertyName "reject"
     let allHash = hashPropertyName "all"
@@ -2639,14 +2734,13 @@ let createObjGetFunctionByNameBuiltin (ctxAddr: int64) : Builtin =
                             let hb = load64i(ctxAddr + heapBaseOffset)
                             let gtAbs = gtBits + hb
                             let livePromiseBits = objGetShapeChain gtAbs promiseHash gtBits
-                            let hiddenPromiseBits = objGetShapeChain gtAbs hiddenPromiseHash gtBits
-                            if hiddenPromiseBits <> 3L
-                               && (obj = livePromiseBits || obj = hiddenPromiseBits) then
-                                let hiddenComp = objGetFunctionCompanionByHash hiddenPromiseBits hash3
+                            if livePromiseBits <> 3L
+                               && obj = livePromiseBits then
+                                let hiddenComp = objGetFunctionCompanionByHash livePromiseBits hash3
                                 if hiddenComp <> 3L then
                                     hiddenComp
                                 else
-                                    objGetFunctionFallbackByHash hiddenPromiseBits hash3
+                                    objGetFunctionFallbackByHash livePromiseBits hash3
                             else
                                 3L
                         else
@@ -2761,7 +2855,6 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
     let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
     let shapeDescSize = int64 ShapeDescriptorSize
     let heapTagObject = 2L
-    let protoShadowHash = hashPropertyName "__proto_shadow__"
     let protoNameHash = hashPropertyName "__proto__"
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
@@ -2822,7 +2915,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                             pbj <- 0L
                         let ppd = Shape.propPtr pblk pbj
                         let protoHash = ShapeProp.nameHashPtr ppd |> deref
-                        if protoHash = protoShadowHash || protoHash = protoNameHash then
+                        if protoHash = protoNameHash then
                             let rawPSI = int64 (ShapeProp.slotIndexPtr ppd |> deref)
                             let psi = rawPSI &&& 0xFFFFL
                             foundProtoProp <- int64 (load32i(protoAbs + 8L + psi * 4L))
@@ -3078,7 +3171,8 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                     while rci < newObjSizeC do
                         store32i(newAbsPtrC + rci) 0 |> ignore
                         rci <- rci + 4L
-                    store32i newAbsPtrC (int32 (2L ||| (0x42L <<< 8) ||| (newCapC <<< 16))) |> ignore
+                    let oldHeaderC = int64 (load32i absPtr)
+                    store32i newAbsPtrC (int32 ((oldHeaderC &&& 0xFFFFL) ||| (newCapC <<< 16))) |> ignore
                     store32i absPtr 7 |> ignore
                     let newOffC = int32 (newAbsPtrC - load64i(ctxAddr + heapBaseOffset))
                     store32i(absPtr + 4L) newOffC |> ignore
@@ -3191,13 +3285,13 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
 
 let createObjSetNamedObjectPropCommitBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
-    let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
+    let allocPtrOffset = 0L
     let quot = <@
         fun (obj: int64) (liveObjOff: int64) (newShapeId: int64) (newSlotIdx: int64) (value: int64) ->
             let heapBaseN = load64i(ctxAddr + heapBaseOffset)
-            let oldGenEndN = load64i(ctxAddr + oldGenEndOffset)
+            let allocPtrN = load64i(ctxAddr + allocPtrOffset)
             let mutable absPtrWriteN = liveObjOff + heapBaseN
-            if absPtrWriteN < heapBaseN || absPtrWriteN >= oldGenEndN then
+            if absPtrWriteN < heapBaseN || absPtrWriteN >= allocPtrN then
                 let mutable retryAbsN = obj + heapBaseN
                 let mutable retryTagN = int64 (load32i retryAbsN) &&& 0xFFL
                 while retryTagN = 7L do
@@ -3205,7 +3299,7 @@ let createObjSetNamedObjectPropCommitBuiltin (ctxAddr: int64) : Builtin =
                     retryAbsN <- fwdN + heapBaseN
                     retryTagN <- int64 (load32i retryAbsN) &&& 0xFFL
                 absPtrWriteN <- retryAbsN
-            if absPtrWriteN >= heapBaseN && absPtrWriteN < oldGenEndN then
+            if absPtrWriteN >= heapBaseN && absPtrWriteN < allocPtrN then
                 store32i(absPtrWriteN + 4L) (int32 newShapeId) |> ignore
                 let slotAddr = absPtrWriteN + 8L + newSlotIdx * 4L
                 store32i slotAddr (int32 value) |> ignore
@@ -3309,7 +3403,8 @@ let createObjSetNamedObjectPropEnsureCapacityBuiltin (ctxAddr: int64) : Builtin 
                 while rci2 < newObjSizeN do
                     store32i(newAbsPtrN + rci2) 0 |> ignore
                     rci2 <- rci2 + 4L
-                store32i newAbsPtrN (int32 (2L ||| (0x42L <<< 8) ||| (newCapN <<< 16))) |> ignore
+                let oldHeaderN = int64 (load32i absPtr)
+                store32i newAbsPtrN (int32 ((oldHeaderN &&& 0xFFFFL) ||| (newCapN <<< 16))) |> ignore
                 store32i absPtr 7 |> ignore
                 let newOffN = int32 (newAbsPtrN - load64i(ctxAddr + heapBaseOffset))
                 store32i(absPtr + 4L) newOffN |> ignore
@@ -3385,17 +3480,81 @@ let createObjSetNamedObjectPropInvalidateShapeCellBuiltin (ctxAddr: int64) : Bui
     defineBuiltin "objSetNamedObjectPropInvalidateShapeCell" quot.Raw
 
 let createObjSetNamedObjectPropBuiltin (ctxAddr: int64) : Builtin =
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
+    let allocPtrOffset = 0L
+    let funcProtoCompShapeId = int64 Js.Object.Shape.registry.FuncProtoCompanionShape.Id
+    let companionSlots = int64 Js.Object.JsObject.MAX_SLOTS
+    let companionObjSize = (8L + companionSlots * 4L + 7L) &&& ~~~7L
+    let prototypeHash = hashPropertyName "prototype"
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
-            let frontResult = objSetNamedObjectPropFront obj nameStr value
-            if frontResult <> -1L then
-                frontResult
-            else
-                let cachedWrite = objSetNamedObjectPropCachedChild obj nameStr value
-                if cachedWrite >= 0L then
-                    cachedWrite
+            let hb = load64i(ctxAddr + heapBaseOffset)
+            let mutable absPtr = obj + hb
+            let mutable headerTag = if obj <> 0L && (obj &&& 7L) = 0L then int64 (load32i absPtr) &&& 0xFFL else -1L
+            while headerTag = 7L do
+                let fwd = int64 (load32i(absPtr + 4L))
+                absPtr <- fwd + hb
+                headerTag <- int64 (load32i absPtr) &&& 0xFFL
+            if headerTag = 3L then
+                let companionRaw = int64 (load32i(absPtr + 8L))
+                let isPrototypeName =
+                    if (nameStr &&& 7L) = 0L && nameStr <> 0L then
+                        let s = Str.open_ (int32 nameStr)
+                        let strLen = Str.length s
+                        let rec hashLoop (i: int64) (h: int64) : int64 =
+                            if i < strLen then
+                                hashLoop (i + 1L) ((h ^^^ (Str.get s i)) * 0x100000001b3L)
+                            else h
+                        hashLoop 0L (~~~0x340d631b7bdddcdaL) = prototypeHash
+                    else
+                        false
+                let companionOff =
+                    if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                        companionRaw
+                    elif isPrototypeName then
+                        let liveFn = absPtr - hb
+                        let compAbs = load64i(ctxAddr + allocPtrOffset)
+                        store32i compAbs (int32 (2L ||| (0x42L <<< 8) ||| (companionSlots <<< 16))) |> ignore
+                        store32i (compAbs + 4L) (int32 funcProtoCompShapeId) |> ignore
+                        let mutable czi = 8L
+                        while czi < companionObjSize do
+                            store64i (compAbs + czi) 0L |> ignore
+                            czi <- czi + 8L
+                        store32i (compAbs + 8L) (int32 value) |> ignore
+                        store64i(ctxAddr + allocPtrOffset) (compAbs + companionObjSize) |> ignore
+                        let compOff = compAbs - hb
+                        store32i(liveFn + hb + 8L) (int32 compOff) |> ignore
+                        compOff
+                    else
+                        store64i(ctxAddr + accessorSetterThisObjOffset) (absPtr - hb) |> ignore
+                        let companionObj = obj_create 2L
+                        let liveFn = load64i(ctxAddr + accessorSetterThisObjOffset)
+                        if companionObj <> 0L && (companionObj &&& 7L) = 0L then
+                            store32i(liveFn + hb + 8L) (int32 companionObj) |> ignore
+                        companionObj
+                if companionOff <> 0L && (companionOff &&& 7L) = 0L then
+                    let compFront = objSetNamedObjectPropFront companionOff nameStr value
+                    if compFront <> -1L then
+                        compFront
+                    else
+                        let compCached = objSetNamedObjectPropCachedChild companionOff nameStr value
+                        if compCached >= 0L then
+                            compCached
+                        else
+                            objSetNamedObjectPropNewShape companionOff nameStr value
                 else
-                    objSetNamedObjectPropNewShape obj nameStr value
+                    value
+            else
+                let frontResult = objSetNamedObjectPropFront obj nameStr value
+                if frontResult <> -1L then
+                    frontResult
+                else
+                    let cachedWrite = objSetNamedObjectPropCachedChild obj nameStr value
+                    if cachedWrite >= 0L then
+                        cachedWrite
+                    else
+                        objSetNamedObjectPropNewShape obj nameStr value
     @>
     defineBuiltin "objSetNamedObjectProp" quot.Raw
 
@@ -3416,7 +3575,6 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let booleanProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("BooleanProtoAddr"))
     let globalThisOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let prototypeHash3 = hashPropertyName "prototype"
-    let protoShadowHash3 = hashPropertyName "__proto_shadow__"
     let protoHash3 = hashPropertyName "__proto__"
     let objectProtoOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset3 = 0L
@@ -3740,51 +3898,41 @@ let createObjGetByValBuiltin () : Builtin =
                     elif id = 4L then int64 (Str.literal "@@4")
                     else int64 (Str.literal "@@0")
                 else
-                    let storedKey = obj_get_by_name sym (Str.literal "__symKey")
-                    let storedTag = storedKey &&& 7L
-                    if storedTag = 0L && storedKey <> 0L && load8i (toAbsolute (int32 storedKey)) = 1L then
-                        storedKey
+                    let mutable n = sym
+                    if n < 0L then n <- -n
+                    let mutable digitCount = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then digitCount <- 1L
                     else
-                        let mutable n = sym
-                        if n < 0L then n <- -n
-                        let mutable digitCount = 0L
-                        let mutable tmp = n
-                        if tmp = 0L then digitCount <- 1L
-                        else
-                            while tmp > 0L do
-                                digitCount <- digitCount + 1L
-                                tmp <- tmp / 10L
-                        let newStr = Str.create (3L + digitCount)
-                        Str.set newStr 0L 64L
-                        Str.set newStr 1L 64L
-                        Str.set newStr 2L 115L
-                        let mutable pos = 3L + digitCount - 1L
-                        if n = 0L then
-                            Str.set newStr 3L 48L
-                        else
-                            while n > 0L do
-                                Str.set newStr pos (n % 10L + 48L)
-                                n <- n / 10L
-                                pos <- pos - 1L
-                        int64 (Str.finish newStr)
+                        while tmp > 0L do
+                            digitCount <- digitCount + 1L
+                            tmp <- tmp / 10L
+                    let newStr = Str.create (3L + digitCount)
+                    Str.set newStr 0L 64L
+                    Str.set newStr 1L 64L
+                    Str.set newStr 2L 115L
+                    let mutable pos = 3L + digitCount - 1L
+                    if n = 0L then
+                        Str.set newStr 3L 48L
+                    else
+                        while n > 0L do
+                            Str.set newStr pos (n % 10L + 48L)
+                            n <- n / 10L
+                            pos <- pos - 1L
+                    int64 (Str.finish newStr)
             let intKeyToString (value: int64) =
                 let mutable n = value
-                let neg = n < 0L
-                if neg then n <- -n
-                let mutable digitCount = 0L
+                if n < 0L then n <- 0L
+                let mutable digitCount = 1L
                 let mutable tmp = n
-                if tmp = 0L then digitCount <- 1L
-                else
-                    while tmp > 0L do
-                        digitCount <- digitCount + 1L
-                        tmp <- tmp / 10L
-                let prefix = if neg then 1L else 0L
-                let newStr = Str.create (prefix + digitCount)
-                if neg then Str.set newStr 0L 45L
-                let mutable pos = prefix + digitCount - 1L
+                while tmp >= 10L do
+                    digitCount <- digitCount + 1L
+                    tmp <- tmp / 10L
+                let newStr = Str.create digitCount
                 if n = 0L then
-                    Str.set newStr prefix 48L
+                    Str.set newStr 0L 48L
                 else
+                    let mutable pos = digitCount - 1L
                     while n > 0L do
                         Str.set newStr pos (n % 10L + 48L)
                         n <- n / 10L
@@ -3795,11 +3943,11 @@ let createObjGetByValBuiltin () : Builtin =
                     -1L
                 else
                     let mutable abs = toAbsolute (int32 bits)
-                    let mutable tag = load8i abs
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
                     while tag = 7L do
                         let fwd = int64 (load32i (abs + 4L))
                         abs <- toAbsolute (int32 fwd)
-                        tag <- load8i abs
+                        tag <- int64 (load32i abs) &&& 0xFFL
                     tag
             let keyTag = key &&& 7L
             if keyTag = 1L then
@@ -3822,8 +3970,7 @@ let createObjGetByValBuiltin () : Builtin =
                 if keyHeapTag = 1L then
                     obj_get_by_name obj key
                 elif keyHeapTag = 5L then
-                    let keyName = symbolKeyToString key
-                    obj_get_by_name obj keyName
+                    obj_get_by_name obj key
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
                     let sign = (bits >>> 63) &&& 1L
@@ -3869,36 +4016,80 @@ let createObjSetByValBuiltin () : Builtin =
                     elif id = 4L then int64 (Str.literal "@@4")
                     else int64 (Str.literal "@@0")
                 else
-                    let storedKey = obj_get_by_name sym (Str.literal "__symKey")
-                    let storedTag = storedKey &&& 7L
-                    if storedTag = 0L && storedKey <> 0L && load8i (toAbsolute (int32 storedKey)) = 1L then
-                        storedKey
+                    let mutable n = sym
+                    if n < 0L then n <- -n
+                    let mutable digitCount = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then digitCount <- 1L
                     else
-                        let mutable n = sym
-                        if n < 0L then n <- -n
-                        let mutable digitCount = 0L
-                        let mutable tmp = n
-                        if tmp = 0L then digitCount <- 1L
-                        else
-                            while tmp > 0L do
-                                digitCount <- digitCount + 1L
-                                tmp <- tmp / 10L
-                        let newStr = Str.create (3L + digitCount)
-                        Str.set newStr 0L 64L
-                        Str.set newStr 1L 64L
-                        Str.set newStr 2L 115L
-                        let mutable pos = 3L + digitCount - 1L
-                        if n = 0L then
-                            Str.set newStr 3L 48L
-                        else
-                            while n > 0L do
-                                Str.set newStr pos (n % 10L + 48L)
-                                n <- n / 10L
-                                pos <- pos - 1L
-                        int64 (Str.finish newStr)
+                        while tmp > 0L do
+                            digitCount <- digitCount + 1L
+                            tmp <- tmp / 10L
+                    let newStr = Str.create (3L + digitCount)
+                    Str.set newStr 0L 64L
+                    Str.set newStr 1L 64L
+                    Str.set newStr 2L 115L
+                    let mutable pos = 3L + digitCount - 1L
+                    if n = 0L then
+                        Str.set newStr 3L 48L
+                    else
+                        while n > 0L do
+                            Str.set newStr pos (n % 10L + 48L)
+                            n <- n / 10L
+                            pos <- pos - 1L
+                    int64 (Str.finish newStr)
+            let intKeyToString (value: int64) =
+                let mutable n = value
+                let neg = n < 0L
+                if neg then n <- -n
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                let prefix = if neg then 1L else 0L
+                let newStr = Str.create (prefix + digitCount)
+                if neg then Str.set newStr 0L 45L
+                let mutable pos = prefix + digitCount - 1L
+                if n = 0L then
+                    Str.set newStr prefix 48L
+                else
+                    while n > 0L do
+                        Str.set newStr pos (n % 10L + 48L)
+                        n <- n / 10L
+                        pos <- pos - 1L
+                int64 (Str.finish newStr)
+            let objectHeapTag (bits: int64) =
+                if (bits &&& 7L) <> 0L || bits = 0L then
+                    -1L
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    while tag = 7L do
+                        let fwd = int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 fwd)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    tag
+            let hasObjectShapeId (bits: int64) =
+                if (bits &&& 7L) <> 0L || bits = 0L then
+                    0L
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    while tag = 7L do
+                        let fwd = int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 fwd)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    if (int64 (load32i (abs + 4L)) &&& 0xFFL) = 2L then 1L else 0L
             let keyTag = key &&& 7L
             if keyTag = 1L then
-                arr_set obj key value
+                if arr_is_array obj = int64 jsTrue then
+                    arr_set obj key value
+                else
+                    let keyName = intKeyToString (key >>> 3)
+                    objSetNamedObjectProp obj keyName value
             elif keyTag = 6L then
                 let keyName = symbolKeyToString key
                 objSetNamedObjectProp obj keyName value
@@ -3912,8 +4103,7 @@ let createObjSetByValBuiltin () : Builtin =
                 if keyHeapTag = 1L then
                     objSetNamedObjectProp obj key value
                 elif keyHeapTag = 5L then
-                    let keyName = symbolKeyToString key
-                    objSetNamedObjectProp obj keyName value
+                    objSetNamedObjectProp obj key value
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
                     let sign = (bits >>> 63) &&& 1L
@@ -3933,7 +4123,11 @@ let createObjSetByValBuiltin () : Builtin =
                                     else mant >>> int (52L - e)
                         let signedInt = if sign = 1L then -intPart else intPart
                         let keySmi = int64 (mkSmi (int32 signedInt))
-                        arr_set obj keySmi value
+                        if objectHeapTag obj = 4L then
+                            arr_set obj keySmi value
+                        else
+                            let keyName = intKeyToString signedInt
+                            objSetNamedObjectProp obj keyName value
                 else
                     value
             else
@@ -3966,7 +4160,7 @@ let createToPrimitiveStringBuiltin (ctxAddr: int64) : Builtin =
                     // For arrays, start from ArrayProto (context) to find toString
                     let mutable startAbs = absPtr
                     if heapTag = 4L then
-                        // Array: look up toString from __ArrayProto stored in context
+                        // Array: look up toString from ArrayProto stored in context
                         let arrProtoOff = load64i(ctxAddr + arrayProtoOffset)
                         if arrProtoOff <> 0L && (arrProtoOff &&& 7L) = 0L then
                             startAbs <- arrProtoOff + QMarkers.heapBase()
@@ -4180,16 +4374,19 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                             let hasAccessor0 = (effFlags0 &&& 0x18L) <> 0L
                             let ns0 = int64 (load32i(pd0 + descNameStrOffset))
                             if (slotVal0 <> 7L || hasAccessor0) && (ns0 &&& 7L) = 0L && ns0 <> 0L then
-                                let nsAbs0 = ns0 + QMarkers.heapBase()
-                                let c0a = load16i(nsAbs0 + 4L)
-                                if c0a <> 0x40L then
+                                let s0 = Str.open_ (int32 ns0)
+                                let isWellKnownSymbolKey =
+                                    Str.length s0 = 3L &&
+                                    Str.get s0 0L = 0x40L &&
+                                    Str.get s0 1L = 0x40L &&
+                                    Str.get s0 2L >= 0x31L &&
+                                    Str.get s0 2L <= 0x34L
+                                if not isWellKnownSymbolKey then
                                     keyCount <- keyCount + 1L
-                                else
-                                    let c1a = load16i(nsAbs0 + 6L)
-                                    if c1a <> 0x40L then keyCount <- keyCount + 1L
                             j0 <- j0 + 1L
                             i0 <- i0 + 1L
                         let arr = Arr.create keyCount
+                        let arrVal = Arr.finish arr
                         // Second pass: collect non-symbol property names
                         let mutable blk = descHdr
                         let mutable j = 0L
@@ -4211,65 +4408,115 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                             let nameStr = load32i(pd + descNameStrOffset)
                             let nameBits = int64 nameStr
                             if (slotVal <> 7L || hasAccessor) && (nameBits &&& 7L) = 0L && nameBits <> 0L then
-                                let nsAbs = nameBits + QMarkers.heapBase()
-                                let c0 = load16i(nsAbs + 4L)
-                                if c0 <> 0x40L then
+                                let s = Str.open_ nameStr
+                                let isWellKnownSymbolKey =
+                                    Str.length s = 3L &&
+                                    Str.get s 0L = 0x40L &&
+                                    Str.get s 1L = 0x40L &&
+                                    Str.get s 2L >= 0x31L &&
+                                    Str.get s 2L <= 0x34L
+                                if not isWellKnownSymbolKey then
                                     Arr.set arr ki nameStr
                                     ki <- ki + 1L
-                                else
-                                    let c1 = load16i(nsAbs + 6L)
-                                    if c1 <> 0x40L then
-                                        Arr.set arr ki nameStr
-                                        ki <- ki + 1L
                             j <- j + 1L
                             i <- i + 1L
                         Arr.setLength arr keyCount
-                        int64 (Arr.finish arr)
+                        int64 arrVal
                     else int64 (Arr.finish (Arr.create 0L))
                 else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
     @>
     defineBuiltin "obj_keys" quot.Raw
 
-/// Object.getOwnPropertySymbols: return array of symbol property key strings (@@-prefixed) for an object
+/// Object.getOwnPropertySymbols: return array of own symbol property keys for an object.
 /// Parameters: obj (heap offset)
-/// Returns: array of @@-prefixed key strings (heap offset)
+/// Returns: array containing heap Symbol values and legacy well-known symbol immediates.
 let createObjSymbolKeysBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let shapeDescSize = int64 ShapeDescriptorSize
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let maxPB = int64 MaxPropsPerBlock
 
     let quot = <@
         fun (obj: int64) ->
-            let tag = obj &&& 7L
-            if tag = 0L && obj <> 0L then
-                let mutable absPtr = obj + QMarkers.heapBase()
-                let mutable fwdTag = int64 (load32i absPtr) &&& 0xFFL
-                while fwdTag = 7L do
-                    let fwdOff = int64 (load32i (absPtr + 4L))
-                    absPtr <- fwdOff + QMarkers.heapBase()
-                    fwdTag <- int64 (load32i absPtr) &&& 0xFFL
-                let actualHeapTag = fwdTag
-                if actualHeapTag = 2L then
+            let resolveOrdinaryObject (bits: int64) =
+                let tag = bits &&& 7L
+                if tag = 0L && bits <> 0L then
+                    let mutable absPtr = bits + QMarkers.heapBase()
+                    let mutable heapTag = load8i absPtr
+                    while heapTag = 7L do
+                        let fwdOff = int64 (load32i (absPtr + 4L))
+                        absPtr <- fwdOff + QMarkers.heapBase()
+                        heapTag <- load8i absPtr
+                    if heapTag = 3L then
+                        let companionRaw = int64 (load32i(absPtr + 8L))
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                            let mutable actualAbsPtr = companionRaw + QMarkers.heapBase()
+                            let mutable actualHeapTag = load8i actualAbsPtr
+                            while actualHeapTag = 7L do
+                                let fwdOff = int64 (load32i (actualAbsPtr + 4L))
+                                actualAbsPtr <- fwdOff + QMarkers.heapBase()
+                                actualHeapTag <- load8i actualAbsPtr
+                            if actualHeapTag = 2L then actualAbsPtr else 0L
+                        else 0L
+                    elif heapTag = 2L then absPtr
+                    else 0L
+                else 0L
+
+            let isSymbolName (nameStr: int32) =
+                let mutable nameBits = int64 nameStr
+                if (nameBits &&& 7L) <> 0L || nameBits = 0L then
+                    false
+                else
+                    let mutable abs = nameBits + QMarkers.heapBase()
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        nameBits <- int64 (load32i(abs + 4L))
+                        abs <- nameBits + QMarkers.heapBase()
+                        heapTag <- load8i abs
+                    if heapTag = 5L then
+                        true
+                    elif heapTag = 1L then
+                        let s = Str.open_ (int32 nameBits)
+                        Str.length s = 3L &&
+                        Str.get s 0L = 0x40L &&
+                        Str.get s 1L = 0x40L &&
+                        Str.get s 2L >= 0x31L &&
+                        Str.get s 2L <= 0x34L
+                    else
+                        false
+
+            let absPtr = resolveOrdinaryObject obj
+            if absPtr <> 0L then
                     let shapeId = int64 (load32i(absPtr + 4L))
                     let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                    let descHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
-                    let propCount = int64 (Shape.propCountPtr descHdr |> deref)
-                    // First pass: count symbol properties (starting with @@)
+                    let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
+                    let propCount = int64 (load32i(descHdr + propCountOffset))
+                    // First pass: count present own symbol properties.
                     let mutable blk0 = descHdr
                     let mutable j0 = 0L
                     let mutable i0 = 0L
                     let mutable keyCount = 0L
                     while i0 < propCount do
-                        if j0 >= int64 Sizes.ShapePropsPerBlock then
-                            blk0 <- Shape.nextBlockPtr blk0 |> deref |> Shape.header
+                        if j0 >= maxPB then
+                            blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
                             j0 <- 0L
-                        let pd0 = Shape.propPtr blk0 j0
-                        let ns0 = int64 (ShapeProp.nameStrPtr pd0 |> deref)
-                        let nsAbs0 = ns0 + QMarkers.heapBase()
-                        let c0a = load16i(nsAbs0 + 4L)
-                        if c0a = 0x40L then  // starts with '@'
-                            let c1a = load16i(nsAbs0 + 6L)
-                            if c1a = 0x40L then keyCount <- keyCount + 1L  // second char is '@' → symbol
+                        let pd0 = blk0 + shapeHeaderSize + j0 * propDescSize
+                        let rawSI0 = int64 (load32i(pd0 + descSlotIndexOffset))
+                        let si0 = rawSI0 &&& 0xFFFFL
+                        let slotVal0 = int64 (load32i(absPtr + 8L + si0 * 4L))
+                        let rawFlags0 = (rawSI0 >>> 16) &&& 0xFFL
+                        let effFlags0 =
+                            if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
+                            else 7L
+                        let hasAccessor0 = (effFlags0 &&& 0x18L) <> 0L
+                        let nameStr0 = load32i(pd0 + descNameStrOffset)
+                        if (slotVal0 <> 7L || hasAccessor0) && isSymbolName nameStr0 then
+                            keyCount <- keyCount + 1L
                         j0 <- j0 + 1L
                         i0 <- i0 + 1L
                     let arr = Arr.create keyCount
@@ -4279,22 +4526,25 @@ let createObjSymbolKeysBuiltin (ctxAddr: int64) : Builtin =
                     let mutable i = 0L
                     let mutable ki = 0L
                     while i < propCount do
-                        if j >= int64 Sizes.ShapePropsPerBlock then
-                            blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
+                        if j >= maxPB then
+                            blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
                             j <- 0L
-                        let pd = Shape.propPtr blk j
-                        let nameStr = ShapeProp.nameStrPtr pd |> deref
-                        let nsAbs = int64 nameStr + QMarkers.heapBase()
-                        let c0 = load16i(nsAbs + 4L)
-                        if c0 = 0x40L then
-                            let c1 = load16i(nsAbs + 6L)
-                            if c1 = 0x40L then
-                                Arr.set arr ki nameStr
-                                ki <- ki + 1L
+                        let pd = blk + shapeHeaderSize + j * propDescSize
+                        let rawSI = int64 (load32i(pd + descSlotIndexOffset))
+                        let si = rawSI &&& 0xFFFFL
+                        let slotVal = int64 (load32i(absPtr + 8L + si * 4L))
+                        let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                        let effFlags =
+                            if (rawFlags &&& 0x80L) <> 0L then rawFlags &&& 0x7FL
+                            else 7L
+                        let hasAccessor = (effFlags &&& 0x18L) <> 0L
+                        let nameStr = load32i(pd + descNameStrOffset)
+                        if (slotVal <> 7L || hasAccessor) && isSymbolName nameStr then
+                            Arr.set arr ki nameStr
+                            ki <- ki + 1L
                         j <- j + 1L
                         i <- i + 1L
                     int64 (Arr.finish arr)
-                else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
     @>
     defineBuiltin "obj_symbol_keys" quot.Raw
@@ -4329,6 +4579,7 @@ let createObjValuesBuiltin (ctxAddr: int64) : Builtin =
                     let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
                     let propCount = int64 (load32i(descHdr + propCountOffset))
                     let arr = Arr.create propCount
+                    let arrVal = Arr.finish arr
                     let mutable blk = descHdr
                     let mutable bj = 0L
                     let mutable i = 0L
@@ -4339,11 +4590,13 @@ let createObjValuesBuiltin (ctxAddr: int64) : Builtin =
                         let pd = blk + shapeHeaderSize + bj * propDescSize
                         let slotIdx = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
                         let value = load32i(absPtr + 8L + slotIdx * 4L)
-                        Arr.set arr i value
+                        let arrNow = Arr.open_ arrVal
+                        Arr.set arrNow i value
                         bj <- bj + 1L
                         i <- i + 1L
-                    Arr.setLength arr propCount
-                    int64 (Arr.finish arr)
+                    let arrNow = Arr.open_ arrVal
+                    Arr.setLength arrNow propCount
+                    int64 arrVal
                 else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
     @>
@@ -4407,7 +4660,7 @@ let createObjEntriesBuiltin (ctxAddr: int64) : Builtin =
 /// Parameters: target (heap offset), source (heap offset)
 /// Returns: target (heap offset)
 /// Uses callIndirect to call __obj_set_prop for each property
-let createObjAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) : Builtin =
+let createObjAssignBuiltin (ctxAddr: int64) (objGetByNameAddr: int64) (objSetPropAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeDescSize = int64 ShapeDescriptorSize
 
@@ -4436,10 +4689,15 @@ let createObjAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) : Builtin =
                             blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
                             bj <- 0L
                         let pd = Shape.propPtr blk bj
-                        let slotIdx = (int64 (ShapeProp.slotIndexPtr pd |> deref)) &&& 0xFFFFL
-                        let nameStr = int64 (ShapeProp.nameStrPtr pd |> deref)
-                        let value = int64 (load32i(absPtr + 8L + slotIdx * 4L))
-                        callIndirect3 objSetPropAddr target nameStr value |> ignore
+                        let rawSI = int64 (ShapeProp.slotIndexPtr pd |> deref)
+                        let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                        let isEnum =
+                            if (rawFlags &&& 0x80L) <> 0L then (rawFlags &&& 0x2L) <> 0L
+                            else true
+                        if isEnum then
+                            let nameStr = int64 (ShapeProp.nameStrPtr pd |> deref)
+                            let value = callIndirect2 objGetByNameAddr source nameStr
+                            callIndirect3 objSetPropAddr target nameStr value |> ignore
                         bj <- bj + 1L
                         i <- i + 1L
                 target
@@ -4661,7 +4919,12 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
 /// Accessor properties currently return only enumerable/configurable fields.
 let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let allocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocPtr"))
     let allocEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocEnd"))
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let shapeDescSize = int64 ShapeDescriptorSize
@@ -4669,6 +4932,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let maxPB = int64 MaxPropsPerBlock
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let enumerableName = int64 (Str.literal "enumerable")
@@ -4679,6 +4943,11 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
     let setName = int64 (Str.literal "set")
     let getPrefix = int64 (Str.literal "__get_")
     let setPrefix = int64 (Str.literal "__set_")
+    let enumerableHash = hashPropertyName "enumerable"
+    let configurableHash = hashPropertyName "configurable"
+    let valueHash = hashPropertyName "value"
+    let writableHash = hashPropertyName "writable"
+    let dataDescriptorShapeId = int32 Js.Object.Shape.registry.DataDescriptorShape.Id
 
     let quot = <@
         fun (_this: int64) (obj: int64) (nameStr: int64) ->
@@ -4735,18 +5004,45 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                 if foundFlags = -1L then
                     3L
                 else
-                    let objAddr0 = allocPtr()
-                    let objEnd0 = objAddr0 + 512L
-                    let allocEnd0 = load64i(ctxAddr + allocEndOffset)
-                    let objAddr =
-                        if objEnd0 > allocEnd0 then
-                            allocPtrSet objEnd0 |> ignore
-                            allocPtr()
-                        else
-                            objAddr0
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let descShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                    let descShapeId = (descShapeCounter <<< 8) ||| 2L
+                    let descShapeAddr = shapeTableBase + descShapeCounter * shapeDescSize
+                    store32i (descShapeAddr + propCountFieldOffset) 4 |> ignore
+                    store32i (descShapeAddr + objectSizeFieldOffset) 24 |> ignore
+                    store32i (descShapeAddr + flagsFieldOffset) 0 |> ignore
+                    store32i (descShapeAddr + validityCellIdxFieldOffset) 0 |> ignore
+                    let descriptorPropFlags = 0x87L
+                    let enumerableDesc = descShapeAddr + shapeHeaderSize
+                    store64i (enumerableDesc + descNameHashOffset) enumerableHash |> ignore
+                    store32i (enumerableDesc + descSlotIndexOffset) (int32 (0L ||| (descriptorPropFlags <<< 16))) |> ignore
+                    store32i (enumerableDesc + descNameStrOffset) (int32 enumerableName) |> ignore
+                    let configurableDesc = descShapeAddr + shapeHeaderSize + propDescSize
+                    store64i (configurableDesc + descNameHashOffset) configurableHash |> ignore
+                    store32i (configurableDesc + descSlotIndexOffset) (int32 (1L ||| (descriptorPropFlags <<< 16))) |> ignore
+                    store32i (configurableDesc + descNameStrOffset) (int32 configurableName) |> ignore
+                    let valueDesc = descShapeAddr + shapeHeaderSize + propDescSize * 2L
+                    store64i (valueDesc + descNameHashOffset) valueHash |> ignore
+                    store32i (valueDesc + descSlotIndexOffset) (int32 (2L ||| (descriptorPropFlags <<< 16))) |> ignore
+                    store32i (valueDesc + descNameStrOffset) (int32 valueName) |> ignore
+                    let writableDesc = descShapeAddr + shapeHeaderSize + propDescSize * 3L
+                    store64i (writableDesc + descNameHashOffset) writableHash |> ignore
+                    store32i (writableDesc + descSlotIndexOffset) (int32 (3L ||| (descriptorPropFlags <<< 16))) |> ignore
+                    store32i (writableDesc + descNameStrOffset) (int32 writableName) |> ignore
+                    store64i (descShapeAddr + shapeHeaderSize + maxPB * propDescSize) 0L |> ignore
+                    store64i (ctxAddr + shapeCountOffset) (descShapeCounter + 1L) |> ignore
+
+                    let heapBase = QMarkers.heapBase()
+                    let rawAlloc = QMarkers.allocPtr()
+                    let objMinEnd = heapBase + obj + 512L
+                    let minAlloc = objMinEnd
+                    let objAddr0 =
+                        if rawAlloc <= heapBase || rawAlloc < minAlloc then minAlloc
+                        else rawAlloc
+                    let objAddr = objAddr0
                     let objEnd = objAddr + 512L
                     store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
-                    store32i (objAddr + 4L) protoBaseShapeId |> ignore
+                    store32i (objAddr + 4L) dataDescriptorShapeId |> ignore
                     let mutable zi = 8L
                     while zi < 512L do
                         store64i (objAddr + zi) 0L |> ignore
@@ -4756,51 +5052,15 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                         store32i (objAddr + 8L) (int32 objProto) |> ignore
                     else
                         store32i (objAddr + 8L) 2 |> ignore
-                    allocPtrSet objEnd |> ignore
-                    let descObj = toOffset objAddr
-
+                    QMarkers.allocPtrSet objEnd |> ignore
                     let enumerableVal = if (foundFlags &&& 2L) <> 0L then 5L else 4L
                     let configurableVal = if (foundFlags &&& 4L) <> 0L then 5L else 4L
-                    objSetNamedObjectProp descObj enumerableName enumerableVal |> ignore
-                    objSetNamedObjectProp descObj configurableName configurableVal |> ignore
-                    if (foundFlags &&& 8L) <> 0L || (foundFlags &&& 16L) <> 0L then
-                        let ks = Str.open_ (int32 nameStr)
-                        let keyLen = Str.length ks
-                        if (foundFlags &&& 8L) <> 0L then
-                            let ps = Str.open_ (int32 getPrefix)
-                            let prefixLen = Str.length ps
-                            let ns = Str.create (prefixLen + keyLen)
-                            let mutable pi = 0L
-                            while pi < prefixLen do
-                                Str.set ns pi (Str.get ps pi)
-                                pi <- pi + 1L
-                            let mutable ki = 0L
-                            while ki < keyLen do
-                                Str.set ns (prefixLen + ki) (Str.get ks ki)
-                                ki <- ki + 1L
-                            let getterName = int64 (Str.finish ns)
-                            let getterVal = obj_get_by_name obj getterName
-                            objSetNamedObjectProp descObj getName getterVal |> ignore
-                        if (foundFlags &&& 16L) <> 0L then
-                            let ps = Str.open_ (int32 setPrefix)
-                            let prefixLen = Str.length ps
-                            let ns = Str.create (prefixLen + keyLen)
-                            let mutable pi = 0L
-                            while pi < prefixLen do
-                                Str.set ns pi (Str.get ps pi)
-                                pi <- pi + 1L
-                            let mutable ki = 0L
-                            while ki < keyLen do
-                                Str.set ns (prefixLen + ki) (Str.get ks ki)
-                                ki <- ki + 1L
-                            let setterName = int64 (Str.finish ns)
-                            let setterVal = obj_get_by_name obj setterName
-                            objSetNamedObjectProp descObj setName setterVal |> ignore
-                    else
-                        let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
-                        objSetNamedObjectProp descObj valueName foundValue |> ignore
-                        objSetNamedObjectProp descObj writableName writableVal |> ignore
-                    descObj
+                    let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
+                    store32i (objAddr + 12L) (int32 enumerableVal) |> ignore
+                    store32i (objAddr + 16L) (int32 configurableVal) |> ignore
+                    store32i (objAddr + 20L) (int32 foundValue) |> ignore
+                    store32i (objAddr + 24L) (int32 writableVal) |> ignore
+                    objAddr - heapBase
             else
                 3L
     @>
@@ -4925,11 +5185,17 @@ let createJsObjectDefinePropertyBuiltin
 let createJsObjectDescriptorBuiltins
     (ctxAddr: int64)
     (objGetByNameAddr: int64)
+    (objSetPropAddr: int64)
     (objSetPropFlagsAddr: int64)
     (objGetPropFlagsAddr: int64)
     : Builtin list =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
+    let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
+    let allocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocPtr"))
     let allocEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocEnd"))
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let shapeDescSize = int64 ShapeDescriptorSize
@@ -4937,6 +5203,7 @@ let createJsObjectDescriptorBuiltins
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let maxPB = int64 MaxPropsPerBlock
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let enumerableName = int64 (Str.literal "enumerable")
@@ -4947,6 +5214,7 @@ let createJsObjectDescriptorBuiltins
     let setName = int64 (Str.literal "set")
     let getPrefix = int64 (Str.literal "__get_")
     let setPrefix = int64 (Str.literal "__set_")
+    let dataDescriptorShapeId = int32 Js.Object.Shape.registry.DataDescriptorShape.Id
 
     defineBuiltins <@
         let hashNameValue (nameStr: int64) =
@@ -4966,68 +5234,28 @@ let createJsObjectDescriptorBuiltins
 
         let js_object_get_own_property_descriptor (_this: int64) (obj: int64) (nameStr: int64) =
             let objTag = obj &&& 7L
-            let hash = hashNameValue nameStr
-            if objTag = 0L && obj <> 0L && hash >= 0L then
-                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-                let mutable absPtr = obj + QMarkers.heapBase()
-                let mutable hdrTag = int64 (load32i absPtr) &&& 0xFFL
-                while hdrTag = 7L do
-                    let fwd = int64 (load32i(absPtr + 4L))
-                    absPtr <- fwd + QMarkers.heapBase()
-                    hdrTag <- int64 (load32i absPtr) &&& 0xFFL
-                let targetAbs =
-                    if hdrTag = 3L then
-                        objGetFunctionPrototype obj |> ignore
-                        let companionRaw = int64 (load32i(absPtr + 8L))
-                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
-                            companionRaw + QMarkers.heapBase()
-                        else
-                            absPtr
-                    else
-                        absPtr
-                let curShapeId = int64 (load32i(targetAbs + 4L))
-                let curTableIdx = curShapeId >>> 8
-                let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (load32i(curBlk0 + propCountFieldOffset))
-
-                let mutable foundFlags = -1L
-                let mutable foundValue = 3L
-                let mutable blk = curBlk0
-                let mutable bj = 0L
-                let mutable j = 0L
-                while j < curPropCount && foundFlags = -1L do
-                    if bj >= maxPB then
-                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                        bj <- 0L
-                    let desc = blk + shapeHeaderSize + bj * propDescSize
-                    let h = load64i(desc + descNameHashOffset)
-                    if h = hash then
-                        let rawSI = int64 (load32i(desc + descSlotIndexOffset))
-                        let si = rawSI &&& 0xFFFFL
-                        let slotVal = int64 (load32i(targetAbs + 8L + si * 4L))
-                        if slotVal <> 7L then
-                            let rawFlags = (rawSI >>> 16) &&& 0xFFL
-                            foundFlags <-
-                                if (rawFlags &&& 0x80L) <> 0L then rawFlags &&& 0x7FL else 7L
-                            foundValue <- slotVal
-                    bj <- bj + 1L
-                    j <- j + 1L
-
-                if foundFlags = -1L then
+            let keyTag = nameStr &&& 7L
+            if objTag = 0L && obj <> 0L && keyTag = 0L && nameStr <> 0L then
+                let foundValue = callIndirect2 objGetByNameAddr obj nameStr
+                if foundValue = int64 jsUndefined then
                     3L
                 else
-                    let objAddr0 = allocPtr()
-                    let objEnd0 = objAddr0 + 512L
-                    let allocEnd0 = load64i(ctxAddr + allocEndOffset)
-                    let objAddr =
-                        if objEnd0 > allocEnd0 then
-                            allocPtrSet objEnd0 |> ignore
-                            allocPtr()
-                        else
-                            objAddr0
+                    let flagsSmi = callIndirect2 objGetPropFlagsAddr obj nameStr
+                    let rawFlags =
+                        if (flagsSmi &&& 7L) = 1L then flagsSmi >>> 3
+                        else -1L
+                    let foundFlags = if rawFlags >= 0L then rawFlags else 7L
+
+                    let heapBase = QMarkers.heapBase()
+                    let rawAlloc = QMarkers.allocPtr()
+                    let objMinEnd = heapBase + obj + 512L
+                    let objAddr0 =
+                        if rawAlloc <= heapBase || rawAlloc < objMinEnd then objMinEnd
+                        else rawAlloc
+                    let objAddr = objAddr0
                     let objEnd = objAddr + 512L
                     store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
-                    store32i (objAddr + 4L) protoBaseShapeId |> ignore
+                    store32i (objAddr + 4L) dataDescriptorShapeId |> ignore
                     let mutable zi = 8L
                     while zi < 512L do
                         store64i (objAddr + zi) 0L |> ignore
@@ -5037,18 +5265,15 @@ let createJsObjectDescriptorBuiltins
                         store32i (objAddr + 8L) (int32 objProto) |> ignore
                     else
                         store32i (objAddr + 8L) 2 |> ignore
-                    allocPtrSet objEnd |> ignore
-                    let descObj = toOffset objAddr
-
+                    QMarkers.allocPtrSet objEnd |> ignore
                     let enumerableVal = if (foundFlags &&& 2L) <> 0L then 5L else 4L
                     let configurableVal = if (foundFlags &&& 4L) <> 0L then 5L else 4L
-                    objSetNamedObjectProp descObj enumerableName enumerableVal |> ignore
-                    objSetNamedObjectProp descObj configurableName configurableVal |> ignore
-                    if (foundFlags &&& 8L) = 0L && (foundFlags &&& 16L) = 0L then
-                        let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
-                        objSetNamedObjectProp descObj valueName foundValue |> ignore
-                        objSetNamedObjectProp descObj writableName writableVal |> ignore
-                    descObj
+                    let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
+                    store32i (objAddr + 12L) (int32 enumerableVal) |> ignore
+                    store32i (objAddr + 16L) (int32 configurableVal) |> ignore
+                    store32i (objAddr + 20L) (int32 foundValue) |> ignore
+                    store32i (objAddr + 24L) (int32 writableVal) |> ignore
+                    objAddr - heapBase
             else
                 3L
 
@@ -5097,7 +5322,7 @@ let createJsObjectDescriptorBuiltins
                     if enumerableVal = 5L then flags <- flags + 2L
                     if configurableVal = 5L then flags <- flags + 4L
                     if hasGetter then
-                        objSetNamedObjectProp targetObj nameStr getter |> ignore
+                        callIndirect3 objSetPropAddr targetObj nameStr getter |> ignore
                         let ks = Str.open_ (int32 nameStr)
                         let keyLen = Str.length ks
                         let ps = Str.open_ (int32 getPrefix)
@@ -5112,10 +5337,10 @@ let createJsObjectDescriptorBuiltins
                             Str.set ns (prefixLen + ki) (Str.get ks ki)
                             ki <- ki + 1L
                         let getterName = int64 (Str.finish ns)
-                        objSetNamedObjectProp targetObj getterName getter |> ignore
+                        callIndirect3 objSetPropAddr targetObj getterName getter |> ignore
                         flags <- flags + 8L
                     else
-                        objSetNamedObjectProp targetObj nameStr undefinedVal |> ignore
+                        callIndirect3 objSetPropAddr targetObj nameStr undefinedVal |> ignore
                     if hasSetter then
                         let ks = Str.open_ (int32 nameStr)
                         let keyLen = Str.length ks
@@ -5131,29 +5356,22 @@ let createJsObjectDescriptorBuiltins
                             Str.set ns (prefixLen + ki) (Str.get ks ki)
                             ki <- ki + 1L
                         let setterName = int64 (Str.finish ns)
-                        objSetNamedObjectProp targetObj setterName setter |> ignore
+                        callIndirect3 objSetPropAddr targetObj setterName setter |> ignore
                         flags <- flags + 16L
                     callIndirect3 objSetPropFlagsAddr targetObj nameStr flags |> ignore
                     obj
                 else
                     let valueFlags = callIndirect2 objGetPropFlagsAddr desc valueName
-                    let value =
-                        if valueFlags <> missingFlags then callIndirect2 objGetByNameAddr desc valueName
-                        else undefinedVal
+                    let value = callIndirect2 objGetByNameAddr desc valueName
                     let writableFlags = callIndirect2 objGetPropFlagsAddr desc writableName
-                    let writableVal =
-                        if writableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc writableName
-                        else undefinedVal
+                    let writableVal = callIndirect2 objGetByNameAddr desc writableName
                     let enumerableFlags = callIndirect2 objGetPropFlagsAddr desc enumerableName
-                    let enumerableVal =
-                        if enumerableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc enumerableName
-                        else undefinedVal
+                    let enumerableVal = callIndirect2 objGetByNameAddr desc enumerableName
                     let configurableFlags = callIndirect2 objGetPropFlagsAddr desc configurableName
-                    let configurableVal =
-                        if configurableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc configurableName
-                        else undefinedVal
-                    if writableFlags <> missingFlags || enumerableFlags <> missingFlags || configurableFlags <> missingFlags || valueFlags <> missingFlags then
-                        objSetNamedObjectProp targetObj nameStr value |> ignore
+                    let configurableVal = callIndirect2 objGetByNameAddr desc configurableName
+                    if writableFlags <> missingFlags || enumerableFlags <> missingFlags || configurableFlags <> missingFlags || valueFlags <> missingFlags ||
+                       writableVal <> undefinedVal || enumerableVal <> undefinedVal || configurableVal <> undefinedVal || value <> undefinedVal then
+                        callIndirect3 objSetPropAddr targetObj nameStr value |> ignore
                         let mutable flags = 0L
                         if writableVal = 5L then flags <- flags + 1L
                         if enumerableVal = 5L then flags <- flags + 2L
@@ -5180,6 +5398,23 @@ let createJsObjectDescriptorBuiltins
             obj
 
         let js_object_create (_this: int64) (proto: int64) (props: int64) =
+            let obj = obj_create proto
+            if props <> int64 jsUndefined then
+                let keys = obj_keys props
+                let lenSmi = arr_len_smi keys
+                let len =
+                    if (lenSmi &&& 7L) = 1L then lenSmi >>> 3
+                    else 0L
+                let mutable i = 0L
+                while i < len do
+                    let idx = int64 (mkSmi (int32 i))
+                    let key = arr_get keys idx
+                    let desc = obj_get_by_name props key
+                    js_object_define_property (int64 jsUndefined) obj key desc |> ignore
+                    i <- i + 1L
+            obj
+
+        let js_object_create_static (proto: int64) (props: int64) =
             let obj = obj_create proto
             if props <> int64 jsUndefined then
                 let keys = obj_keys props
@@ -5227,7 +5462,8 @@ let createJsArrayFromBuiltin
     let lengthName = int64 (Str.literal "length")
     let quot = <@
         fun (_this: int64) (arr: int64) (mapFn: int64) (thisArg: int64) ->
-            let resultAbs = Arr.create 0L
+            let resultAbs = Arr.create 4L
+            Arr.setLength resultAbs 0L
             let result = int64 (Arr.finish resultAbs)
 
             let mutable hasMapper = 1L
@@ -5241,7 +5477,8 @@ let createJsArrayFromBuiltin
             if iterFn = int64 jsUndefined then hasIter <- 0L
             if iterFn = int64 jsNull then hasIter <- 0L
             if hasIter = 1L then
-                let noArgsAbs = Arr.create 0L
+                let noArgsAbs = Arr.create 1L
+                Arr.setLength noArgsAbs 0L
                 let noArgs = int64 (Arr.finish noArgsAbs)
                 let iter = callIndirect3 fnApplyAddr iterFn arr noArgs
                 let mutable idx = 0L
@@ -5354,7 +5591,8 @@ let createJsArrayFromBuiltins
                 callIndirect2 pushAddrV result value |> ignore
 
         let js_array_from (_this: int64) (arr: int64) (mapFn: int64) (thisArg: int64) =
-            let resultAbs = Arr.create 0L
+            let resultAbs = Arr.create 4L
+            Arr.setLength resultAbs 0L
             let result = int64 (Arr.finish resultAbs)
             let hasMapperV = hasMapper mapFn
 
@@ -5363,7 +5601,8 @@ let createJsArrayFromBuiltins
             if iterFn = int64 jsUndefined then hasIter <- 0L
             if iterFn = int64 jsNull then hasIter <- 0L
             if hasIter = 1L then
-                let noArgsAbs = Arr.create 0L
+                let noArgsAbs = Arr.create 1L
+                Arr.setLength noArgsAbs 0L
                 let noArgs = int64 (Arr.finish noArgsAbs)
                 let iter = callIndirect3 fnApplyAddr iterFn arr noArgs
                 let mutable idx = 0L
@@ -5391,6 +5630,9 @@ let createJsArrayFromBuiltins
                     j <- j + 1L
 
             result
+
+        let js_array_from_static (arr: int64) (mapFn: int64) (thisArg: int64) =
+            js_array_from (int64 jsUndefined) arr mapFn thisArg
 
         js_array_from
     @>
@@ -5437,9 +5679,57 @@ let createJsObjectCreateBuiltin () : Builtin =
     @>
     defineBuiltin "js_object_create" quot.Raw
 
+let createJsObjectCreateStaticBuiltin (ctxAddr: int64) : Builtin =
+    let allocEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocEnd"))
+    let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
+    let quot = <@
+        fun (proto: int64) (props: int64) ->
+            let heapBase = QMarkers.heapBase()
+            let objAddr0 = QMarkers.allocPtr()
+            let objEnd0 = objAddr0 + 512L
+            let allocEnd0 = load64i(ctxAddr + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    QMarkers.allocPtrSet objEnd0 |> ignore
+                    QMarkers.allocPtr()
+                else
+                    objAddr0
+            let objEnd = objAddr + 512L
+            store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+            store32i (objAddr + 4L) protoBaseShapeId |> ignore
+            let mutable zi = 8L
+            while zi < 512L do
+                store64i (objAddr + zi) 0L |> ignore
+                zi <- zi + 8L
+            let protoTag = proto &&& 7L
+            if protoTag = 0L && proto <> 0L then
+                store32i (objAddr + 8L) (int32 proto) |> ignore
+            elif protoTag = 2L then
+                store32i (objAddr + 8L) 2 |> ignore
+            else
+                store32i (objAddr + 8L) 2 |> ignore
+            QMarkers.allocPtrSet objEnd |> ignore
+            let obj = objAddr - heapBase
+            if props <> int64 jsUndefined && props <> int64 jsNull then
+                let keys = obj_keys props
+                let lenSmi = arr_len_smi keys
+                let len =
+                    if (lenSmi &&& 7L) = 1L then lenSmi >>> 3
+                    else 0L
+                let mutable i = 0L
+                while i < len do
+                    let idx = int64 (mkSmi (int32 i))
+                    let key = arr_get keys idx
+                    let desc = obj_get_by_name props key
+                    js_object_define_property (int64 jsUndefined) obj key desc |> ignore
+                    i <- i + 1L
+            obj
+    @>
+    defineBuiltin "js_object_create_static_native" quot.Raw
+
 let createJsObjectFromEntriesBuiltin () : Builtin =
     let quot = <@
-        fun (_this: int64) (iterable: int64) ->
+        fun (iterable: int64) ->
             let obj = obj_create_default 0L
             let lenSmi = arr_len_smi iterable
             let len =
@@ -5483,7 +5773,7 @@ let createJsObjectAssignBuiltin () : Builtin =
     @>
     defineBuiltin "js_object_assign" quot.Raw
 
-let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
+let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64) (objSetPropAddr: int64) : Builtin list =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
@@ -5495,7 +5785,8 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
 
     defineBuiltins <@
         let emptyArray () =
-            int64 (Arr.finish (Arr.create 0L))
+            let arr = Arr.create 0L
+            int64 (Arr.finish arr)
 
         let resolveOrdinaryObject (obj: int64) =
             let tag = obj &&& 7L
@@ -5531,15 +5822,25 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
             shapeTableBase + (shapeId >>> 8) * shapeDescSize
 
         let isSymbolName (nameStr: int32) =
-            let nameBits = int64 nameStr
+            let mutable nameBits = int64 nameStr
             if (nameBits &&& 7L) <> 0L || nameBits = 0L then
                 false
             else
-                let nsAbs = nameBits + QMarkers.heapBase()
-                let c0 = load16i(nsAbs + 4L)
-                if c0 = 0x40L then
-                    let c1 = load16i(nsAbs + 6L)
-                    c1 = 0x40L
+                let mutable abs = nameBits + QMarkers.heapBase()
+                let mutable heapTag = load8i abs
+                while heapTag = 7L do
+                    nameBits <- int64 (load32i(abs + 4L))
+                    abs <- nameBits + QMarkers.heapBase()
+                    heapTag <- load8i abs
+                if heapTag = 5L then
+                    true
+                elif heapTag = 1L then
+                    let s = Str.open_ (int32 nameBits)
+                    Str.length s = 3L &&
+                    Str.get s 0L = 0x40L &&
+                    Str.get s 1L = 0x40L &&
+                    Str.get s 2L >= 0x31L &&
+                    Str.get s 2L <= 0x34L
                 else
                     false
 
@@ -5571,6 +5872,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
                     j0 <- j0 + 1L
                     i0 <- i0 + 1L
                 let arr = Arr.create keyCount
+                let arrVal = Arr.finish arr
                 let mutable blk = descHdr
                 let mutable j = 0L
                 let mutable i = 0L
@@ -5595,7 +5897,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
                     j <- j + 1L
                     i <- i + 1L
                 Arr.setLength arr keyCount
-                int64 (Arr.finish arr)
+                int64 arrVal
             else
                 emptyArray()
 
@@ -5604,22 +5906,65 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
             if absPtr <> 0L then
                 let descHdr = objectDescBase absPtr
                 let propCount = int64 (load32i(descHdr + propCountOffset))
-                let arr = Arr.create propCount
+                let mutable blk0 = descHdr
+                let mutable bj0 = 0L
+                let mutable i0 = 0L
+                let mutable valueCount = 0L
+                while i0 < propCount do
+                    if bj0 >= maxPB then
+                        blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                        bj0 <- 0L
+                    let pd0 = blk0 + shapeHeaderSize + bj0 * propDescSize
+                    let rawSI0 = int64 (load32i(pd0 + descSlotIndexOffset))
+                    let si0 = rawSI0 &&& 0xFFFFL
+                    let slotVal0 = int64 (load32i(absPtr + 8L + si0 * 4L))
+                    let rawFlags0 = (rawSI0 >>> 16) &&& 0xFFL
+                    let effFlags0 =
+                        if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
+                        else 7L
+                    let hasAccessor0 = (effFlags0 &&& 0x18L) <> 0L
+                    let isEnum0 =
+                        if (rawFlags0 &&& 0x80L) <> 0L then (rawFlags0 &&& 0x2L) <> 0L
+                        else true
+                    let nameStr0 = load32i(pd0 + descNameStrOffset)
+                    if isEnum0 && (slotVal0 <> 7L || hasAccessor0) && not (isSymbolName nameStr0) then
+                        valueCount <- valueCount + 1L
+                    bj0 <- bj0 + 1L
+                    i0 <- i0 + 1L
+
+                let arr = Arr.create valueCount
+                let arrVal = Arr.finish arr
                 let mutable blk = descHdr
                 let mutable bj = 0L
                 let mutable i = 0L
+                let mutable vi = 0L
                 while i < propCount do
                     if bj >= maxPB then
                         blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
                         bj <- 0L
                     let pd = blk + shapeHeaderSize + bj * propDescSize
-                    let slotIdx = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
-                    let value = load32i(absPtr + 8L + slotIdx * 4L)
-                    Arr.set arr i value
+                    let rawSI = int64 (load32i(pd + descSlotIndexOffset))
+                    let slotIdx = rawSI &&& 0xFFFFL
+                    let slotValue = int64 (load32i(absPtr + 8L + slotIdx * 4L))
+                    let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                    let effFlags =
+                        if (rawFlags &&& 0x80L) <> 0L then rawFlags &&& 0x7FL
+                        else 7L
+                    let hasAccessor = (effFlags &&& 0x18L) <> 0L
+                    let isEnum =
+                        if (rawFlags &&& 0x80L) <> 0L then (rawFlags &&& 0x2L) <> 0L
+                        else true
+                    let nameStr = load32i(pd + descNameStrOffset)
+                    if isEnum && (slotValue <> 7L || hasAccessor) && not (isSymbolName nameStr) then
+                        let value = callIndirect2 objGetByNameAddr obj nameStr
+                        let arrNow = Arr.open_ arrVal
+                        Arr.set arrNow vi (int32 value)
+                        vi <- vi + 1L
                     bj <- bj + 1L
                     i <- i + 1L
-                Arr.setLength arr propCount
-                int64 (Arr.finish arr)
+                let arrNow = Arr.open_ arrVal
+                Arr.setLength arrNow valueCount
+                int64 arrVal
             else
                 emptyArray()
 
@@ -5628,30 +5973,70 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
             if absPtr <> 0L then
                 let descHdr = objectDescBase absPtr
                 let propCount = int64 (load32i(descHdr + propCountOffset))
-                let outer = Arr.create propCount
+                let mutable blk0 = descHdr
+                let mutable bj0 = 0L
+                let mutable i0 = 0L
+                let mutable entryCount = 0L
+                while i0 < propCount do
+                    if bj0 >= maxPB then
+                        blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                        bj0 <- 0L
+                    let pd0 = blk0 + shapeHeaderSize + bj0 * propDescSize
+                    let rawSI0 = int64 (load32i(pd0 + descSlotIndexOffset))
+                    let si0 = rawSI0 &&& 0xFFFFL
+                    let slotVal0 = int64 (load32i(absPtr + 8L + si0 * 4L))
+                    let rawFlags0 = (rawSI0 >>> 16) &&& 0xFFL
+                    let effFlags0 =
+                        if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
+                        else 7L
+                    let hasAccessor0 = (effFlags0 &&& 0x18L) <> 0L
+                    let isEnum0 =
+                        if (rawFlags0 &&& 0x80L) <> 0L then (rawFlags0 &&& 0x2L) <> 0L
+                        else true
+                    let nameStr0 = load32i(pd0 + descNameStrOffset)
+                    if isEnum0 && (slotVal0 <> 7L || hasAccessor0) && not (isSymbolName nameStr0) then
+                        entryCount <- entryCount + 1L
+                    bj0 <- bj0 + 1L
+                    i0 <- i0 + 1L
+
+                let outer = Arr.create entryCount
                 let outerVal = Arr.finish outer
                 let mutable blk = descHdr
                 let mutable bj = 0L
                 let mutable i = 0L
+                let mutable oi = 0L
                 while i < propCount do
                     if bj >= maxPB then
                         blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
                         bj <- 0L
                     let pd = blk + shapeHeaderSize + bj * propDescSize
-                    let slotIdx = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                    let rawSI = int64 (load32i(pd + descSlotIndexOffset))
+                    let slotIdx = rawSI &&& 0xFFFFL
                     let nameStr = load32i(pd + descNameStrOffset)
-                    let value = load32i(absPtr + 8L + slotIdx * 4L)
-                    let pair = Arr.create 2L
-                    Arr.set pair 0L nameStr
-                    Arr.set pair 1L value
-                    Arr.setLength pair 2L
-                    let pairVal = Arr.finish pair
-                    let outerNow = Arr.open_ outerVal
-                    Arr.set outerNow i pairVal
+                    let slotValue = int64 (load32i(absPtr + 8L + slotIdx * 4L))
+                    let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                    let effFlags =
+                        if (rawFlags &&& 0x80L) <> 0L then rawFlags &&& 0x7FL
+                        else 7L
+                    let hasAccessor = (effFlags &&& 0x18L) <> 0L
+                    let isEnum =
+                        if (rawFlags &&& 0x80L) <> 0L then (rawFlags &&& 0x2L) <> 0L
+                        else true
+                    if isEnum && (slotValue <> 7L || hasAccessor) && not (isSymbolName nameStr) then
+                        let value = callIndirect2 objGetByNameAddr obj nameStr
+                        let pair = Arr.create 2L
+                        let pairVal = Arr.finish pair
+                        let pairNow = Arr.open_ pairVal
+                        Arr.set pairNow 0L nameStr
+                        Arr.set pairNow 1L (int32 value)
+                        Arr.setLength pairNow 2L
+                        let outerNow = Arr.open_ outerVal
+                        Arr.set outerNow oi pairVal
+                        oi <- oi + 1L
                     bj <- bj + 1L
                     i <- i + 1L
                 let outerNow = Arr.open_ outerVal
-                Arr.setLength outerNow propCount
+                Arr.setLength outerNow entryCount
                 int64 outerVal
             else
                 emptyArray()
@@ -5733,6 +6118,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
                             bj1 <- bj1 + 1L
                             i1 <- i1 + 1L
                         let arr = Arr.create enumCount
+                        let arrVal = Arr.finish arr
                         let mutable blk2 = descHdr
                         let mutable bj2 = 0L
                         let mutable i2 = 0L
@@ -5761,13 +6147,13 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
                             bj2 <- bj2 + 1L
                             i2 <- i2 + 1L
                         Arr.setLength arr enumCount
-                        int64 (Arr.finish arr)
+                        int64 arrVal
                     else
                         emptyArray()
             else
                 emptyArray()
 
-        let js_object_from_entries (_this: int64) (iterable: int64) =
+        let js_object_from_entries (iterable: int64) =
             let obj = obj_create_default 0L
             let lenSmi = arr_len_smi iterable
             let len =
@@ -5789,6 +6175,15 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
                 i <- i + 1L
             obj
 
+        let js_object_keys (_this: int64) (obj: int64) =
+            obj_keys_enum obj
+
+        let js_object_values (_this: int64) (obj: int64) =
+            obj_values obj
+
+        let js_object_entries (_this: int64) (obj: int64) =
+            obj_entries obj
+
         let js_object_assign (target: int64) (source: int64) =
             if source <> int64 jsUndefined && source <> int64 jsNull then
                 let keys = obj_keys_enum source
@@ -5801,7 +6196,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) : Builtin list =
                     let idx = int64 (mkSmi (int32 i))
                     let key = arr_get keys idx
                     let value = obj_get_by_name source key
-                    objSetNamedObjectProp target key value |> ignore
+                    callIndirect3 objSetPropAddr target key value |> ignore
                     i <- i + 1L
             target
 
@@ -5825,9 +6220,26 @@ let createJsArrayIsArrayBuiltin () : Builtin =
     @>
     defineBuiltin "js_array_is_array" quot.Raw
 
+let createJsArrayIsArrayStaticBuiltin () : Builtin =
+    let quot = <@
+        fun (value: int64) ->
+            if arr_is_array value = int64 jsTrue then
+                int64 jsTrue
+            else
+                let mutable t = proxy_get_target value
+                let mutable found = int64 jsFalse
+                while t <> int64 jsUndefined && found = int64 jsFalse do
+                    if arr_is_array t = int64 jsTrue then
+                        found <- int64 jsTrue
+                    else
+                        t <- proxy_get_target t
+                found
+    @>
+    defineBuiltin "js_array_is_array_static" quot.Raw
+
 let createJsObjectGetOwnPropertySymbolsBuiltin () : Builtin =
     let quot = <@
-        fun (_this: int64) (obj: int64) ->
+        fun (obj: int64) ->
             if obj = int64 jsUndefined || obj = int64 jsNull then
                 int64 (Arr.finish (Arr.create 0L))
             else
@@ -5843,31 +6255,41 @@ let createJsObjectGetOwnPropertySymbolsBuiltin () : Builtin =
                     let key = arr_get keyStrs idx
                     let mutable sym = int32 jsUndefined
                     if (key &&& 7L) = 0L && key <> 0L then
-                        let s = Str.open_ (int32 key)
-                        let slen = Str.length s
-                        if slen >= 3L then
-                            let c0 = Str.get s 0L
-                            let c1 = Str.get s 1L
-                            if c0 = 64L && c1 = 64L then
-                                let c2 = Str.get s 2L
-                                if c2 = 115L then
-                                    let mutable n = 0L
-                                    let mutable j = 3L
-                                    while j < slen do
-                                        let d = Str.get s j - 48L
-                                        if d >= 0L && d <= 9L then
-                                            n <- n * 10L + d
-                                        j <- j + 1L
-                                    sym <- int32 n
-                                else
-                                    let mutable n = 0L
-                                    let mutable j = 2L
-                                    while j < slen do
-                                        let d = Str.get s j - 48L
-                                        if d >= 0L && d <= 9L then
-                                            n <- n * 10L + d
-                                        j <- j + 1L
-                                    sym <- int32 ((n <<< 3) ||| 6L)
+                        let mutable keyBits = key
+                        let mutable abs = keyBits + QMarkers.heapBase()
+                        let mutable heapTag = load8i abs
+                        while heapTag = 7L do
+                            keyBits <- int64 (load32i(abs + 4L))
+                            abs <- keyBits + QMarkers.heapBase()
+                            heapTag <- load8i abs
+                        if heapTag = 5L then
+                            sym <- int32 keyBits
+                        elif heapTag = 1L then
+                            let s = Str.open_ (int32 keyBits)
+                            let slen = Str.length s
+                            if slen >= 3L then
+                                let c0 = Str.get s 0L
+                                let c1 = Str.get s 1L
+                                if c0 = 64L && c1 = 64L then
+                                    let c2 = Str.get s 2L
+                                    if c2 = 115L then
+                                        let mutable n = 0L
+                                        let mutable j = 3L
+                                        while j < slen do
+                                            let d = Str.get s j - 48L
+                                            if d >= 0L && d <= 9L then
+                                                n <- n * 10L + d
+                                            j <- j + 1L
+                                        sym <- int32 n
+                                    else
+                                        let mutable n = 0L
+                                        let mutable j = 2L
+                                        while j < slen do
+                                            let d = Str.get s j - 48L
+                                            if d >= 0L && d <= 9L then
+                                                n <- n * 10L + d
+                                            j <- j + 1L
+                                        sym <- int32 ((n <<< 3) ||| 6L)
                     Arr.set result i sym
                     i <- i + 1L
                 Arr.setLength result len
@@ -5995,9 +6417,37 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
     let maxPB = int64 MaxPropsPerBlock
+    let dataDescriptorShapeId = int64 Js.Object.Shape.registry.DataDescriptorShape.Id
+    let enumerableName = int64 (Str.literal "enumerable")
+    let configurableName = int64 (Str.literal "configurable")
+    let valueName = int64 (Str.literal "value")
+    let writableName = int64 (Str.literal "writable")
 
     let quot = <@
         fun (obj: int64) ->
+            let isSymbolName (nameStr: int32) =
+                let mutable nameBits = int64 nameStr
+                if (nameBits &&& 7L) <> 0L || nameBits = 0L then
+                    false
+                else
+                    let mutable abs = nameBits + QMarkers.heapBase()
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        nameBits <- int64 (load32i(abs + 4L))
+                        abs <- nameBits + QMarkers.heapBase()
+                        heapTag <- load8i abs
+                    if heapTag = 5L then
+                        true
+                    elif heapTag = 1L then
+                        let s = Str.open_ (int32 nameBits)
+                        Str.length s = 3L &&
+                        Str.get s 0L = 0x40L &&
+                        Str.get s 1L = 0x40L &&
+                        Str.get s 2L >= 0x31L &&
+                        Str.get s 2L <= 0x34L
+                    else
+                        false
+
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 // Follow forwarding pointers (tag=7) for relocated arrays
@@ -6061,6 +6511,16 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                 if actualHeapTag = 2L then
                     let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                     let curShapeId = int64 (load32i(actualAbsPtr + 4L))
+                    if curShapeId = dataDescriptorShapeId then
+                        let arr = Arr.create 4L
+                        let arrVal = Arr.finish arr
+                        Arr.set arr 0L (int32 enumerableName)
+                        Arr.set arr 1L (int32 configurableName)
+                        Arr.set arr 2L (int32 valueName)
+                        Arr.set arr 3L (int32 writableName)
+                        Arr.setLength arr 4L
+                        int64 arrVal
+                    else
                     let descHdr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize
                     let propCount = int64 (load32i(descHdr + propCountOffset))
                     // First pass: count enumerable, non-deleted, non-symbol properties
@@ -6087,19 +6547,14 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                                     (rawFlags &&& 0x2L) <> 0L  // bit 1 = enumerable
                                 else true  // default: enumerable
                             if isEnum then
-                                // Skip symbol properties (name starts with "@@")
-                                let ns = int64 (load32i(pd + descNameStrOffset))
-                                if (ns &&& 7L) = 0L && ns <> 0L then
-                                    let nsAbs = ns + QMarkers.heapBase()
-                                    let c0 = load16i(nsAbs + 4L)
-                                    if c0 <> 0x40L then
-                                        enumCount <- enumCount + 1L
-                                    else
-                                        let c1 = load16i(nsAbs + 6L)
-                                        if c1 <> 0x40L then enumCount <- enumCount + 1L
+                                // Skip actual symbol properties; ordinary "@@" strings are user keys.
+                                let ns = load32i(pd + descNameStrOffset)
+                                if not (isSymbolName ns) then
+                                    enumCount <- enumCount + 1L
                         bj1 <- bj1 + 1L
                         i1 <- i1 + 1L
                     let arr = Arr.create enumCount
+                    let arrVal = Arr.finish arr
                     // Second pass: collect enumerable, non-deleted, non-symbol keys
                     let mutable blk2 = descHdr
                     let mutable bj2 = 0L
@@ -6125,22 +6580,13 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                                 else true
                             if isEnum then
                                 let nameStr = load32i(pd + descNameStrOffset)
-                                let nameBits = int64 nameStr
-                                if (nameBits &&& 7L) = 0L && nameBits <> 0L then
-                                    let nsAbs2 = nameBits + QMarkers.heapBase()
-                                    let c0b = load16i(nsAbs2 + 4L)
-                                    if c0b <> 0x40L then
-                                        Arr.set arr arrIdx nameStr
-                                        arrIdx <- arrIdx + 1L
-                                    else
-                                        let c1b = load16i(nsAbs2 + 6L)
-                                        if c1b <> 0x40L then
-                                            Arr.set arr arrIdx nameStr
-                                            arrIdx <- arrIdx + 1L
+                                if not (isSymbolName nameStr) then
+                                    Arr.set arr arrIdx nameStr
+                                    arrIdx <- arrIdx + 1L
                         bj2 <- bj2 + 1L
                         i2 <- i2 + 1L
                     Arr.setLength arr enumCount
-                    int64 (Arr.finish arr)
+                    int64 arrVal
                 else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
     @>
@@ -6346,6 +6792,166 @@ let createHasOwnPropertyLookupBuiltin (ctxAddr: int64) : Builtin =
                 -1L
     @>
     defineBuiltin "has_own_property_lookup" quot.Raw
+
+let createJsInBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+    let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+    let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let maxPB = int64 MaxPropsPerBlock
+    let protoName = int64 (Str.literal "__proto__")
+    let quot = <@
+        fun (prop: int64) (obj: int64) ->
+            let symbolKeyToString (sym: int64) =
+                let tag = sym &&& 7L
+                if tag = 6L then
+                    let id = sym >>> 3
+                    if id = 1L then int64 (Str.literal "@@1")
+                    elif id = 2L then int64 (Str.literal "@@2")
+                    elif id = 3L then int64 (Str.literal "@@3")
+                    elif id = 4L then int64 (Str.literal "@@4")
+                    else int64 (Str.literal "@@0")
+                else
+                    int64 (Str.literal "@@0")
+            let intKeyToString (value: int64) =
+                let mutable n = value
+                let neg = n < 0L
+                if neg then n <- -n
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                let prefix = if neg then 1L else 0L
+                let newStr = Str.create (prefix + digitCount)
+                if neg then Str.set newStr 0L 45L
+                let mutable pos = prefix + digitCount - 1L
+                if n = 0L then
+                    Str.set newStr prefix 48L
+                else
+                    while n > 0L do
+                        Str.set newStr pos (n % 10L + 48L)
+                        n <- n / 10L
+                        pos <- pos - 1L
+                int64 (Str.finish newStr)
+            let keyName =
+                let keyTag = prop &&& 7L
+                if keyTag = 1L then
+                    intKeyToString (prop >>> 3)
+                elif keyTag = 6L then
+                    symbolKeyToString prop
+                elif keyTag = 0L && prop <> 0L then
+                    let mutable keyAbs = toAbsolute (int32 prop)
+                    let mutable keyHeapTag = load8i keyAbs
+                    while keyHeapTag = 7L do
+                        let fwd = int64 (load32i (keyAbs + 4L))
+                        keyAbs <- toAbsolute (int32 fwd)
+                        keyHeapTag <- load8i keyAbs
+                    if keyHeapTag = 1L then
+                        prop
+                    elif keyHeapTag = 5L then
+                        symbolKeyToString prop
+                    elif keyHeapTag = 0L then
+                        let bits = Num.bits keyAbs
+                        let sign = (bits >>> 63) &&& 1L
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& 0x000FFFFFFFFFFFFFL
+                        if exp = 0x7FFL then
+                            int64 (Str.literal "NaN")
+                        else
+                            let intPart =
+                                if exp = 0L then 0L
+                                else
+                                    let e = exp - 1023L
+                                    if e < 0L || e > 30L then 0L
+                                    else
+                                        let mant = (1L <<< 52) ||| man
+                                        if e >= 52L then mant <<< int (e - 52L)
+                                        else mant >>> int (52L - e)
+                            let signedInt = if sign = 1L then -intPart else intPart
+                            intKeyToString signedInt
+                    else
+                        int64 (Str.literal "")
+                else
+                    int64 (Str.literal "")
+            let hashString (nameStr: int64) =
+                let s = Str.open_ (int32 nameStr)
+                let n = Str.length s
+                let rec loop (i: int64) (h: int64) =
+                    if i < n then
+                        let ch = Str.get s i
+                        let h' = (h ^^^ ch) * 0x100000001b3L
+                        loop (i + 1L) h'
+                    else h
+                loop 0L (~~~0x340d631b7bdddcdaL)
+            let hasOwnPropertyByHash (target: int64) (propHash: int64) =
+                if target <> 0L && (target &&& 7L) = 0L then
+                    let heapBase = load64i(ctxAddr + heapBaseOffset)
+                    let mutable absPtr = target + heapBase
+                    let mutable hdrTag = int64 (load32i absPtr) &&& 0xFFL
+                    while hdrTag = 7L do
+                        let fwd = int64 (load32i(absPtr + 4L))
+                        absPtr <- fwd + heapBase
+                        hdrTag <- int64 (load32i absPtr) &&& 0xFFL
+                    let shapeId = int64 (load32i(absPtr + 4L))
+                    let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                    let shapeDescAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
+                    let propCount = int64 (load32i(shapeDescAddr + propCountOffset))
+                    let rec scan (blk: int64) (bj: int64) (i: int64) =
+                        if i < propCount then
+                            if bj >= maxPB then
+                                let nb = load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                scan nb 0L i
+                            else
+                                let descAddr = blk + shapeHeaderSize + bj * propDescSize
+                                let descHash = load64i(descAddr + descNameHashOffset)
+                                if descHash = propHash then
+                                    let slotIdx = int64 (load32i(descAddr + descSlotIndexOffset))
+                                    let value = load32i(absPtr + 8L + slotIdx * 4L)
+                                    if value = 7 then 0L else 1L
+                                else scan blk (bj + 1L) (i + 1L)
+                        else 0L
+                    scan shapeDescAddr 0L 0L
+                else
+                    0L
+            let propHash = hashString keyName
+            let mutable current = obj
+            let mutable found = 0L
+            while found = 0L && current <> 0L && current <> 2L && current <> 3L && (current &&& 7L) = 0L do
+                if hasOwnPropertyByHash current propHash <> 0L then
+                    found <- 1L
+                else
+                    current <- obj_get_by_name current protoName
+            if found <> 0L then int64 jsTrue else int64 jsFalse
+    @>
+    defineBuiltin "js_in" quot.Raw
+
+let createJsInstanceOfBuiltin () : Builtin =
+    let protoName = int64 (Str.literal "__proto__")
+    let ctorProtoName = int64 (Str.literal "prototype")
+    let quot = <@
+        fun (obj: int64) (ctor: int64) ->
+            if obj = 0L || ctor = 0L || obj = int64 jsNull || obj = int64 jsUndefined || ctor = int64 jsNull || ctor = int64 jsUndefined then
+                int64 jsFalse
+            elif (obj &&& 7L) <> 0L || (ctor &&& 7L) <> 0L then
+                int64 jsFalse
+            else
+                let targetProto = obj_get_by_name ctor ctorProtoName
+                let mutable current = obj
+                let mutable found = 0L
+                while found = 0L && current <> 0L && current <> int64 jsNull && current <> int64 jsUndefined && (current &&& 7L) = 0L do
+                    current <- obj_get_by_name current protoName
+                    if current = targetProto then
+                        found <- 1L
+                if found <> 0L then int64 jsTrue else int64 jsFalse
+    @>
+    defineBuiltin "js_instanceof" quot.Raw
 
 /// Invalidate the validity cell for an object's current shape
 /// Called before writing to a prototype object so IC-cached proto values are invalidated

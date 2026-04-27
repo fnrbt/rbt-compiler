@@ -100,6 +100,24 @@ let rec hasControlFlow (e: HL.Expr) : bool =
     | HL.Set(_, value) -> hasControlFlow value
     | _ -> false
 
+let rec private hasSuspension (e: HL.Expr) : bool =
+    match e with
+    | HL.Await _
+    | HL.Yield _ -> true
+    | HL.Seq(e1, e2) -> hasSuspension e1 || hasSuspension e2
+    | HL.Let(_, rhs, body) -> hasSuspension rhs || hasSuspension body
+    | HL.Set(_, value) -> hasSuspension value
+    | HL.If(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
+    | HL.Block body
+    | HL.Loop body -> hasSuspension body
+    | HL.LetRec(bindings, body) ->
+        (bindings |> List.exists (fun (_, _, _, b) -> hasSuspension b)) || hasSuspension body
+    | HL.Try(body, catches, catchAll) ->
+        hasSuspension body
+        || (catches |> List.exists (fun (_, _, h) -> hasSuspension h))
+        || (catchAll |> Option.exists hasSuspension)
+    | _ -> false
+
 /// Replace all THalt(x) in a term with cont(x).
 /// Used to graft continuations onto control-flow exits.
 /// Does NOT recurse into TBlock/TLoop — those are self-contained and
@@ -118,6 +136,18 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     | C.TBlock _ | C.TLoop _ -> C.TSeqTerm(term, cont C.EUndefined)
     // These are terminal — don't touch them
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
+
+let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
+    match t1 with
+    | C.TSeq(stmts, term) -> C.TSeq(stmts, appendSequencedTail term t2)
+    | C.TSeqTerm(a, b) -> C.TSeqTerm(a, appendSequencedTail b t2)
+    | C.THalt _ -> t2
+    | C.TIf(cond, thn, els) -> C.TIf(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
+    | C.TLetRec(funs, body) -> C.TLetRec(funs, appendSequencedTail body t2)
+    | C.TTry(body, exn, handler) -> C.TTry(appendSequencedTail body t2, exn, appendSequencedTail handler t2)
+    | C.TAwait(e, ap, r, k) -> C.TAwait(e, ap, r, appendSequencedTail k t2)
+    | C.TYield(e, gs, r, k) -> C.TYield(e, gs, r, appendSequencedTail k t2)
+    | _ -> C.TSeqTerm(t1, t2)
 
 let private collectSeq (e: HL.Expr) : HL.Expr list * HL.Expr =
     let rec loop acc cur =
@@ -489,14 +519,16 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         let result =
             match cur with
             | HL.Seq(e1, e2) when hasControlFlow e1 ->
-                // e1 has control flow — use TSeqTerm to avoid duplicating e2
-                // replaceHalt discards the result but preserves side effects
-                let t1 = convertTerm gen e1
-                let t1' = replaceHalt (fun e ->
-                    match e with
-                    | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
-                    | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
-                C.TSeqTerm(t1', convertTerm gen e2)
+                if hasSuspension e1 then
+                    let t1 = convertTerm gen e1
+                    appendSequencedTail t1 (convertTerm gen e2)
+                else
+                    let t1 = convertTerm gen e1
+                    let t1' = replaceHalt (fun e ->
+                        match e with
+                        | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
+                        | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
+                    C.TSeqTerm(t1', convertTerm gen e2)
             | HL.Seq(e1, e2) ->
                 C.TSeqTerm(convertTerm gen e1, convertTerm gen e2)
             | _ ->
@@ -643,13 +675,16 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         let result =
             match cur with
             | HL.Seq(e1, e2) when hasControlFlow e1 ->
-                // e1 has control flow — use TSeqTerm to avoid duplicating e2
-                let t1 = convertTerm gen e1
-                let t1' = replaceHalt (fun e ->
-                    match e with
-                    | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
-                    | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
-                C.TSeqTerm(t1', convertTermLoop gen e2)
+                if hasSuspension e1 then
+                    let t1 = convertTerm gen e1
+                    appendSequencedTail t1 (convertTermLoop gen e2)
+                else
+                    let t1 = convertTerm gen e1
+                    let t1' = replaceHalt (fun e ->
+                        match e with
+                        | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
+                        | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
+                    C.TSeqTerm(t1', convertTermLoop gen e2)
             | HL.Seq(e1, e2) ->
                 C.TSeqTerm(convertTerm gen e1, convertTermLoop gen e2)
             | _ ->

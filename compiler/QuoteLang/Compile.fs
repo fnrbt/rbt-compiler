@@ -1544,13 +1544,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Arr.create: int64 → int64 (alloc + write uniform header + expando ptr, return absolute ptr)
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
         let (countImp, _, env') = compileExpr env countExpr
-        let v = "__arr_alloc"
+        let v = Ident.gen "__arr_alloc"
         // header = tag(4) | magic(0x42<<8) | (count << 16)
         let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
-        (HL.Let([Ident.gen v], HL.Builtin("AllocPtr", []),
-            HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt 0L)),
-                    HL.Var (Ident.gen v)))), TInt64, env')
+        (HL.Let([v], HL.Builtin("AllocPtr", []),
+            HL.Seq(HL.Store(W32, HL.Var v, header),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt 0L)),
+                    HL.Var v))), TInt64, env')
 
     // Arr.finish: int64 → int64 (read len from header, align(8+len*4), bump alloc, return offset)
     // Only bumps alloc pointer forward — never backward.  This prevents arr_push

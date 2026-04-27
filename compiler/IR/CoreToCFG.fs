@@ -882,10 +882,6 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
         let vAtom = exprToAtom ctx v
         bb.Emit(SStoreBox(bAtom, vAtom))
 
-// ============================================================================
-// Core.Term → CfgIR blocks
-// ============================================================================
-
 let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     let bb = ctx.Builder
     match t with
@@ -1217,8 +1213,12 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+            if Ident.toLabel uniqueName = "b$949" || (Ident.toLabel uniqueName).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
                 eprintfn "[coretocfg-diag] site=extractable name=%s params=%A envget=%b" (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
+                if (Ident.toLabel uniqueName).StartsWith("gen_body_") then
+                    dumpCoreTermEnvGetStmts "[coretocfg-diag] extractable-core-envget" f.Body
+                    eprintfn "[coretocfg-diag] extractable-core-term:\n%s" (C.prettyTerm "  " f.Body)
+                    eprintfn "[coretocfg-diag] extractable-core-raw=%A" f.Body
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = f.Params
@@ -1470,8 +1470,12 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
     let blocks = bb.GetBlocks()
-    if Ident.toLabel f.Name = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+    if Ident.toLabel f.Name = "b$949" || (Ident.toLabel f.Name).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
         eprintfn "[coretocfg-diag] site=convertFunction name=%s params=%A envget=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
+        if (Ident.toLabel f.Name).StartsWith("gen_body_") then
+            dumpCoreTermEnvGetStmts "[coretocfg-diag] convertFunction-core-envget" f.Body
+            eprintfn "[coretocfg-diag] convertFunction-core-term:\n%s" (C.prettyTerm "  " f.Body)
+            eprintfn "[coretocfg-diag] convertFunction-core-raw=%A" f.Body
     { Name = f.Name
       Params = f.Params
       Blocks = blocks

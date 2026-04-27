@@ -68,6 +68,7 @@ type LExpr =
     | LLetJsNewObject of var: Ident * props: (string * LValue) list * body: LExpr
     | LLetFuncAddr of var: Ident * funcName: Ident * body: LExpr
     | LLetICGet of var: Ident * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
+    | LLetAwait of var: Ident * promise: LValue * asyncPromise: Ident * resumeCont: Ident * resumeBody: LExpr
 
     // Continuation definition and application
     | LLetCont of name: Ident * params: Ident list * kind: LambdaKind * contBody: LExpr * body: LExpr
@@ -200,6 +201,13 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LLetICGet(var, obj, _, _, body) ->
         Set.union (freeValue obj) (Set.remove var (freeVarsL body))
 
+    | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+        Set.unionMany [
+            freeValue promise
+            Set.ofList [asyncPromise; resumeCont]
+            Set.remove var (freeVarsL resumeBody)
+        ]
+
     | LLetCont(name, pars, _, contBody, body) ->
         // Free vars of cont body minus params, union with free vars of body
         let contFv = Set.difference (freeVarsL contBody) (Set.ofList pars)
@@ -264,6 +272,7 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LClosureCall(_, _, _, body)
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
     | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> false
+    | LLetAwait(_, _, _, _, resumeBody) -> containsEnvGet resumeBody
     | LIf(_, thn, els) -> containsEnvGet thn || containsEnvGet els
     | LTry(body, catches, catchAll) ->
         containsEnvGet body
@@ -686,6 +695,30 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                     push curCtx body ((fun result -> LLetCont(name, pars, OneShot, lcontBody, result)) :: curStack) item.Cont
                 | AwaitResume
                 | Escaping ->
+                    match lkind, pars, body with
+                    | AwaitResume, [resumeParam], CpsLetPrim(v, CpsBuiltin "await", [promise; CpsVar asyncPromise], CpsAppCont(kname, [CpsVar arg]))
+                        when kname = name && v = arg ->
+                        let promiseValue = linearizeValue curCtx promise
+                        let awaitBody = LLetAwait(resumeParam, promiseValue, asyncPromise, name, lcontBody)
+                        let freeVars = freeVarsL awaitBody |> Set.toList
+                        let isSelfRef = List.contains name freeVars
+                        let captureVars = if isSelfRef then List.filter (fun v -> v <> name) freeVars else freeVars
+                        let needsEnvParam = containsEnvGet awaitBody
+
+                        if List.isEmpty captureVars && not isSelfRef && not needsEnvParam then
+                            item.Cont (applyStack (LLetCont(name, [], AwaitResume, awaitBody,
+                                LLetMakeClosure(name, name, [], awaitBody))) curStack)
+                        else
+                            let envParam = Ident.gen "env"
+                            let envParams = [envParam]
+                            let awaitBodyWithEnv = addEnvGets 0 captureVars awaitBody
+                            let awaitBodyFinal =
+                                if isSelfRef then LLetVal(name, LVar envParam, awaitBodyWithEnv)
+                                else awaitBodyWithEnv
+                            let captureVals = captureVars |> List.map (fun fv -> linearizeValue curCtx (CpsVar fv))
+                            item.Cont (applyStack (LLetCont(name, envParams, AwaitResume, awaitBodyFinal,
+                                LLetMakeClosure(name, name, captureVals, awaitBody))) curStack)
+                    | _ ->
                     let bodyFreeVars = freeVarsL lcontBody
                     let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
                     let isSelfRef = List.contains name freeVars
@@ -693,7 +726,11 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                     let needsEnvParam = containsEnvGet lcontBody
 
                     if List.isEmpty captureVars && not isSelfRef && not needsEnvParam then
-                        push curCtx body ((fun result -> LLetCont(name, pars, Escaping, lcontBody, result)) :: curStack) item.Cont
+                        let frame =
+                            fun result ->
+                                LLetCont(name, pars, lkind, lcontBody,
+                                    LLetMakeClosure(name, name, [], result))
+                        push curCtx body (frame :: curStack) item.Cont
                     else
                         let envParam = Ident.gen "env"
                         let envParams = envParam :: pars
@@ -704,7 +741,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                         let captureVals = captureVars |> List.map (fun fv -> linearizeValue curCtx (CpsVar fv))
                         let frame =
                             fun result ->
-                                LLetCont(name, envParams, Escaping, lcontBodyFinal,
+                                LLetCont(name, envParams, lkind, lcontBodyFinal,
                                     LLetMakeClosure(name, name, captureVals, result))
                         push curCtx body (frame :: curStack) item.Cont)
         | CpsLetRec(funs, body) ->
@@ -839,6 +876,14 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
     | LCallIndirect(x, addr, args, body) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = call_indirect %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue addr) argsStr (prettyExpr indent body)
+    | LLetAwait(x, promise, asyncPromise, resumeCont, resumeBody) ->
+        sprintf "%slet %s = await %s (asyncPromise=%s, resume=%s) in\n%s"
+            indent
+            (Ident.toLabel x)
+            (prettyValue promise)
+            (Ident.toLabel asyncPromise)
+            (Ident.toLabel resumeCont)
+            (prettyExpr i resumeBody)
     | LLetFuncAddr(x, funcName, body) ->
         sprintf "%slet %s = &%s\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (prettyExpr indent body)
     | LLetMakeClosure(x, funcName, caps, body) ->

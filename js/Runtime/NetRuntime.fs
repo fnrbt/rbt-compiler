@@ -28,6 +28,7 @@ let private hiddenCarrierByObjectBits = Collections.Generic.Dictionary<int64, in
 let mutable private activeBaselineScopeId = -1
 let mutable private activeBaselineStmtIdx = -1
 let mutable private activeBaselineStmtKind = ""
+let protoPropertyName = "_" + "_proto__"
 
 let setActiveBaselineExecPosition (scopeId: int) (stmtIdx: int) (stmtKind: string) =
     activeBaselineScopeId <- scopeId
@@ -41,6 +42,7 @@ type HiddenSlot =
     | ProtoShadow
     | HostHandle
     | ClosureId
+    | HiddenObject
     | StyleTarget
     | ComputedStyleTarget
     | StyleObject
@@ -59,38 +61,82 @@ type HiddenSlot =
     | ClassListObject
     | IteratorSource
     | IteratorIndex
+    | GeneratorState
+    | GeneratorBody
+    | GeneratorThis
+    | DateTimestamp
+    | DocumentCurrentScript
+    | DocumentReadyState
+    | DocumentActiveElement
+    | DocumentElementNode
+    | DocumentHeadNode
+    | DocumentBodyNode
+    | FunctionPrototypeProperty
 
 let private hiddenSlotIndex = function
     | HiddenSlot.ProtoShadow -> 0
     | HiddenSlot.HostHandle -> 1
     | HiddenSlot.ClosureId -> 2
-    | HiddenSlot.StyleTarget -> 3
-    | HiddenSlot.ComputedStyleTarget -> 4
-    | HiddenSlot.StyleObject -> 5
-    | HiddenSlot.SymbolKey -> 6
-    | HiddenSlot.ObjectNonExtensible -> 7
-    | HiddenSlot.ObjectSealed -> 8
-    | HiddenSlot.ObjectFrozen -> 9
-    | HiddenSlot.MapKeys -> 10
-    | HiddenSlot.MapValues -> 11
-    | HiddenSlot.SetItems -> 12
-    | HiddenSlot.WeakMapKeys -> 13
-    | HiddenSlot.WeakMapValues -> 14
-    | HiddenSlot.WeakMapNativeId -> 15
-    | HiddenSlot.WeakSetItems -> 16
-    | HiddenSlot.CustomElementsDefine -> 17
-    | HiddenSlot.ClassListObject -> 18
-    | HiddenSlot.IteratorSource -> 19
-    | HiddenSlot.IteratorIndex -> 20
+    | HiddenSlot.HiddenObject -> 3
+    | HiddenSlot.StyleTarget -> 4
+    | HiddenSlot.ComputedStyleTarget -> 5
+    | HiddenSlot.StyleObject -> 6
+    | HiddenSlot.SymbolKey -> 7
+    | HiddenSlot.ObjectNonExtensible -> 8
+    | HiddenSlot.ObjectSealed -> 9
+    | HiddenSlot.ObjectFrozen -> 10
+    | HiddenSlot.MapKeys -> 11
+    | HiddenSlot.MapValues -> 12
+    | HiddenSlot.SetItems -> 13
+    | HiddenSlot.WeakMapKeys -> 14
+    | HiddenSlot.WeakMapValues -> 15
+    | HiddenSlot.WeakMapNativeId -> 16
+    | HiddenSlot.WeakSetItems -> 17
+    | HiddenSlot.CustomElementsDefine -> 18
+    | HiddenSlot.ClassListObject -> 19
+    | HiddenSlot.IteratorSource -> 20
+    | HiddenSlot.IteratorIndex -> 21
+    | HiddenSlot.GeneratorState -> 22
+    | HiddenSlot.GeneratorBody -> 23
+    | HiddenSlot.GeneratorThis -> 24
+    | HiddenSlot.DateTimestamp -> 25
+    | HiddenSlot.DocumentCurrentScript -> 26
+    | HiddenSlot.DocumentReadyState -> 27
+    | HiddenSlot.DocumentActiveElement -> 28
+    | HiddenSlot.DocumentElementNode -> 29
+    | HiddenSlot.DocumentHeadNode -> 30
+    | HiddenSlot.DocumentBodyNode -> 31
+    | HiddenSlot.FunctionPrototypeProperty -> 32
+
+let hiddenSlotCode (slot: HiddenSlot) = hiddenSlotIndex slot
+let hiddenSlotSmi (slot: HiddenSlot) = int64 (mkSmi (hiddenSlotIndex slot))
 
 let private accessorGetterByObjectAndName = Collections.Generic.Dictionary<struct (int64 * string), int64>()
 let private accessorSetterByObjectAndName = Collections.Generic.Dictionary<struct (int64 * string), int64>()
 let private weakMapNativeStores = Collections.Generic.Dictionary<int, Collections.Generic.Dictionary<int64, int64>>()
 let mutable private nextWeakMapNativeId = 1
 let mutable private customElementDefineHook: (int64 -> int64 -> int64 -> int64) option = None
+let mutable private createDefaultObjectHook: (unit -> int64) option = None
+let mutable private createObjectWithPrototypeHook: (int64 -> int64) option = None
 
 let setCustomElementDefineHook (hook: int64 -> int64 -> int64 -> int64) =
     customElementDefineHook <- Some hook
+
+let setCreateDefaultObjectHook (hook: unit -> int64) =
+    createDefaultObjectHook <- Some hook
+
+let setCreateObjectWithPrototypeHook (hook: int64 -> int64) =
+    createObjectWithPrototypeHook <- Some hook
+
+let createDefaultObject () =
+    match createDefaultObjectHook with
+    | Some hook -> hook ()
+    | None -> int64 jsUndefined
+
+let createObjectWithPrototype (protoBits: int64) =
+    match createObjectWithPrototypeHook with
+    | Some hook -> hook protoBits
+    | None -> int64 jsUndefined
 
 let tryInvokeCustomElementDefineHook (nameBits: int64) (ctorBits: int64) (optionsBits: int64) =
     match customElementDefineHook with
@@ -122,7 +168,7 @@ let private normalizeGlobalBits (bits: int64) =
 
 /// Initialize the global object (must be called after heap is initialized)
 /// Allocates a large object (8192 slots) since globalThis accumulates many properties:
-/// prelude globals + user top-level var declarations written via __obj_set_prop
+/// prelude globals + user top-level var declarations written via obj_set_prop
 let initGlobalThis () : int64 =
     if Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) = 0 then
         let heap = Js.Runtime.Heap.get()
@@ -145,6 +191,12 @@ let initGlobalThis () : int64 =
 /// Get the global object as heap offset (Val, ready for use in IR constants)
 let getGlobalThis () : int64 =
     normalizeGlobalBits (int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)))
+
+let mutable private tryGetManagedGlobalForGlobalThis : string -> int64 option =
+    fun _ -> None
+
+let mutable private setManagedGlobalForGlobalThis : string -> int64 -> unit =
+    fun _ _ -> ()
 
 let private syncHeapFromContext () =
     let jitAllocPtr = Marshal.ReadInt64(Context.contextPtr)
@@ -306,6 +358,35 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
     let nameStr = heap.AllocPermanentStringValue(propertyName).Bits
     setPropertyNativeCore objPtr propertyName hash nameStr value
 
+let private setNativePropertyDescriptorFlags (objPtr: nativeint) (propertyName: string) (flags: int) : unit =
+    let ctx = Js.Runtime.Context.contextPtr
+    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
+    if shapeTableBase <> 0L then
+        let maxPB = MaxPropsPerBlock
+        let shapeDescSize = int64 ShapeDescriptorSize
+        let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
+        let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
+        let shapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
+        let tableIdx = shapeId >>> 8
+        let mutable blkAddr = nativeint (shapeTableBase + tableIdx * shapeDescSize)
+        let propCount = Marshal.ReadInt32(blkAddr)
+        let mutable bj = 0
+        let mutable i = 0
+        let mutable found = false
+        while i < propCount && not found do
+            if bj >= maxPB then
+                blkAddr <- nativeint (Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize)))
+                bj <- 0
+            let pdAddr = blkAddr + shapeHeaderSize + nativeint (bj * int propDescSize)
+            let h = Marshal.ReadInt64(pdAddr)
+            let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
+            if descriptorNameMatches propertyName h rawNameBits then
+                let slotIndex = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
+                Marshal.WriteInt32(pdAddr + 8n, slotIndex ||| (flags <<< 16))
+                found <- true
+            bj <- bj + 1
+            i <- i + 1
+
 /// Set a property on globalThis (called from F# during prelude setup)
 /// Uses native shape table directly so JIT IC can find the properties.
 let setGlobalProperty (name: string) (value: int64) : unit =
@@ -340,7 +421,7 @@ let private getPropertyNative (objPtr: nativeint) (propertyName: string) : int64
         let pdAddr = blkAddr + shapeHeaderSize + nativeint (bj * int propDescSize)
         let h = Marshal.ReadInt64(pdAddr)
         let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
-        if h = hash && descriptorNameMatches propertyName h rawNameBits then
+        if descriptorNameMatches propertyName h rawNameBits then
             let si = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
             value <- int64 (Marshal.ReadInt32(objPtr + nativeint (8 + si * 4)))
             found <- true
@@ -416,6 +497,17 @@ let private resolveForwardedObjectPtr (objBits: int32) =
     | :? System.NullReferenceException
     | :? System.ArgumentException -> 0n
 
+let private ensureFunctionPrototypeConstructorProperty (protoBits: int64) (fnBits: int64) : unit =
+    let protoBits = normalizeForwardedHeapValue protoBits
+    if Js.Value.Tagged.isHeap (int32 protoBits) && protoBits <> 0L then
+        let protoPtr = resolveForwardedObjectPtr (int32 protoBits)
+        if protoPtr <> 0n && Marshal.ReadByte(protoPtr) = byte HeapTag.Object then
+            let fnBits = normalizeForwardedHeapValue fnBits
+            let existing = getPropertyNative protoPtr "constructor" |> normalizeForwardedHeapValue
+            if existing <> fnBits then
+                setPropertyNative protoPtr "constructor" (int32 fnBits)
+                setNativePropertyDescriptorFlags protoPtr "constructor" 0x85
+
 let private ensureWritableTargetPtr (objBits: int64) =
     let bits = int32 objBits
     if not (Js.Value.Tagged.isHeap bits) || bits = 0 then
@@ -452,7 +544,9 @@ let private allocateHiddenCarrierObject () =
     let jitAllocPtr = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr)
     if jitAllocPtr > 0L then
         Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let ptr = Js.Runtime.Heap.get().AllocObject(19)
+    // Hidden carriers store only engine-private slot payloads. Keep a little slack
+    // so adding one more reserved slot does not force another layout churn.
+    let ptr = Js.Runtime.Heap.get().AllocObject(24)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr) (int64 (Js.Runtime.Heap.get().FreePtr()))
     ptr
 
@@ -507,12 +601,54 @@ let tryGetDirectPrototypeBits (objBits: int64) =
                     | Some targetPtr ->
                         let slotIdx = hiddenSlotIndex HiddenSlot.ProtoShadow
                         int64 (Marshal.ReadInt32(targetPtr + nativeint (8 + slotIdx * 4))) |> normalizeForwardedHeapValue
-                if shadowBits <> 0L && shadowBits <> int64 jsUndefined && shadowBits <> int64 jsNull then Some shadowBits else None
+                if shadowBits <> 0L && shadowBits <> int64 jsUndefined && shadowBits <> int64 jsNull then
+                    Some shadowBits
+                else
+                    let functionProtoBits =
+                        readCtx64 (int ContextOffsets.FunctionProtoAddr)
+                        |> normalizeForwardedHeapValue
+                    if functionProtoBits <> 0L && functionProtoBits <> int64 jsUndefined && functionProtoBits <> int64 jsNull then
+                        Some functionProtoBits
+                    else
+                        None
+            elif heapTag = int64 HeapTag.Array then
+                let shadowBits =
+                    match tryGetObjectHiddenCarrierPtr objBits with
+                    | None -> int64 jsUndefined
+                    | Some targetPtr ->
+                        let slotIdx = hiddenSlotIndex HiddenSlot.ProtoShadow
+                        int64 (Marshal.ReadInt32(targetPtr + nativeint (8 + slotIdx * 4))) |> normalizeForwardedHeapValue
+                if shadowBits <> 0L && shadowBits <> int64 jsUndefined && shadowBits <> int64 jsNull then
+                    Some shadowBits
+                else
+                    let arrayProtoBits =
+                        readCtx64 (int ContextOffsets.ArrayProtoAddr)
+                        |> normalizeForwardedHeapValue
+                    if arrayProtoBits <> 0L && arrayProtoBits <> int64 jsUndefined && arrayProtoBits <> int64 jsNull then
+                        Some arrayProtoBits
+                    else
+                        None
             else
+                let shadowBits =
+                    match tryGetObjectHiddenCarrierPtr objBits with
+                    | None -> int64 jsUndefined
+                    | Some targetPtr ->
+                        let slotIdx = hiddenSlotIndex HiddenSlot.ProtoShadow
+                        int64 (Marshal.ReadInt32(targetPtr + nativeint (8 + slotIdx * 4))) |> normalizeForwardedHeapValue
                 let ctx = Js.Runtime.Context.contextPtr
                 let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
-                if shapeTableBase = 0L then
-                    None
+                let defaultObjectProto () =
+                    let objectProtoBits =
+                        readCtx64 (int ContextOffsets.ObjectProtoAddr)
+                        |> normalizeForwardedHeapValue
+                    if objectProtoBits <> 0L && objectProtoBits <> int64 jsUndefined && objectProtoBits <> int64 jsNull then
+                        Some objectProtoBits
+                    else
+                        None
+                if shadowBits <> 0L && shadowBits <> int64 jsUndefined && shadowBits <> int64 jsNull then
+                    Some shadowBits
+                elif shapeTableBase = 0L then
+                    defaultObjectProto ()
                 else
                     let shapeDescSize = int64 ShapeDescriptorSize
                     let shapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
@@ -523,7 +659,9 @@ let tryGetDirectPrototypeBits (objBits: int64) =
                         let protoBits = int64 (Marshal.ReadInt32(objPtr + 8n)) |> normalizeForwardedHeapValue
                         if protoBits <> 0L && protoBits <> int64 jsUndefined && protoBits <> int64 jsNull then Some protoBits else None
                     else
-                        None
+                        let slot0Bits = int64 (Marshal.ReadInt32(objPtr + 8n)) |> normalizeForwardedHeapValue
+                        if slot0Bits = int64 jsNull then None
+                        else defaultObjectProto ()
 
 let private wouldCreatePrototypeCycle (objBits: int64) (protoBits: int64) =
     if protoBits = int64 jsNull || protoBits = int64 jsUndefined || protoBits = 0L then
@@ -564,12 +702,15 @@ let private setDirectPrototypeBits (objBits: int64) (protoBits: int64) =
             let objPtr = resolveForwardedObjectPtr bits
             if objPtr <> 0n then
                 let heapTag = Marshal.ReadByte(objPtr) |> int64
+                match ensureObjectHiddenCarrierPtr objBits with
+                | Some targetPtr ->
+                    let slotIdx = hiddenSlotIndex HiddenSlot.ProtoShadow
+                    Marshal.WriteInt32(targetPtr + nativeint (8 + slotIdx * 4), int32 protoBits)
+                | None -> ()
                 if heapTag = int64 HeapTag.Function then
-                    match ensureObjectHiddenCarrierPtr objBits with
-                    | Some targetPtr ->
-                        let slotIdx = hiddenSlotIndex HiddenSlot.ProtoShadow
-                        Marshal.WriteInt32(targetPtr + nativeint (8 + slotIdx * 4), int32 protoBits)
-                    | None -> ()
+                    ()
+                elif heapTag = int64 HeapTag.Array then
+                    ()
                 else
                     let ctx = Js.Runtime.Context.contextPtr
                     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
@@ -828,6 +969,20 @@ let tryGetHiddenAccessorGetter (objBits: int64) (name: string) : int64 =
     else
         int64 jsUndefined
 
+let tryGetHiddenAccessorGetterInPrototypeChain (objBits: int64) (name: string) : int64 =
+    let rec loop current guard =
+        if guard >= 1024 || current = 0L || current = int64 jsUndefined || current = int64 jsNull then
+            int64 jsUndefined
+        else
+            let getter = tryGetHiddenAccessorGetter current name |> normalizeForwardedHeapValue
+            if getter <> int64 jsUndefined && getter <> 0L then
+                getter
+            else
+                match tryGetDirectPrototypeBits current with
+                | Some protoBits -> loop (normalizeForwardedHeapValue protoBits) (guard + 1)
+                | None -> int64 jsUndefined
+    loop (normalizeForwardedHeapValue objBits) 0
+
 let tryGetHiddenAccessorSetter (objBits: int64) (name: string) : int64 =
     let owner = normalizeAccessorOwnerBits objBits
     if owner <> 0L && not (String.IsNullOrEmpty name) then
@@ -846,54 +1001,62 @@ let tryGetHiddenSymbolKey (symbolBits: int64) : int64 =
 
 let private ensureFunctionPrototypeProperty (fnBits: int64) =
     try
-        match ensureFunctionCompanionObjectPtr fnBits with
-        | Some compPtr ->
-            let existing = getPropertyNative compPtr "prototype" |> normalizeForwardedHeapValue
-            let existingValue = JsValue.FromBits(int32 existing)
-            let existingValid =
-                existing <> 0L
-                && existing <> int64 jsUndefined
-                && (existing = int64 jsNull || existingValue.IsObject || existingValue.IsFunction || existingValue.IsArray)
-            if existingValid then
-                let storedRaw = int64 (getPropertyNative compPtr "prototype")
-                if storedRaw <> existing then
-                    setPropertyNative compPtr "prototype" (int32 existing)
+        let hiddenPrototype =
+            tryGetHiddenSlot fnBits HiddenSlot.FunctionPrototypeProperty
+            |> normalizeForwardedHeapValue
+        if hiddenPrototype <> 0L && hiddenPrototype <> int64 jsUndefined then
+            ensureFunctionPrototypeConstructorProperty hiddenPrototype fnBits
+            hiddenPrototype
+        else
+            match ensureFunctionCompanionObjectPtr fnBits with
+            | Some compPtr ->
+                let existing = getPropertyNative compPtr "prototype" |> normalizeForwardedHeapValue
+                let existingValue = JsValue.FromBits(int32 existing)
+                let existingValid =
+                    existing <> 0L
+                    && existing <> int64 jsUndefined
+                    && (existing = int64 jsNull || existingValue.IsObject || existingValue.IsFunction || existingValue.IsArray)
+                if existingValid then
+                    ensureFunctionPrototypeConstructorProperty existing fnBits
+                    setHiddenSlot fnBits HiddenSlot.FunctionPrototypeProperty existing
+                    let storedRaw = int64 (getPropertyNative compPtr "prototype")
+                    if storedRaw <> existing then
+                        setPropertyNative compPtr "prototype" (int32 existing)
+                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FUNCTION_PROTOTYPE") = "1" then
+                        eprintfn "[net-fn-prototype-existing] fn=%d comp=%d value=%d"
+                            fnBits
+                            (int64 compPtr - int64 Js.Value.Tagged.heapBase)
+                            existing
+                    existing
+                else
+                    let jitAllocPtr = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr)
+                    if jitAllocPtr > 0L then
+                        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
+                    let protoPtr = Js.Runtime.Heap.get().AllocObject(8)
+                    let protoBits = int64 protoPtr - int64 Js.Value.Tagged.heapBase
+                    let globalThisBits = getGlobalThis ()
+                    if globalThisBits <> 0L && globalThisBits <> int64 jsUndefined && globalThisBits <> int64 jsNull then
+                        let objectProtoBits =
+                            readCtx64 (int ContextOffsets.ObjectProtoAddr)
+                            |> normalizeForwardedHeapValue
+                        if objectProtoBits <> 0L && objectProtoBits <> int64 jsUndefined && objectProtoBits <> int64 jsNull then
+                            setDirectPrototypeBits protoBits objectProtoBits
+                    ensureFunctionPrototypeConstructorProperty protoBits fnBits
+                    setPropertyNative compPtr "prototype" (int32 protoBits)
+                    setHiddenSlot fnBits HiddenSlot.FunctionPrototypeProperty protoBits
+                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FUNCTION_PROTOTYPE") = "1" then
+                        let reread = getPropertyNative compPtr "prototype" |> normalizeForwardedHeapValue
+                        eprintfn "[net-fn-prototype-alloc] fn=%d comp=%d proto=%d reread=%d"
+                            fnBits
+                            (int64 compPtr - int64 Js.Value.Tagged.heapBase)
+                            protoBits
+                            reread
+                    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr) (int64 (Js.Runtime.Heap.get().FreePtr()))
+                    protoBits
+            | None ->
                 if System.Environment.GetEnvironmentVariable("JS_TRACE_FUNCTION_PROTOTYPE") = "1" then
-                    eprintfn "[net-fn-prototype-existing] fn=%d comp=%d value=%d"
-                        fnBits
-                        (int64 compPtr - int64 Js.Value.Tagged.heapBase)
-                        existing
-                existing
-            else
-                let jitAllocPtr = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr)
-                if jitAllocPtr > 0L then
-                    Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-                let protoPtr = Js.Runtime.Heap.get().AllocObject(8)
-                let protoBits = int64 protoPtr - int64 Js.Value.Tagged.heapBase
-                let globalThisBits = getGlobalThis ()
-                if globalThisBits <> 0L && globalThisBits <> int64 jsUndefined && globalThisBits <> int64 jsNull then
-                    let objectProtoBits =
-                        let globalPtr = resolveForwardedObjectPtr (int32 globalThisBits)
-                        if globalPtr <> 0n then
-                            getPropertyNative globalPtr "__ObjectProto" |> normalizeForwardedHeapValue
-                        else
-                            int64 jsUndefined
-                    if objectProtoBits <> 0L && objectProtoBits <> int64 jsUndefined && objectProtoBits <> int64 jsNull then
-                        setDirectPrototypeBits protoBits objectProtoBits
-                setPropertyNative compPtr "prototype" (int32 protoBits)
-                if System.Environment.GetEnvironmentVariable("JS_TRACE_FUNCTION_PROTOTYPE") = "1" then
-                    let reread = getPropertyNative compPtr "prototype" |> normalizeForwardedHeapValue
-                    eprintfn "[net-fn-prototype-alloc] fn=%d comp=%d proto=%d reread=%d"
-                        fnBits
-                        (int64 compPtr - int64 Js.Value.Tagged.heapBase)
-                        protoBits
-                        reread
-                Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr) (int64 (Js.Runtime.Heap.get().FreePtr()))
-                protoBits
-        | None ->
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_FUNCTION_PROTOTYPE") = "1" then
-                eprintfn "[net-fn-prototype-none] fn=%d" fnBits
-            int64 jsUndefined
+                    eprintfn "[net-fn-prototype-none] fn=%d" fnBits
+                int64 jsUndefined
     with ex ->
         if System.Environment.GetEnvironmentVariable("JS_TRACE_FUNCTION_PROTOTYPE") = "1" then
             eprintfn "[net-fn-prototype-error] fn=%d ex=%s" fnBits ex.Message
@@ -925,7 +1088,7 @@ let rec tryGetNamedPropertyNoAlloc (objBits: int64) (name: string) : int64 =
             int64 jsUndefined
         else
             let heapTag = Marshal.ReadByte(rawPtr) |> int64
-            if name = "__proto__" then
+            if name = protoPropertyName then
                 tryGetDirectPrototypeBits objBits |> Option.defaultValue (int64 jsNull)
             elif heapTag = int64 HeapTag.Array then
                 if name = "length" then
@@ -947,7 +1110,10 @@ let rec tryGetNamedPropertyNoAlloc (objBits: int64) (name: string) : int64 =
                             | Some protoBits -> lookupOnProto protoBits 0
                             | None -> int64 jsUndefined
             elif heapTag = int64 HeapTag.Function then
-                let directValue = getPropertyNative rawPtr name |> normalizeForwardedHeapValue
+                let directValue =
+                    match resolveOrdinaryObject objBits with
+                    | Some compPtr -> getPropertyNative compPtr name |> normalizeForwardedHeapValue
+                    | None -> int64 jsUndefined
                 let fallbackPromiseStatic () =
                     let readGlobalByName (globalName: string) =
                         let gtBits = getGlobalThis ()
@@ -968,13 +1134,11 @@ let rec tryGetNamedPropertyNoAlloc (objBits: int64) (name: string) : int64 =
                        || name = "any" then
                         let normalizedObjBits = normalizeForwardedHeapValue objBits
                         let promiseLive = readGlobalByName "Promise"
-                        let promiseHidden = readGlobalByName "__PromiseCtor"
                         if normalizedObjBits <> 0L
-                           && (normalizedObjBits = promiseLive
-                               || normalizedObjBits = promiseHidden)
-                           && promiseHidden <> 0L
-                           && promiseHidden <> int64 jsUndefined then
-                            let hiddenRaw = int32 promiseHidden
+                           && normalizedObjBits = promiseLive
+                           && promiseLive <> 0L
+                           && promiseLive <> int64 jsUndefined then
+                            let hiddenRaw = int32 promiseLive
                             if Js.Value.Tagged.isHeap hiddenRaw then
                                 let hiddenPtr = resolveForwardedObjectPtr hiddenRaw
                                 if hiddenPtr <> 0n && Marshal.ReadByte(hiddenPtr) = byte HeapTag.Function then
@@ -982,7 +1146,7 @@ let rec tryGetNamedPropertyNoAlloc (objBits: int64) (name: string) : int64 =
                                     if hiddenDirect <> int64 jsUndefined then
                                         hiddenDirect
                                     else
-                                        match ensureFunctionCompanionObjectPtr promiseHidden with
+                                        match ensureFunctionCompanionObjectPtr promiseLive with
                                         | Some hiddenCompPtr ->
                                             if hiddenCompPtr <> 0n && Marshal.ReadByte(hiddenCompPtr) = byte HeapTag.Object then
                                                 getPropertyNative hiddenCompPtr name |> normalizeForwardedHeapValue
@@ -1052,11 +1216,100 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
     // when baseline-v2 needs more language surface, prefer making this shared
     // runtime path more semantically robust rather than adding baseline-local
     // property/prototype exceptions.
+    let tryOwnNamedProperty (candidateBits: int64) : int64 =
+        let candidateBits = normalizeForwardedHeapValue candidateBits
+        let rawBits = int32 candidateBits
+        if candidateBits = 0L || candidateBits = int64 jsUndefined || candidateBits = int64 jsNull || not (Js.Value.Tagged.isHeap rawBits) then
+            int64 jsUndefined
+        else
+            let tryNative ptr =
+                try
+                    getPropertyNative ptr name |> normalizeForwardedHeapValue
+                with _ ->
+                    int64 jsUndefined
+            let rawPtr = resolveForwardedObjectPtr rawBits
+            if rawPtr = 0n then
+                int64 jsUndefined
+            else
+                let heapTag = Marshal.ReadByte(rawPtr) |> int64
+                if name = protoPropertyName then
+                    tryGetDirectPrototypeBits candidateBits |> Option.defaultValue (int64 jsNull)
+                elif heapTag = int64 HeapTag.Array then
+                    if name = "length" then
+                        let len = (Marshal.ReadInt32(rawPtr) >>> 16) &&& 0xFFFF
+                        int64 (mkSmi len)
+                    else
+                        let directValue = tryNative rawPtr
+                        if directValue <> int64 jsUndefined then
+                            directValue
+                        else
+                            match tryGetArrayCompanionObjectPtr candidateBits with
+                            | Some compPtr -> tryNative compPtr
+                            | None -> int64 jsUndefined
+                elif heapTag = int64 HeapTag.Function then
+                    let directValue =
+                        match resolveOrdinaryObject candidateBits with
+                        | Some compPtr -> tryNative compPtr
+                        | None -> tryNative rawPtr
+                    if directValue <> int64 jsUndefined then
+                        directValue
+                    elif name = "prototype" then
+                        ensureFunctionPrototypeProperty candidateBits
+                    elif name = "name" then
+                        int64 (Marshal.ReadInt32(rawPtr + 12n))
+                    elif name = "length" then
+                        int64 (mkSmi 0)
+                    else
+                        match ensureFunctionCompanionObjectPtr candidateBits with
+                        | Some compPtr -> tryNative compPtr
+                        | None -> int64 jsUndefined
+                elif heapTag = int64 HeapTag.String then
+                    if name = "length" then
+                        let len = (Marshal.ReadInt32(rawPtr) >>> 16) &&& 0xFFFF
+                        int64 (mkSmi len)
+                    else
+                        let mutable idx = 0
+                        let mutable isIndex = name.Length > 0
+                        let mutable i = 0
+                        while i < name.Length && isIndex do
+                            let ch = name[i]
+                            if ch >= '0' && ch <= '9' then
+                                idx <- idx * 10 + int ch - int '0'
+                            else
+                                isIndex <- false
+                            i <- i + 1
+                        let len = (Marshal.ReadInt32(rawPtr) >>> 16) &&& 0xFFFF
+                        if isIndex && idx < len then
+                            let ch = Marshal.ReadInt16(rawPtr + 4n + nativeint (idx * 2))
+                            int64 (allocStringValue (string (char ch))).Bits
+                        else
+                            int64 jsUndefined
+                elif heapTag = int64 HeapTag.RegExp then
+                    match name with
+                    | "source" -> int64 (Marshal.ReadInt32(rawPtr + 12n))
+                    | "flags" ->
+                        let flags = int (Marshal.ReadByte(rawPtr + 1n))
+                        let sb = System.Text.StringBuilder()
+                        if (flags &&& 1) <> 0 then sb.Append('g') |> ignore
+                        if (flags &&& 2) <> 0 then sb.Append('i') |> ignore
+                        if (flags &&& 4) <> 0 then sb.Append('m') |> ignore
+                        if (flags &&& 8) <> 0 then sb.Append('s') |> ignore
+                        int64 (allocStringValue (sb.ToString())).Bits
+                    | "lastIndex" -> int64 (mkSmi (Marshal.ReadInt32(rawPtr + 4n)))
+                    | _ ->
+                        match resolveOrdinaryObject candidateBits with
+                        | Some objPtr -> tryNative objPtr
+                        | None -> tryNative rawPtr
+                else
+                    match resolveOrdinaryObject candidateBits with
+                    | Some objPtr -> tryNative objPtr
+                    | None -> tryNative rawPtr
+
     let rec lookupOnProto (protoBits: int64) (guard: int) =
         if guard >= 1024 || protoBits = 0L || protoBits = int64 jsUndefined || protoBits = int64 jsNull then
             int64 jsUndefined
         else
-            let protoValue = getNamedProperty protoBits name
+            let protoValue = tryOwnNamedProperty protoBits
             if protoValue <> int64 jsUndefined then
                 protoValue
             else
@@ -1064,12 +1317,22 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                 | Some nextProto -> lookupOnProto nextProto (guard + 1)
                 | None -> int64 jsUndefined
 
+    let normalizedObjBits = normalizeForwardedHeapValue objBits
+    let normalizedGlobalBits = normalizeForwardedHeapValue (getGlobalThis ())
+    let traceNextLookup =
+        System.Environment.GetEnvironmentVariable("JS_TRACE_ITER_NEXT_LOOKUP") = "1" && name = "next"
+    let traceNamedRead =
+        match System.Environment.GetEnvironmentVariable("JS_TRACE_NAMED_READ_NAME") with
+        | null | "" -> System.Environment.GetEnvironmentVariable("JS_TRACE_NAMED_READ") = "1" && name = "x"
+        | traceName -> name = traceName
     let globalSelfBits =
-        let globalBits = getGlobalThis ()
-        if objBits = globalBits && (name = "globalThis" || name = "self" || name = "global") then
-            Some globalBits
+        if normalizedObjBits = normalizedGlobalBits
+           && (name = "globalThis" || name = "self" || name = "global") then
+            Some normalizedGlobalBits
         else
             None
+    let isGlobalThisObject =
+        normalizedGlobalBits <> 0L && normalizedObjBits = normalizedGlobalBits
     let value =
         match globalSelfBits with
         | Some bits -> bits
@@ -1079,14 +1342,14 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                 getPropertyNative ptr name |> normalizeForwardedHeapValue
             with _ ->
                 int64 jsUndefined
-        let bits = int32 objBits
+        let bits = int32 normalizedObjBits
         if Js.Value.Tagged.isHeap bits then
             let rawPtr = resolveForwardedObjectPtr bits
             let heapTag = Marshal.ReadByte(rawPtr) |> int64
-            if name = "__proto__" then
-                let protoBits = tryGetDirectPrototypeBits objBits |> Option.defaultValue (int64 jsNull)
+            if name = protoPropertyName then
+                let protoBits = tryGetDirectPrototypeBits normalizedObjBits |> Option.defaultValue (int64 jsNull)
                 if shouldTraceProtoOps() then
-                    eprintfn "[net-proto-get] obj=%d proto=%d heapTag=%d" objBits protoBits heapTag
+                    eprintfn "[net-proto-get] obj=%d proto=%d heapTag=%d" normalizedObjBits protoBits heapTag
                 protoBits
             elif heapTag = int64 HeapTag.Array then
                 if name = "length" then
@@ -1098,17 +1361,20 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                         directValue
                     else
                         let companionValue =
-                            match tryGetArrayCompanionObjectPtr objBits with
+                            match tryGetArrayCompanionObjectPtr normalizedObjBits with
                             | Some compPtr -> tryNative compPtr
                             | None -> int64 jsUndefined
                         if companionValue <> int64 jsUndefined then
                             companionValue
                         else
-                            match tryGetDirectPrototypeBits objBits with
+                            match tryGetDirectPrototypeBits normalizedObjBits with
                             | Some protoBits -> lookupOnProto protoBits 0
                             | None -> int64 jsUndefined
             elif heapTag = int64 HeapTag.Function then
-                let directValue = tryNative rawPtr
+                let directValue =
+                    match resolveOrdinaryObject normalizedObjBits with
+                    | Some compPtr -> tryNative compPtr
+                    | None -> int64 jsUndefined
                 let fallbackObjectStaticIfNeeded (candidateBits: int64) =
                     let candidateBits = normalizeForwardedHeapValue candidateBits
                     let readGlobalByName (globalName: string) =
@@ -1122,7 +1388,6 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                                 int64 jsUndefined
                         else
                             int64 jsUndefined
-                    let normalizedObjBits = normalizeForwardedHeapValue objBits
                     let getGlobalBinding (globalName: string) =
                         readGlobalByName globalName
                     let isCandidateCallable =
@@ -1132,34 +1397,33 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                             ptr <> 0n && Marshal.ReadByte(ptr) = byte HeapTag.Function
                         else
                             false
-                    let maybeSymbolGlobal =
-                        if name = "iterator" then Some "__SymbolIterator"
-                        elif name = "toPrimitive" then Some "__SymbolToPrimitive"
-                        elif name = "toStringTag" then Some "__SymbolToStringTag"
-                        elif name = "hasInstance" then Some "__SymbolHasInstance"
+                    let maybeSymbolContextOffset =
+                        if name = "iterator" then Some ContextOffsets.SymbolIteratorValue
+                        elif name = "toPrimitive" then Some ContextOffsets.SymbolToPrimitiveValue
+                        elif name = "toStringTag" then Some ContextOffsets.SymbolToStringTagValue
+                        elif name = "hasInstance" then Some ContextOffsets.SymbolHasInstanceValue
                         else None
                     let symbolFallback =
-                        match maybeSymbolGlobal with
-                        | Some symbolGlobalName when candidateBits = 0L || candidateBits = int64 jsUndefined ->
+                        match maybeSymbolContextOffset with
+                        | Some symbolOffset when candidateBits = 0L || candidateBits = int64 jsUndefined ->
                             let liveSymbolCtor = getGlobalBinding "Symbol"
-                            let hiddenSymbolCtor = getGlobalBinding "__SymbolCtor"
+                            let hiddenSymbolCtor = readCtx64 (int ContextOffsets.SymbolCtorAddr)
                             if normalizedObjBits = liveSymbolCtor || normalizedObjBits = hiddenSymbolCtor then
-                                getGlobalBinding symbolGlobalName
+                                readCtx64 (int symbolOffset)
                             else
                                 candidateBits
                         | _ -> candidateBits
-                    let hiddenGlobalName =
-                        if name = "keys" then Some "__ObjectKeysFn"
-                        elif name = "values" then Some "__ObjectValuesFn"
-                        elif name = "entries" then Some "__ObjectEntriesFn"
-                        elif name = "getOwnPropertyNames" then Some "__ObjectGetOwnPropertyNamesFn"
+                    let objectMethodName =
+                        if name = "keys" then Some "keys"
+                        elif name = "values" then Some "values"
+                        elif name = "entries" then Some "entries"
+                        elif name = "getOwnPropertyNames" then Some "getOwnPropertyNames"
                         else None
-                    match hiddenGlobalName with
-                    | Some hiddenName when not isCandidateCallable ->
+                    match objectMethodName with
+                    | Some methodName when not isCandidateCallable ->
                         let liveObjectCtor = getGlobalBinding "Object"
-                        let hiddenObjectCtor = getGlobalBinding "__ObjectCtor"
-                        if normalizedObjBits = liveObjectCtor || normalizedObjBits = hiddenObjectCtor then
-                            let hiddenFn = readGlobalByName hiddenName
+                        if normalizedObjBits = liveObjectCtor then
+                            let hiddenFn = getNamedProperty liveObjectCtor methodName |> normalizeForwardedHeapValue
                             let hiddenRaw = int32 hiddenFn
                             if Js.Value.Tagged.isHeap hiddenRaw then
                                 let hiddenPtr = resolveForwardedObjectPtr hiddenRaw
@@ -1190,15 +1454,12 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                                     int64 jsUndefined
                             else
                                 int64 jsUndefined
-                        let normalizedObjBits = normalizeForwardedHeapValue objBits
                         let promiseLive = readGlobalByName "Promise"
-                        let promiseHidden = readGlobalByName "__PromiseCtor"
                         if normalizedObjBits <> 0L
-                           && (normalizedObjBits = promiseLive
-                               || normalizedObjBits = promiseHidden)
-                           && promiseHidden <> 0L
-                           && promiseHidden <> int64 jsUndefined then
-                            let hiddenRaw = int32 promiseHidden
+                           && normalizedObjBits = promiseLive
+                           && promiseLive <> 0L
+                           && promiseLive <> int64 jsUndefined then
+                            let hiddenRaw = int32 promiseLive
                             if Js.Value.Tagged.isHeap hiddenRaw then
                                 let hiddenPtr = resolveForwardedObjectPtr hiddenRaw
                                 if hiddenPtr <> 0n && Marshal.ReadByte(hiddenPtr) = byte HeapTag.Function then
@@ -1206,7 +1467,7 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                                     if hiddenDirect <> int64 jsUndefined then
                                         hiddenDirect
                                     else
-                                        match ensureFunctionCompanionObjectPtr promiseHidden with
+                                        match ensureFunctionCompanionObjectPtr promiseLive with
                                         | Some hiddenCompPtr when hiddenCompPtr <> 0n && Marshal.ReadByte(hiddenCompPtr) = byte HeapTag.Object ->
                                             tryNative hiddenCompPtr
                                         | _ -> int64 jsUndefined
@@ -1219,7 +1480,7 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                     else
                         int64 jsUndefined
                 if name = "prototype" then
-                    ensureFunctionPrototypeProperty objBits
+                    ensureFunctionPrototypeProperty normalizedObjBits
                 elif name = "hasOwnProperty" then
                     let objectProto = readCtx64 (int ContextOffsets.ObjectProtoAddr)
                     if objectProto <> 0L && objectProto <> int64 jsUndefined then
@@ -1229,11 +1490,11 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                 elif directValue <> int64 jsUndefined then
                     fallbackObjectStaticIfNeeded directValue
                 else
-                    match ensureFunctionCompanionObjectPtr objBits with
+                    match ensureFunctionCompanionObjectPtr normalizedObjBits with
                     | Some compPtr ->
                         let companionValue = tryNative compPtr
                         if shouldTraceFunctionSingletonProp name then
-                            eprintfn "[net-fn-prop-get] obj=%d name=%s comp=%d value=%d" objBits name (int64 compPtr - int64 Js.Value.Tagged.heapBase) companionValue
+                            eprintfn "[net-fn-prop-get] obj=%d name=%s comp=%d value=%d" normalizedObjBits name (int64 compPtr - int64 Js.Value.Tagged.heapBase) companionValue
                         if companionValue <> int64 jsUndefined then
                             fallbackObjectStaticIfNeeded companionValue
                         elif name = "name" then
@@ -1242,7 +1503,7 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                             int64 (mkSmi 0)
                         else
                             let fromProto =
-                                match tryGetDirectPrototypeBits objBits with
+                                match tryGetDirectPrototypeBits normalizedObjBits with
                                 | Some protoBits -> lookupOnProto protoBits 0
                                 | None -> int64 jsUndefined
                             if fromProto <> int64 jsUndefined then
@@ -1264,7 +1525,7 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                             int64 (mkSmi 0)
                         else
                             let fromProto =
-                                match tryGetDirectPrototypeBits objBits with
+                                match tryGetDirectPrototypeBits normalizedObjBits with
                                 | Some protoBits -> lookupOnProto protoBits 0
                                 | None -> int64 jsUndefined
                             if fromProto <> int64 jsUndefined then
@@ -1279,6 +1540,31 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                                         lookupOnProto objectProto 0
                                     else
                                         int64 jsUndefined
+            elif heapTag = int64 HeapTag.String then
+                if name = "length" then
+                    let len = (Marshal.ReadInt32(rawPtr) >>> 16) &&& 0xFFFF
+                    int64 (mkSmi len)
+                else
+                    let mutable idx = 0
+                    let mutable isIndex = name.Length > 0
+                    let mutable i = 0
+                    while i < name.Length && isIndex do
+                        let ch = name[i]
+                        if ch >= '0' && ch <= '9' then
+                            idx <- idx * 10 + int ch - int '0'
+                        else
+                            isIndex <- false
+                        i <- i + 1
+                    let len = (Marshal.ReadInt32(rawPtr) >>> 16) &&& 0xFFFF
+                    if isIndex && idx < len then
+                        let ch = Marshal.ReadInt16(rawPtr + 4n + nativeint (idx * 2))
+                        int64 (allocStringValue (string (char ch))).Bits
+                    else
+                        let stringProto = readCtx64 (int ContextOffsets.StringProtoAddr)
+                        if stringProto <> 0L && stringProto <> int64 jsUndefined then
+                            lookupOnProto stringProto 0
+                        else
+                            int64 jsUndefined
             elif heapTag = int64 HeapTag.RegExp then
                 match name with
                 | "source" ->
@@ -1294,31 +1580,107 @@ let rec getNamedProperty (objBits: int64) (name: string) : int64 =
                 | "lastIndex" ->
                     int64 (mkSmi (Marshal.ReadInt32(rawPtr + 4n)))
                 | _ ->
-                    match resolveOrdinaryObject objBits with
+                    match resolveOrdinaryObject normalizedObjBits with
                     | Some objPtr ->
                         let directValue = tryNative objPtr
                         if directValue <> int64 jsUndefined then
                             directValue
                         else
-                            match tryGetDirectPrototypeBits objBits with
-                            | Some protoBits -> lookupOnProto protoBits 0
-                            | None -> int64 jsUndefined
+                            match tryGetDirectPrototypeBits normalizedObjBits with
+                            | Some protoBits when protoBits <> 0L && protoBits <> int64 jsUndefined ->
+                                lookupOnProto protoBits 0
+                            | _ ->
+                                let regexpProto = readCtx64 (int ContextOffsets.RegExpProtoAddr)
+                                if regexpProto <> 0L && regexpProto <> int64 jsUndefined then
+                                    lookupOnProto regexpProto 0
+                                else
+                                    int64 jsUndefined
                     | None ->
                         let directValue = tryNative rawPtr
                         if directValue <> int64 jsUndefined then directValue
                         else
-                            match tryGetDirectPrototypeBits objBits with
-                            | Some protoBits -> lookupOnProto protoBits 0
-                            | None -> int64 jsUndefined
+                            match tryGetDirectPrototypeBits normalizedObjBits with
+                            | Some protoBits when protoBits <> 0L && protoBits <> int64 jsUndefined ->
+                                lookupOnProto protoBits 0
+                            | _ ->
+                                let regexpProto = readCtx64 (int ContextOffsets.RegExpProtoAddr)
+                                if regexpProto <> 0L && regexpProto <> int64 jsUndefined then
+                                    lookupOnProto regexpProto 0
+                                else
+                                    int64 jsUndefined
             else
-                match resolveOrdinaryObject objBits with
-                | Some objPtr -> tryNative objPtr
-                | None -> tryNative rawPtr
+                match resolveOrdinaryObject normalizedObjBits with
+                | Some objPtr ->
+                    let directValue = tryNative objPtr
+                    if traceNamedRead then
+                        let protoBitsForTrace = tryGetDirectPrototypeBits normalizedObjBits |> Option.defaultValue 0L
+                        eprintfn "[net-named-read] obj=%d ptr=%d name=%s direct=%d"
+                            normalizedObjBits
+                            (int64 objPtr - int64 Js.Value.Tagged.heapBase)
+                            name
+                            directValue
+                        eprintfn "[net-named-read-proto] obj=%d name=%s proto=%d"
+                            normalizedObjBits
+                            name
+                            protoBitsForTrace
+                    if directValue <> int64 jsUndefined then
+                        directValue
+                    else
+                        match tryGetDirectPrototypeBits normalizedObjBits with
+                        | Some protoBits -> lookupOnProto protoBits 0
+                        | None -> int64 jsUndefined
+                | None ->
+                    let directValue = tryNative rawPtr
+                    if traceNamedRead then
+                        eprintfn "[net-named-read-raw] obj=%d ptr=%d name=%s direct=%d"
+                            normalizedObjBits
+                            (int64 rawPtr - int64 Js.Value.Tagged.heapBase)
+                            name
+                            directValue
+                    if directValue <> int64 jsUndefined then
+                        directValue
+                    else
+                        match tryGetDirectPrototypeBits normalizedObjBits with
+                        | Some protoBits -> lookupOnProto protoBits 0
+                        | None -> int64 jsUndefined
         else
-            int64 jsUndefined
+            let primitiveValue = JsValue.FromBits(int32 normalizedObjBits)
+            if primitiveValue.IsNumber || primitiveValue.IsInt32 || primitiveValue.IsSmi then
+                let numberProto = readCtx64 (int ContextOffsets.NumberProtoAddr)
+                if numberProto <> 0L && numberProto <> int64 jsUndefined then
+                    lookupOnProto numberProto 0
+                else
+                    int64 jsUndefined
+            elif primitiveValue.IsBool then
+                let boolProto = readCtx64 (int ContextOffsets.BooleanProtoAddr)
+                if boolProto <> 0L && boolProto <> int64 jsUndefined then
+                    lookupOnProto boolProto 0
+                else
+                    int64 jsUndefined
+            else
+                int64 jsUndefined
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_ADDPROPS") = "1" && name = "addPropertiesHandler" then
         eprintfn "[bre-addprops-get] obj=%d value=%d" objBits value
-    value
+    if traceNextLookup then
+        let protoBits =
+            tryGetDirectPrototypeBits normalizedObjBits |> Option.defaultValue 0L |> normalizeForwardedHeapValue
+        let iterSourceBits =
+            try
+                tryGetHiddenSlot normalizedObjBits HiddenSlot.IteratorSource |> normalizeForwardedHeapValue
+            with _ ->
+                int64 jsUndefined
+        let heapTag =
+            let raw = int32 normalizedObjBits
+            if Js.Value.Tagged.isHeap raw then
+                let ptr = resolveForwardedObjectPtr raw
+                if ptr <> 0n then int (Marshal.ReadByte ptr) else -1
+            else -1
+        eprintfn "[net-next-get] obj=0x%X tag=%d proto=0x%X iterSource=0x%X value=0x%X"
+            normalizedObjBits heapTag protoBits iterSourceBits value
+    if isGlobalThisObject && value = int64 jsUndefined then
+        tryGetManagedGlobalForGlobalThis name |> Option.defaultValue value
+    else
+        value
 
 let setNamedProperty (objBits: int64) (name: string) (value: int64) : unit =
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_SETPROP") = "1" then
@@ -1331,7 +1693,13 @@ let setNamedProperty (objBits: int64) (name: string) (value: int64) : unit =
         eprintfn "[bre-setprop] obj=%d tag=%d name=%s value=%d" objBits tag name value
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_ADDPROPS") = "1" && name = "addPropertiesHandler" then
         eprintfn "[bre-addprops-set] obj=%d value=%d" objBits value
-    if name = "__proto__" then
+    let normalizedObjBits = normalizeForwardedHeapValue objBits
+    let normalizedGlobalBits = normalizeForwardedHeapValue (getGlobalThis ())
+    let isGlobalThisObject =
+        normalizedGlobalBits <> 0L && normalizedObjBits = normalizedGlobalBits
+    if isGlobalThisObject then
+        setManagedGlobalForGlobalThis name value
+    if name = protoPropertyName then
         if shouldTraceProtoOps() then
             eprintfn "[net-proto-set] obj=%d value=%d" objBits value
         setDirectPrototypeBits objBits value
@@ -1371,14 +1739,68 @@ let setNamedProperty (objBits: int64) (name: string) (value: int64) : unit =
 /// Get a property from globalThis (called from F# for global lookup)
 let getGlobalProperty (name: string) : int64 =
     let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
-    if globalThisOffset <> 0 then
-        let objPtr = resolveForwardedObjectPtr globalThisOffset
-        try
-            getPropertyNative objPtr name |> normalizeForwardedHeapValue
-        with _ ->
+    let directValue =
+        if globalThisOffset <> 0 then
+            let objPtr = resolveForwardedObjectPtr globalThisOffset
+            try
+                getPropertyNative objPtr name |> normalizeForwardedHeapValue
+            with _ ->
+                Tag.Undefined
+        else
             Tag.Undefined
+    if directValue <> Tag.Undefined then directValue
+    else tryGetManagedGlobalForGlobalThis name |> Option.defaultValue Tag.Undefined
+
+let getOwnNamedPropertyDirect (objBits: int64) (name: string) : int64 =
+    let normalizedObjBits = normalizeForwardedHeapValue objBits
+    if normalizedObjBits = 0L || normalizedObjBits = int64 jsUndefined || normalizedObjBits = int64 jsNull then
+        int64 jsUndefined
     else
-        Tag.Undefined
+        match resolveOrdinaryObject normalizedObjBits with
+        | Some objPtr ->
+            try
+                getPropertyNative objPtr name |> normalizeForwardedHeapValue
+            with _ ->
+                int64 jsUndefined
+        | None ->
+            let bits = int32 normalizedObjBits
+            if not (Js.Value.Tagged.isHeap bits) || bits = 0 then
+                int64 jsUndefined
+            else
+                let objPtr = resolveForwardedObjectPtr bits
+                if objPtr = 0n then
+                    int64 jsUndefined
+                else
+                    let heapTag = Marshal.ReadByte(objPtr) |> int64
+                    if heapTag = int64 HeapTag.Function then
+                        let directValue =
+                            try
+                                getPropertyNative objPtr name |> normalizeForwardedHeapValue
+                            with _ ->
+                                int64 jsUndefined
+                        if directValue <> int64 jsUndefined then
+                            directValue
+                        else
+                            match ensureFunctionCompanionObjectPtr normalizedObjBits with
+                            | Some compPtr ->
+                                try
+                                    getPropertyNative compPtr name |> normalizeForwardedHeapValue
+                                with _ ->
+                                    int64 jsUndefined
+                            | None -> int64 jsUndefined
+                    elif heapTag = int64 HeapTag.Array then
+                        match tryGetArrayCompanionObjectPtr normalizedObjBits with
+                        | Some compPtr ->
+                            try
+                                getPropertyNative compPtr name |> normalizeForwardedHeapValue
+                            with _ ->
+                                int64 jsUndefined
+                        | None -> int64 jsUndefined
+                    else
+                        try
+                            getPropertyNative objPtr name |> normalizeForwardedHeapValue
+                        with _ ->
+                            int64 jsUndefined
 
 let enumerateEnumerableKeys (obj: int64) : int64 array =
     // Keep this path maximally defensive: probing key metadata during hot
@@ -1499,6 +1921,25 @@ let enumerateEnumerableKeys (obj: int64) : int64 array =
         with _ ->
             [||]
 
+let enumerateEnumerableKeysIncludingPrototypes (obj: int64) : int64 array =
+    let keys = ResizeArray<int64>()
+    let addKeys bits =
+        for keyBits in enumerateEnumerableKeys bits do
+            keys.Add keyBits
+    let mutable current = normalizeForwardedHeapValue obj
+    let mutable guard = 0
+    while guard < 1024
+          && current <> 0L
+          && current <> int64 jsUndefined
+          && current <> int64 jsNull
+          && (int32 current |> Js.Value.Tagged.isHeap) do
+        addKeys current
+        match tryGetDirectPrototypeBits current with
+        | Some protoBits -> current <- normalizeForwardedHeapValue protoBits
+        | None -> current <- int64 jsNull
+        guard <- guard + 1
+    keys.ToArray()
+
 // ============================================================================
 // Global Store (for compiler access to prelude globals)
 // ============================================================================
@@ -1608,50 +2049,64 @@ let popTemporaryRoots (start: int) =
         writeGlobalRootContext ())
 
 let setNamedPropertySafe (objBits: int64) (name: string) (value: int64) : unit =
-    if name = "__proto__" then
+    if name = protoPropertyName then
         setDirectPrototypeBits objBits value
     else
-        let rootStart =
-            pushTemporaryRoots
-                [| normalizeForwardedHeapValue objBits
-                   normalizeForwardedHeapValue value |]
-        try
-            let hash = Js.Runtime.Builtins.hashPropertyName name
-            propertyHashToName.[hash] <- name
-            let nameStr = Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits
-            let rooted = readTemporaryRoots rootStart 2
-            let liveObjBits = rooted[0]
-            let liveValue = int32 rooted[1]
-            match resolveOrdinaryObject liveObjBits with
-            | Some objPtr -> setPropertyNativeCore objPtr name hash nameStr liveValue
-            | None ->
-                let bits = int32 liveObjBits
-                if Js.Value.Tagged.isHeap bits then
-                    let objPtr = resolveForwardedObjectPtr bits
-                    let heapTag = Marshal.ReadByte(objPtr) |> int64
-                    if heapTag = int64 HeapTag.Function then
-                        match ensureFunctionCompanionObjectPtr liveObjBits with
-                        | Some compPtr -> setPropertyNativeCore compPtr name hash nameStr liveValue
-                        | None -> ()
-                    elif heapTag = int64 HeapTag.RegExp && name = "lastIndex" then
-                        let normalized = rooted[1]
-                        let v = JsValue.FromBits(int32 normalized)
-                        let idx =
-                            if v.IsSmi then max 0 (v.ToSmi())
-                            elif v.IsInt32 then max 0 (v.ToInt32())
-                            elif v.IsNumber then max 0 (int (Js.Value.Tagged.toNumber (int32 normalized)))
-                            else 0
-                        Marshal.WriteInt32(objPtr + 4n, idx)
-                    elif heapTag = int64 HeapTag.Array then
-                        match ensureArrayCompanionObjectPtr liveObjBits with
-                        | Some compPtr -> setPropertyNativeCore compPtr name hash nameStr liveValue
-                        | None -> ()
-                    elif heapTag = int64 HeapTag.Object || heapTag = int64 HeapTag.RegExp || heapTag = int64 HeapTag.Symbol then
-                        setPropertyNativeCore objPtr name hash nameStr liveValue
-                    else
-                        ()
-        finally
-            popTemporaryRoots rootStart
+        let normalizedObjBits = normalizeForwardedHeapValue objBits
+        let normalizedGlobalBits = normalizeForwardedHeapValue (getGlobalThis ())
+        if normalizedGlobalBits <> 0L && normalizedObjBits = normalizedGlobalBits then
+            setManagedGlobalForGlobalThis name value
+        let frozenBits = tryGetHiddenSlot normalizedObjBits HiddenSlot.ObjectFrozen
+        if frozenBits <> 0L && frozenBits <> int64 jsUndefined && frozenBits <> int64 jsFalse then
+            ()
+        else
+            let rootStart =
+                pushTemporaryRoots
+                    [| normalizedObjBits
+                       normalizeForwardedHeapValue value |]
+            try
+                let hash = Js.Runtime.Builtins.hashPropertyName name
+                propertyHashToName.[hash] <- name
+                let nameStr = Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits
+                let rooted = readTemporaryRoots rootStart 2
+                let liveObjBits = rooted[0]
+                let liveValue = int32 rooted[1]
+                if name = "prototype" && Js.Value.Tagged.isHeap (int32 liveObjBits) then
+                    let liveObjPtr = resolveForwardedObjectPtr (int32 liveObjBits)
+                    if liveObjPtr <> 0n && Marshal.ReadByte(liveObjPtr) = byte HeapTag.Function then
+                        setHiddenSlot liveObjBits HiddenSlot.FunctionPrototypeProperty (int64 liveValue)
+                match resolveOrdinaryObject liveObjBits with
+                | Some objPtr -> setPropertyNativeCore objPtr name hash nameStr liveValue
+                | None ->
+                    let bits = int32 liveObjBits
+                    if Js.Value.Tagged.isHeap bits then
+                        let objPtr = resolveForwardedObjectPtr bits
+                        let heapTag = Marshal.ReadByte(objPtr) |> int64
+                        if heapTag = int64 HeapTag.Function then
+                            if name = "prototype" then
+                                setHiddenSlot liveObjBits HiddenSlot.FunctionPrototypeProperty (int64 liveValue)
+                            match ensureFunctionCompanionObjectPtr liveObjBits with
+                            | Some compPtr -> setPropertyNativeCore compPtr name hash nameStr liveValue
+                            | None -> ()
+                        elif heapTag = int64 HeapTag.RegExp && name = "lastIndex" then
+                            let normalized = rooted[1]
+                            let v = JsValue.FromBits(int32 normalized)
+                            let idx =
+                                if v.IsSmi then max 0 (v.ToSmi())
+                                elif v.IsInt32 then max 0 (v.ToInt32())
+                                elif v.IsNumber then max 0 (int (Js.Value.Tagged.toNumber (int32 normalized)))
+                                else 0
+                            Marshal.WriteInt32(objPtr + 4n, idx)
+                        elif heapTag = int64 HeapTag.Array then
+                            match ensureArrayCompanionObjectPtr liveObjBits with
+                            | Some compPtr -> setPropertyNativeCore compPtr name hash nameStr liveValue
+                            | None -> ()
+                        elif heapTag = int64 HeapTag.Object || heapTag = int64 HeapTag.RegExp || heapTag = int64 HeapTag.Symbol then
+                            setPropertyNativeCore objPtr name hash nameStr liveValue
+                        else
+                            ()
+            finally
+                popTemporaryRoots rootStart
 
 let setGlobalPropertySafe (name: string) (value: int64) : unit =
     let globalThisBits = getGlobalThis ()
@@ -1666,6 +2121,8 @@ let setGlobal (name: string) (value: int64) : unit =
         let slot = allocGlobalRootSlot value
         globalStore <- Map.add name slot globalStore
 
+do setManagedGlobalForGlobalThis <- setGlobal
+
 /// Remove a managed global binding from the side store.
 /// This does not compact the root table; it only stops name resolution from finding it.
 let removeGlobal (name: string) : unit =
@@ -1674,6 +2131,8 @@ let removeGlobal (name: string) : unit =
 /// Get a global value (returns None if not found)
 let tryGetGlobal (name: string) : int64 option =
     Map.tryFind name globalStore |> Option.map readGlobalRootValueByIndex
+
+do tryGetManagedGlobalForGlobalThis <- tryGetGlobal
 
 /// Check if a global exists
 let hasGlobal (name: string) : bool =
@@ -1701,18 +2160,6 @@ let syncMissingGlobalStoreToGlobalThis () =
 
 let private intrinsicSyncAlias (name: string) =
     match name with
-    | "Object" -> Some "__ObjectCtor"
-    | "Function" -> Some "__FunctionCtor"
-    | "Array" -> Some "__ArrayCtor"
-    | "String" -> Some "__StringCtor"
-    | "Number" -> Some "__NumberCtor"
-    | "Boolean" -> Some "__BooleanCtor"
-    | "RegExp" -> Some "__RegExpCtor"
-    | "Date" -> Some "__DateCtor"
-    | "Map" -> Some "__MapCtor"
-    | "Set" -> Some "__SetCtor"
-    | "WeakMap" -> Some "__WeakMapCtor"
-    | "WeakSet" -> Some "__WeakSetCtor"
     | _ -> None
 
 /// Replay selected globals from the managed store onto the live globalThis,
@@ -1740,6 +2187,20 @@ let registerGlobalStoreAsGcRoots () =
 
 /// Convert JsValue to display string
 let rec valueToString (v: JsValue) : string =
+    let tryReadStringBits (bits: int64) =
+        let normalizedBits = normalizeForwardedHeapValue bits
+        if Js.Value.Tagged.isHeap (int32 normalizedBits) && normalizedBits <> 0L then
+            try
+                let ptr = resolveForwardedObjectPtr (int32 normalizedBits)
+                if ptr <> 0n && Marshal.ReadByte(ptr) = byte HeapTag.String then
+                    Some (readString ptr)
+                else
+                    None
+            with _ ->
+                None
+        else
+            None
+
     let v =
         if Js.Value.Tagged.isHeap v.Bits && v.Bits <> 0 then
             let normalizedBits = normalizeForwardedHeapValue (int64 v.Bits)
@@ -1751,55 +2212,58 @@ let rec valueToString (v: JsValue) : string =
         else
             v
 
-    if v.IsDouble then
-        let d = v.AsDouble
-        if Double.IsNaN(d) then "NaN"
-        elif Double.IsPositiveInfinity(d) then "Infinity"
-        elif Double.IsNegativeInfinity(d) then "-Infinity"
-        elif d = 0.0 then "0"
-        elif d = Math.Floor(d) && Math.Abs(d) < 1e15 then
-            sprintf "%.0f" d
+    match tryReadStringBits (int64 v.Bits) with
+    | Some s -> s
+    | None ->
+        if v.IsDouble then
+            let d = v.AsDouble
+            if Double.IsNaN(d) then "NaN"
+            elif Double.IsPositiveInfinity(d) then "Infinity"
+            elif Double.IsNegativeInfinity(d) then "-Infinity"
+            elif d = 0.0 then "0"
+            elif d = Math.Floor(d) && Math.Abs(d) < 1e15 then
+                sprintf "%.0f" d
+            else
+                // Use R format for round-trip precision (matches JS semantics for shortest unique representation)
+                d.ToString("R")
+        elif v.IsInt32 then
+            sprintf "%d" (v.ToInt32())
+        elif Js.Value.Tagged.isSymbolImmediate v.Bits then
+            let id = Js.Value.Tagged.symbolId v.Bits
+            sprintf "Symbol(%d)" id
+        elif Js.Value.Tagged.isHeap v.Bits
+             && Js.Value.Tagged.readHeapTagVal v.Bits = HeapTag.Symbol then
+            let descBits = getNamedProperty (int64 v.Bits) "description" |> normalizeForwardedHeapValue
+            if descBits = int64 jsUndefined || descBits = int64 jsNull then
+                "Symbol()"
+            else
+                sprintf "Symbol(%s)" (valueToString (JsValue.FromBits(int32 descBits)))
+        elif v.IsArray then
+            // JsArray format: [tag:4][length:4][elem0:4]...
+            let ptr = v.ToPointer()
+            let header = Marshal.ReadInt32(ptr)
+            let length = header >>> 16
+            let elems = [|
+                for i in 0 .. length - 1 do
+                    let bits = Marshal.ReadInt32(ptr + 8n + nativeint (i * 4))
+                    let elemValue = JsValue.FromBits(bits)
+                    valueToString elemValue
+            |]
+            String.concat "," elems
+        elif v.IsFunction then
+            "function"
+        elif v.IsObject then
+            "[object Object]"
+        elif v.IsString then
+            readString (v.ToPointer())
+        elif v.IsNull then
+            "null"
+        elif v.IsUndefined then
+            "undefined"
+        elif v.IsBool then
+            if v.ToBool() then "true" else "false"
         else
-            // Use R format for round-trip precision (matches JS semantics for shortest unique representation)
-            d.ToString("R")
-    elif v.IsInt32 then
-        sprintf "%d" (v.ToInt32())
-    elif Js.Value.Tagged.isSymbolImmediate v.Bits then
-        let id = Js.Value.Tagged.symbolId v.Bits
-        sprintf "Symbol(%d)" id
-    elif Js.Value.Tagged.isHeap v.Bits
-         && Js.Value.Tagged.readHeapTagVal v.Bits = HeapTag.Symbol then
-        let descBits = getNamedProperty (int64 v.Bits) "description" |> normalizeForwardedHeapValue
-        if descBits = int64 jsUndefined || descBits = int64 jsNull then
-            "Symbol()"
-        else
-            sprintf "Symbol(%s)" (valueToString (JsValue.FromBits(int32 descBits)))
-    elif v.IsArray then
-        // JsArray format: [tag:4][length:4][elem0:4]...
-        let ptr = v.ToPointer()
-        let length = Marshal.ReadInt32(ptr + 4n)
-        let elems = [|
-            for i in 0 .. length - 1 do
-                let bits = Marshal.ReadInt32(ptr + 8n + nativeint (i * 4))
-                let elemValue = JsValue.FromBits(bits)
-                valueToString elemValue
-        |]
-        String.concat "," elems
-    elif v.IsFunction then
-        "function"
-    elif v.IsObject then
-        let objRef = JsObjectRef(v.ToPointer())
-        objRef.ToString()
-    elif v.IsString then
-        readString (v.ToPointer())
-    elif v.IsNull then
-        "null"
-    elif v.IsUndefined then
-        "undefined"
-    elif v.IsBool then
-        if v.ToBool() then "true" else "false"
-    else
-        sprintf "[unknown %08X]" v.Bits
+            sprintf "[unknown %08X]" v.Bits
 
 /// console.log implementation
 let consoleLog (args: JsValue[]) : JsValue =

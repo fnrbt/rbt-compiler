@@ -3936,7 +3936,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
         let argBytes = List.length args * 8
         let useRootChain =
             match name with
-            | "arr_push" | "method_arr_push" | "arr_set" | "arr_alloc" -> true
+            | "arr_push" | "method_arr_push" | "arr_set" | "arr_alloc"
+            | "obj_set_prop" | "obj_set_by_val" | "obj_get_by_name" | "obj_get_by_val"
+            | "obj_create" | "obj_create_default" | "fn_apply" -> true
             | _ -> false
         if useRootChain then
             let rootLocs =

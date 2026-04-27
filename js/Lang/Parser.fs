@@ -240,7 +240,7 @@ let rec private parsePrimary state =
             expect state TLParen
             let specifier = parseExpr state
             expect state TRParen
-            ECall(EVar "__dynamicImport", [specifier])
+            ECall(EVar "dynamicImportImpl", [specifier])
         | TNew -> parseNewExpr state
         | TAsync -> parseAsyncFunctionExpr state
         | TClass -> parseClassExpr state
@@ -410,7 +410,8 @@ and private parseObjectLiteral state =
                     let propKey = if name = "get" then PropGetter propName else PropSetter propName
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
                     let body = parseBlock state
-                    (propKey, EFunction(None, parameters, defaultStmts @ body))
+                    let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+                    (propKey, EFunction(None, parameters', body'))
                 elif peek state = TColon then
                     // Regular: { x: expr }
                     advance state |> ignore
@@ -663,9 +664,9 @@ and private parseCall state =
         | TQuestionDot ->
             advance state |> ignore
             // Use temp var to avoid exponential expression duplication in chains:
-            // __oc_N = expr; __oc_N == null ? undefined : __oc_N.prop
+            // optChainTmpN = expr; optChainTmpN == null ? undefined : optChainTmpN.prop
             optionalChainCounter <- optionalChainCounter + 1
-            let tmpName = sprintf "__oc_%d" optionalChainCounter
+            let tmpName = sprintf "optChainTmp%d" optionalChainCounter
             let tmpVar = EVar tmpName
             // Use == (loose eq) so null==undefined catches both
             let isNullish = EBinary(Eq, tmpVar, ENull)
@@ -676,7 +677,7 @@ and private parseCall state =
                 | TPrivateIdent _ ->
                     let pn = match advance state with TPrivateIdent n -> n | _ -> ""
                     let sym = resolvePrivateIdent pn
-                    // this?.#x → (__oc_N = expr, __oc_N == null ? undefined : __oc_N[sym])
+                    // this?.#x → (optChainTmpN = expr, optChainTmpN == null ? undefined : optChainTmpN[sym])
                     expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, sym))))]), [expr])
                     privateOptChain <- true
                     None
@@ -721,7 +722,7 @@ and private parseCall state =
             if not privateOptChain then
                 match propOpt with
                 | Some prop ->
-                    // (function(__oc_N) { return __oc_N == null ? undefined : __oc_N.prop })(expr)
+                    // (function(optChainTmpN) { return optChainTmpN == null ? undefined : optChainTmpN.prop })(expr)
                     expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EProperty(tmpVar, prop))))]), [expr])
                 | None ->
                 match peek state with
@@ -849,8 +850,8 @@ and private parseAssignment state =
         | EArray targets ->
             let rhs = parseAssignment state
             destructTmpCounter <- destructTmpCounter + 1
-            let tmpName = sprintf "__destruct_assign_%d" destructTmpCounter
-            // Build: (function() { var __tmp = rhs; a = __tmp[0]; b = __tmp[1]; return __tmp; })()
+            let tmpName = sprintf "destructAssignTmp%d" destructTmpCounter
+            // Build: (function() { var destructTmp = rhs; a = destructTmp[0]; b = destructTmp[1]; return destructTmp; })()
             let assignments =
                 targets |> List.mapi (fun i target ->
                     match target with
@@ -930,7 +931,7 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                     // Parameter destructuring: function f({x, y}) or function f([a, b])
                     paramCounter <- paramCounter + 1
                     let isArray = peek state = TLBracket
-                    let syntheticName = sprintf (if isArray then "__aparam_%d" else "__oparam_%d") paramCounter
+                    let syntheticName = sprintf (if isArray then "arrayParamTmp%d" else "objectParamTmp%d") paramCounter
                     names.Add(syntheticName)
                     // Parse the destructuring pattern and generate body prefix
                     let makeDecl name expr = SVar(name, Some expr)
@@ -1201,7 +1202,7 @@ and private parseStmt state : Stmt =
 /// Uses a temp to avoid double-evaluating the access expression
 and private emitDefault (makeDecl: string -> Expr -> Stmt) name accessExpr defaultExpr =
     destructTmpCounter <- destructTmpCounter + 1
-    let valTmp = sprintf "__dval_%d" destructTmpCounter
+    let valTmp = sprintf "destructValueTmp%d" destructTmpCounter
     // var valTmp = accessExpr; var name = valTmp === undefined ? defaultExpr : valTmp
     [ makeDecl valTmp accessExpr
       makeDecl name (ETernary(EBinary(StrictEq, EVar valTmp, EUndefined), defaultExpr, EVar valTmp)) ]
@@ -1231,7 +1232,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
             elif check state TLBracket || check state TLBrace then
                 // Nested destructuring, possibly with default: [[a, b] = [1, 2]]
                 destructTmpCounter <- destructTmpCounter + 1
-                let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
+                let nestedTmp = sprintf "destructTmp%d" destructTmpCounter
                 let accessExpr = EIndex(tmpExpr, ENumber(float idx))
                 let insertIdx = stmts.Count
                 desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
@@ -1332,7 +1333,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                         if check state TLBracket || check state TLBrace then
                             // Nested: { prop: [a, b] } or { prop: {y} } or { prop: {y} = default }
                             destructTmpCounter <- destructTmpCounter + 1
-                            let nestedTmp = sprintf "__destruct_%d" destructTmpCounter
+                            let nestedTmp = sprintf "destructTmp%d" destructTmpCounter
                             let accessExpr = EProperty(tmpExpr, name)
                             let insertIdx = stmts.Count  // position before nested stmts
                             desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
@@ -1394,7 +1395,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
 /// makeDecl: function to create a declaration statement from (name, initExpr)
 and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt =
     destructTmpCounter <- destructTmpCounter + 1
-    let tmpName = sprintf "__destruct_%d" destructTmpCounter
+    let tmpName = sprintf "destructTmp%d" destructTmpCounter
     let stmts = ResizeArray<Stmt>()
     // Parse the pattern (consumes [ ] or { })
     let patternStart = peek state
@@ -1591,20 +1592,20 @@ and private parseFor state =
             // Destructuring in for-of: for (const [a, b] of arr) or for (const {x, y} of arr)
             forOfTmpCounter <- forOfTmpCounter + 1
             let n = forOfTmpCounter
-            let valueTmp = sprintf "__of_val_%d" n
+            let valueTmp = sprintf "forOfValueTmp%d" n
             // Always use SVar for loop-internal destructuring temps (re-declared each iteration)
             let makeDecl nm expr = SVar(nm, Some expr)
             let stmts = ResizeArray<Stmt>()
             desugarDestructRecursive state makeDecl (EVar valueTmp) stmts
             expect state TOf
-            let iterTmp = sprintf "__of_iter_%d" n
-            let resultTmp = sprintf "__of_r_%d" n
+            let iterTmp = sprintf "forOfIterTmp%d" n
+            let resultTmp = sprintf "forOfResultTmp%d" n
             let iterable = parseExpr state
             expect state TRParen
             let body = parseStmt state
-            let srcTmp = sprintf "__of_src_%d" n
-            let arrTmp = sprintf "__of_arr_%d" n
-            let idxTmp = sprintf "__of_i_%d" n
+            let srcTmp = sprintf "forOfSourceTmp%d" n
+            let arrTmp = sprintf "forOfArrayTmp%d" n
+            let idxTmp = sprintf "forOfIndexTmp%d" n
             // Array fast path: copy to separate var
             let isArrayCheck = ECall(EProperty(EVar "Array", "isArray"), [EVar srcTmp])
             let arrayLoop =
@@ -1653,21 +1654,21 @@ and private parseFor state =
             | TOf ->
                 // for-of: for (var/let/const x of iterable) body
                 // Desugar with array fast-path and iterator fallback:
-                //   { var __of_src = iterable;
-                //     if (Array.isArray(__of_src)) {
-                //       var __of_arr = __of_src;
-                //       for (var __of_i = 0; __of_i < __of_arr.length; __of_i++) {
-                //         var x = __of_arr[__of_i]; body; } }
+                //   { var forOfSourceTmp = iterable;
+                //     if (Array.isArray(forOfSourceTmp)) {
+                //       var forOfArrayTmp = forOfSourceTmp;
+                //       for (var forOfIndexTmp = 0; forOfIndexTmp < forOfArrayTmp.length; forOfIndexTmp++) {
+                //         var x = forOfArrayTmp[forOfIndexTmp]; body; } }
                 //     else {
-                //       while (true) { var __of_r = __of_src.next();
-                //                      if (__of_r.done) break; var x = __of_r.value; body; } } }
+                //       while (true) { var forOfResultTmp = forOfSourceTmp.next();
+                //                      if (forOfResultTmp.done) break; var x = forOfResultTmp.value; body; } } }
                 advance state |> ignore
                 forOfTmpCounter <- forOfTmpCounter + 1
                 let n = forOfTmpCounter
-                let srcTmp = sprintf "__of_src_%d" n
-                let arrTmp = sprintf "__of_arr_%d" n
-                let idxTmp = sprintf "__of_i_%d" n
-                let resultTmp = sprintf "__of_r_%d" n
+                let srcTmp = sprintf "forOfSourceTmp%d" n
+                let arrTmp = sprintf "forOfArrayTmp%d" n
+                let idxTmp = sprintf "forOfIndexTmp%d" n
+                let resultTmp = sprintf "forOfResultTmp%d" n
                 let iterable = parseExpr state
                 expect state TRParen
                 let body = parseStmt state
@@ -1699,7 +1700,7 @@ and private parseFor state =
                             ])
                     ]
                 // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
-                let iterTmp = sprintf "__of_iter_%d" n
+                let iterTmp = sprintf "forOfIterTmp%d" n
                 let iterLoop =
                     SBlock [
                         // Get the iterator by calling src[Symbol.iterator]()
@@ -1841,7 +1842,7 @@ and private parseTryCatch state =
             // Optional catch binding: catch { ... } without (e)
             let ev =
                 if peek state = TLBrace then
-                    "__unused_err"
+                    "unusedErrTmp"
                 else
                     bracketed state TLParen TRParen (fun state ->
                         match advance state with
@@ -1868,7 +1869,7 @@ and private parseClassExpr state =
     let className =
         match peek state with
         | TIdent _ -> match advance state with TIdent n -> n | _ -> ""
-        | _ -> "__ClassExpr_" + string (destructTmpCounter <- destructTmpCounter + 1; destructTmpCounter)
+        | _ -> "classExprTmp" + string (destructTmpCounter <- destructTmpCounter + 1; destructTmpCounter)
     let body = parseClassBody state className
     // Wrap in IIFE that declares the class and returns the constructor
     let stmts =
@@ -1930,7 +1931,7 @@ and private parseClassBody state className =
         let isPrivate = match peek state with TPrivateIdent _ -> true | _ -> false
         let privateSymId: int option = if isPrivate then match advance state with TPrivateIdent pn -> Some (getOrCreatePrivateSymbol pn) | _ -> None else None
         let methodName =
-            if isPrivate then "__private__"  // dummy, not used
+            if isPrivate then "privateDummy"  // dummy, not used
             else
             match advance state with
             | TIdent name -> name
@@ -2000,8 +2001,8 @@ and private parseClassBody state className =
     expect state TRBrace
 
     // Build method assignment statements to append to constructor body.
-    // Rewrite `this` references in methods to use `__self` captured from constructor scope.
-    // this.methodName = function(params) { /* body with this -> __self */ }
+    // Rewrite `this` references in methods to use `selfRef` captured from constructor scope.
+    // this.methodName = function(params) { /* body with this -> selfRef */ }
     let rec rewriteThisExpr (selfVar: string) (expr: Expr) : Expr =
         match expr with
         | EThis -> EVar selfVar
@@ -2074,7 +2075,7 @@ and private parseClassBody state className =
             let ctorBody' = List.map rewriteSuperStmt constructorBody
             // If no explicit constructor but has parent, generate implicit super(...args)
             if constructorBody.IsEmpty then
-                let implicitParams = List.init 8 (sprintf "__p%d")
+                let implicitParams = List.init 8 (sprintf "implicitParam%d")
                 constructorParams <- implicitParams
                 [SExpr(ECall(EProperty(EVar parent, "call"), EThis :: (implicitParams |> List.map EVar)))]
             else ctorBody'
@@ -2195,12 +2196,13 @@ and private parseClassBody state className =
     let inheritStmts =
         match parentClass with
         | Some parent ->
-            // B.prototype = Object.create(A.prototype)
+            // Object.setPrototypeOf(B.prototype, A.prototype)
             // This ensures: (new B()) instanceof A === true
+            // while preserving the function object's existing prototype object.
             let protoChain =
-                [SExpr(EAssign(
-                    EProperty(EVar className, "prototype"),
-                    ECall(EProperty(EVar "Object", "create"), [EProperty(EVar parent, "prototype")])))]
+                [SExpr(ECall(
+                    EProperty(EVar "Object", "setPrototypeOf"),
+                    [EProperty(EVar className, "prototype"); EProperty(EVar parent, "prototype")]))]
             // Copy parent's static methods onto child class
             let parentStaticCopies =
                 match Map.tryFind parent state.StaticMethods with

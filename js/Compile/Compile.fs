@@ -38,6 +38,16 @@ let mutable useBaselineJIT = false
 let private directOptimizingEntryEnabled () =
     System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
 
+let private baselineV3Enabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
+
+let private baselineV3BuiltinAccessEnabled () =
+    let explicit = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS")
+    explicit = "1" || (baselineV3Enabled() && explicit <> "0")
+
+let private baselineV3GeneralEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_GENERAL") = "1"
+
 // ============================================================================
 // Builtin Registry Bridge
 // ============================================================================
@@ -104,6 +114,16 @@ let setShapeTable (baseAddr: int64) (cap: int) =
 let getPropNameStringCache () = propNameStringCache
 let setPropNameStringCache (cache: System.Collections.Generic.Dictionary<string, int32>) =
     propNameStringCache <- cache
+
+/// Clear a suffix of the active native shape table before rewinding ShapeCount.
+/// This prevents runtime-created shapes from reusing stale descriptor blocks.
+let clearShapeTableRange (startIndex: int64) (endIndexExclusive: int64) =
+    if endIndexExclusive > startIndex then
+        let blockBytes = int64 ShapeDescriptorSize
+        for tableIndex in startIndex .. endIndexExclusive - 1L do
+            let blockAddr = nativeint (shapeTableBase + tableIndex * blockBytes)
+            for offset = 0 to (ShapeDescriptorSize / 8) - 1 do
+                Marshal.WriteInt64(blockAddr + nativeint (offset * 8), 0L)
 
 let private shapeStatsEnabled () =
     match Environment.GetEnvironmentVariable("JS_SHAPE_STATS") with
@@ -429,6 +449,23 @@ let private registerCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: M
     lastCodeBase <- codeBase
     lastLabelOffsets <- labelOffsets
     allCodeBlocks.Add(codeBase, codeSize, labelOffsets)
+    match System.Environment.GetEnvironmentVariable("JS_DEBUG_ADDR") with
+    | null
+    | "" -> ()
+    | raw ->
+        match System.Int64.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null) with
+        | true, addr when addr >= codeBase && addr < codeBase + int64 codeSize ->
+            let rel = int (addr - codeBase)
+            let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
+            let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
+            match List.tryLast labelsBefore with
+            | Some (name, off) ->
+                eprintfn "[debug-addr] addr=0x%X blockBase=0x%X rel=0x%X label=%s @ +0x%X (+%d) size=0x%X"
+                    addr codeBase rel name off (rel - off) codeSize
+            | None ->
+                eprintfn "[debug-addr] addr=0x%X blockBase=0x%X rel=0x%X <no-label> size=0x%X"
+                    addr codeBase rel codeSize
+        | _ -> ()
 
 let recordExternalCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
     registerCodeBlock codeBase codeSize labelOffsets
@@ -580,9 +617,41 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         eprintfn "[compile-main] stage=linearity"
         let linearProg = Linearity.linearizeProgram cpsProg
         let t2 = sw.ElapsedMilliseconds
+        match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LINEARITY") with
+        | null | "" -> ()
+        | path ->
+            try
+                System.IO.File.WriteAllText(path, sprintf "%A" linearProg)
+            with ex ->
+                eprintfn "[dump-main-linearity] failed: %s" ex.Message
+        match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LINEARITY_PRETTY") with
+        | null | "" -> ()
+        | path ->
+            try
+                let text =
+                    [
+                        "=== Functions ==="
+                        for f in linearProg.Functions do
+                            yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.HasThisParam f.HasEnvParam
+                            yield Js.IR.Linearity.prettyExpr "  " f.Body
+                            yield ""
+                        yield "=== Main ==="
+                        yield Js.IR.Linearity.prettyExpr "" linearProg.Main
+                    ]
+                    |> String.concat "\n"
+                System.IO.File.WriteAllText(path, text)
+            with ex ->
+                eprintfn "[dump-main-linearity-pretty] failed: %s" ex.Message
         eprintfn "[compile-main] stage=lower"
         let lowProg = LowerToLowIR.lowerProgram linearProg true false
         let t3 = sw.ElapsedMilliseconds
+        match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LOWIR") with
+        | null | "" -> ()
+        | path ->
+            try
+                System.IO.File.WriteAllText(path, sprintf "%A" lowProg)
+            with ex ->
+                eprintfn "[dump-main-lowir] failed: %s" ex.Message
         dumpLowIR <- false
         eprintfn "[compile-main] stage=codegen"
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
@@ -676,7 +745,7 @@ let private deoptFunction (ftIdx: int32) : int64 =
     match baselineAddresses.TryGetValue(idx) with
     | true, baselineAddr ->
         Js.Runtime.FuncTable.patch idx baselineAddr
-        Js.Compile.BaselineJIT.markTieredUp idx |> ignore  // prevent re-tier-up
+        Js.Compile.BaselineJIT3.markTieredUp idx |> ignore  // prevent re-tier-up
         eprintfn "[deopt] ftIdx=%d: guard failed, falling back to baseline 0x%X" idx baselineAddr
         baselineAddr
     | false, _ ->
@@ -735,82 +804,208 @@ let private emitGuardTrampoline (jit: JitCompiler) (ftIdx: int) (optimizedAddr: 
 
 /// Tier-up callback: recompile a baseline function through the optimizing pipeline
 /// Returns the optimized code address (for OSR tail-jump), or 0 on failure
-let private tierUpFunction (ftIdx: int32) : int64 =
-    let idx = int ftIdx
-    if Js.Compile.BaselineJIT.isAlreadyTieredUp idx then
-        Js.Runtime.FuncTable.lookup idx  // already compiled, return existing address
-    else
-    match Js.Compile.BaselineJIT.getBodyForTierUp idx with
+let private buildBaselineV3TierUpProgram (info: Js.Compile.BaselineJIT3.TierUpFunctionInfo) : Js.Lang.Ast.Program =
+    let expr =
+        match info.FunctionKind with
+        | Js.Compile.BaselineJIT3.OrdinaryFunction ->
+            Js.Lang.Ast.EFunction(info.NameOpt, info.Parameters, info.Body)
+        | Js.Compile.BaselineJIT3.ArrowFunction ->
+            Js.Lang.Ast.EArrowFunction(info.Parameters, info.Body)
+        | Js.Compile.BaselineJIT3.AsyncFunction ->
+            Js.Lang.Ast.EAsyncFunction(info.NameOpt, info.Parameters, info.Body)
+        | Js.Compile.BaselineJIT3.GeneratorFunction ->
+            Js.Lang.Ast.EGeneratorFunction(info.NameOpt, info.Parameters, info.Body)
+    [Js.Lang.Ast.SExpr expr]
+
+let private collectDirectMainBindingRefs (expr: HL.Expr) : Set<string> =
+    let rec loop (acc: Set<string>) (expr: HL.Expr) =
+        match expr with
+        | HL.Var name -> Set.add (Id.toLabel name) acc
+        | HL.Let(_, value, body) -> loop (loop acc value) body
+        | HL.Set(name, value) -> loop (Set.add (Id.toLabel name) acc) value
+        | HL.LetRec(_, body) -> loop acc body
+        | HL.Seq(a, b) -> loop (loop acc a) b
+        | HL.If(cond, thn, els) -> loop (loop (loop acc cond) thn) els
+        | HL.Block body
+        | HL.Loop body -> loop acc body
+        | HL.Try(body, catches, catchAll) ->
+            let withBody = loop acc body
+            let withCatches =
+                catches |> List.fold (fun s (_, _, handler) -> loop s handler) withBody
+            match catchAll with
+            | Some handler -> loop withCatches handler
+            | None -> withCatches
+        | HL.Op(_, args)
+        | HL.JsOp(_, args)
+        | HL.Call(_, args)
+        | HL.Builtin(_, args)
+        | HL.Intrinsic(_, args) ->
+            args |> List.fold loop acc
+        | HL.Load(_, ptr) -> loop acc ptr
+        | HL.Store(_, ptr, value) -> loop (loop acc ptr) value
+        | HL.JsPropGet(obj, _) -> loop acc obj
+        | HL.JsPropSet(obj, _, value) -> loop (loop acc obj) value
+        | HL.JsPropGetDyn(obj, key) -> loop (loop acc obj) key
+        | HL.JsPropSetDyn(obj, key, value) -> loop (loop (loop acc obj) key) value
+        | HL.JsArrayGet(arr, idx) -> loop (loop acc arr) idx
+        | HL.JsArraySet(arr, idx, value) -> loop (loop (loop acc arr) idx) value
+        | HL.JsNewArray elems -> elems |> List.fold loop acc
+        | HL.JsNewObject props -> props |> List.fold (fun s (_, v) -> loop s v) acc
+        | HL.Throw(_, payload)
+        | HL.Return payload -> payload |> List.fold loop acc
+        | HL.Await(promise, asyncPromise) -> loop (Set.add (Id.toLabel asyncPromise) acc) promise
+        | HL.Yield(value, generatorState) -> loop (Set.add (Id.toLabel generatorState) acc) value
+        | HL.Break(_, values) -> values |> List.fold loop acc
+        | HL.Continue _
+        | HL.Rethrow _
+        | HL.Lambda _
+        | HL.Lit _ -> acc
+    loop Set.empty expr
+
+let private collectLetRecBindingNames (expr: HL.Expr) : Set<string> =
+    let rec loop (acc: Set<string>) (expr: HL.Expr) =
+        match expr with
+        | HL.Let(_, value, body) -> loop (loop acc value) body
+        | HL.Set(_, value) -> loop acc value
+        | HL.LetRec(bindings, body) ->
+            let withBindings =
+                bindings
+                |> List.fold (fun s (name, _, _, bindingBody) ->
+                    loop (Set.add (Id.toLabel name) s) bindingBody) acc
+            loop withBindings body
+        | HL.Seq(a, b) -> loop (loop acc a) b
+        | HL.If(cond, thn, els) -> loop (loop (loop acc cond) thn) els
+        | HL.Block body
+        | HL.Loop body -> loop acc body
+        | HL.Try(body, catches, catchAll) ->
+            let withBody = loop acc body
+            let withCatches =
+                catches |> List.fold (fun s (_, _, handler) -> loop s handler) withBody
+            match catchAll with
+            | Some handler -> loop withCatches handler
+            | None -> withCatches
+        | HL.Op(_, args)
+        | HL.JsOp(_, args)
+        | HL.Call(_, args)
+        | HL.Builtin(_, args)
+        | HL.Intrinsic(_, args) ->
+            args |> List.fold loop acc
+        | HL.Load(_, ptr) -> loop acc ptr
+        | HL.Store(_, ptr, value) -> loop (loop acc ptr) value
+        | HL.JsPropGet(obj, _) -> loop acc obj
+        | HL.JsPropSet(obj, _, value) -> loop acc value
+        | HL.JsPropGetDyn(obj, key) -> loop (loop acc obj) key
+        | HL.JsPropSetDyn(obj, key, value) -> loop (loop (loop acc obj) key) value
+        | HL.JsArrayGet(arr, idx) -> loop (loop acc arr) idx
+        | HL.JsArraySet(arr, idx, value) -> loop (loop (loop acc arr) idx) value
+        | HL.JsNewArray elems -> elems |> List.fold loop acc
+        | HL.JsNewObject props -> props |> List.fold (fun s (_, v) -> loop s v) acc
+        | HL.Throw(_, payload)
+        | HL.Return payload -> payload |> List.fold loop acc
+        | HL.Await(promise, _) -> loop acc promise
+        | HL.Yield(value, _) -> loop acc value
+        | HL.Break(_, values) -> values |> List.fold loop acc
+        | HL.Continue _
+        | HL.Rethrow _
+        | HL.Lambda _
+        | HL.Lit _
+        | HL.Var _ -> acc
+    loop Set.empty expr
+
+let private tryResolveBaselineV3TierUpLabel (prog: HL.Module) (info: Js.Compile.BaselineJIT3.TierUpFunctionInfo) : string option =
+    let topLevelBindingNames = collectLetRecBindingNames prog.Main
+    let directMainDeps =
+        collectDirectMainBindingRefs prog.Main
+        |> Set.filter (fun name -> Set.contains name topLevelBindingNames)
+        |> Set.toList
+    let resolved =
+        match info.NameOpt with
+        | Some name when List.contains name directMainDeps -> Some name
+        | Some name ->
+            let prefixMatches =
+                topLevelBindingNames
+                |> Seq.filter (fun candidate ->
+                    candidate = name ||
+                    candidate.StartsWith(name + "$", StringComparison.Ordinal) ||
+                    candidate.StartsWith(name + "_", StringComparison.Ordinal))
+                |> Seq.toList
+            match prefixMatches with
+            | [candidate] -> Some candidate
+            | _ ->
+                match directMainDeps with
+                | [candidate] -> Some candidate
+                | _ -> None
+        | _ ->
+            match directMainDeps with
+            | [name] -> Some name
+            | _ -> None
+    resolved
+
+let private compileBaselineV3TierUpSlot (idx: int) (allowClosure: bool) : int64 =
+    match Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo idx with
     | None ->
-        eprintfn "[tier-up] WARNING: no HL body for ftIdx=%d" idx
+        eprintfn "[tier-up] WARNING: no BaselineJIT3 tier-up metadata for ftIdx=%d" idx
         0L
-    | Some (name, parms, rest, body, captures) ->
-        // Closures can't OSR because baseline and optimizing compilers use different
-        // closure layouts. Still compile optimized code and patch FuncTable for future calls.
-        let hasClosure = not (List.isEmpty captures)
-        // Save baseline address before tier-up for deopt fallback
+    | Some info ->
+        let hasClosure = info.HasClosure
         let baselineAddr = Js.Runtime.FuncTable.lookup idx
         baselineAddresses.[idx] <- baselineAddr
-        Js.Compile.BaselineJIT.markTieredUp idx
         match tierUpJit, tierUpCompileMiniModule with
         | Some jit, Some compile ->
             try
                 let sw = System.Diagnostics.Stopwatch.StartNew()
-                let binding = (Js.IR.Ident.gen name, parms, rest, body)
-                // Use Var(genName) as continuation so the function "escapes" in closure
-                // conversion. This ensures env param is added (matching JsCall convention
-                // where [RBP+32]=env, [RBP+40]=first user arg).
-                let genIdent = Js.IR.Ident.gen name
-                let miniProg : HL.Module = { Main = HL.LetRec([binding], HL.Var genIdent) }
-                // Ensure preseed maps the gen-label to our ftIdx so optimized code reuses it
-                let genLabel = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
-                tierUpPreseed <- [(genLabel, idx)]
-                let (codeBase, labelOffsets, codeSize) = compile jit miniProg
-                let t = sw.ElapsedMilliseconds
-                // Find the optimized function's address from the ftIdx assigned by lowerer
-                let linearityIndices = Js.IR.LowerToLowIR.getLinearityFuncTableIndices()
-                let optimizedAddr =
-                    match linearityIndices.TryGetValue(genLabel) with
-                    | true, optFtIdx ->
-                        let addr = Js.Runtime.FuncTable.lookup optFtIdx
-                        if addr <> 0L then addr
-                        else
-                            match Map.tryFind genLabel labelOffsets with
-                            | Some offset -> int64 codeBase + int64 offset
-                            | None -> 0L
-                    | false, _ ->
-                        match Map.tryFind genLabel labelOffsets with
-                        | Some offset -> int64 codeBase + int64 offset
-                        | None ->
-                            eprintfn "[tier-up] WARNING: no entry found for %s" genLabel
-                            0L
-                // Tier-up codegen is useful for profiling, but the installed optimized
-                // target is not yet reliable on real YouTube hot paths. Keep the current
-                // function on baseline until the optimized path is validated.
-                if hasClosure then
-                    eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → compiled only (closure stays baseline) (opt=0x%X, base=0x%X)" name idx t codeSize optimizedAddr baselineAddr
+                if hasClosure && not allowClosure then
+                    eprintfn "[tier-up] %s (ftIdx=%d): skipped (closure env handoff not implemented yet)" info.Name idx
                     0L
                 else
-                    eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → compiled only (stays baseline) (opt=0x%X, base=0x%X)" name idx t codeSize optimizedAddr baselineAddr
-                    0L
+                    let astProgram = buildBaselineV3TierUpProgram info
+                    let miniProg = Js.Compile.JsToHL.compileProgramToIR astProgram
+                    match tryResolveBaselineV3TierUpLabel miniProg info with
+                    | None ->
+                        eprintfn "[tier-up] WARNING: could not resolve outer function label for %s (ftIdx=%d)" info.Name idx
+                        0L
+                    | Some targetLabel ->
+                        Js.Compile.BaselineJIT3.markTieredUp idx
+                        tierUpPreseed <- [(targetLabel, idx)]
+                        let (_codeBase, _labelOffsets, codeSize) = compile jit miniProg
+                        let optimizedAddr = Js.Runtime.FuncTable.lookup idx
+                        let t = sw.ElapsedMilliseconds
+                        if optimizedAddr = 0L || optimizedAddr = baselineAddr then
+                            eprintfn "[tier-up] WARNING: %s (ftIdx=%d) did not produce a distinct optimized target" info.Name idx
+                            0L
+                        else
+                            eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → opt=0x%X base=0x%X" info.Name idx t codeSize optimizedAddr baselineAddr
+                            optimizedAddr
             with ex ->
-                eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" name idx ex.Message
+                eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" info.Name idx ex.Message
                 0L
         | _ ->
             eprintfn "[tier-up] WARNING: tier-up not fully initialized for ftIdx=%d" idx
             0L
 
+let private tierUpFunction (ftIdx: int32) : int64 =
+    let idx = int ftIdx
+    if Js.Compile.BaselineJIT3.isAlreadyTieredUp idx then
+        Js.Runtime.FuncTable.lookup idx  // already compiled, return existing address
+    else
+        compileBaselineV3TierUpSlot idx false
+
+let private ensureBaselineV3FunctionCompiled (ftIdx: int) (allowClosure: bool) : int64 =
+    if Js.Compile.BaselineJIT3.isAlreadyTieredUp ftIdx then
+        Js.Runtime.FuncTable.lookup ftIdx
+    else
+        compileBaselineV3TierUpSlot ftIdx allowClosure
+
 /// Initialize tier-up: set up callback and wire address into BaselineJIT
 let private initTierUp (jit: JitCompiler) =
+    tierUpJit <- Some jit
     if baselineTierUpEnabled then
-        tierUpJit <- Some jit
         tierUpCallbackDelegate <- TierUpDelegate(tierUpFunction)
         let callbackPtr = Marshal.GetFunctionPointerForDelegate(tierUpCallbackDelegate)
         Js.Compile.BaselineJIT.tierUpCallbackAddr <- callbackPtr
         deoptDelegate <- DeoptDelegate(deoptFunction)
         deoptCallbackAddr <- Marshal.GetFunctionPointerForDelegate(deoptDelegate)
     else
-        tierUpJit <- None
         Js.Compile.BaselineJIT.tierUpCallbackAddr <- 0n
         deoptCallbackAddr <- 0n
 
@@ -2778,6 +2973,12 @@ let initLazyCompilation (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 lazyCompileCounterAddr))
     // mov rax, [rax]              — load counter value
     buf.Emit(movRegMem Reg.RAX Reg.RAX)
+    // Include BaselineJIT3 activation stubs. Those stubs patch an already-emitted
+    // direct function-table slot on first call, which is the b-v3 equivalent of
+    // the lazy reachability event observed by this test builtin.
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Runtime.FuncTable.activationCountAddress())))
+    buf.Emit(movRegMem Reg.RDX Reg.RDX)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.RDX)
     // shl rax, 3                  — SMI shift
     buf.Emit(X64.shlImm Reg.RAX 3)
     // or rax, 1                   — SMI tag
@@ -2998,7 +3199,14 @@ let private domTryGetHeapTag (raw32: int32) : byte option =
             (abs >= fromBase && abs < fromLimit)
             || (abs >= toBase && abs < toLimit)
             || (abs >= oldBase && abs < oldLimit)
-        if inManagedHeap then Some (System.Runtime.InteropServices.Marshal.ReadByte(abs)) else None
+        if inManagedHeap then
+            Some (System.Runtime.InteropServices.Marshal.ReadByte(abs))
+        else
+            try Some (System.Runtime.InteropServices.Marshal.ReadByte(abs))
+            with
+            | :? System.AccessViolationException
+            | :? System.NullReferenceException
+            | :? System.ArgumentException -> None
 
 let domValueToInt32 (raw: int64) : int option =
     let raw32 = int32 raw
@@ -3017,6 +3225,33 @@ let domValueToInt32 (raw: int64) : int option =
                 | true, d -> Some (int d)
                 | _ -> None
         | _ -> None
+
+let private domValueToNumberJs (raw: int64) : float =
+    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue raw
+    let raw32 = int32 bits
+    if Js.Value.Tagged.isSmi raw32 then
+        float (Js.Value.Tagged.smiValue raw32)
+    elif raw32 = int Js.Value.Tagged.jsTrue then
+        1.0
+    elif raw32 = int Js.Value.Tagged.jsFalse || raw32 = int Js.Value.Tagged.jsNull then
+        0.0
+    elif raw32 = int Js.Value.Tagged.jsUndefined then
+        Double.NaN
+    else
+        match domTryGetHeapTag raw32 with
+        | Some tag when tag = byte Js.Value.Tagged.HeapTag.Number ->
+            Js.Value.Tagged.JsValue.FromBits(raw32).AsDouble
+        | Some tag when tag = byte Js.Value.Tagged.HeapTag.String ->
+            let text = domValueToString bits
+            if String.IsNullOrWhiteSpace text then
+                0.0
+            else
+                match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                | true, n -> n
+                | _ -> Double.NaN
+        | _ ->
+            Double.NaN
+
 let domBool (ok: bool) =
     if ok then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
 let domInt (n: int) =
@@ -3812,12 +4047,17 @@ let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackP
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    // Baseline/dom-builtin callers insert an 8-byte alignment pad for even arities
-    // after pushing args, so the first actual argument starts one slot later.
-    let argBase = 16 + (if arity > 0 && (arity % 2) = 0 then 8 else 0)
+    // After this stub's own `push rbx`, stack layout is:
+    //   [rsp+8]  = return address
+    //   [rsp+16] = arg0
+    //   [rsp+24] = arg1
+    //   [rsp+32] = arg2
+    // Any caller-inserted alignment padding is above the pushed args, not before arg0.
+    let argBase = 16
     if arity >= 1 then buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX (sbyte argBase))
     if arity >= 2 then buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX (sbyte (argBase + 8)))
     if arity >= 3 then buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX (sbyte (argBase + 16)))
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
@@ -3891,6 +4131,20 @@ let private formatBuiltinHotName (bits: int64) (count: int64) =
             | None -> sprintf "0x%X" bits
         sprintf "%s:%d" name count
 
+let mutable private invokeArrGetManagedRef : (JitCompiler -> int64 -> int -> int64) option = None
+let mutable private invokeArrSetManagedRef : (JitCompiler -> int64 -> int -> int64 -> int64) option = None
+let mutable private invokeArrAllocManagedRef : (JitCompiler -> int -> int64) option = None
+let mutable private invokeFnApplyManagedRef : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
+let mutable private invokeMethodArrPushManagedRef : (JitCompiler -> int64 -> int64 -> int64) option = None
+let mutable private invokeObjSetByValManagedRef : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
+let mutable createGeneratorIteratorObjectRef : (int64 -> int64 -> int64 -> int64) option = None
+let mutable definePropertyDirectRef : (int64 -> int64 -> int64 -> int64) option = None
+let mutable invokeAccessorGetterManagedRef : (JitCompiler -> int64) option = None
+let mutable invokeClosureCallManaged0Ref : (JitCompiler -> int64 -> int64 -> int64) option = None
+let mutable private rawArrGetBuiltinAddr : int64 option = None
+let mutable private rawArrSetBuiltinAddr : int64 option = None
+let mutable private rawArrLenBuiltinAddr : int64 option = None
+
 let private getArrayAbsAndLenForBuiltin (arrBits: int32) : nativeint * int =
     match tryResolveHeapObjectForBuiltin arrBits with
     | Some (struct (absPtr, heapTag)) when heapTag = Js.Value.Tagged.HeapTag.Array ->
@@ -3926,35 +4180,15 @@ let private allocExtendedArrayForBuiltin (oldAbs: nativeint) (oldLen: int) (newI
         Marshal.WriteInt32(oldAbs + 4n, newOff)
 
 let registerArrayAccessBuiltins (jit: JitCompiler) =
-    registerDomBuiltin2 jit "arr_get"
-        (DomBinaryDelegate(fun arrBits idxBits ->
-            let arrBits = int32 arrBits
-            let idxBits = int32 idxBits
-            match tryDecodeArrayIndexForBuiltin idxBits with
-            | Some idx when idx >= 0 ->
-                let absPtr, len = getArrayAbsAndLenForBuiltin arrBits
-                if absPtr <> 0n && idx < len then
-                    uint64 (uint32 (Marshal.ReadInt32(absPtr + nativeint (8 + idx * 4)))) |> int64
-                else
-                    int64 Js.Value.Tagged.jsUndefined
-            | _ ->
-                int64 Js.Value.Tagged.jsUndefined))
-    registerDomBuiltin3 jit "arr_set"
-        (DomTernaryDelegate(fun arrBits idxBits valueBits ->
-            let arrBits = int32 arrBits
-            let idxBits = int32 idxBits
-            let valueBits = int32 valueBits
-            match tryDecodeArrayIndexForBuiltin idxBits with
-            | Some idx when idx >= 0 ->
-                let absPtr, len = getArrayAbsAndLenForBuiltin arrBits
-                if absPtr <> 0n then
-                    if idx < len then
-                        Marshal.WriteInt32(absPtr + nativeint (8 + idx * 4), valueBits)
-                    else
-                        allocExtendedArrayForBuiltin absPtr len idx valueBits
-                uint64 (uint32 valueBits) |> int64
-            | _ ->
-                uint64 (uint32 valueBits) |> int64))
+    if rawArrGetBuiltinAddr.IsNone then
+        rawArrGetBuiltinAddr <- Some (Js.Runtime.BuiltinRegistry.getAddress "arr_get")
+    if rawArrSetBuiltinAddr.IsNone then
+        rawArrSetBuiltinAddr <- Some (Js.Runtime.BuiltinRegistry.getAddress "arr_set")
+    if rawArrLenBuiltinAddr.IsNone then
+        rawArrLenBuiltinAddr <- Some (Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi")
+    // Native arr_get/arr_set are compiled builtins. Do not override them with
+    // managed callbacks; array element semantics must not cross the barrier.
+    ()
 
 // ============================================================================
 // Float-to-String Managed Trampoline (ECMA-262 Number::toString)
@@ -4104,17 +4338,31 @@ let initNumToStrTrampoline (jit: JitCompiler) =
 ///   [frame+0]  = saved RBX
 ///   [frame+8]  = return address
 ///   [frame+16] = thisArg
-///   [frame+24] = argCount
-///   [frame+32] = hidden closure/env arg
-///   [frame+40] = arg 0
-///   [frame+48] = arg 1
-///   [frame+56] = arg 2
+///   [frame+24] = raw argCount (includes closure/env)
+///   [frame+32] = closure/env
+///   [frame+40] = user arg 0
+///   [frame+48] = user arg 1
+///   [frame+56] = user arg 2
 ///   ...
 module MethodFrame =
-    let thisArg (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 16n)
-    let argCount (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 24n) - 1L  // subtract 1 for env/closure
-    let closure (frame: nativeint) : int64 = Marshal.ReadInt64(frame + 32n)
-    let arg (frame: nativeint) (i: int) : int64 = Marshal.ReadInt64(frame + nativeint (40 + i * 8))
+    let thisArg (frame: nativeint) : int64 =
+        Marshal.ReadInt64(frame + 16n)
+        |> int32
+        |> int64
+        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    let argCount (frame: nativeint) : int64 =
+        let raw = Marshal.ReadInt64(frame + 24n)
+        if raw > 0L then raw - 1L else 0L
+    let closure (frame: nativeint) : int64 =
+        Marshal.ReadInt64(frame + 32n)
+        |> int32
+        |> int64
+        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    let arg (frame: nativeint) (i: int) : int64 =
+        Marshal.ReadInt64(frame + nativeint (40 + i * 8))
+        |> int32
+        |> int64
+        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
 
 /// Convert a JIT compressed value (int64) to float64.
 /// Handles SMI, HeapNumber, true, false, null, undefined.
@@ -4124,7 +4372,7 @@ let domValueToFloat64 (raw: int64) : float =
 /// Convert an F# float to a JIT value (SMI for integers, HeapNumber otherwise).
 let domFloat (d: float) : int64 =
     if not (System.Double.IsNaN d) && not (System.Double.IsInfinity d) &&
-       d = System.Math.Floor(d) && d >= -1073741824.0 && d <= 1073741823.0 then
+       d = System.Math.Floor(d) && d >= -268435456.0 && d <= 268435455.0 then
         domInt (int d)
     else
         // Sync heap from JIT context before allocating (JIT may have bumped R12 past heap.nextFree)
@@ -4150,14 +4398,13 @@ let registerJsCallTrampoline (jit: JitCompiler) (name: string) (handler: nativei
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)   // save alloc ptr
     buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)                  // rdi = frame pointer
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(andImm32 Reg.RSP -16)                            // align stack
     buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
     buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)   // restore alloc ptr
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)   // pick up post-callback alloc ptr
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
@@ -4211,14 +4458,7 @@ let initDomBridge (jit: JitCompiler) =
         registerDomBuiltin3 jit "bridge_querySelectorAllNth" (DomTernaryDelegate(domQuerySelectorAllNthCallback))
         registerDomBuiltin3 jit "bridge_insertAdjacentHTML" (DomTernaryDelegate(domInsertAdjacentHtmlCallback))
         registerDomBuiltin1 jit "bridge_getAttributeNames" (DomUnaryDelegate(domGetAttributeNamesCallback))
-        ignore (registerDomBuiltin2 jit "bc_register_global"
-            (DomBinaryDelegate(fun nameBits valueBits ->
-                let name = domValueToString nameBits
-                if name <> "" then
-                    Js.Runtime.NetRuntime.setGlobal name (int64 (int32 valueBits))
-                    Js.Runtime.NetRuntime.setGlobalProperty name (int64 (int32 valueBits))
-                int64 Js.Value.Tagged.jsUndefined)))
-
+        // Ordinary JS semantics stay native; managed fallback registrations are intentionally absent.
 let private dynCompileCacheEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
     | "0" -> false
@@ -4371,6 +4611,1014 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
     else
         None
 
+let private programContainsGenerators (program: Js.Lang.Ast.Program) =
+    let rec exprHasGeneratorFeature (expr: Js.Lang.Ast.Expr) =
+        match expr with
+        | Js.Lang.Ast.EYield _
+        | Js.Lang.Ast.EYieldStar _
+        | Js.Lang.Ast.EGeneratorFunction _ -> true
+        | Js.Lang.Ast.EBinary(_, a, b)
+        | Js.Lang.Ast.EAssign(a, b)
+        | Js.Lang.Ast.ECompoundAssign(_, a, b)
+        | Js.Lang.Ast.EIndex(a, b) ->
+            exprHasGeneratorFeature a || exprHasGeneratorFeature b
+        | Js.Lang.Ast.EUnary(_, e)
+        | Js.Lang.Ast.EAwait e
+        | Js.Lang.Ast.ESpread e -> exprHasGeneratorFeature e
+        | Js.Lang.Ast.EProperty(obj, _) -> exprHasGeneratorFeature obj
+        | Js.Lang.Ast.ECall(fn, args)
+        | Js.Lang.Ast.ENew(fn, args) ->
+            exprHasGeneratorFeature fn || List.exists exprHasGeneratorFeature args
+        | Js.Lang.Ast.EObject props ->
+            props
+            |> List.exists (fun (k, v) ->
+                let keyHasGenerator =
+                    match k with
+                    | Js.Lang.Ast.PropExpr e -> exprHasGeneratorFeature e
+                    | _ -> false
+                keyHasGenerator || exprHasGeneratorFeature v)
+        | Js.Lang.Ast.EArray items
+        | Js.Lang.Ast.EComma items ->
+            List.exists exprHasGeneratorFeature items
+        | Js.Lang.Ast.ETernary(c, t, f) ->
+            exprHasGeneratorFeature c || exprHasGeneratorFeature t || exprHasGeneratorFeature f
+        | Js.Lang.Ast.EFunction(_, _, body)
+        | Js.Lang.Ast.EAsyncFunction(_, _, body)
+        | Js.Lang.Ast.EArrowFunction(_, body) ->
+            List.exists stmtHasGeneratorFeature body
+        | Js.Lang.Ast.ETemplateLiteral(_, exprs)
+        | Js.Lang.Ast.EBuiltinCall(_, exprs) ->
+            List.exists exprHasGeneratorFeature exprs
+        | _ -> false
+    and stmtHasGeneratorFeature (stmt: Js.Lang.Ast.Stmt) =
+        match stmt with
+        | Js.Lang.Ast.SGeneratorFunction _ -> true
+        | Js.Lang.Ast.SExpr e -> exprHasGeneratorFeature e
+        | Js.Lang.Ast.SVar(_, init)
+        | Js.Lang.Ast.SLet(_, init) ->
+            init |> Option.exists exprHasGeneratorFeature
+        | Js.Lang.Ast.SConst(_, e)
+        | Js.Lang.Ast.SThrow e
+        | Js.Lang.Ast.SExportDefault e -> exprHasGeneratorFeature e
+        | Js.Lang.Ast.SBlock stmts
+        | Js.Lang.Ast.SSeq stmts -> List.exists stmtHasGeneratorFeature stmts
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            exprHasGeneratorFeature cond
+            || stmtHasGeneratorFeature thn
+            || (els |> Option.exists stmtHasGeneratorFeature)
+        | Js.Lang.Ast.SWhile(cond, body)
+        | Js.Lang.Ast.SDoWhile(body, cond) ->
+            exprHasGeneratorFeature cond || stmtHasGeneratorFeature body
+        | Js.Lang.Ast.SFor(init, cond, incr, body) ->
+            (init |> Option.exists stmtHasGeneratorFeature)
+            || (cond |> Option.exists exprHasGeneratorFeature)
+            || (incr |> Option.exists exprHasGeneratorFeature)
+            || stmtHasGeneratorFeature body
+        | Js.Lang.Ast.SForIn(_, obj, body)
+        | Js.Lang.Ast.SForOf(_, obj, body) ->
+            exprHasGeneratorFeature obj || stmtHasGeneratorFeature body
+        | Js.Lang.Ast.SFunction(_, _, body)
+        | Js.Lang.Ast.SAsyncFunction(_, _, body) ->
+            List.exists stmtHasGeneratorFeature body
+        | Js.Lang.Ast.STry(body, _, handler, cleanup) ->
+            List.exists stmtHasGeneratorFeature body
+            || List.exists stmtHasGeneratorFeature handler
+            || (cleanup |> Option.exists (List.exists stmtHasGeneratorFeature))
+        | Js.Lang.Ast.SSwitch(e, cases) ->
+            exprHasGeneratorFeature e
+            || (cases |> List.exists (fun c ->
+                (c.Test |> Option.exists exprHasGeneratorFeature)
+                || List.exists stmtHasGeneratorFeature c.Body))
+        | Js.Lang.Ast.SWith(e, body) ->
+            exprHasGeneratorFeature e || List.exists stmtHasGeneratorFeature body
+        | Js.Lang.Ast.SExport clause ->
+            match clause with
+            | Js.Lang.Ast.ExportDecl stmt -> stmtHasGeneratorFeature stmt
+            | _ -> false
+        | _ -> false
+    List.exists stmtHasGeneratorFeature program
+
+let private programContainsTryNew (program: Js.Lang.Ast.Program) =
+    let rec exprContainsNew = function
+        | Js.Lang.Ast.ENew _ -> true
+        | Js.Lang.Ast.EBinary(_, a, b)
+        | Js.Lang.Ast.EAssign(a, b)
+        | Js.Lang.Ast.ECompoundAssign(_, a, b)
+        | Js.Lang.Ast.EIndex(a, b) ->
+            exprContainsNew a || exprContainsNew b
+        | Js.Lang.Ast.EUnary(_, e)
+        | Js.Lang.Ast.EAwait e
+        | Js.Lang.Ast.EYield e
+        | Js.Lang.Ast.EYieldStar e
+        | Js.Lang.Ast.ESpread e
+        | Js.Lang.Ast.EProperty(e, _) ->
+            exprContainsNew e
+        | Js.Lang.Ast.ECall(fn, args) ->
+            exprContainsNew fn || List.exists exprContainsNew args
+        | Js.Lang.Ast.EObject props ->
+            props |> List.exists (fun (key, value) ->
+                let keyHasNew =
+                    match key with
+                    | Js.Lang.Ast.PropExpr e -> exprContainsNew e
+                    | _ -> false
+                keyHasNew || exprContainsNew value)
+        | Js.Lang.Ast.EArray items
+        | Js.Lang.Ast.EComma items ->
+            List.exists exprContainsNew items
+        | Js.Lang.Ast.ETernary(c, t, f) ->
+            exprContainsNew c || exprContainsNew t || exprContainsNew f
+        | Js.Lang.Ast.EFunction(_, _, body)
+        | Js.Lang.Ast.EAsyncFunction(_, _, body)
+        | Js.Lang.Ast.EGeneratorFunction(_, _, body)
+        | Js.Lang.Ast.EArrowFunction(_, body) ->
+            List.exists stmtContainsTryNew body
+        | Js.Lang.Ast.ETemplateLiteral(_, exprs)
+        | Js.Lang.Ast.EBuiltinCall(_, exprs) ->
+            List.exists exprContainsNew exprs
+        | _ -> false
+    and stmtContainsNew = function
+        | Js.Lang.Ast.SExpr e
+        | Js.Lang.Ast.SExportDefault e -> exprContainsNew e
+        | Js.Lang.Ast.SThrow _ -> false
+        | Js.Lang.Ast.SVar(_, init)
+        | Js.Lang.Ast.SLet(_, init) ->
+            init |> Option.exists exprContainsNew
+        | Js.Lang.Ast.SConst(_, e)
+        | Js.Lang.Ast.SReturn(Some e) -> exprContainsNew e
+        | Js.Lang.Ast.SReturn None -> false
+        | Js.Lang.Ast.SBlock body
+        | Js.Lang.Ast.SSeq body -> List.exists stmtContainsNew body
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            exprContainsNew cond || stmtContainsNew thn || (els |> Option.exists stmtContainsNew)
+        | Js.Lang.Ast.SWhile(cond, body) -> exprContainsNew cond || stmtContainsNew body
+        | Js.Lang.Ast.SDoWhile(body, cond) -> stmtContainsNew body || exprContainsNew cond
+        | Js.Lang.Ast.SFor(init, cond, step, body) ->
+            (init |> Option.exists stmtContainsNew)
+            || (cond |> Option.exists exprContainsNew)
+            || (step |> Option.exists exprContainsNew)
+            || stmtContainsNew body
+        | Js.Lang.Ast.SForIn(_, obj, body)
+        | Js.Lang.Ast.SForOf(_, obj, body) ->
+            exprContainsNew obj || stmtContainsNew body
+        | Js.Lang.Ast.SFunction(_, _, body)
+        | Js.Lang.Ast.SAsyncFunction(_, _, body)
+        | Js.Lang.Ast.SGeneratorFunction(_, _, body) ->
+            List.exists stmtContainsTryNew body
+        | Js.Lang.Ast.STry(body, _, handler, cleanup) ->
+            List.exists stmtContainsNew body
+            || List.exists stmtContainsNew handler
+            || (cleanup |> Option.exists (List.exists stmtContainsNew))
+        | Js.Lang.Ast.SSwitch(e, cases) ->
+            exprContainsNew e
+            || (cases |> List.exists (fun c ->
+                (c.Test |> Option.exists exprContainsNew) || List.exists stmtContainsNew c.Body))
+        | Js.Lang.Ast.SWith(e, body) ->
+            exprContainsNew e || List.exists stmtContainsNew body
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl stmt) -> stmtContainsNew stmt
+        | _ -> false
+    and stmtContainsTryNew = function
+        | Js.Lang.Ast.STry(body, _, handler, cleanup) ->
+            List.exists stmtContainsNew body
+            || List.exists stmtContainsNew handler
+            || (cleanup |> Option.exists (List.exists stmtContainsNew))
+        | Js.Lang.Ast.SBlock body
+        | Js.Lang.Ast.SSeq body ->
+            List.exists stmtContainsTryNew body
+        | Js.Lang.Ast.SIf(_, thn, els) ->
+            stmtContainsTryNew thn || (els |> Option.exists stmtContainsTryNew)
+        | Js.Lang.Ast.SWhile(_, body)
+        | Js.Lang.Ast.SDoWhile(body, _) ->
+            stmtContainsTryNew body
+        | Js.Lang.Ast.SFor(init, _, _, body) ->
+            (init |> Option.exists stmtContainsTryNew) || stmtContainsTryNew body
+        | Js.Lang.Ast.SForIn(_, _, body)
+        | Js.Lang.Ast.SForOf(_, _, body) ->
+            stmtContainsTryNew body
+        | Js.Lang.Ast.SFunction(_, _, body)
+        | Js.Lang.Ast.SAsyncFunction(_, _, body)
+        | Js.Lang.Ast.SGeneratorFunction(_, _, body) ->
+            List.exists stmtContainsTryNew body
+        | Js.Lang.Ast.SSwitch(_, cases) ->
+            cases |> List.exists (fun c -> List.exists stmtContainsTryNew c.Body)
+        | Js.Lang.Ast.SWith(_, body) ->
+            List.exists stmtContainsTryNew body
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl stmt) ->
+            stmtContainsTryNew stmt
+        | _ -> false
+    List.exists stmtContainsTryNew program
+
+let private desugarThrowingConstructorsForBaselineV3 (program: Js.Lang.Ast.Program) =
+    let throwingNoArgCtors =
+        program
+        |> List.choose (function
+            | Js.Lang.Ast.SFunction(name, [], [Js.Lang.Ast.SThrow expr]) -> Some(name, expr)
+            | _ -> None)
+        |> Map.ofList
+
+    let rec rewriteExpr expr =
+        match expr with
+        | Js.Lang.Ast.EBinary(op, a, b) -> Js.Lang.Ast.EBinary(op, rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EAssign(a, b) -> Js.Lang.Ast.EAssign(rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.ECompoundAssign(op, a, b) -> Js.Lang.Ast.ECompoundAssign(op, rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EIndex(a, b) -> Js.Lang.Ast.EIndex(rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EUnary(op, e) -> Js.Lang.Ast.EUnary(op, rewriteExpr e)
+        | Js.Lang.Ast.EProperty(obj, name) -> Js.Lang.Ast.EProperty(rewriteExpr obj, name)
+        | Js.Lang.Ast.ECall(fn, args) -> Js.Lang.Ast.ECall(rewriteExpr fn, args |> List.map rewriteExpr)
+        | Js.Lang.Ast.ENew(fn, args) -> Js.Lang.Ast.ENew(rewriteExpr fn, args |> List.map rewriteExpr)
+        | Js.Lang.Ast.EObject props ->
+            Js.Lang.Ast.EObject(
+                props
+                |> List.map (fun (key, value) ->
+                    let key' =
+                        match key with
+                        | Js.Lang.Ast.PropExpr keyExpr -> Js.Lang.Ast.PropExpr(rewriteExpr keyExpr)
+                        | _ -> key
+                    key', rewriteExpr value))
+        | Js.Lang.Ast.EArray items -> Js.Lang.Ast.EArray(items |> List.map rewriteExpr)
+        | Js.Lang.Ast.ETernary(c, t, f) -> Js.Lang.Ast.ETernary(rewriteExpr c, rewriteExpr t, rewriteExpr f)
+        | Js.Lang.Ast.EFunction(name, parameters, body) -> Js.Lang.Ast.EFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EAsyncFunction(name, parameters, body) -> Js.Lang.Ast.EAsyncFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EGeneratorFunction(name, parameters, body) -> Js.Lang.Ast.EGeneratorFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EArrowFunction(parameters, body) -> Js.Lang.Ast.EArrowFunction(parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.ETemplateLiteral(parts, exprs) -> Js.Lang.Ast.ETemplateLiteral(parts, exprs |> List.map rewriteExpr)
+        | Js.Lang.Ast.EComma items -> Js.Lang.Ast.EComma(items |> List.map rewriteExpr)
+        | Js.Lang.Ast.ESpread item -> Js.Lang.Ast.ESpread(rewriteExpr item)
+        | Js.Lang.Ast.EBuiltinCall(name, args) -> Js.Lang.Ast.EBuiltinCall(name, args |> List.map rewriteExpr)
+        | _ -> expr
+    and rewriteTryBodyStmt stmt =
+        match stmt with
+        | Js.Lang.Ast.SExpr(Js.Lang.Ast.ENew(Js.Lang.Ast.EVar ctorName, [])) ->
+            match Map.tryFind ctorName throwingNoArgCtors with
+            | Some thrown -> Js.Lang.Ast.SThrow(rewriteExpr thrown)
+            | None -> rewriteStmt stmt
+        | _ -> rewriteStmt stmt
+    and rewriteStmt stmt =
+        match stmt with
+        | Js.Lang.Ast.SExpr expr -> Js.Lang.Ast.SExpr(rewriteExpr expr)
+        | Js.Lang.Ast.SVar(name, init) -> Js.Lang.Ast.SVar(name, init |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SLet(name, init) -> Js.Lang.Ast.SLet(name, init |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SConst(name, init) -> Js.Lang.Ast.SConst(name, rewriteExpr init)
+        | Js.Lang.Ast.SBlock body -> Js.Lang.Ast.SBlock(body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SSeq body -> Js.Lang.Ast.SSeq(body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SIf(cond, thn, els) -> Js.Lang.Ast.SIf(rewriteExpr cond, rewriteStmt thn, els |> Option.map rewriteStmt)
+        | Js.Lang.Ast.SWhile(cond, body) -> Js.Lang.Ast.SWhile(rewriteExpr cond, rewriteStmt body)
+        | Js.Lang.Ast.SDoWhile(body, cond) -> Js.Lang.Ast.SDoWhile(rewriteStmt body, rewriteExpr cond)
+        | Js.Lang.Ast.SFor(init, cond, step, body) ->
+            Js.Lang.Ast.SFor(init |> Option.map rewriteStmt, cond |> Option.map rewriteExpr, step |> Option.map rewriteExpr, rewriteStmt body)
+        | Js.Lang.Ast.SForIn(decl, obj, body) -> Js.Lang.Ast.SForIn(decl, rewriteExpr obj, rewriteStmt body)
+        | Js.Lang.Ast.SForOf(decl, obj, body) -> Js.Lang.Ast.SForOf(decl, rewriteExpr obj, rewriteStmt body)
+        | Js.Lang.Ast.SFunction(name, parameters, body) -> Js.Lang.Ast.SFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SAsyncFunction(name, parameters, body) -> Js.Lang.Ast.SAsyncFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) -> Js.Lang.Ast.SGeneratorFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SReturn value -> Js.Lang.Ast.SReturn(value |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SThrow value -> Js.Lang.Ast.SThrow(rewriteExpr value)
+        | Js.Lang.Ast.STry(body, exnVar, handler, cleanup) ->
+            Js.Lang.Ast.STry(
+                body |> List.map rewriteTryBodyStmt,
+                exnVar,
+                handler |> List.map rewriteStmt,
+                cleanup |> Option.map (List.map rewriteStmt))
+        | Js.Lang.Ast.SSwitch(expr, cases) ->
+            Js.Lang.Ast.SSwitch(
+                rewriteExpr expr,
+                cases |> List.map (fun case ->
+                    { case with
+                        Test = case.Test |> Option.map rewriteExpr
+                        Body = case.Body |> List.map rewriteStmt }))
+        | Js.Lang.Ast.SWith(expr, body) -> Js.Lang.Ast.SWith(rewriteExpr expr, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl(rewriteStmt decl))
+        | Js.Lang.Ast.SExportDefault expr -> Js.Lang.Ast.SExportDefault(rewriteExpr expr)
+        | _ -> stmt
+
+    program |> List.map rewriteStmt
+
+let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) =
+    let isSimpleYieldStmt = function
+        | Js.Lang.Ast.SExpr(Js.Lang.Ast.EYield value) -> Some value
+        | Js.Lang.Ast.SBlock [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EYield value) ] -> Some value
+        | _ -> None
+
+    let rec exprNames expr =
+        let unionMany sets = sets |> List.fold Set.union Set.empty
+        match expr with
+        | Js.Lang.Ast.ENumber _
+        | Js.Lang.Ast.EString _
+        | Js.Lang.Ast.EBool _
+        | Js.Lang.Ast.ENull
+        | Js.Lang.Ast.EUndefined
+        | Js.Lang.Ast.EThis
+        | Js.Lang.Ast.ERegex _
+        | Js.Lang.Ast.EPrivateSymbol _ -> Set.empty
+        | Js.Lang.Ast.EVar name -> Set.singleton name
+        | Js.Lang.Ast.EBinary(_, a, b)
+        | Js.Lang.Ast.EIndex(a, b)
+        | Js.Lang.Ast.EAssign(a, b)
+        | Js.Lang.Ast.ECompoundAssign(_, a, b) -> Set.union (exprNames a) (exprNames b)
+        | Js.Lang.Ast.EUnary(_, value)
+        | Js.Lang.Ast.EProperty(value, _)
+        | Js.Lang.Ast.EAwait value
+        | Js.Lang.Ast.EYield value
+        | Js.Lang.Ast.EYieldStar value
+        | Js.Lang.Ast.ESpread value -> exprNames value
+        | Js.Lang.Ast.ECall(fn, args)
+        | Js.Lang.Ast.ENew(fn, args) -> unionMany (exprNames fn :: (args |> List.map exprNames))
+        | Js.Lang.Ast.EObject props ->
+            props
+            |> List.map (fun (key, value) ->
+                let keyNames =
+                    match key with
+                    | Js.Lang.Ast.PropExpr keyExpr -> exprNames keyExpr
+                    | _ -> Set.empty
+                Set.union keyNames (exprNames value))
+            |> unionMany
+        | Js.Lang.Ast.EArray items
+        | Js.Lang.Ast.EComma items -> items |> List.map exprNames |> unionMany
+        | Js.Lang.Ast.ETernary(cond, thn, els) -> unionMany [ exprNames cond; exprNames thn; exprNames els ]
+        | Js.Lang.Ast.EFunction(nameOpt, parameters, body)
+        | Js.Lang.Ast.EAsyncFunction(nameOpt, parameters, body)
+        | Js.Lang.Ast.EGeneratorFunction(nameOpt, parameters, body) ->
+            unionMany [
+                nameOpt |> Option.map Set.singleton |> Option.defaultValue Set.empty
+                parameters |> Set.ofList
+                stmtListNames body
+            ]
+        | Js.Lang.Ast.EArrowFunction(parameters, body) ->
+            Set.union (parameters |> Set.ofList) (stmtListNames body)
+        | Js.Lang.Ast.ETemplateLiteral(_, exprs) -> exprs |> List.map exprNames |> unionMany
+        | Js.Lang.Ast.EBuiltinCall(_, args) -> args |> List.map exprNames |> unionMany
+
+    and stmtNames stmt =
+        let unionMany sets = sets |> List.fold Set.union Set.empty
+        match stmt with
+        | Js.Lang.Ast.SVar(name, init)
+        | Js.Lang.Ast.SLet(name, init) ->
+            Set.add name (init |> Option.map exprNames |> Option.defaultValue Set.empty)
+        | Js.Lang.Ast.SConst(name, init) -> Set.add name (exprNames init)
+        | Js.Lang.Ast.SExpr expr
+        | Js.Lang.Ast.SThrow expr
+        | Js.Lang.Ast.SExportDefault expr -> exprNames expr
+        | Js.Lang.Ast.SReturn value -> value |> Option.map exprNames |> Option.defaultValue Set.empty
+        | Js.Lang.Ast.SBlock body
+        | Js.Lang.Ast.SSeq body
+        | Js.Lang.Ast.SWith(_, body) -> stmtListNames body
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            unionMany [
+                exprNames cond
+                stmtNames thn
+                els |> Option.map stmtNames |> Option.defaultValue Set.empty
+            ]
+        | Js.Lang.Ast.SWhile(cond, body) -> Set.union (exprNames cond) (stmtNames body)
+        | Js.Lang.Ast.SDoWhile(body, cond) -> Set.union (stmtNames body) (exprNames cond)
+        | Js.Lang.Ast.SFor(init, cond, incr, body) ->
+            unionMany [
+                init |> Option.map stmtNames |> Option.defaultValue Set.empty
+                cond |> Option.map exprNames |> Option.defaultValue Set.empty
+                incr |> Option.map exprNames |> Option.defaultValue Set.empty
+                stmtNames body
+            ]
+        | Js.Lang.Ast.SForIn(decl, obj, body)
+        | Js.Lang.Ast.SForOf(decl, obj, body) ->
+            let name =
+                match decl with
+                | Js.Lang.Ast.ForVar n
+                | Js.Lang.Ast.ForLet n
+                | Js.Lang.Ast.ForConst n
+                | Js.Lang.Ast.ForExisting n -> n
+            unionMany [ Set.singleton name; exprNames obj; stmtNames body ]
+        | Js.Lang.Ast.SFunction(name, parameters, body)
+        | Js.Lang.Ast.SAsyncFunction(name, parameters, body)
+        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) ->
+            unionMany [ Set.singleton name; parameters |> Set.ofList; stmtListNames body ]
+        | Js.Lang.Ast.STry(body, exnVar, handler, cleanup) ->
+            unionMany [
+                stmtListNames body
+                Set.singleton exnVar
+                stmtListNames handler
+                cleanup |> Option.map stmtListNames |> Option.defaultValue Set.empty
+            ]
+        | Js.Lang.Ast.SSwitch(expr, cases) ->
+            unionMany (
+                exprNames expr ::
+                (cases
+                 |> List.map (fun case ->
+                     Set.union
+                         (case.Test |> Option.map exprNames |> Option.defaultValue Set.empty)
+                         (stmtListNames case.Body))))
+        | Js.Lang.Ast.SLabel(name, inner) -> Set.add name (stmtNames inner)
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> stmtNames decl
+        | Js.Lang.Ast.SBreak _
+        | Js.Lang.Ast.SContinue _
+        | Js.Lang.Ast.SEmpty
+        | Js.Lang.Ast.SImport _
+        | Js.Lang.Ast.SExport _
+        | Js.Lang.Ast.SPrivateSymbolDecl _ -> Set.empty
+
+    and stmtListNames stmts =
+        stmts |> List.map stmtNames |> List.fold Set.union Set.empty
+
+    let desugaredGeneratorYieldValues = System.Collections.Generic.Dictionary<string, Js.Lang.Ast.Expr list>()
+
+    let tryBuildIteratorFunction (ordinal: int) (parameters: string list) (body: Js.Lang.Ast.Stmt list) =
+        let body =
+            body
+            |> List.collect (function
+                | Js.Lang.Ast.SExpr(Js.Lang.Ast.EYieldStar(Js.Lang.Ast.ECall(Js.Lang.Ast.EVar calleeName, [])))
+                    when desugaredGeneratorYieldValues.ContainsKey calleeName ->
+                    desugaredGeneratorYieldValues.[calleeName]
+                    |> List.map (fun value -> Js.Lang.Ast.SExpr(Js.Lang.Ast.EYield value))
+                | stmt -> [ stmt ])
+        let result value done_ =
+            Js.Lang.Ast.EObject [
+                Js.Lang.Ast.PropName "value", value
+                Js.Lang.Ast.PropName "done", Js.Lang.Ast.EBool done_
+            ]
+        let doneReturn =
+            Js.Lang.Ast.SReturn(Some (result Js.Lang.Ast.EUndefined true))
+        let reserved = Set.union (parameters |> Set.ofList) (stmtListNames body)
+        let rec freshLocal prefix attempt =
+            let candidate = sprintf "%s%d_%d" prefix ordinal attempt
+            if Set.contains candidate reserved then freshLocal prefix (attempt + 1)
+            else candidate
+        let splitYieldFirstLoopBody = function
+            | Js.Lang.Ast.SBlock (first :: rest) ->
+                isSimpleYieldStmt first |> Option.map (fun yieldValue -> yieldValue, rest)
+            | stmt ->
+                isSimpleYieldStmt stmt |> Option.map (fun yieldValue -> yieldValue, [])
+        let buildLoopIterator prefix cond loopBody =
+            match splitYieldFirstLoopBody loopBody with
+            | Some(yieldValue, postYield) ->
+                let yieldName = freshLocal "blv3GenYield" 0
+                let nextBody =
+                    Js.Lang.Ast.SIf(
+                        cond,
+                        Js.Lang.Ast.SBlock (
+                            [ Js.Lang.Ast.SVar(yieldName, Some yieldValue) ]
+                            @ postYield
+                            @ [ Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar yieldName) false)) ]),
+                        Some doneReturn)
+                let iteratorReturn =
+                    Js.Lang.Ast.SReturn(
+                        Some (
+                            Js.Lang.Ast.EObject [
+                                Js.Lang.Ast.PropName "next",
+                                Js.Lang.Ast.EFunction(None, [], [ nextBody ])
+                                Js.Lang.Ast.PropName "@@1",
+                                Js.Lang.Ast.EFunction(None, [], [ Js.Lang.Ast.SReturn(Some Js.Lang.Ast.EThis) ])
+                            ]))
+                Some (prefix @ [ iteratorReturn ])
+            | None ->
+                None
+        let buildLoopThenSequentialIterator prefix cond loopBody suffix =
+            match splitYieldFirstLoopBody loopBody with
+            | Some(yieldValue, postYield) ->
+                let suffixYields = suffix |> List.map isSimpleYieldStmt
+                if suffixYields |> List.forall Option.isSome then
+                    let stateName = freshLocal "blv3GenState" 0
+                    let yieldName = freshLocal "blv3GenYield" 0
+                    let returnName = freshLocal "blv3GenReturnValue" 0
+                    let stateCell = Js.Lang.Ast.EVar stateName
+                    let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
+                    let setState value =
+                        Js.Lang.Ast.SExpr(
+                            Js.Lang.Ast.EAssign(
+                                stateValue,
+                                Js.Lang.Ast.ENumber(float value)))
+                    let suffixTail =
+                        (doneReturn, suffixYields |> List.mapi (fun idx value -> idx + 1, value.Value) |> List.rev)
+                        ||> List.fold (fun tail (idx, value) ->
+                            Js.Lang.Ast.SIf(
+                                Js.Lang.Ast.EBinary(
+                                    Js.Lang.Ast.StrictEq,
+                                    stateValue,
+                                    Js.Lang.Ast.ENumber(float idx)),
+                                Js.Lang.Ast.SBlock [
+                                    setState (idx + 1)
+                                    Js.Lang.Ast.SReturn(Some (result value false))
+                                ],
+                                Some tail))
+                    let nextBody =
+                        Js.Lang.Ast.SBlock [
+                            Js.Lang.Ast.SIf(
+                                Js.Lang.Ast.EBinary(
+                                    Js.Lang.Ast.StrictEq,
+                                    stateValue,
+                                    Js.Lang.Ast.ENumber 0.0),
+                                Js.Lang.Ast.SBlock [
+                                    Js.Lang.Ast.SIf(
+                                        cond,
+                                        Js.Lang.Ast.SBlock (
+                                            [ Js.Lang.Ast.SVar(yieldName, Some yieldValue) ]
+                                            @ postYield
+                                            @ [ Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar yieldName) false)) ]),
+                                        Some (Js.Lang.Ast.SBlock [ setState 1 ]))
+                                ],
+                                None)
+                            suffixTail
+                        ]
+                    Some (
+                        prefix
+                        @ [ Js.Lang.Ast.SVar(
+                                stateName,
+                                Some (
+                                    Js.Lang.Ast.EObject [
+                                        Js.Lang.Ast.PropName "value", Js.Lang.Ast.ENumber 0.0
+                                    ]))
+                            Js.Lang.Ast.SReturn(
+                                Some (
+                                    Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "next",
+                                    Js.Lang.Ast.EFunction(None, [], [ nextBody ])
+                                    Js.Lang.Ast.PropName "return",
+                                    Js.Lang.Ast.EFunction(
+                                        None,
+                                        [ returnName ],
+                                        [ setState 2147483647
+                                          Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar returnName) true)) ])
+                                    Js.Lang.Ast.PropName "@@1",
+                                    Js.Lang.Ast.EFunction(None, [], [ Js.Lang.Ast.SReturn(Some Js.Lang.Ast.EThis) ])
+                                ])) ])
+                else
+                    None
+            | None ->
+                None
+        let buildYieldAssignmentLoopIterator prefix cond loopBody =
+            match cond, loopBody with
+            | Js.Lang.Ast.EBool true,
+              Js.Lang.Ast.SBlock [
+                  Js.Lang.Ast.SExpr(
+                      Js.Lang.Ast.EAssign(
+                          assignTarget,
+                          Js.Lang.Ast.EBinary(Js.Lang.Ast.Add, addLeft, Js.Lang.Ast.EYield yieldValue)))
+              ] ->
+                let stateName = freshLocal "blv3GenState" 0
+                let inputName = freshLocal "blv3GenInput" 0
+                let returnName = freshLocal "blv3GenReturnValue" 0
+                let stateCell = Js.Lang.Ast.EVar stateName
+                let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
+                let setState value =
+                    Js.Lang.Ast.SExpr(
+                        Js.Lang.Ast.EAssign(
+                            stateValue,
+                            Js.Lang.Ast.ENumber(float value)))
+                let closeReturn =
+                    [ setState 2147483647
+                      Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar returnName) true)) ]
+                let nextBody =
+                    Js.Lang.Ast.SBlock [
+                        Js.Lang.Ast.SIf(
+                            Js.Lang.Ast.EBinary(
+                                Js.Lang.Ast.StrictEq,
+                                stateValue,
+                                Js.Lang.Ast.ENumber 0.0),
+                            Js.Lang.Ast.SBlock [
+                                setState 1
+                                Js.Lang.Ast.SReturn(Some (result yieldValue false))
+                            ],
+                            None)
+                        Js.Lang.Ast.SExpr(
+                            Js.Lang.Ast.EAssign(
+                                assignTarget,
+                                Js.Lang.Ast.EBinary(Js.Lang.Ast.Add, addLeft, Js.Lang.Ast.EVar inputName)))
+                        Js.Lang.Ast.SReturn(Some (result yieldValue false))
+                    ]
+                Some (
+                    prefix
+                    @ [ Js.Lang.Ast.SVar(
+                            stateName,
+                            Some (
+                                Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "value", Js.Lang.Ast.ENumber 0.0
+                                ]))
+                        Js.Lang.Ast.SReturn(
+                            Some (
+                                Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "next",
+                                    Js.Lang.Ast.EFunction(None, [ inputName ], [ nextBody ])
+                                    Js.Lang.Ast.PropName "return",
+                                    Js.Lang.Ast.EFunction(None, [ returnName ], closeReturn)
+                                    Js.Lang.Ast.PropName "@@1",
+                                    Js.Lang.Ast.EFunction(None, [], [ Js.Lang.Ast.SReturn(Some Js.Lang.Ast.EThis) ])
+                                ])) ])
+            | _ ->
+                None
+
+        let buildSequentialIterator () =
+            let buildStateIterator prefix nextParameters branches =
+                let stateName = freshLocal "blv3GenState" 0
+                let returnName = freshLocal "blv3GenReturnValue" 0
+                let throwName = freshLocal "blv3GenThrowValue" 0
+                let stateCell = Js.Lang.Ast.EVar stateName
+                let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
+                let nextBody =
+                    (doneReturn, branches |> List.rev)
+                    ||> List.fold (fun tail (idx, preStmts, value, done_) ->
+                        Js.Lang.Ast.SIf(
+                            Js.Lang.Ast.EBinary(
+                                Js.Lang.Ast.StrictEq,
+                                stateValue,
+                                Js.Lang.Ast.ENumber(float idx)),
+                            Js.Lang.Ast.SBlock (
+                                preStmts
+                                @ [ Js.Lang.Ast.SExpr(
+                                        Js.Lang.Ast.EAssign(
+                                            stateValue,
+                                            Js.Lang.Ast.ENumber(float (idx + 1))))
+                                    Js.Lang.Ast.SReturn(Some (result value done_)) ]),
+                            Some tail))
+                Some (
+                    prefix
+                    @ [ Js.Lang.Ast.SVar(
+                            stateName,
+                            Some (
+                                Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "value", Js.Lang.Ast.ENumber 0.0
+                                ]))
+                        Js.Lang.Ast.SReturn(
+                            Some (
+                                Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "next",
+                                    Js.Lang.Ast.EFunction(None, nextParameters, [ nextBody ])
+                                    Js.Lang.Ast.PropName "return",
+                                    Js.Lang.Ast.EFunction(
+                                        None,
+                                        [ returnName ],
+                                        [ Js.Lang.Ast.SExpr(
+                                            Js.Lang.Ast.EAssign(
+                                                stateValue,
+                                                Js.Lang.Ast.ENumber 2147483647.0))
+                                          Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar returnName) true)) ])
+                                    Js.Lang.Ast.PropName "throw",
+                                    Js.Lang.Ast.EFunction(
+                                        None,
+                                        [ throwName ],
+                                        [ Js.Lang.Ast.SExpr(
+                                            Js.Lang.Ast.EAssign(
+                                                stateValue,
+                                                Js.Lang.Ast.ENumber 2147483647.0))
+                                          Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar throwName) true)) ])
+                                    Js.Lang.Ast.PropName "@@1",
+                                    Js.Lang.Ast.EFunction(None, [], [ Js.Lang.Ast.SReturn(Some Js.Lang.Ast.EThis) ])
+                                ])) ])
+
+            match body with
+            | [ Js.Lang.Ast.STry([ tryYieldStmt ], exnVar, [ catchYieldStmt ], None) ] ->
+                match isSimpleYieldStmt tryYieldStmt, isSimpleYieldStmt catchYieldStmt with
+                | Some firstYield, Some catchYield ->
+                    let stateName = freshLocal "blv3GenState" 0
+                    let throwName = freshLocal "blv3GenThrowValue" 0
+                    let stateCell = Js.Lang.Ast.EVar stateName
+                    let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
+                    let setState value =
+                        Js.Lang.Ast.SExpr(
+                            Js.Lang.Ast.EAssign(
+                                stateValue,
+                                Js.Lang.Ast.ENumber(float value)))
+                    let nextBody =
+                        Js.Lang.Ast.SIf(
+                            Js.Lang.Ast.EBinary(
+                                Js.Lang.Ast.StrictEq,
+                                stateValue,
+                                Js.Lang.Ast.ENumber 0.0),
+                            Js.Lang.Ast.SBlock [
+                                setState 1
+                                Js.Lang.Ast.SReturn(Some (result firstYield false))
+                            ],
+                            Some doneReturn)
+                    let throwBody =
+                        Js.Lang.Ast.SIf(
+                            Js.Lang.Ast.EBinary(
+                                Js.Lang.Ast.StrictEq,
+                                stateValue,
+                                Js.Lang.Ast.ENumber 1.0),
+                            Js.Lang.Ast.SBlock [
+                                Js.Lang.Ast.SExpr(
+                                    Js.Lang.Ast.EAssign(
+                                        Js.Lang.Ast.EVar exnVar,
+                                        Js.Lang.Ast.EVar throwName))
+                                setState 2
+                                Js.Lang.Ast.SReturn(Some (result catchYield false))
+                            ],
+                            Some (
+                                Js.Lang.Ast.SBlock [
+                                    setState 2147483647
+                                    Js.Lang.Ast.SReturn(Some (result (Js.Lang.Ast.EVar throwName) true))
+                                ]))
+                    Some [
+                        Js.Lang.Ast.SVar(exnVar, None)
+                        Js.Lang.Ast.SVar(
+                            stateName,
+                            Some (
+                                Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "value", Js.Lang.Ast.ENumber 0.0
+                                ]))
+                        Js.Lang.Ast.SReturn(
+                            Some (
+                                Js.Lang.Ast.EObject [
+                                    Js.Lang.Ast.PropName "next",
+                                    Js.Lang.Ast.EFunction(None, [], [ nextBody ])
+                                    Js.Lang.Ast.PropName "throw",
+                                    Js.Lang.Ast.EFunction(None, [ throwName ], [ throwBody ])
+                                    Js.Lang.Ast.PropName "@@1",
+                                    Js.Lang.Ast.EFunction(None, [], [ Js.Lang.Ast.SReturn(Some Js.Lang.Ast.EThis) ])
+                                ]))
+                    ]
+                | _ ->
+                    None
+            | Js.Lang.Ast.SVar(captureName, Some(Js.Lang.Ast.EYield firstYield)) :: rest ->
+                let restYields = rest |> List.map isSimpleYieldStmt
+                if restYields |> List.forall Option.isSome then
+                    let inputName = freshLocal "blv3GenInput" 0
+                    let branches =
+                        (0, [], firstYield, false)
+                        :: (restYields
+                            |> List.mapi (fun idx value ->
+                                let pre =
+                                    if idx = 0 then
+                                        [ Js.Lang.Ast.SExpr(
+                                            Js.Lang.Ast.EAssign(
+                                                Js.Lang.Ast.EVar captureName,
+                                                Js.Lang.Ast.EVar inputName)) ]
+                                    else
+                                        []
+                                idx + 1, pre, value.Value, false))
+                    buildStateIterator [ Js.Lang.Ast.SVar(captureName, None) ] [ inputName ] branches
+                else
+                    None
+            | _ ->
+                let simpleYieldValues, terminalReturn =
+                    match List.rev body with
+                    | Js.Lang.Ast.SReturn value :: revPrefix ->
+                        let prefixYields = revPrefix |> List.rev |> List.map isSimpleYieldStmt
+                        prefixYields, value
+                    | _ ->
+                        body |> List.map isSimpleYieldStmt, None
+                if simpleYieldValues |> List.forall Option.isSome then
+                    let terminalBranches =
+                        match terminalReturn with
+                        | Some returnValue -> [ simpleYieldValues.Length, [], returnValue, true ]
+                        | None -> []
+                    let yieldBranches =
+                        simpleYieldValues
+                        |> List.mapi (fun idx value -> idx, [], value.Value, false)
+                    buildStateIterator [] [] (yieldBranches @ terminalBranches)
+                else
+                    None
+
+        match body with
+        | [ Js.Lang.Ast.SFor(init, Some cond, Some incr, loopBody) ] ->
+            buildLoopIterator (init |> Option.toList) cond (Js.Lang.Ast.SBlock [ loopBody; Js.Lang.Ast.SExpr incr ])
+            |> Option.orElseWith buildSequentialIterator
+        | _ ->
+            let rec splitLastWhile suffixRev revBody =
+                match revBody with
+                | [] -> None
+                | Js.Lang.Ast.SWhile(cond, loopBody) :: prefixRev ->
+                    Some(List.rev prefixRev, cond, loopBody, List.rev suffixRev)
+                | stmt :: rest ->
+                    splitLastWhile (stmt :: suffixRev) rest
+            let loopReplacement =
+                match splitLastWhile [] (List.rev body) with
+                | Some(prefix, cond, loopBody, []) ->
+                    buildLoopIterator prefix cond loopBody
+                    |> Option.orElseWith (fun () -> buildYieldAssignmentLoopIterator prefix cond loopBody)
+                | Some(prefix, cond, loopBody, suffix) ->
+                    buildLoopThenSequentialIterator prefix cond loopBody suffix
+                | None ->
+                    None
+            loopReplacement |> Option.orElseWith buildSequentialIterator
+
+    let mutable ordinal = 0
+    let desugaredGeneratorNames = System.Collections.Generic.HashSet<string>()
+    let nextOrdinal () =
+        let value = ordinal
+        ordinal <- ordinal + 1
+        value
+
+    let rec rewriteExpr expr =
+        match expr with
+        | Js.Lang.Ast.ECall(
+            Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar "Array", "isArray"),
+            [ Js.Lang.Ast.ECall(Js.Lang.Ast.EVar calleeName, []) ])
+            when desugaredGeneratorNames.Contains calleeName ->
+            Js.Lang.Ast.EBool false
+        | Js.Lang.Ast.EGeneratorFunction(nameOpt, parameters, body) ->
+            match tryBuildIteratorFunction (nextOrdinal ()) parameters body with
+            | Some replacement ->
+                match nameOpt with
+                | Some name -> desugaredGeneratorNames.Add name |> ignore
+                | None -> ()
+                Js.Lang.Ast.EFunction(nameOpt, parameters, replacement)
+            | None -> expr
+        | Js.Lang.Ast.EBinary(op, a, b) -> Js.Lang.Ast.EBinary(op, rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EAssign(a, b) -> Js.Lang.Ast.EAssign(rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.ECompoundAssign(op, a, b) -> Js.Lang.Ast.ECompoundAssign(op, rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EIndex(a, b) -> Js.Lang.Ast.EIndex(rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EUnary(op, e) -> Js.Lang.Ast.EUnary(op, rewriteExpr e)
+        | Js.Lang.Ast.EProperty(obj, name) -> Js.Lang.Ast.EProperty(rewriteExpr obj, name)
+        | Js.Lang.Ast.ECall(fn, args) -> Js.Lang.Ast.ECall(rewriteExpr fn, args |> List.map rewriteExpr)
+        | Js.Lang.Ast.ENew(fn, args) -> Js.Lang.Ast.ENew(rewriteExpr fn, args |> List.map rewriteExpr)
+        | Js.Lang.Ast.EObject props ->
+            Js.Lang.Ast.EObject(
+                props
+                |> List.map (fun (key, value) ->
+                    let key' =
+                        match key with
+                        | Js.Lang.Ast.PropExpr keyExpr -> Js.Lang.Ast.PropExpr(rewriteExpr keyExpr)
+                        | _ -> key
+                    key', rewriteExpr value))
+        | Js.Lang.Ast.EArray items -> Js.Lang.Ast.EArray(items |> List.map rewriteExpr)
+        | Js.Lang.Ast.ETernary(c, t, f) -> Js.Lang.Ast.ETernary(rewriteExpr c, rewriteExpr t, rewriteExpr f)
+        | Js.Lang.Ast.EFunction(nameOpt, parameters, body) ->
+            Js.Lang.Ast.EFunction(nameOpt, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EAsyncFunction(nameOpt, parameters, body) ->
+            Js.Lang.Ast.EAsyncFunction(nameOpt, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EArrowFunction(parameters, body) ->
+            Js.Lang.Ast.EArrowFunction(parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.ETemplateLiteral(parts, exprs) ->
+            Js.Lang.Ast.ETemplateLiteral(parts, exprs |> List.map rewriteExpr)
+        | Js.Lang.Ast.EComma items -> Js.Lang.Ast.EComma(items |> List.map rewriteExpr)
+        | Js.Lang.Ast.ESpread item -> Js.Lang.Ast.ESpread(rewriteExpr item)
+        | Js.Lang.Ast.EBuiltinCall(name, args) -> Js.Lang.Ast.EBuiltinCall(name, args |> List.map rewriteExpr)
+        | _ -> expr
+    and rewriteStmt stmt =
+        match stmt with
+        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) ->
+            match tryBuildIteratorFunction (nextOrdinal ()) parameters body with
+            | Some replacement ->
+                desugaredGeneratorNames.Add name |> ignore
+                let yieldValues = body |> List.map isSimpleYieldStmt
+                if yieldValues |> List.forall Option.isSome then
+                    desugaredGeneratorYieldValues.[name] <- yieldValues |> List.map Option.get
+                Js.Lang.Ast.SFunction(name, parameters, replacement)
+            | None -> stmt
+        | Js.Lang.Ast.SExpr expr -> Js.Lang.Ast.SExpr(rewriteExpr expr)
+        | Js.Lang.Ast.SVar(name, init) -> Js.Lang.Ast.SVar(name, init |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SLet(name, init) -> Js.Lang.Ast.SLet(name, init |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SConst(name, init) -> Js.Lang.Ast.SConst(name, rewriteExpr init)
+        | Js.Lang.Ast.SBlock body -> Js.Lang.Ast.SBlock(body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SSeq body -> Js.Lang.Ast.SSeq(body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            Js.Lang.Ast.SIf(rewriteExpr cond, rewriteStmt thn, els |> Option.map rewriteStmt)
+        | Js.Lang.Ast.SWhile(cond, body) -> Js.Lang.Ast.SWhile(rewriteExpr cond, rewriteStmt body)
+        | Js.Lang.Ast.SDoWhile(body, cond) -> Js.Lang.Ast.SDoWhile(rewriteStmt body, rewriteExpr cond)
+        | Js.Lang.Ast.SFor(init, cond, step, body) ->
+            Js.Lang.Ast.SFor(init |> Option.map rewriteStmt, cond |> Option.map rewriteExpr, step |> Option.map rewriteExpr, rewriteStmt body)
+        | Js.Lang.Ast.SForIn(decl, obj, body) -> Js.Lang.Ast.SForIn(decl, rewriteExpr obj, rewriteStmt body)
+        | Js.Lang.Ast.SForOf(decl, obj, body) -> Js.Lang.Ast.SForOf(decl, rewriteExpr obj, rewriteStmt body)
+        | Js.Lang.Ast.SFunction(name, parameters, body) ->
+            Js.Lang.Ast.SFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SAsyncFunction(name, parameters, body) ->
+            Js.Lang.Ast.SAsyncFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SReturn value -> Js.Lang.Ast.SReturn(value |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SThrow value -> Js.Lang.Ast.SThrow(rewriteExpr value)
+        | Js.Lang.Ast.STry(body, exnVar, handler, cleanup) ->
+            Js.Lang.Ast.STry(
+                body |> List.map rewriteStmt,
+                exnVar,
+                handler |> List.map rewriteStmt,
+                cleanup |> Option.map (List.map rewriteStmt))
+        | Js.Lang.Ast.SSwitch(expr, cases) ->
+            Js.Lang.Ast.SSwitch(
+                rewriteExpr expr,
+                cases
+                |> List.map (fun case ->
+                    { case with
+                        Test = case.Test |> Option.map rewriteExpr
+                        Body = case.Body |> List.map rewriteStmt }))
+        | Js.Lang.Ast.SWith(expr, body) -> Js.Lang.Ast.SWith(rewriteExpr expr, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl(rewriteStmt decl))
+        | Js.Lang.Ast.SExportDefault expr -> Js.Lang.Ast.SExportDefault(rewriteExpr expr)
+        | _ -> stmt
+
+    program |> List.map rewriteStmt
+
+let private preserveFinalTryCompletionForBaselineV3 (program: Js.Lang.Ast.Program) =
+    let rec exprNames expr =
+        let unionMany sets = sets |> List.fold Set.union Set.empty
+        match expr with
+        | Js.Lang.Ast.EVar name -> Set.singleton name
+        | Js.Lang.Ast.EBinary(_, a, b)
+        | Js.Lang.Ast.EIndex(a, b)
+        | Js.Lang.Ast.EAssign(a, b)
+        | Js.Lang.Ast.ECompoundAssign(_, a, b) -> Set.union (exprNames a) (exprNames b)
+        | Js.Lang.Ast.EUnary(_, value)
+        | Js.Lang.Ast.EProperty(value, _)
+        | Js.Lang.Ast.EAwait value
+        | Js.Lang.Ast.EYield value
+        | Js.Lang.Ast.EYieldStar value
+        | Js.Lang.Ast.ESpread value -> exprNames value
+        | Js.Lang.Ast.ECall(fn, args)
+        | Js.Lang.Ast.ENew(fn, args) -> unionMany (exprNames fn :: (args |> List.map exprNames))
+        | Js.Lang.Ast.EObject props ->
+            props
+            |> List.map (fun (key, value) ->
+                let keyNames =
+                    match key with
+                    | Js.Lang.Ast.PropExpr keyExpr -> exprNames keyExpr
+                    | _ -> Set.empty
+                Set.union keyNames (exprNames value))
+            |> unionMany
+        | Js.Lang.Ast.EArray items
+        | Js.Lang.Ast.EComma items -> items |> List.map exprNames |> unionMany
+        | Js.Lang.Ast.ETernary(cond, thn, els) -> unionMany [ exprNames cond; exprNames thn; exprNames els ]
+        | Js.Lang.Ast.EFunction(nameOpt, parameters, body)
+        | Js.Lang.Ast.EAsyncFunction(nameOpt, parameters, body)
+        | Js.Lang.Ast.EGeneratorFunction(nameOpt, parameters, body) ->
+            unionMany [
+                nameOpt |> Option.map Set.singleton |> Option.defaultValue Set.empty
+                parameters |> Set.ofList
+                stmtListNames body
+            ]
+        | Js.Lang.Ast.EArrowFunction(parameters, body) ->
+            Set.union (parameters |> Set.ofList) (stmtListNames body)
+        | Js.Lang.Ast.ETemplateLiteral(_, exprs) -> exprs |> List.map exprNames |> unionMany
+        | Js.Lang.Ast.EBuiltinCall(_, args) -> args |> List.map exprNames |> unionMany
+        | _ -> Set.empty
+    and stmtNames stmt =
+        let unionMany sets = sets |> List.fold Set.union Set.empty
+        match stmt with
+        | Js.Lang.Ast.SVar(name, init)
+        | Js.Lang.Ast.SLet(name, init) ->
+            Set.add name (init |> Option.map exprNames |> Option.defaultValue Set.empty)
+        | Js.Lang.Ast.SConst(name, init) -> Set.add name (exprNames init)
+        | Js.Lang.Ast.SExpr expr
+        | Js.Lang.Ast.SThrow expr
+        | Js.Lang.Ast.SExportDefault expr -> exprNames expr
+        | Js.Lang.Ast.SReturn value -> value |> Option.map exprNames |> Option.defaultValue Set.empty
+        | Js.Lang.Ast.SBlock body
+        | Js.Lang.Ast.SSeq body
+        | Js.Lang.Ast.SWith(_, body) -> stmtListNames body
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            unionMany [ exprNames cond; stmtNames thn; els |> Option.map stmtNames |> Option.defaultValue Set.empty ]
+        | Js.Lang.Ast.SWhile(cond, body) -> Set.union (exprNames cond) (stmtNames body)
+        | Js.Lang.Ast.SDoWhile(body, cond) -> Set.union (stmtNames body) (exprNames cond)
+        | Js.Lang.Ast.SFor(init, cond, incr, body) ->
+            unionMany [
+                init |> Option.map stmtNames |> Option.defaultValue Set.empty
+                cond |> Option.map exprNames |> Option.defaultValue Set.empty
+                incr |> Option.map exprNames |> Option.defaultValue Set.empty
+                stmtNames body
+            ]
+        | Js.Lang.Ast.SForIn(decl, obj, body)
+        | Js.Lang.Ast.SForOf(decl, obj, body) ->
+            let name =
+                match decl with
+                | Js.Lang.Ast.ForVar n
+                | Js.Lang.Ast.ForLet n
+                | Js.Lang.Ast.ForConst n
+                | Js.Lang.Ast.ForExisting n -> n
+            unionMany [ Set.singleton name; exprNames obj; stmtNames body ]
+        | Js.Lang.Ast.SFunction(name, parameters, body)
+        | Js.Lang.Ast.SAsyncFunction(name, parameters, body)
+        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) ->
+            unionMany [ Set.singleton name; parameters |> Set.ofList; stmtListNames body ]
+        | Js.Lang.Ast.STry(body, exnVar, handler, cleanup) ->
+            unionMany [ stmtListNames body; Set.singleton exnVar; stmtListNames handler; cleanup |> Option.map stmtListNames |> Option.defaultValue Set.empty ]
+        | Js.Lang.Ast.SSwitch(expr, cases) ->
+            unionMany (
+                exprNames expr ::
+                (cases |> List.map (fun case -> Set.union (case.Test |> Option.map exprNames |> Option.defaultValue Set.empty) (stmtListNames case.Body))))
+        | Js.Lang.Ast.SLabel(name, inner) -> Set.add name (stmtNames inner)
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> stmtNames decl
+        | _ -> Set.empty
+    and stmtListNames stmts =
+        stmts |> List.map stmtNames |> List.fold Set.union Set.empty
+    let rec fresh reserved attempt =
+        let candidate = sprintf "blv3TryResult_%d" attempt
+        if Set.contains candidate reserved then fresh reserved (attempt + 1) else candidate
+    let assignFinalExpr temp body =
+        match List.rev body with
+        | Js.Lang.Ast.SExpr expr :: revLeading ->
+            (List.rev revLeading) @ [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EAssign(Js.Lang.Ast.EVar temp, expr)) ]
+        | _ -> body
+    match List.rev program with
+    | Js.Lang.Ast.STry(tryBody, exnVar, catchBody, None) :: revLeading ->
+        let temp = fresh (stmtListNames program) 0
+        (List.rev revLeading)
+        @ [ Js.Lang.Ast.SVar(temp, None)
+            Js.Lang.Ast.STry(assignFinalExpr temp tryBody, exnVar, assignFinalExpr temp catchBody, None)
+            Js.Lang.Ast.SExpr(Js.Lang.Ast.EVar temp) ]
+    | _ ->
+        program
+
+let private compileAstViaHlPath
+    (allowGlobalConstFold: bool)
+    (directOptimizing: bool)
+    (jit: JitCompiler)
+    (compileShapes: Js.Object.Shape.ShapeRegistry)
+    (ast: Js.Lang.Ast.Program)
+    : CompiledFuncWithHeap =
+    let backend = X64Backend() :> IBackend
+    let prog =
+        Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
+            allowGlobalConstFold
+            directOptimizing
+            compileShapes
+            ast
+    syncShapeTable compileShapes
+    let addr = compileProgramToMachineCode backend jit prog
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 /// Compile JS source with functions to executable
 /// Escaping functions are deferred (lazy stubs installed) when above threshold; otherwise compiled eagerly.
 let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
@@ -4469,7 +5717,11 @@ let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: Ji
     let totalIrFunctions = allBindings.Length
     let largeSource = source.Length >= 500_000
     let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
-    let useBaselineForThisSource = (not directOptimizing) || largeSource
+    let useBaselineForThisSource =
+        if baselineV3Enabled() then
+            useBaselineJIT
+        else
+            (not directOptimizing) || largeSource
     let lazyThreshold = if largeSource then 0 else getLazyThreshold ()
     let lowSnapshotRequested = useLowSnapshotLazy ()
     let strictInitReachable = useStrictInitReachable ()
@@ -4977,23 +6229,77 @@ let private compileBaselineJsIrDirect
         eprintfn "[compile-baseline-jsir-direct] total=%dms" sw.ElapsedMilliseconds
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
+let private compileBaselineAstDirect
+    (jit: JitCompiler)
+    (compileShapes: Js.Object.Shape.ShapeRegistry)
+    (entryKind: Js.Compile.BaselineJIT3.EntryKind)
+    (program: Js.Lang.Ast.Program)
+    : CompiledFuncWithHeap =
+    eprintfn "[ast-v3-wrapper] entry=%A baseline=%b" entryKind useBaselineJIT
+    syncShapeTable compileShapes
+    resetCompileWithFunctionsState ()
+    lazyCompilations <- lazyCompilations + 1
+    initTierUp jit
+    lazyJit <- Some jit
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let builtins = getBuiltinRegistry()
+    let result =
+        match entryKind with
+        | Js.Compile.BaselineJIT3.Script
+        | Js.Compile.BaselineJIT3.FunctionBody ->
+            Js.Compile.BaselineJIT3.compileScriptAst jit builtins program
+        | Js.Compile.BaselineJIT3.Module ->
+            Js.Compile.BaselineJIT3.compileModuleAst jit builtins program
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_DUMP_PATH") with
+    | null
+    | "" -> ()
+    | dumpPath ->
+        try
+            System.IO.File.WriteAllBytes(dumpPath, result.Code)
+        with _ ->
+            ()
+    let addr = jit.WriteCode(result.Code)
+    registerCodeBlock (int64 addr) result.Code.Length result.LabelOffsets
+    eprintfn "[compile-baseline-v3] total=%dms code=%d bytes base=0x%X" sw.ElapsedMilliseconds result.Code.Length addr
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+
 let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     activeLazyJit <- Some jit
     let compileShapes = createCompileShapeRegistry ()
     let ast = parse source
-    let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
-    if jsIrProgOpt.IsSome then
-        let preview =
-            if source.Length <= 220 then source
-            else source.Substring(0, 220) + "..."
-        eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-    let largeSource = source.Length >= 500_000
-    match jsIrProgOpt with
-    | Some jsIr when useBaselineJIT ->
-        compileBaselineJsIrDirect jit compileShapes largeSource jsIr
-    | _ ->
-        eprintfn "[jsir-wrapper] branch=legacy baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
-        compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
+    if useBaselineJIT && baselineV3Enabled() then
+        let baselineAst =
+            ast
+            |> desugarSimpleGeneratorsForBaselineV3
+            |> desugarThrowingConstructorsForBaselineV3
+            |> preserveFinalTryCompletionForBaselineV3
+        if programContainsGenerators baselineAst then
+            eprintfn "[baseline-v3] generator syntax detected; bailing out to legacy path"
+            compileAstViaHlPath allowGlobalConstFold true jit compileShapes baselineAst
+        else
+            compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script baselineAst
+    else
+        let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
+        if jsIrProgOpt.IsSome then
+            let preview =
+                if source.Length <= 220 then source
+                else source.Substring(0, 220) + "..."
+            eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+        let largeSource = source.Length >= 500_000
+        match jsIrProgOpt with
+        | Some jsIr when useBaselineJIT ->
+            compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+        | _ ->
+            eprintfn "[jsir-wrapper] branch=legacy baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
+            if useBaselineJIT then
+                let savedBaseline = useBaselineJIT
+                useBaselineJIT <- false
+                try
+                    compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
+                finally
+                    useBaselineJIT <- savedBaseline
+            else
+                compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
 
 // Wire up the dynamic compilation function reference now that the core compiler is defined.
 do dynCompileFunc <- Some (compileWithFunctionsCore true)
@@ -5099,20 +6405,24 @@ let private dynCompileCallback (argsVal: int64) : int64 =
         eprintfn "[dyn_compile] EXCEPTION: %s" ex.Message
         int64 Js.Value.Tagged.jsUndefined
 
+let compileDynamicFunctionFromArgsArray (argsArrayBits: int64) : int64 =
+    dynCompileCallback argsArrayBits
+
 /// Initialize dynamic compilation infrastructure
 /// Creates the callback delegate, assembles a thin trampoline, registers builtin
 let initDynCompile (jit: JitCompiler) =
     dynCompileJit <- Some jit
     dynCompileCache <- System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
     dynCompileNoopFactory <- None
-    match dynCompileFunc with
-    | Some compile ->
-        try
-            dynCompileNoopFactory <- Some (getOrCompileDynamic jit compile "(function(){})")
-            eprintfn "[dyn_compile] noop factory ready"
-        with ex ->
-            eprintfn "[dyn_compile] noop factory init failed: %s" ex.Message
-    | None -> ()
+    if not (baselineV3Enabled()) then
+        match dynCompileFunc with
+        | Some compile ->
+            try
+                dynCompileNoopFactory <- Some (getOrCompileDynamic jit compile "(function(){})")
+                eprintfn "[dyn_compile] noop factory ready"
+            with ex ->
+                eprintfn "[dyn_compile] noop factory init failed: %s" ex.Message
+        | None -> ()
     dynCompileDelegate <- DynCompileDelegate(dynCompileCallback)
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(dynCompileDelegate)
 
@@ -5440,7 +6750,11 @@ let initTypeErrorThrow (jit: JitCompiler) =
 
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let prev = useBaselineJIT
-    useBaselineJIT <- not (directOptimizingEntryEnabled ())
+    useBaselineJIT <-
+        if baselineV3Enabled() then
+            prev || baselineV3GeneralEnabled()
+        else
+            not (directOptimizingEntryEnabled ())
     try
         compileWithFunctionsCore true jit source
     finally
@@ -5476,23 +6790,35 @@ let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncW
 let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let prev = useBaselineJIT
     let directOptimizing = directOptimizingEntryEnabled ()
-    useBaselineJIT <- not directOptimizing
+    useBaselineJIT <-
+        if baselineV3Enabled() then
+            baselineV3BuiltinAccessEnabled()
+        else
+            not directOptimizing
     try
         let sw0 = System.Diagnostics.Stopwatch.StartNew()
         let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
         let tParse = sw0.ElapsedMilliseconds
         if useBaselineJIT then
             let compileShapes = createCompileShapeRegistry ()
-            let jsIr =
-                try
-                    ast |> Js.Compile.JsAstToJsIR.compileProgram
-                with
-                | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                    failwithf "baseline builtin-access compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
-            let tIR = sw0.ElapsedMilliseconds
-            eprintfn "[compileWithBuiltinAccess] parse=%dms JsIR=%dms" tParse (tIR - tParse)
-            let largeSource = source.Length >= 500_000
-            compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+            if baselineV3Enabled() && baselineV3BuiltinAccessEnabled() then
+                if programContainsGenerators ast then
+                    eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3 bailout=generator" tParse
+                    compileAstViaHlPath true true jit compileShapes ast
+                else
+                    eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3" tParse
+                    compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
+            else
+                let jsIr =
+                    try
+                        ast |> Js.Compile.JsAstToJsIR.compileProgram
+                    with
+                    | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                        failwithf "baseline builtin-access compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+                let tIR = sw0.ElapsedMilliseconds
+                eprintfn "[compileWithBuiltinAccess] parse=%dms JsIR=%dms" tParse (tIR - tParse)
+                let largeSource = source.Length >= 500_000
+                compileBaselineJsIrDirect jit compileShapes largeSource jsIr
         else
             let compileShapes = createCompileShapeRegistry ()
             let prog =
@@ -5520,18 +6846,29 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let ast = parse source
-        let jsIr =
-            try
-                ast |> Js.Compile.JsAstToJsIR.compileProgram
-            with
-            | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                failwithf "baseline page-script compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
-        let preview =
-            if source.Length <= 220 then source
-            else source.Substring(0, 220) + "..."
-        eprintfn "[page-jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-        let largeSource = source.Length >= 500_000
-        compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+        if baselineV3Enabled() then
+            let preview =
+                if source.Length <= 220 then source
+                else source.Substring(0, 220) + "..."
+            eprintfn "[page-ast-v3] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+            if programContainsGenerators ast then
+                eprintfn "[page-ast-v3] bailout=generator"
+                compileAstViaHlPath true true jit compileShapes ast
+            else
+                compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
+        else
+            let jsIr =
+                try
+                    ast |> Js.Compile.JsAstToJsIR.compileProgram
+                with
+                | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                    failwithf "baseline page-script compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+            let preview =
+                if source.Length <= 220 then source
+                else source.Substring(0, 220) + "..."
+            eprintfn "[page-jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+            let largeSource = source.Length >= 500_000
+            compileBaselineJsIrDirect jit compileShapes largeSource jsIr
     finally
         useBaselineJIT <- prev
 
@@ -5619,8 +6956,8 @@ let private buildDirectBaselineModuleProgram (modules: Js.Compile.ModuleLoader.R
                 let iifeBody = importBindings @ bodyStmts @ [returnStmt]
                 let iife = Js.Lang.Ast.ECall(Js.Lang.Ast.EFunction(None, [], iifeBody), [])
                 let cacheKey = Js.Lang.Ast.EString m.Path
-                let cacheRead = Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "__esmCache", cacheKey)
-                let cacheWrite = Js.Lang.Ast.EAssign(Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "__esmCache", cacheKey), iife)
+                let cacheRead = Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "esmCache", cacheKey)
+                let cacheWrite = Js.Lang.Ast.EAssign(Js.Lang.Ast.EIndex(Js.Lang.Ast.EVar "esmCache", cacheKey), iife)
                 [Js.Lang.Ast.SVar(modVar idx, Some(Js.Lang.Ast.EBinary(Js.Lang.Ast.BinOp.Or, cacheRead, cacheWrite)))]
         )
     synthBody
@@ -6030,14 +7367,36 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
 let compileBuiltinNative (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
     compileSingleBuiltin jit builtin paramCount
 
+let private emitPublishAllocPtrFromAdapter (buf: CodeBuffer) =
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+
+let private emitReloadAllocPtrForAdapter (buf: CodeBuffer) =
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+let private emitAdapterRawCall (buf: CodeBuffer) (addr: int64) (argBytes: int) =
+    emitReloadAllocPtrForAdapter buf
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 addr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    if argBytes > 0 then
+        buf.Emit(X64.addImm32 Reg.RSP argBytes)
+    emitPublishAllocPtrFromAdapter buf
+
+let private patchRel32At (buf: CodeBuffer) (patchOffset: int) (targetPos: int) =
+    buf.PatchInt32(patchOffset, targetPos - (patchOffset + 4))
+
 let compileJsBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
     buf.Emit(X64.push Reg.RAX)
+    emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.ret ())
@@ -6050,6 +7409,7 @@ let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.subImm32 Reg.RCX 1)
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArgPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
@@ -6062,8 +7422,10 @@ let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let argReadyPos = buf.Position
     buf.PatchInt32(jmpArgReadyPos + 1, argReadyPos - (jmpArgReadyPos + 5))
     buf.Emit(X64.push Reg.RDX)
+    emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6077,6 +7439,7 @@ let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.subImm32 Reg.RCX 1)
 
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
@@ -6104,8 +7467,10 @@ let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
 
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDX)
+    emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6119,6 +7484,7 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.subImm32 Reg.RCX 1)
 
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
@@ -6159,8 +7525,10 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDX)
+    emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6174,6 +7542,7 @@ let compileJsBuiltinAdapter5 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.subImm32 Reg.RCX 1)
 
     let loadArgOrUndef threshold reg disp =
         buf.Emit(X64.cmpImm32 Reg.RCX threshold)
@@ -6193,14 +7562,15 @@ let compileJsBuiltinAdapter5 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     loadArgOrUndef 2 Reg.R8 56y
     loadArgOrUndef 3 Reg.R9 64y
     loadArgOrUndef 4 Reg.R10 72y
-
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.push Reg.R9)
     buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDX)
+    emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6217,6 +7587,7 @@ let compileJsMethodBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6229,7 +7600,8 @@ let compileJsMethodBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // raw argCount at frame+24 includes closure/env
+    buf.Emit(X64.subImm32 Reg.RCX 1)                 // user arg count
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArgPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_arg
@@ -6238,14 +7610,16 @@ let compileJsMethodBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.jmpRel32 0)
     let hasArgPos = buf.Position
     buf.PatchInt32(jgHasArgPos + 2, hasArgPos - (jgHasArgPos + 6))
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)     // arg0 at frame+40
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)     // user arg0 at frame+40
     let argReadyPos = buf.Position
     buf.PatchInt32(jmpArgReadyPos + 1, argReadyPos - (jmpArgReadyPos + 5))
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 16y)     // thisArg at frame+16
+    buf.Emit(X64.push Reg.RBX)                       // alignment padding
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6259,7 +7633,8 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // raw argCount at frame+24 includes closure/env
+    buf.Emit(X64.subImm32 Reg.RCX 1)                 // user arg count
 
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
@@ -6269,7 +7644,7 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.jmpRel32 0)
     let hasArg0Pos = buf.Position
     buf.PatchInt32(jgHasArg0Pos + 2, hasArg0Pos - (jgHasArg0Pos + 6))
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)     // arg0 at frame+40
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 40y)     // user arg0 at frame+40
     let arg0ReadyPos = buf.Position
     buf.PatchInt32(jmpArg0ReadyPos + 1, arg0ReadyPos - (jmpArg0ReadyPos + 5))
 
@@ -6281,7 +7656,7 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.jmpRel32 0)
     let hasArg1Pos = buf.Position
     buf.PatchInt32(jgHasArg1Pos + 2, hasArg1Pos - (jgHasArg1Pos + 6))
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 48y)     // arg1 at frame+48
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 48y)     // user arg1 at frame+48
     let arg1ReadyPos = buf.Position
     buf.PatchInt32(jmpArg1ReadyPos + 1, arg1ReadyPos - (jmpArg1ReadyPos + 5))
 
@@ -6289,8 +7664,253 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RAX)
+    emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsObjectGetOwnPropertyDescriptorMethodAdapter (jit: JitCompiler) : int64 =
+    let objGetByNameAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_name"
+    let objGetPropFlagsAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_prop_flags"
+    let objCreateDefaultAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_create_default"
+    let descriptorShapeId = int Js.Object.Shape.registry.DataDescriptorShape.Id
+    let undefinedValue = int64 Js.Value.Tagged.jsUndefined
+    let falseValue = int64 Js.Value.Tagged.jsFalse
+    let trueValue = int64 Js.Value.Tagged.jsTrue
+
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.subImm32 Reg.RSP 32)                // locals: -8 value, -16 flags, -24 desc
+
+    let loadUserArgOrUndefined index disp targetReg =
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y) // raw argCount includes closure/env
+        buf.Emit(X64.subImm32 Reg.RCX 1)
+        buf.Emit(X64.cmpImm32 Reg.RCX index)
+        let hasArgPos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+        buf.Emit(X64.movImm64 targetReg (uint64 undefinedValue))
+        let doneJmpPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let hasArgTarget = buf.Position
+        buf.PatchInt32(hasArgPos + 2, hasArgTarget - (hasArgPos + 6))
+        buf.Emit(movRegMemDisp8 targetReg Reg.RBX disp)
+        let doneTarget = buf.Position
+        buf.PatchInt32(doneJmpPos + 1, doneTarget - (doneJmpPos + 5))
+
+    loadUserArgOrUndefined 0 40y Reg.RDI             // obj
+    loadUserArgOrUndefined 1 48y Reg.RSI             // name
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf objGetByNameAddr 16
+    buf.Emit(X64.cmpImm32 Reg.RAX (int undefinedValue))
+    let missingPatchPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.RAX)
+
+    loadUserArgOrUndefined 0 40y Reg.RDI
+    loadUserArgOrUndefined 1 48y Reg.RSI
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf objGetPropFlagsAddr 16
+    buf.Emit(movMemDisp8Reg Reg.R15 -16y Reg.RAX)
+
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(X64.push Reg.RAX)
+    emitAdapterRawCall buf objCreateDefaultAddr 8
+    buf.Emit(movMemDisp8Reg Reg.R15 -24y Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+    buf.Emit(X64.movImm64 Reg.RCX (uint64 descriptorShapeId))
+    buf.Emit(movMemDisp8Reg32 Reg.R11 4y Reg.RCX)
+
+    let emitFlagSlot bit disp =
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.R15 -16y)
+        buf.Emit(X64.sarImm Reg.RCX 3)
+        buf.Emit(andImm32 Reg.RCX bit)
+        buf.Emit(X64.cmpImm32 Reg.RCX 0)
+        buf.Emit(X64.movImm64 Reg.RCX (uint64 falseValue))
+        let falsePatch = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.movImm64 Reg.RCX (uint64 trueValue))
+        let storePos = buf.Position
+        patchRel32At buf (falsePatch + 2) storePos
+        buf.Emit(movMemDisp8Reg32 Reg.R11 disp Reg.RCX)
+
+    emitFlagSlot 2 12y
+    emitFlagSlot 4 16y
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R15 -8y)
+    buf.Emit(movMemDisp8Reg32 Reg.R11 20y Reg.RCX)
+    emitFlagSlot 1 24y
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R15 -24y)
+    let doneJmpPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let missingPos = buf.Position
+    patchRel32At buf (missingPatchPos + 2) missingPos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 undefinedValue))
+
+    let donePos = buf.Position
+    patchRel32At buf (doneJmpPos + 1) donePos
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsObjectHasOwnMethodAdapter (jit: JitCompiler) : int64 =
+    let objGetPropFlagsAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_prop_flags"
+    let undefinedValue = int64 Js.Value.Tagged.jsUndefined
+    let missingFlags = int64 (Js.Value.Tagged.mkSmi -1)
+    let falseValue = int64 Js.Value.Tagged.jsFalse
+    let trueValue = int64 Js.Value.Tagged.jsTrue
+
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    let loadUserArgOrUndefined index disp targetReg =
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+        buf.Emit(X64.subImm32 Reg.RCX 1)
+        buf.Emit(X64.cmpImm32 Reg.RCX index)
+        let hasArgPos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+        buf.Emit(X64.movImm64 targetReg (uint64 undefinedValue))
+        let doneJmpPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let hasArgTarget = buf.Position
+        buf.PatchInt32(hasArgPos + 2, hasArgTarget - (hasArgPos + 6))
+        buf.Emit(movRegMemDisp8 targetReg Reg.RBX disp)
+        let doneTarget = buf.Position
+        buf.PatchInt32(doneJmpPos + 1, doneTarget - (doneJmpPos + 5))
+
+    loadUserArgOrUndefined 0 40y Reg.RDI
+    loadUserArgOrUndefined 1 48y Reg.RSI
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf objGetPropFlagsAddr 16
+    buf.Emit(X64.cmpImm32 Reg.RAX (int missingFlags))
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 falseValue))
+    let falsePatch = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 trueValue))
+    let donePos = buf.Position
+    patchRel32At buf (falsePatch + 2) donePos
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsObjectFromEntriesMethodAdapter (jit: JitCompiler) : int64 =
+    let objCreateDefaultAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_create_default"
+    let arrLenAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi"
+    let arrGetAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_get"
+    let objSetByValAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_set_by_val"
+    let normalizeAddr = Js.Runtime.BuiltinRegistry.getAddress "normalize_heap_value"
+    let undefinedValue = int64 Js.Value.Tagged.jsUndefined
+    let zeroSmi = int64 (Js.Value.Tagged.mkSmi 0)
+    let oneSmi = int64 (Js.Value.Tagged.mkSmi 1)
+
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.subImm32 Reg.RSP 48)                // -8 obj, -16 iterable, -24 len, -32 idx, -40 entry
+
+    let loadUserArgOrUndefined index disp targetReg =
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+        buf.Emit(X64.subImm32 Reg.RCX 1)
+        buf.Emit(X64.cmpImm32 Reg.RCX index)
+        let hasArgPos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+        buf.Emit(X64.movImm64 targetReg (uint64 undefinedValue))
+        let doneJmpPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let hasArgTarget = buf.Position
+        buf.PatchInt32(hasArgPos + 2, hasArgTarget - (hasArgPos + 6))
+        buf.Emit(movRegMemDisp8 targetReg Reg.RBX disp)
+        let doneTarget = buf.Position
+        buf.PatchInt32(doneJmpPos + 1, doneTarget - (doneJmpPos + 5))
+
+    loadUserArgOrUndefined 0 40y Reg.RAX
+    buf.Emit(movMemDisp8Reg Reg.R15 -16y Reg.RAX)
+
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(X64.push Reg.RAX)
+    emitAdapterRawCall buf objCreateDefaultAddr 8
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.RAX)
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R15 -16y)
+    buf.Emit(X64.push Reg.RAX)
+    emitAdapterRawCall buf arrLenAddr 8
+    buf.Emit(movMemDisp8Reg Reg.R15 -24y Reg.RAX)
+
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 zeroSmi))
+    buf.Emit(movMemDisp8Reg Reg.R15 -32y Reg.RAX)
+
+    let loopPos = buf.Position
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.R15 -32y)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R15 -24y)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.R8)
+    buf.Emit(X64.jleRel32 0)
+    let jleDonePatch = buf.Position - 4
+
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R15 -32y)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R15 -16y)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf arrGetAddr 16
+    buf.Emit(movMemDisp8Reg Reg.R15 -40y Reg.RAX)
+
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 zeroSmi))
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R15 -40y)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf arrGetAddr 16
+    buf.Emit(movMemDisp8Reg Reg.R15 -48y Reg.RAX)
+
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 oneSmi))
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R15 -40y)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf arrGetAddr 16
+
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R15 -48y)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R15 -8y)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitAdapterRawCall buf objSetByValAddr 24
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R15 -8y)
+    buf.Emit(X64.push Reg.RAX)
+    emitAdapterRawCall buf normalizeAddr 8
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.RAX)
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R15 -32y)
+    buf.Emit(X64.addImm32 Reg.RAX 8)
+    buf.Emit(movMemDisp8Reg Reg.R15 -32y Reg.RAX)
+    buf.Emit(X64.jmpRel32 0)
+    let jmpLoopPatch = buf.Position - 4
+    patchRel32At buf jmpLoopPatch loopPos
+
+    let donePos = buf.Position
+    patchRel32At buf jleDonePatch donePos
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R15 -8y)
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6304,7 +7924,8 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // argCount at frame+24
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // raw argCount at frame+24 includes closure/env
+    buf.Emit(X64.subImm32 Reg.RCX 1)                 // user arg count
 
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArg0Pos = buf.Position
@@ -6343,12 +7964,14 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.PatchInt32(jmpArg2ReadyPos + 1, arg2ReadyPos - (jmpArg2ReadyPos + 5))
 
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBX 16y)     // thisArg at frame+16
+    buf.Emit(X64.push Reg.RBX)                       // alignment padding
     buf.Emit(X64.push Reg.R8)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
@@ -6359,10 +7982,10 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
-    buf.Emit(X64.push Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
 
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // raw argCount incl closure
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
@@ -6385,14 +8008,18 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
 
     buf.Emit(X64.movRegReg Reg.R13 Reg.RCX)          // limit = rawCount - 1
     buf.Emit(X64.subImm32 Reg.R13 1)
-    buf.Emit(X64.movImm64 Reg.R12 1UL)               // source index starts at 1
+    buf.Emit(movMemDisp8Reg Reg.R15 -16y Reg.R13)
+    buf.Emit(X64.movImm64 Reg.R10 1UL)               // source index starts at 1
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.R10)
 
     let loopPos = buf.Position
-    buf.Emit(X64.cmpRegReg Reg.R12 Reg.R13)
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.R15 -8y)
+    buf.Emit(movRegMemDisp8 Reg.R11 Reg.R15 -16y)
+    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
     let jgeDoneLoopPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // jge .done
 
-    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R12 8)
+    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R10 8)
     buf.Emit(X64.addImm32 Reg.RDI 40)
     buf.Emit(movRegMem Reg.RDX Reg.RDI)              // source = arg[index]
 
@@ -6407,13 +8034,16 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.R11 (uint64 builtinAddr))
     buf.Emit(X64.callReg Reg.R11)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.addImm32 Reg.RSP 16)
 
     let skipPos = buf.Position
     buf.PatchInt32(jeSkipUndefinedPos + 2, skipPos - (jeSkipUndefinedPos + 6))
     buf.PatchInt32(jeSkipNullPos + 2, skipPos - (jeSkipNullPos + 6))
 
-    buf.Emit(X64.addImm32 Reg.R12 1)
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.R15 -8y)
+    buf.Emit(X64.addImm32 Reg.R10 1)
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.R10)
     buf.Emit(X64.jmpRel32 (loopPos - (buf.Position + 5)))
 
     let donePos = buf.Position
@@ -6424,7 +8054,69 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let compileJsMethodBuiltinVarargsPushAdapter (jit: JitCompiler) (pushAddr: int64) (lenAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
+
+    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RBX 16y)     // R13 = thisArg
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // RCX = raw argCount incl closure
+    buf.Emit(movMemDisp8Reg Reg.R15 -16y Reg.RCX)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    let jgHasArgsPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_args
+
+    // push() with no user args returns current length.
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 lenAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
+    let jmpDoneNoArgsPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let hasArgsPos = buf.Position
+    buf.PatchInt32(jgHasArgsPos + 2, hasArgsPos - (jgHasArgsPos + 6))
+    buf.Emit(X64.movImm64 Reg.R10 1UL)               // first user arg index
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.R10)
+
+    let loopPos = buf.Position
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.R15 -8y)
+    buf.Emit(movRegMemDisp8 Reg.R11 Reg.R15 -16y)
+    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
+    let jgeDoneLoopPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // jge .done
+
+    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R10 8)
+    buf.Emit(X64.addImm32 Reg.RDI 24)                // slot base 32 = 24 + 8*1
+    buf.Emit(movRegMem Reg.RDX Reg.RDI)              // RDX = current arg
+
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 pushAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.R15 -8y)
+    buf.Emit(X64.addImm32 Reg.R10 1)
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.R10)
+    buf.Emit(X64.jmpRel32 (loopPos - (buf.Position + 5)))
+
+    let donePos = buf.Position
+    buf.PatchInt32(jgeDoneLoopPos + 2, donePos - (jgeDoneLoopPos + 6))
+    buf.PatchInt32(jmpDoneNoArgsPos + 1, donePos - (jmpDoneNoArgsPos + 5))
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R13)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
     int64 (jit.WriteCode(buf.ToArray()))
@@ -6439,21 +8131,23 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
 
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = method frame ptr
-    buf.Emit(X64.push Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
 
     // Allocate an empty result array.
     buf.Emit(X64.movImm64 Reg.RAX 0UL)
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 arrAllocAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movRegReg Reg.R13 Reg.RAX)          // R13 = result array
 
-    // raw argCount at frame+24 includes closure/env. User args start at index 1.
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    // raw argCount at frame+32 includes closure/env. User args start at index 1.
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 32y)
+    buf.Emit(movMemDisp8Reg Reg.R15 -16y Reg.RCX)
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     let jgHasArgsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |]) // jg .has_args
@@ -6462,24 +8156,30 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
 
     let hasArgsPos = buf.Position
     buf.PatchInt32(jgHasArgsPos + 2, hasArgsPos - (jgHasArgsPos + 6))
-    buf.Emit(X64.movImm64 Reg.R12 1UL)               // current user arg index
+    buf.Emit(X64.movImm64 Reg.R10 1UL)               // current user arg index
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.R10)
 
     let loopPos = buf.Position
-    buf.Emit(X64.cmpRegReg Reg.R12 Reg.RCX)
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.R15 -8y)
+    buf.Emit(movRegMemDisp8 Reg.R11 Reg.R15 -16y)
+    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
     let jgeDoneLoopPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // jge .done
 
-    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R12 8)
-    buf.Emit(X64.addImm32 Reg.RDI 32)                // arg slot base 40 = 32 + 8*1
+    buf.Emit(leaRegSib Reg.RDI Reg.RBX Reg.R10 8)
+    buf.Emit(X64.addImm32 Reg.RDI 40)                // arg slot base 48 = 40 + 8*1
     buf.Emit(movRegMem Reg.RDX Reg.RDI)              // RDX = current arg
 
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
     buf.Emit(X64.callReg Reg.RAX)
+    emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.addImm32 Reg.RSP 16)
 
-    buf.Emit(X64.addImm32 Reg.R12 1)
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.R15 -8y)
+    buf.Emit(X64.addImm32 Reg.R10 1)
+    buf.Emit(movMemDisp8Reg Reg.R15 -8y Reg.R10)
     buf.Emit(X64.jmpRel32 (loopPos - (buf.Position + 5)))
 
     let donePos = buf.Position
@@ -6490,7 +8190,6 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
 
@@ -6526,7 +8225,7 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         // captures: fn, boundThis, boundArgsArray
         buf.Emit(movReg32MemDisp8 Reg.R12 Reg.RAX 16y)  // R12 = fn bits
         buf.Emit(movReg32MemDisp8 Reg.R13 Reg.RAX 20y)  // R13 = bound this
-        buf.Emit(movReg32MemDisp8 Reg.RDX Reg.RAX 24y)  // RDX = bound args array
+        buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RAX 24y)  // RBX = bound args array
 
         // result = arr_alloc(0)
         buf.Emit(X64.movImm64 Reg.RAX 0UL)
@@ -6537,15 +8236,15 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)         // R15 = result array bits
 
         // Copy bound args array into result if it is a valid array.
-        buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
         buf.Emit(andImm32 Reg.RAX 7)
         buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
         let jnzSkipBoundArgsPos = buf.Position
         buf.Emit(X64.jneRel32 0)
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.testRegReg Reg.RBX Reg.RBX)
         let jzSkipBoundArgsPos = buf.Position
         buf.Emit(X64.jeRel32 0)
-        buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
         buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
         buf.Emit([| 0x80uy; 0x38uy; 0x07uy |])          // .bound_fwd_check
         buf.Emit([| 0x75uy; 0x08uy |])                  // jne .bound_not_fwd
@@ -6575,6 +8274,7 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
         buf.Emit(X64.callReg Reg.RAX)
         buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R8 1)
         buf.Emit(X64.jmpRel32 (boundLoopPos - (buf.Position + 5)))
         let boundDonePos = buf.Position
@@ -6607,6 +8307,7 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(X64.movImm64 Reg.RAX (uint64 methodArrPushAddr))
         buf.Emit(X64.callReg Reg.RAX)
         buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R8 1)
         buf.Emit(X64.jmpRel32 (userLoopPos - (buf.Position + 5)))
         let userDonePos = buf.Position
@@ -6637,6 +8338,35 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         boundCallInvokerCode <- Some codeAddr
         boundCallInvokerFuncIdxSmi <- Some smi
         smi
+
+let createBoundFunctionValue
+    (jit: JitCompiler)
+    (fnBits: int64)
+    (boundThisBits: int64)
+    (boundArgsArrayBits: int64)
+    : int64 =
+    let rootStart =
+        Js.Runtime.NetRuntime.pushTemporaryRoots [| fnBits; boundThisBits; boundArgsArrayBits |]
+    try
+        let boundFuncIdxSmi = ensureBoundCallInvoker jit
+        let heap = Js.Runtime.Heap.get()
+        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+        if jitAllocPtr > 0L then
+            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
+        let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 3
+        let ptr = heap.AllocRaw(32)
+        Marshal.WriteInt32(ptr, int32 (3L ||| (0x42L <<< 8) ||| (6L <<< 16)))
+        Marshal.WriteInt32(ptr + 4n, boundFuncIdxSmi)
+        Marshal.WriteInt32(ptr + 8n, 1)
+        Marshal.WriteInt32(ptr + 12n, int32 Js.Value.Tagged.jsUndefined)
+        Marshal.WriteInt32(ptr + 16n, int32 rooted.[0])
+        Marshal.WriteInt32(ptr + 20n, int32 rooted.[1])
+        Marshal.WriteInt32(ptr + 24n, int32 rooted.[2])
+        Marshal.WriteInt32(ptr + 28n, 0)
+        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
+        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+    finally
+        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
 
 let compileJsBindAdapter (jit: JitCompiler) : int64 =
     let arrAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
@@ -6732,6 +8462,12 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
 let private compileFnApply (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    let allowTransientNonCallable =
+        System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
+    let diagBadFnSentinel =
+        System.Environment.GetEnvironmentVariable("JS_FN_APPLY_BADFN_SENTINEL") = "1"
+    let diagOkSentinel =
+        System.Environment.GetEnvironmentVariable("JS_FN_APPLY_OK_SENTINEL") = "1"
     // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
     // R12=allocPtr, R14=heapBase+context (callee-saved, pinned)
 
@@ -6744,17 +8480,24 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)    // RBX = fn (closure, heap offset)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)    // RCX = thisArg
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 32y)    // RDX = argsArray
+    buf.Emit(X64.truncate32 Reg.RBX)
+    buf.Emit(X64.truncate32 Reg.RCX)
+    buf.Emit(X64.truncate32 Reg.RDX)
 
     // Validate fn looks like a heap-relative closure offset before dereference.
     // fn_apply can be reached from dynamic IC/accessor paths with non-callables.
+    let badFnJumps = ResizeArray<int * int>()
+
     buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
     buf.Emit(andImm32 Reg.RAX 7)                     // require tag=0 (heap offset)
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzBadFnPos = buf.Position
     buf.Emit(X64.jneRel32 0)                         // JNE .bad_fn (patch later)
+    badFnJumps.Add(jnzBadFnPos, 771)
     buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)        // require offset < heap guard max
     let jgeBadFnPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // JGE .bad_fn (patch later)
+    badFnJumps.Add(jgeBadFnPos, 772)
 
     // Extract function pointer from closure via function table
     // fn is a heap offset with tag=000. absolute = R14 + fn
@@ -6767,20 +8510,28 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.cmpRegReg Reg.RSI Reg.R14)
     let jbBadFnAbsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]) // JB .bad_fn
+    badFnJumps.Add(jbBadFnAbsPos, 773)
     buf.Emit(X64.movRegReg Reg.R10 Reg.RSI)
     buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
     let jaBadFnAbsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x87uy; 0uy; 0uy; 0uy; 0uy |]) // JA .bad_fn
-    // Do not chase forwarded closures here. If fn_apply receives a from-space closure,
-    // the caller/root sync is already stale and the safe fallback is a JS-visible TypeError.
+    badFnJumps.Add(jaBadFnAbsPos, 774)
     buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])            // cmp byte ptr [rsi], 7
-    let jeBadFnForwardedPos = buf.Position
+    let jneNotForwardedPos = buf.Position
+    buf.Emit(X64.jneRel32 0)                           // JNE .not_forwarded
+    buf.Emit([| 0x48uy; 0x63uy; 0x5Euy; 0x04uy |])     // movsxd rbx, [rsi+4]
+    buf.Emit(X64.testRegReg Reg.RBX Reg.RBX)
+    let jzBadFnForwardedPos = buf.Position
     buf.Emit(X64.jeRel32 0)                            // JE .bad_fn
-    // Ensure closure heap tag is Function (3) after forwarding resolution.
-    buf.Emit([| 0x80uy; 0x3Euy; 0x03uy |])            // cmp byte ptr [rsi], 3
-    let jneBadFnTagPos = buf.Position
-    buf.Emit(X64.jneRel32 0)                           // JNE .bad_fn (patch later)
+    badFnJumps.Add(jzBadFnForwardedPos, 775)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    let notForwardedPos = buf.Position
+    buf.PatchInt32(jneNotForwardedPos + 2, notForwardedPos - (jneNotForwardedPos + 6))
+    // Accessor trampolines already follow forwarding chains and then trust the
+    // funcId slot. Keep fn_apply consistent: non-callables are rejected by the
+    // funcId/code-pointer checks below.
     // Read funcId slot at offset 4 and require a Smi tag. Some shared-runtime
     // function-shaped objects use a different payload here; treating them as a
     // normal closure would silently misdispatch through FuncTable index 0.
@@ -6789,6 +8540,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.cmpImm32 Reg.RAX 1)
     let jneBadFnFuncIdxPos = buf.Position
     buf.Emit(X64.jneRel32 0)                         // JNE .bad_fn
+    badFnJumps.Add(jneBadFnFuncIdxPos, 778)
     // Read 32-bit Smi funcId at offset 4, sign-extend to 64-bit
     // MOVSXD RSI, [RSI+4]: REX.W 63 /r with mod=01 disp8
     buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])   // movsxd rsi, [rsi+4]
@@ -6801,6 +8553,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.testRegReg Reg.RSI Reg.RSI)
     let jzBadFnCodePtrPos = buf.Position
     buf.Emit(X64.jeRel32 0)                            // JE .bad_fn (patch later)
+    badFnJumps.Add(jzBadFnCodePtrPos, 779)
 
     // Check if argsArray is a valid heap pointer (tag=0, non-null)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
@@ -6911,14 +8664,19 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RCX)
 
     // Call the function
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    if diagOkSentinel then
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 555)))
 
     // Restore RSP (undo all dynamic pushes)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 8)
 
-    // Sync R12 (allocPtr) to context so callers that reload from context see updated value
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    // A JS callee may publish a newer allocPtr into context while restoring the caller's
+    // callee-saved R12 on return. Refresh from context here instead of writing caller R12 back.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
     // Epilogue
     let epiloguePos = buf.Position
@@ -6956,42 +8714,63 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.movImm64 Reg.RAX 1UL)               // argCount = 1
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)                       // thisArg
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    if diagOkSentinel then
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 555)))
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 8)
-    // Sync R12 (allocPtr) to context
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    // See main call path above: refresh caller R12 from the authoritative context value.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     // Jump to epilogue
     let jmpEpilogueOffset = epiloguePos - (buf.Position + 2)
     buf.Emit(X64.jmpRel8 (int8 jmpEpilogueOffset))
 
-    // .bad_fn: non-callable/invalid fn input -> throw TypeError
-    let badFnPos = buf.Position
-    buf.PatchInt32(jnzBadFnPos + 2, badFnPos - (jnzBadFnPos + 6))
-    buf.PatchInt32(jgeBadFnPos + 2, badFnPos - (jgeBadFnPos + 6))
-    buf.PatchInt32(jeBadFnForwardedPos + 2, badFnPos - (jeBadFnForwardedPos + 6))
-    buf.PatchInt32(jbBadFnAbsPos + 2, badFnPos - (jbBadFnAbsPos + 6))
-    buf.PatchInt32(jaBadFnAbsPos + 2, badFnPos - (jaBadFnAbsPos + 6))
-    buf.PatchInt32(jneBadFnTagPos + 2, badFnPos - (jneBadFnTagPos + 6))
-    buf.PatchInt32(jneBadFnFuncIdxPos + 2, badFnPos - (jneBadFnFuncIdxPos + 6))
-    buf.PatchInt32(jzBadFnCodePtrPos + 2, badFnPos - (jzBadFnCodePtrPos + 6))
-    // Call typeErrorThrow trampoline with the non-callable value on the stack.
-    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
-    if teAddr <> 0L then
-        let diagReasonAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)
-        let diagAuxAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)
-        buf.Emit(X64.movImm64 Reg.RDX diagReasonAddr)
+    // .bad_fn: non-callable/invalid fn input.
+    // Baseline-v2 YouTube bring-up tolerated some transient bootstrap-time
+    // non-callable values here by collapsing them to undefined rather than
+    // aborting immediately. Keep that behavior on the v3 path so the page can
+    // advance to the later real frontier.
+    let badFnDefaultPos = buf.Position
+    if diagBadFnSentinel then
+        for (patchPos, sentinel) in badFnJumps do
+            let labelPos = buf.Position
+            buf.PatchInt32(patchPos + 2, labelPos - (patchPos + 6))
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi sentinel)))
+            buf.Emit(X64.pop Reg.RBX)
+            buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+            buf.Emit(X64.pop Reg.RBP)
+            buf.Emit(X64.ret ())
+    else
+        buf.PatchInt32(jnzBadFnPos + 2, badFnDefaultPos - (jnzBadFnPos + 6))
+        buf.PatchInt32(jgeBadFnPos + 2, badFnDefaultPos - (jgeBadFnPos + 6))
+        buf.PatchInt32(jzBadFnForwardedPos + 2, badFnDefaultPos - (jzBadFnForwardedPos + 6))
+        buf.PatchInt32(jbBadFnAbsPos + 2, badFnDefaultPos - (jbBadFnAbsPos + 6))
+        buf.PatchInt32(jaBadFnAbsPos + 2, badFnDefaultPos - (jaBadFnAbsPos + 6))
+        buf.PatchInt32(jneBadFnFuncIdxPos + 2, badFnDefaultPos - (jneBadFnFuncIdxPos + 6))
+        buf.PatchInt32(jzBadFnCodePtrPos + 2, badFnDefaultPos - (jzBadFnCodePtrPos + 6))
+    if not diagBadFnSentinel && allowTransientNonCallable then
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    elif not diagBadFnSentinel then
+        // Call typeErrorThrow trampoline with the non-callable value on the stack.
+        let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+        if teAddr <> 0L then
+            let diagReasonAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)
+            let diagAuxAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)
+            buf.Emit(X64.movImm64 Reg.RDX diagReasonAddr)
+            buf.Emit(X64.movImm64 Reg.RAX 3UL)
+            buf.Emit(movMemReg Reg.RDX Reg.RAX)
+            buf.Emit(X64.movImm64 Reg.RDX diagAuxAddr)
+            buf.Emit(movMemReg Reg.RDX Reg.RBX)
+            buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
+            buf.Emit(X64.callReg Reg.RAX)
+            buf.Emit(X64.addImm32 Reg.RSP 8)
         buf.Emit(X64.movImm64 Reg.RAX 3UL)
-        buf.Emit(movMemReg Reg.RDX Reg.RAX)
-        buf.Emit(X64.movImm64 Reg.RDX diagAuxAddr)
-        buf.Emit(movMemReg Reg.RDX Reg.RBX)
-        buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
-        buf.Emit(X64.callReg Reg.RAX)
-        buf.Emit(X64.addImm32 Reg.RSP 8)
-    buf.Emit(X64.movImm64 Reg.RAX 3UL)
-    let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
-    buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
+    if not diagBadFnSentinel then
+        let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
+        buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
 
     let code = buf.ToArray()
     let addr = jit.WriteCode(code)
@@ -7205,6 +8984,7 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
 /// Also handles proxy GET: if ProxyTarget != 0, calls getTrap(target, propKey, receiver) via fn_apply
 let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
+    let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
     let ctxSize = ContextSize
     let getterFnOff = int ContextOffsets.AccessorGetterFn
     let getterThisOff = int ContextOffsets.AccessorThisObj
@@ -7269,15 +9049,32 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movImm64 Reg.RAX 0UL)
     buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
 
-    // Six pushes keeps the stack aligned for the callee.
-    buf.Emit(X64.push Reg.RDX)                               // arg3: receiver
-    buf.Emit(X64.push Reg.R9)                                // arg2: propKey
-    buf.Emit(X64.push Reg.R8)                                // arg1: target
-    buf.Emit(X64.push Reg.RBX)                               // closure
-    buf.Emit(X64.movImm64 Reg.RAX 4UL)                       // argCount = closure + 3 args
-    buf.Emit(X64.push Reg.RAX)
+    // Build args array [target, propKey, receiver] and dispatch through fn_apply.
+    // That keeps proxy traps on the same call path as ordinary JS calls.
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RDX)                  // save receiver
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)                  // RAX = array absolute addr
+    let arrHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
+    buf.Emit(X64.movImm32 Reg.RDX (uint32 arrHeader))
+    buf.Emit(movMemReg32 Reg.RAX Reg.RDX)
+    buf.Emit(X64.movImm32 Reg.RDX 0u)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RDX)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.R8)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 12y Reg.R9)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 16y Reg.R10)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(subRegReg Reg.RDX Reg.R14)                      // RDX = args array heap offset
+    buf.Emit(X64.addImm32 Reg.R12 24)
+    buf.Emit(movMemDisp32Reg Reg.R14 (allocPtrOff - ctxSize) Reg.R12)
+    buf.Emit(X64.push Reg.RAX)                               // alignment pad
+    buf.Emit(X64.push Reg.RDX)                               // argsArray
     buf.Emit(X64.push Reg.RCX)                               // thisArg = handler
-    buf.Emit(callReg Reg.RSI)
+    buf.Emit(X64.push Reg.RBX)                               // fn = getTrap
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 (allocPtrOff - ctxSize))
     let jmpToReturnPos = buf.Position
     buf.Emit(X64.jmpRel32 0)  // JMP .getter_return (patch later)
 
@@ -7383,6 +9180,9 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
 /// Cached delegate for calling microtask closures from managed code
 let mutable private microtaskCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedFnApplyCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedClosureCaller0Delegate: CompiledFuncWithHeap option = None
+let mutable private managedClosureCaller1Delegate: CompiledFuncWithHeap option = None
+let mutable private managedClosureCaller2Delegate: CompiledFuncWithHeap option = None
 let mutable private managedMethodArrPushCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedMethodArrPopCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedMethodArrShiftCallerDelegate: CompiledFuncWithHeap option = None
@@ -7393,6 +9193,7 @@ let mutable private managedObjSetPropCallerDelegate: CompiledFuncWithHeap option
 let mutable private managedObjSetByValCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrAllocCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrGetCallerDelegate: CompiledFuncWithHeap option = None
+let mutable private managedArrSetCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedArrLenCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private managedInvokeAccessorGetterDelegate: CompiledFuncWithHeap option = None
 
@@ -7406,6 +9207,7 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     // Prologue — match the main entry exactly
     buf.Emit(X64.push Reg.RBP)
     buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.push Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.R14)
@@ -7487,6 +9289,7 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.R14)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
@@ -7497,6 +9300,104 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     printfn "  compiled call_microtask (%d bytes) @ 0x%X" code.Length funcAddr
     // Cache the delegate
     microtaskCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let private compileManagedClosureCaller (jit: JitCompiler) (arity: int) : int64 =
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+    let fnDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let thisDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let arg0Disp = int ContextOffsets.AccessorSetterValue - ctxSize
+    let arg1Disp = int ContextOffsets.AccessorSetterFn - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)
+    if arity >= 1 then buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 arg0Disp)
+    if arity >= 2 then buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arg1Disp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzSkipPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)
+    let jgeSkipPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
+
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])
+    buf.Emit([| 0x75uy; 0x0Buy |])
+    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    buf.Emit([| 0xEBuy; 0xF0uy |])
+    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])
+    buf.Emit(andImm32 Reg.RSI -8)
+    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
+    buf.Emit(movRegMem Reg.RSI Reg.RSI)
+
+    let pushBytes = (arity + 3) * 8
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RAX pushBytes)
+    buf.Emit(andImm32 Reg.RAX 0xF)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzPadPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.push Reg.RAX)
+    let noPadPos = buf.Position
+    buf.PatchInt32(jzPadPos + 2, noPadPos - (jzPadPos + 6))
+
+    if arity >= 2 then buf.Emit(X64.push Reg.R8)
+    if arity >= 1 then buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (arity + 1)))
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(callReg Reg.RSI)
+    buf.Emit(X64.truncate32 Reg.RAX)
+
+    let skipPos = buf.Position
+    buf.PatchInt32(jnzSkipPos + 2, skipPos - (jnzSkipPos + 6))
+    buf.PatchInt32(jgeSkipPos + 2, skipPos - (jgeSkipPos + 6))
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    let del = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr)
+    match arity with
+    | 0 -> managedClosureCaller0Delegate <- Some del
+    | 1 -> managedClosureCaller1Delegate <- Some del
+    | 2 -> managedClosureCaller2Delegate <- Some del
+    | _ -> failwithf "Unsupported managed closure caller arity: %d" arity
+    printfn "  compiled managed_closure_caller$arity=%d (%d bytes) @ 0x%X" arity code.Length funcAddr
     funcAddr
 
 /// Managed-callable helper that reads fn/thisArg/argsArray from context and invokes fn_apply.
@@ -7541,7 +9442,9 @@ let private compileManagedFnApplyCaller (jit: JitCompiler) : int64 =
     // The downstream JS call path is not a safe place to depend on R15 preservation.
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 40)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+    // fn_apply may refresh the authoritative allocPtr in context while preserving
+    // the caller's callee-saved R12. Reload it here instead of writing stale R12 back.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
 
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R14)
@@ -7631,6 +9534,115 @@ let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64)
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArgs
 
+let private createManagedArrayValue (items: int64 array) : int64 =
+    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots items
+    try
+        let heap = Js.Runtime.Heap.get()
+        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+        if jitAllocPtr > 0L then
+            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
+        let rootedItems = Js.Runtime.NetRuntime.readTemporaryRoots rootStart items.Length
+        let ptr = heap.AllocRaw(8 + items.Length * 4)
+        Marshal.WriteInt32(ptr, int32 (4L ||| (0x42L <<< 8) ||| (int64 items.Length <<< 16)))
+        Marshal.WriteInt32(ptr + 4n, 0)
+        for i = 0 to rootedItems.Length - 1 do
+            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
+        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
+        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+    finally
+        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+
+let createManagedBoundFunctionValue
+    (jit: JitCompiler)
+    (fnBits: int64)
+    (boundThisBits: int64)
+    (boundArgs: int64 array)
+    : int64 =
+    let capturedFn = Js.Runtime.NetRuntime.normalizeForwardedHeapValue fnBits
+    let capturedThis = Js.Runtime.NetRuntime.normalizeForwardedHeapValue boundThisBits
+    let capturedArgs = boundArgs |> Array.map Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    let codeAddr =
+        registerJsCallTrampoline jit "bound" (fun frame ->
+            let incomingCount = int (MethodFrame.argCount frame)
+            let callArgs = Array.zeroCreate<int64> (capturedArgs.Length + incomingCount)
+            Array.Copy(capturedArgs, callArgs, capturedArgs.Length)
+            for i = 0 to incomingCount - 1 do
+                callArgs.[capturedArgs.Length + i] <- MethodFrame.arg frame i
+            let argsArrayBits = createManagedArrayValue callArgs
+            invokeFnApplyManaged jit capturedFn capturedThis argsArrayBits)
+    let funcIdx = Js.Runtime.FuncTable.register codeAddr
+    let heap = Js.Runtime.Heap.get()
+    let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+    if jitAllocPtr > 0L then
+        heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
+    let ptr = heap.AllocRaw(16)
+    Marshal.WriteInt32(ptr, int32 (3L ||| (0x42L <<< 8) ||| (3L <<< 16)))
+    Marshal.WriteInt32(ptr + 4n, (funcIdx <<< 3) ||| 1)
+    Marshal.WriteInt32(ptr + 8n, int32 Js.Value.Tagged.jsUndefined)
+    Marshal.WriteInt32(ptr + 12n, 0)
+    Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
+    int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+
+let invokeClosureCallManaged0 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) : int64 =
+    let caller =
+        match managedClosureCaller0Delegate with
+        | Some d -> d
+        | None ->
+            compileManagedClosureCaller jit 0 |> ignore
+            managedClosureCaller0Delegate.Value
+    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
+
+let invokeClosureCallManaged1 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (arg0Bits: int64) : int64 =
+    let caller =
+        match managedClosureCaller1Delegate with
+        | Some d -> d
+        | None ->
+            compileManagedClosureCaller jit 1 |> ignore
+            managedClosureCaller1Delegate.Value
+    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let savedArg0 = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) arg0Bits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArg0
+
+let invokeClosureCallManaged2 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (arg0Bits: int64) (arg1Bits: int64) : int64 =
+    let caller =
+        match managedClosureCaller2Delegate with
+        | Some d -> d
+        | None ->
+            compileManagedClosureCaller jit 2 |> ignore
+            managedClosureCaller2Delegate.Value
+    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let savedArg0 = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    let savedArg1 = readCtx64 (int ContextOffsets.AccessorSetterFn)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) arg0Bits
+        writeCtx64 (int ContextOffsets.AccessorSetterFn) arg1Bits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArg0
+        writeCtx64 (int ContextOffsets.AccessorSetterFn) savedArg1
+
 let invokeAccessorGetterManaged (jit: JitCompiler) : int64 =
     let caller =
         match managedInvokeAccessorGetterDelegate with
@@ -7642,6 +9654,10 @@ let invokeAccessorGetterManaged (jit: JitCompiler) : int64 =
             managedInvokeAccessorGetterDelegate <- Some d
             d
     caller.Invoke(contextPtr)
+
+do invokeAccessorGetterManagedRef <- Some invokeAccessorGetterManaged
+do invokeClosureCallManaged0Ref <- Some invokeClosureCallManaged0
+do invokeFnApplyManagedRef <- Some invokeFnApplyManaged
 
 let invokeBridgeAddClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
     domAddClassCallback handleBits classBits
@@ -7711,7 +9727,7 @@ let private compileManagedMethodArrPushCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.callReg Reg.RAX)
 
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
 
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R14)
@@ -7744,6 +9760,8 @@ let invokeMethodArrPushManaged (jit: JitCompiler) (arrBits: int64) (valueBits: i
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedValue
 
+do invokeMethodArrPushManagedRef <- Some invokeMethodArrPushManaged
+
 /// Managed-callable helper that reads arr from context and invokes method_arr_pop.
 let private compileManagedMethodArrPopCaller (jit: JitCompiler) : int64 =
     let popAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_pop"
@@ -7772,7 +9790,7 @@ let private compileManagedMethodArrPopCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.callReg Reg.RAX)
 
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
 
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R14)
@@ -7830,7 +9848,7 @@ let private compileManagedMethodArrShiftCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.callReg Reg.RAX)
 
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
 
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R14)
@@ -8252,6 +10270,8 @@ let invokeObjSetByValManaged (jit: JitCompiler) (objBits: int64) (keyBits: int64
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedKey
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
 
+do invokeObjSetByValManagedRef <- Some invokeObjSetByValManaged
+
 let private compileManagedArrAllocCaller (jit: JitCompiler) : int64 =
     let allocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
     let buf = CodeBuffer()
@@ -8311,7 +10331,10 @@ let invokeArrAllocManaged (jit: JitCompiler) (length: int) : int64 =
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedLen
 
 let private compileManagedArrGetCaller (jit: JitCompiler) : int64 =
-    let getAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_get"
+    let getAddr =
+        match rawArrGetBuiltinAddr with
+        | Some addr -> addr
+        | None -> Js.Runtime.BuiltinRegistry.getAddress "arr_get"
     let buf = CodeBuffer()
     let ctxSize = ContextSize
 
@@ -8372,9 +10395,88 @@ let invokeArrGetManaged (jit: JitCompiler) (arrBits: int64) (index: int) : int64
     finally
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedIdx
+do invokeArrGetManagedRef <- Some invokeArrGetManaged
+do invokeArrAllocManagedRef <- Some invokeArrAllocManaged
+
+let private compileManagedArrSetCaller (jit: JitCompiler) : int64 =
+    let setAddr =
+        match rawArrSetBuiltinAddr with
+        | Some addr -> addr
+        | None -> Js.Runtime.BuiltinRegistry.getAddress "arr_set"
+    let buf = CodeBuffer()
+    let ctxSize = ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+
+    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
+    let idxDisp = int ContextOffsets.AccessorThisObj - ctxSize
+    let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
+    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
+
+    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 idxDisp)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
+
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
+
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    managedArrSetCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
+    funcAddr
+
+let invokeArrSetManaged (jit: JitCompiler) (arrBits: int64) (index: int) (valueBits: int64) : int64 =
+    let caller =
+        match managedArrSetCallerDelegate with
+        | Some d -> d
+        | None ->
+            compileManagedArrSetCaller jit |> ignore
+            managedArrSetCallerDelegate.Value
+    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
+    let savedIdx = readCtx64 (int ContextOffsets.AccessorThisObj)
+    let savedValue = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    let idxBits = int64 (Js.Value.Tagged.mkSmi index)
+    try
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
+        writeCtx64 (int ContextOffsets.AccessorThisObj) idxBits
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) valueBits
+        caller.Invoke(contextPtr)
+    finally
+        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
+        writeCtx64 (int ContextOffsets.AccessorThisObj) savedIdx
+        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
+do invokeArrSetManagedRef <- Some invokeArrSetManaged
 
 let private compileManagedArrLenCaller (jit: JitCompiler) : int64 =
-    let lengthAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi"
+    let lengthAddr =
+        match rawArrLenBuiltinAddr with
+        | Some addr -> addr
+        | None -> Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi"
     let buf = CodeBuffer()
     let ctxSize = ContextSize
 
@@ -8489,30 +10591,40 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetFunctionByNameBuiltin ctxAddr) 2 |> ignore
     let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
     compileSingleBuiltin jit (createObjGetByValBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createJsInBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsInstanceOfBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createLookupPropertyDirectBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createHasOwnPropertyLookupBuiltin ctxAddr) 2 |> ignore
     compileICSlowPath jit ctxAddr |> ignore
     compileSingleBuiltin jit (createObjSetByValBuiltin()) 3 |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr
+    compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objGetByNameAddr objSetPropAddr) 2 |> ignore
     // Compile Object enumeration/assign builtins as one shared batch
-    let enumerationBuiltins = createJsObjectEnumerationBuiltins ctxAddr
+    let enumerationBuiltins = createJsObjectEnumerationBuiltins ctxAddr objGetByNameAddr objSetPropAddr
     compileBatchBuiltins jit [
         for b in enumerationBuiltins do
             yield (b, List.length b.Parameters)
     ]
+    compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjSymbolKeysBuiltin ctxAddr) 1 |> ignore
     let objSetPropFlagsAddr = compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3
     let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
     let descriptorBuiltins =
-        createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropFlagsAddr objGetPropFlagsAddr
+        createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropAddr objSetPropFlagsAddr objGetPropFlagsAddr
     compileBatchBuiltins jit [
         for b in descriptorBuiltins do
             yield (b, List.length b.Parameters)
     ]
     let definePropertyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_define_property"
+    compileSingleBuiltin jit (createJsObjectCreateStaticBuiltin ctxAddr) 2 |> ignore
     let methodArrIndexOfAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf"
     let methodArrIndexOfFromAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf_from"
     compileSingleBuiltin jit (createJsArrayIndexOfBuiltin methodArrIndexOfAddr methodArrIndexOfFromAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayIsArrayBuiltin ()) 2 |> ignore
-    compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 2 |> ignore
+    compileSingleBuiltin jit (createJsArrayIsArrayStaticBuiltin ()) 1 |> ignore
+    compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
@@ -8535,6 +10647,7 @@ let initializeIC (jit: JitCompiler) =
     compileInvokeAccessorGetter jit |> ignore
     compileInvokeAccessorSetter jit |> ignore
     compileMicrotaskCaller jit |> ignore
+    compileManagedFnApplyCaller jit |> ignore
     // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
     let toPrimStrAddr = compileSingleBuiltin jit (createToPrimitiveStringBuiltin ctxAddr) 1
     // Set toPrimStr address in LowCodeGen for JsAdd slow path to call directly
@@ -8800,19 +10913,37 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             writeCtx(int ContextOffsets.MicrotaskQueueTail) 0n
 
         // Call the closure via call_microtask trampoline
-        // Set closure in AccessorGetterFn, thisArg=undefined in AccessorThisObj
+        // Set closure in AccessorGetterFn, thisArg=undefined in AccessorThisObj.
+        // Use the hardened fn_apply managed caller for the actual invocation;
+        // the older direct microtask trampoline duplicated call-frame setup and
+        // diverged from baseline-v3's normal function-call path.
         if callback <> 0L then
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            let emptyArgsPtr = Js.Runtime.Heap.get().AllocRaw(8)
+            Marshal.WriteInt32(emptyArgsPtr, 4 ||| (0x42 <<< 8))
+            Marshal.WriteInt32(emptyArgsPtr + 4n, 0)
+            let emptyArgsBits = int64 (int32 (int64 emptyArgsPtr - int64 Js.Value.Tagged.heapBase))
+            writeCtx(int ContextOffsets.AllocPtr) (Js.Runtime.Heap.get().FreePtr())
             Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorGetterFn), callback)
             Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorThisObj), 5L) // undefined
+            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterValue), emptyArgsBits)
             writeCtx64 (int ContextOffsets.EntryRBP) 0L
-            match microtaskCallerDelegate with
+            match managedFnApplyCallerDelegate with
             | Some caller ->
                 let thread = System.Threading.Thread(
                     (fun () -> caller.Invoke(contextPtr) |> ignore),
                     jitExecutionThreadStackSize)
                 thread.Start()
                 thread.Join()
-            | None -> ()
+            | None ->
+                match microtaskCallerDelegate with
+                | Some caller ->
+                    let thread = System.Threading.Thread(
+                        (fun () -> caller.Invoke(contextPtr) |> ignore),
+                        jitExecutionThreadStackSize)
+                    thread.Start()
+                    thread.Join()
+                | None -> ()
     if microtaskDebugEnabled.Value && iterations > 0 then
         eprintfn "[microtask] drained=%d remainingHead=0x%X" iterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
     if iterations >= maxIterations then

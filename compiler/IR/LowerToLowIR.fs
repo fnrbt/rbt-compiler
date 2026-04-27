@@ -153,6 +153,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LLetJsNewObject(_, _, body) -> containsAppCont contName body
     | LLetFuncAddr(_, _, body) -> containsAppCont contName body
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
+    | LLetAwait(_, _, _, _, resumeBody) -> containsAppCont contName resumeBody
     | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
     | LIf(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
     | LCall(_, _, _, body) -> containsAppCont contName body
@@ -180,6 +181,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countAppCont contName body
+    | LLetAwait(_, _, _, _, resumeBody) -> countAppCont contName resumeBody
     | LLetCont(_, _, _, contBody, body) ->
         countAppCont contName contBody + countAppCont contName body
     | LIf(_, thn, els) ->
@@ -209,6 +211,7 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> scan body
+        | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
         | LIf(_, thn, els) -> scan thn; scan els
         | LTry(body, catches, catchAll) ->
@@ -251,6 +254,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> scan body
+        | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LIf(_, thn, els) -> scan thn; scan els
         | LTry(body, catches, catchAll) ->
             scan body
@@ -338,6 +342,8 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LLetICGet(_, _, _, _, body) | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body) | LClosureCall(_, _, _, body) ->
             work.Push(body)
+        | LLetAwait(_, _, _, _, resumeBody) ->
+            work.Push(resumeBody)
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
             work.Push(contBody)
@@ -558,6 +564,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     frames.Add(fun b -> Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b)); cur <- body
+                | LLetAwait _ ->
+                    keepGoing <- false
                 | LCall(var, func, args, body) ->
                     let vreg = bindVar ctx var
                     let argAtoms = lowerValues ctx args
@@ -671,7 +679,39 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         }
                         ctx.LiftedConts.Add(contFun)
                         ctx.ClosureConts.[name] <- List.length pars - 1
+                        ctx.PendingConts.[name] <- (pars, contBody)
                         push ctx body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
+            | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+                let promiseAtom = lowerValue ctx promise
+                let promiseReg = fresh ctx
+                let stateReg = fresh ctx
+                let isResolvedReg = fresh ctx
+                let isPendingReg = fresh ctx
+                let resultReg = bindVar ctx var
+                let asyncPromiseReg =
+                    match ctx.Vars.TryGetValue(asyncPromise) with
+                    | true, reg -> reg
+                    | false, _ ->
+                        let reg = fresh ctx
+                        ctx.Vars.[asyncPromise] <- reg
+                        reg
+                let resumeClosureAtom = lowerValue ctx (LVar resumeCont)
+                push ctx resumeBody (fun lowResumeBody ->
+                    let pendingBody =
+                        Low.LetPrim(fresh ctx, Low.LowBuiltin "promise_set_continuation", [Low.Vreg promiseReg; resumeClosureAtom],
+                            Low.Return(Low.Vreg asyncPromiseReg))
+                    let rejectedBody =
+                        Low.LetPrim(resultReg, Low.LowBuiltin "promise_get_value", [Low.Vreg promiseReg],
+                            Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg resultReg))
+                    let low =
+                        Low.LetAtom(promiseReg, promiseAtom,
+                            Low.LetPrim(stateReg, Low.LowBuiltin "promise_get_state", [Low.Vreg promiseReg],
+                                Low.LetPrim(isResolvedReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg stateReg; Low.Lit 0L],
+                                    Low.Case(Low.Vreg isResolvedReg,
+                                        Low.LetPrim(resultReg, Low.LowBuiltin "promise_get_value", [Low.Vreg promiseReg], lowResumeBody),
+                                        Low.LetPrim(isPendingReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg stateReg; Low.Lit 1L],
+                                            Low.Case(Low.Vreg isPendingReg, pendingBody, rejectedBody))))))
+                    deliver itemCont (applyFrames low frames))
             | LAppCont(cont, args) ->
                 match ctx.LoopConts.TryGetValue(cont) with
                 | true, (labelName, paramVregs) ->

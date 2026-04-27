@@ -77,11 +77,11 @@ let private buildSpreadArrayAst (items: AST.Expr list) : AST.Expr =
                     yield
                         AST.SExpr(
                             AST.ECall(
-                                AST.EVar "__fnApplyNative",
+                                AST.EVar "fnApplyNative",
                                 [
                                     AST.EProperty(AST.EVar arrName, "push")
                                     AST.EVar arrName
-                                    AST.ECall(AST.EVar "__forOf", [inner])
+                                    AST.ECall(AST.EVar "forOfIter", [inner])
                                 ]))
                 | _ ->
                     yield AST.SExpr(AST.ECall(AST.EProperty(AST.EVar arrName, "push"), [item]))
@@ -105,7 +105,7 @@ let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.
                     AST.SReturn(
                         Some(
                             AST.ECall(
-                                AST.EVar "__fnApplyNative",
+                                AST.EVar "fnApplyNative",
                                 [AST.EVar fnName; AST.EVar objName; argsExpr])))
                 ]),
             [])
@@ -124,12 +124,12 @@ let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.
                     AST.SReturn(
                         Some(
                             AST.ECall(
-                                AST.EVar "__fnApplyNative",
+                                AST.EVar "fnApplyNative",
                                 [AST.EVar fnName; AST.EVar objName; argsExpr])))
                 ]),
             [])
     | _ ->
-        AST.ECall(AST.EVar "__fnApplyNative", [callee; AST.EUndefined; argsExpr])
+        AST.ECall(AST.EVar "fnApplyNative", [callee; AST.EUndefined; argsExpr])
 
 let private desugarSpreadConstructAst (ctor: AST.Expr) (args: AST.Expr list) : AST.Expr =
     let argsExpr = buildSpreadArrayAst args

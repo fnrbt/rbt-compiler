@@ -214,6 +214,16 @@ type RuntimeContext =
     val mutable RegexScratchBase: int64        // [408:8] Base address of regex scratch buffer
     val mutable RegexScratchSize: int64        // [416:8] Size of regex scratch buffer in bytes
     val mutable CurrentBaselineFtIdx: int64    // [424:8] Last entered baseline function table index (-1 = main/unknown)
+    val mutable BridgeSymbolScriptStarted: int64 // [432:8] Bridge-private symbol/value slot
+    val mutable BridgeSymbolCeUp: int64          // [440:8] Bridge-private symbol/value slot
+    val mutable BridgeSymbolHostHandle: int64    // [448:8] Bridge-private symbol/value slot
+    val mutable BridgeSymbolAttrStore: int64     // [456:8] Bridge-private symbol/value slot
+    val mutable SymbolCtorAddr: int64            // [464:8] Active Symbol constructor
+    val mutable SymbolProtoAddr: int64           // [472:8] Active Symbol.prototype
+    val mutable SymbolIteratorValue: int64       // [480:8] Active Symbol.iterator value
+    val mutable SymbolToPrimitiveValue: int64    // [488:8] Active Symbol.toPrimitive value
+    val mutable SymbolToStringTagValue: int64    // [496:8] Active Symbol.toStringTag value
+    val mutable SymbolHasInstanceValue: int64    // [504:8] Active Symbol.hasInstance value
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -289,6 +299,17 @@ module ContextOffsets =
     let RegexScratchBase = 408L
     let RegexScratchSize = 416L
     let CurrentBaselineFtIdx = 424L
+    // Bridge/engine-private symbol values used by JS bridge code.
+    let BridgeSymbolScriptStarted = 432L
+    let BridgeSymbolCeUp = 440L
+    let BridgeSymbolHostHandle = 448L
+    let BridgeSymbolAttrStore = 456L
+    let SymbolCtorAddr = 464L
+    let SymbolProtoAddr = 472L
+    let SymbolIteratorValue = 480L
+    let SymbolToPrimitiveValue = 488L
+    let SymbolToStringTagValue = 496L
+    let SymbolHasInstanceValue = 504L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -305,7 +326,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 424
+let ContextSize = 512
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

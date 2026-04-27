@@ -35,6 +35,10 @@ let mutable private tablePtr: nativeint =
 // Capacity is effectively unlimited (limited by virtual address space)
 let mutable private capacity = int (reservationSize / 8L)
 let mutable private count = 0
+let private activationCountPtr =
+    let ptr = Marshal.AllocHGlobal(8)
+    Marshal.WriteInt64(ptr, 0L)
+    ptr
 
 /// Get the base address of the function table (stable — never reallocated)
 let baseAddress () : nativeint = tablePtr
@@ -65,6 +69,10 @@ let patch (idx: int) (codeAddr: int64) =
 let lookup (idx: int) : int64 =
     Marshal.ReadInt64(tablePtr + nativeint (idx * 8))
 
+/// Counter used by activation stubs that patch a function-table slot on first call.
+let activationCountAddress () : nativeint =
+    activationCountPtr
+
 /// Reset (for testing)
 let reset () =
     // Unmap old region
@@ -76,3 +84,4 @@ let reset () =
     tablePtr <- ptr
     capacity <- int (reservationSize / 8L)
     count <- 0
+    Marshal.WriteInt64(activationCountPtr, 0L)

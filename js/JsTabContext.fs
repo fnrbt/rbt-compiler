@@ -90,6 +90,10 @@ type JsTabContext(heapSize: int) =
         Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
         Js.Runtime.ObjectDef.installRegisteredPrototypes jit
         Js.Runtime.ObjectDef.installArrayCallbackOverrides jit
+        Js.Runtime.ObjectDef.installArrayPushOverride jit
+        Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
+        Js.Runtime.NetRuntime.syncMissingGlobalStoreToGlobalThis()
+        Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
         Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
         Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
         // Save checkpoint
@@ -107,9 +111,14 @@ type JsTabContext(heapSize: int) =
     member _.ResetForNavigation() =
         if not checkpointSaved then ()
         else
+            let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+            Js.Compile.Compile.clearShapeTableRange checkpointShapeCount oldShapeCount
             Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) checkpointAllocPtr
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
+            shapeRegistry.ResetCounter(checkpointShapeCount)
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
             let heapObj = Js.Runtime.Heap.get()
             heapObj.SyncWithJitAllocPtr(checkpointAllocPtr)
+            Js.Runtime.NetRuntime.syncGlobalStoreToGlobalThis()
+            Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
             Js.Compile.Compile.dumpShapeTableSnapshot "reset-for-navigation"

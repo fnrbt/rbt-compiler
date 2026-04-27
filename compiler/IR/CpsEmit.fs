@@ -156,9 +156,8 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         // Should not exist after SSA — SSet is converted to SLet during rename
         failwith "SSet should not exist after SSA construction"
     | SAwait(r, p, ap) ->
-        // Await becomes a builtin call + continuation for now
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [r], OneShot, body, CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
+        CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
     | SYield(r, v, genState) ->
         // Yield: save continuation to generator state, halt with yielded value
         // The rest of the code (body) becomes the resume continuation

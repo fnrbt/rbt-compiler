@@ -410,8 +410,8 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
                     let idxTmp = gen "iterIdx"
                     let helperName =
                         match kind with
-                        | IterationKind.ForIn -> "__forin_keys"
-                        | IterationKind.ForOf -> "__forOf"
+                        | IterationKind.ForIn -> "forInKeysIter"
+                        | IterationKind.ForOf -> "forOfIter"
                         | _ -> failwith "unreachable"
                     let helperCall = HL.Call(HL.Var(id helperName), [lowerExpr ctx sourceExpr])
                     let loopValueExpr = HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp)
