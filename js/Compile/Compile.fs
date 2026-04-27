@@ -39,6 +39,12 @@ let mutable useBaselineJIT = false
 let private directOptimizingEntryEnabled () =
     System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
 
+/// The old BaselineJIT (HL/CPS → BaselineJIT.fs) has been archived as a stub.
+/// Only BaselineJIT3 (AST-direct) and the optimizing (HL/CPS/LowCodeGen) path
+/// are functional. This guard prevents the stub from being called.
+let private baselineLegacyAvailable () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_LEGACY") = "1"
+
 let private baselineV3Enabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
 
@@ -5778,6 +5784,9 @@ let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: Ji
     let useBaselineForThisSource =
         if baselineV3Enabled() then
             useBaselineJIT
+        elif not (baselineLegacyAvailable ()) then
+            // Old BaselineJIT is a stub; fall through to optimizing path
+            false
         else
             (not directOptimizing) || largeSource
     let lazyThreshold = if largeSource then 0 else getLazyThreshold ()
@@ -6228,6 +6237,8 @@ let private compileBaselineJsIrDirect
     (largeSource: bool)
     (jsIr: Js.Compile.JsIR.Program)
     : CompiledFuncWithHeap =
+    if not (baselineLegacyAvailable ()) then
+        failwith "compileBaselineJsIrDirect requires JS_BASELINE_LEGACY=1; old BaselineJIT is archived"
     eprintfn "[jsir-wrapper] branch=%s baseline=%b large=%b"
         (if largeSource then "large-direct" else "direct")
         useBaselineJIT
@@ -7318,6 +7329,15 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
             eprintfn "[page-ast-v3] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
             if programContainsCpsOnlyFeatures ast then
                 eprintfn "[page-ast-v3] bailout=async/generator"
+                compileAstViaHlPath true true jit compileShapes ast
+            else
+                compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
+        elif not (baselineLegacyAvailable ()) then
+            let preview =
+                if source.Length <= 220 then source
+                else source.Substring(0, 220) + "..."
+            eprintfn "[page-ast-v3-fallback] legacy unavailable, using v3 for source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+            if programContainsGenerators ast then
                 compileAstViaHlPath true true jit compileShapes ast
             else
                 compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
