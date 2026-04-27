@@ -294,9 +294,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         jit <- Some jitCompiler
         backend <- Some (X64Backend() :> IBackend)
 
-        // Register Quotation stubs BEFORE any define calls so all builtins can call them
-        QLang.registerBuiltinMethod (getMethodInfo <@ regexVmRun @>)
-        QLang.registerBuiltinMethod (getMethodInfo <@ regex_linear_exec @>)
+        // Auto-discover [<QuoteBuiltin>] stubs BEFORE any define calls
+        discoverQuoteBuiltins ()
+        |> Seq.iter (fun mi -> QLang.registerBuiltinMethod mi)
 
         printfn "Compiling builtins..."
 

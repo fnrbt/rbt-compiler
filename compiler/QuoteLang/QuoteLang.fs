@@ -2,8 +2,29 @@
 /// Users open this module to use markers in quotations
 module Js.QuoteLang.QuoteLang
 
+open System
+open System.Reflection
+
 /// Tagged JS value (Smi or heap pointer, 32-bit with 3-bit tag)
 type Val = int32
+
+/// Marker attribute: when placed on a stub function, the quotation compiler
+/// auto-registers it at startup so any <@ ... @> quotation can call it as a
+/// normal F# function and get HL.Builtin(name, args).
+[<AttributeUsage(AttributeTargets.Method, Inherited = false)>]
+type QuoteBuiltinAttribute() = inherit System.Attribute()
+
+let private quoteBuiltinAttrType = typeof<QuoteBuiltinAttribute>
+
+/// Discover all methods decorated with [<QuoteBuiltin>] in this assembly.
+/// Called once at startup to populate the registration set.
+let discoverQuoteBuiltins () : System.Reflection.MethodInfo list =
+    let flags = BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly
+    System.Reflection.Assembly.GetExecutingAssembly().GetTypes()
+    |> Seq.collect (fun ty -> ty.GetMethods(flags))
+    |> Seq.filter (fun mi ->
+           mi.GetCustomAttributes(false) |> Seq.exists (fun a -> quoteBuiltinAttrType = a.GetType()))
+    |> List.ofSeq
 
 // ============================================================================
 // Intrinsic functions (markers for the compiler)
@@ -59,9 +80,11 @@ let numToStr (absPtr: int64) : int64 = 0L
 
 /// Regex VM: run bytecode on string, return 1 if matched, 0 if not.
 /// On match, captures are written to capsBase; group 0 end is at capsBase+4.
+[<QuoteBuiltin>]
 let regexVmRun (bcBase: int64) (bcLen: int64) (strOff: int32) (flags: int64) (sp: int64) (numSlots: int64) (capsBase: int64) (stackBase: int64) : int64 = 0L
 
 /// Managed linear regex fast path for regular-subset patterns.
+[<QuoteBuiltin>]
 let regex_linear_exec (reOff: int32) (strOff: int32) (fromPos: int32) : Val = 0
 
 /// Read allocation pointer
