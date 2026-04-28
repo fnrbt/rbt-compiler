@@ -6428,7 +6428,15 @@ let compileDynamicFunctionFromArgsArray (argsArrayBits: int64) : int64 =
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type BaselineV3OsrEnterDelegate = delegate of int64 -> int64
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type BaselineV3AwaitTraceDelegate = delegate of int64 * int64 -> int64
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type BaselineV3PromiseStateDelegate = delegate of int64 -> int64
+
 let mutable private baselineV3OsrEnterDelegate: BaselineV3OsrEnterDelegate = null
+let mutable private baselineV3AwaitTraceDelegate: BaselineV3AwaitTraceDelegate = null
+let mutable private baselineV3PromiseStateDelegate: BaselineV3PromiseStateDelegate = null
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
 
@@ -6530,7 +6538,19 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let addr =
                     match Map.tryFind contLabel labelOffsets with
                     | Some offset -> int64 codeBase + int64 offset
-                    | None -> 0L
+                    | None ->
+                        let candidates =
+                            labelOffsets
+                            |> Map.toSeq
+                            |> Seq.filter (fun (label, _) -> label.Contains(contLabel))
+                            |> Seq.toList
+                        match candidates with
+                        | (_, offset) :: _ -> int64 codeBase + int64 offset
+                        | [] ->
+                            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                                let labels = labelOffsets |> Map.toSeq |> Seq.map fst |> Seq.truncate 12 |> String.concat ","
+                                eprintfn "[blv3-osr-compile] missing continuation label %s labels=[%s]" contLabel labels
+                            0L
                 osrContinuationCache.[key] <- addr
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
                     eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s cont=%s addr=0x%X ms=%d"
@@ -6593,6 +6613,45 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
             osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen osrContinuationCache.Count (uint64 resultBits)
     resultBits
 
+let private baselineV3PromiseStateCallback (promiseBits: int64) : int64 =
+    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits
+    let raw = int32 bits
+    if raw <> 0 && Js.Value.Tagged.isHeap raw then
+        try
+            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+            let tag = int (Js.Value.Tagged.readHeapTagVal raw)
+            let header = Marshal.ReadInt32(ptr)
+            let slots = header >>> 16
+            if tag = 2 && slots >= 8 && Marshal.ReadInt32(ptr + 32n) = Js.Runtime.Promise.PromiseMarkerVal then
+                let state = Marshal.ReadInt32(ptr + 8n)
+                if Js.Value.Tagged.isSmi state then int64 (state >>> 3) else int64 state
+            else
+                int64 Js.Runtime.Promise.StateResolved
+        with _ -> int64 Js.Runtime.Promise.StateResolved
+    else
+        int64 Js.Runtime.Promise.StateResolved
+
+let private baselineV3AwaitTraceCallback (stateBits: int64) (awaitedBits: int64) : int64 =
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+        let desc =
+            try
+                let raw = int32 awaitedBits
+                if raw = int32 Js.Value.Tagged.jsUndefined then "undefined"
+                elif raw = int32 Js.Value.Tagged.jsNull then "null"
+                elif Js.Value.Tagged.isSmi raw then sprintf "smi(%d)" (raw >>> 3)
+                elif Js.Value.Tagged.isHeap raw then
+                    let tag = int (Js.Value.Tagged.readHeapTagVal raw)
+                    let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+                    let header = Marshal.ReadInt32(ptr)
+                    let slots = header >>> 16
+                    let s0 = if slots > 0 then Marshal.ReadInt32(ptr + 8n) else -999
+                    let s6 = if slots > 6 then Marshal.ReadInt32(ptr + 32n) else -999
+                    sprintf "heapTag(%d) slots=%d slot0=0x%X slot6=0x%X marker=0x%X" tag slots s0 s6 Js.Runtime.Promise.PromiseMarkerVal
+                else sprintf "raw(%d)" raw
+            with _ -> sprintf "bits=0x%X" (uint64 awaitedBits)
+        eprintfn "[blv3-await-state] state=%d awaited=0x%X %s" stateBits (uint64 awaitedBits) desc
+    stateBits
+
 let initBaselineV3OsrEnter (jit: JitCompiler) =
     baselineV3OsrEnterDelegate <- BaselineV3OsrEnterDelegate(baselineV3OsrEnterCallback)
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(baselineV3OsrEnterDelegate)
@@ -6613,6 +6672,44 @@ let initBaselineV3OsrEnter (jit: JitCompiler) =
     let addr = jit.WriteCode(buf.ToArray())
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "blv3_osr_enter_snapshot" funcAddr 1
+
+    baselineV3AwaitTraceDelegate <- BaselineV3AwaitTraceDelegate(baselineV3AwaitTraceCallback)
+    let tracePtr = Marshal.GetFunctionPointerForDelegate(baselineV3AwaitTraceDelegate)
+    let traceBuf = CodeBuffer()
+    traceBuf.Emit(X64.push Reg.RBX)
+    traceBuf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    traceBuf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    traceBuf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    traceBuf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 24y)
+    traceBuf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    traceBuf.Emit(andImm32 Reg.RSP -16)
+    traceBuf.Emit(X64.movImm64 Reg.RAX (uint64 tracePtr))
+    traceBuf.Emit(X64.callReg Reg.RAX)
+    traceBuf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    traceBuf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    traceBuf.Emit(X64.pop Reg.RBX)
+    traceBuf.Emit(X64.ret ())
+    let traceAddr = int64 (jit.WriteCode(traceBuf.ToArray()))
+    Js.Runtime.BuiltinRegistry.registerByAddress "blv3_trace_await_state" traceAddr 2
+
+    baselineV3PromiseStateDelegate <- BaselineV3PromiseStateDelegate(baselineV3PromiseStateCallback)
+    let statePtr = Marshal.GetFunctionPointerForDelegate(baselineV3PromiseStateDelegate)
+    let stateBuf = CodeBuffer()
+    stateBuf.Emit(X64.push Reg.RBX)
+    stateBuf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    stateBuf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    stateBuf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    stateBuf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    stateBuf.Emit(andImm32 Reg.RSP -16)
+    stateBuf.Emit(X64.movImm64 Reg.RAX (uint64 statePtr))
+    stateBuf.Emit(X64.callReg Reg.RAX)
+    stateBuf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    stateBuf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    stateBuf.Emit(X64.pop Reg.RBX)
+    stateBuf.Emit(X64.ret ())
+    let stateAddr = int64 (jit.WriteCode(stateBuf.ToArray()))
+    Js.Runtime.BuiltinRegistry.registerByAddress "blv3_promise_get_state_managed" stateAddr 1
+
     Js.Compile.BaselineJIT3.clearBuiltinAddrCache()
     eprintfn "  registered blv3_osr_enter_snapshot(1 params) @ 0x%X" funcAddr
 

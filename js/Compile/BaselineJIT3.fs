@@ -264,8 +264,9 @@ let private getBuiltinAddr (name: string) =
     | true, addr -> addr
     | _ ->
         let addr = Js.Runtime.BuiltinRegistry.getAddress name
-        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_BUILTINS") = "1" then
-            if name = "toBoolean" || name = "toNumber" || name = "typeof_to_str" || name = "typeofOp" then
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_BUILTINS") = "1"
+           || (System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" && (name.StartsWith("blv3_osr_", StringComparison.Ordinal) || name.StartsWith("blv3_promise_", StringComparison.Ordinal))) then
+            if name = "toBoolean" || name = "toNumber" || name = "typeof_to_str" || name = "typeofOp" || name.StartsWith("blv3_osr_", StringComparison.Ordinal) || name.StartsWith("blv3_promise_", StringComparison.Ordinal) then
                 eprintfn "[blv3-builtin] %s @ 0x%X" name addr
         builtinAddrCache.[name] <- addr
         addr
@@ -4702,7 +4703,17 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitExpr state buf awaited
         storeRootedValueSlotFromRax state buf RootedValue
         loadRootedValueSlotToRax state buf RootedValue
-        emitBuiltinCall1FromRax buf (getBuiltinAddr "promise_get_state")
+        let promiseStateBuiltin =
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1" then
+                "blv3_promise_get_state_managed"
+            else
+                "promise_get_state"
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr promiseStateBuiltin)
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+            buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+            loadRootedValueSlotToRax state buf RootedValue
+            buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+            emitBuiltinCall2RdiRsi buf (getBuiltinAddr "blv3_trace_await_state")
         buf.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
         buf.Emit(X64.jeRel32 0)
         let jeResolvedPatch = buf.Position - 4
