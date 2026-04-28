@@ -6456,6 +6456,22 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let ftIdxVar = Id.src "ftIdxSmi"
                 let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
                 let arrGet idx = HL.Builtin("arr_get", [HL.Var snapshotParam; smi idx])
+                let localsArrGet idx = HL.Builtin("arr_get", [HL.Var localsVar; smi idx])
+                let userLocalIds = pointInfo.Locals |> List.map Id.src
+                let frameArray =
+                    HL.JsNewArray(
+                        [ HL.Var pointIdVar
+                          HL.Var awaitedVar
+                          HL.Var thisVar
+                          HL.Var argcVar
+                          HL.Var localsVar
+                          HL.Var ftIdxVar ]
+                        @ (userLocalIds |> List.map HL.Var))
+                let bindUserLocals body =
+                    pointInfo.Locals
+                    |> List.mapi (fun i name -> i, Id.src name)
+                    |> List.foldBack (fun (i, localId) acc ->
+                        HL.Let([localId], localsArrGet i, acc)) <| body
                 let continuationBody =
                     HL.Let([pointIdVar], arrGet 0,
                     HL.Let([awaitedVar], arrGet 1,
@@ -6463,10 +6479,11 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     HL.Let([argcVar], arrGet 3,
                     HL.Let([localsVar], arrGet 4,
                     HL.Let([ftIdxVar], arrGet 5,
-                        // Keep all decoded bindings live until this point. Returning
-                        // the awaited slot gives the next invocation milestone a
-                        // useful smoke-test value without pretending to resume yet.
-                        HL.Var awaitedVar))))))
+                        // Logical-frame scaffold: bind each user local from the
+                        // locals array captured by B3 and return a materialized
+                        // frame array. Later this frame becomes the input to the
+                        // post-await tail instead of being returned.
+                        bindUserLocals frameArray))))))
                 let miniProg = {
                     HL.Main =
                         HL.LetRec(
