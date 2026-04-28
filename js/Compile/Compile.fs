@@ -6669,13 +6669,13 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     pointInfo.Parameters |> List.mapi (fun i name -> name, i) |> Map.ofList
                 let captureIndexByName =
                     pointInfo.Captures |> List.mapi (fun i name -> name, i) |> Map.ofList
-                let rec lowerTailWithSnapshot assignedName expr =
+                let rec lowerTailWithSnapshot assignedNameOpt expr =
                     let bin op a b =
-                        match lowerTailWithSnapshot assignedName a, lowerTailWithSnapshot assignedName b with
+                        match lowerTailWithSnapshot assignedNameOpt a, lowerTailWithSnapshot assignedNameOpt b with
                         | Some a', Some b' -> Some(HL.JsOp(op, [a'; b']))
                         | _ -> None
                     match expr with
-                    | Js.Lang.Ast.EVar name when name = assignedName -> Some(HL.Var awaitedVar)
+                    | Js.Lang.Ast.EVar name when assignedNameOpt = Some name -> Some(HL.Var awaitedVar)
                     | Js.Lang.Ast.EVar name ->
                         match Map.tryFind name localIndexByName with
                         | Some _ -> Some(HL.Var(Id.src name))
@@ -6693,9 +6693,14 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let resumeResult =
                     match resumePlan with
                     | Some(AwaitAssignTo name, [Js.Lang.Ast.SReturn(Some expr)]) ->
-                        lowerTailWithSnapshot name expr
+                        lowerTailWithSnapshot (Some name) expr
                     | Some(AwaitAssignTo name, [Js.Lang.Ast.SThrow expr]) ->
-                        lowerTailWithSnapshot name expr
+                        lowerTailWithSnapshot (Some name) expr
+                        |> Option.map (fun reason -> HL.JsNewArray([smi baselineV3OsrThrowCompletionMarker; reason]))
+                    | Some(AwaitExpressionOnly, [Js.Lang.Ast.SReturn(Some expr)]) ->
+                        lowerTailWithSnapshot None expr
+                    | Some(AwaitExpressionOnly, [Js.Lang.Ast.SThrow expr]) ->
+                        lowerTailWithSnapshot None expr
                         |> Option.map (fun reason -> HL.JsNewArray([smi baselineV3OsrThrowCompletionMarker; reason]))
                     | Some(AwaitReturn, []) -> Some(HL.Var awaitedVar)
                     | _ -> None
