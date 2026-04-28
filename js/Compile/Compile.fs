@@ -6432,6 +6432,42 @@ let mutable private baselineV3OsrEnterDelegate: BaselineV3OsrEnterDelegate = nul
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
 
+let private baselineV3OsrInvokeScaffoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1"
+
+let private createOsrFunctionValueFromIndex (funcTableIdx: int) : int64 =
+    let heap = Js.Runtime.Heap.get()
+    let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+    if jitAllocPtr > 0L then
+        heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
+    let ptr = heap.AllocRaw(16)
+    let gcSlotCount = 3
+    let header = 3 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
+    Marshal.WriteInt32(ptr, header)
+    Marshal.WriteInt32(ptr + 4n, (funcTableIdx <<< 3) ||| 1)
+    Marshal.WriteInt32(ptr + 8n, int32 Js.Value.Tagged.jsUndefined)
+    Marshal.WriteInt32(ptr + 12n, 0)
+    Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
+    int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+
+let private createOsrArgsArray (items: int64 array) : int64 =
+    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots items
+    try
+        let heap = Js.Runtime.Heap.get()
+        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+        if jitAllocPtr > 0L then
+            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
+        let rootedItems = Js.Runtime.NetRuntime.readTemporaryRoots rootStart items.Length
+        let ptr = heap.AllocRaw(8 + rootedItems.Length * 4)
+        Marshal.WriteInt32(ptr, int32 (4L ||| (0x42L <<< 8) ||| (int64 rootedItems.Length <<< 16)))
+        Marshal.WriteInt32(ptr + 4n, 0)
+        for i = 0 to rootedItems.Length - 1 do
+            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
+        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
+        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+    finally
+        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+
 let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : int64 =
     let key = (ftIdx, osrPointId)
     match osrContinuationCache.TryGetValue key with
@@ -6525,6 +6561,24 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         if (rawFt &&& 7) = int Js.Value.Tagged.Tag.Smi then rawFt >>> 3 else -1
     let continuationAddr =
         if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation ftIdx pointId else 0L
+    let resultBits =
+        if baselineV3OsrInvokeScaffoldEnabled() && continuationAddr <> 0L then
+            match tierUpJit, invokeFnApplyManagedRef with
+            | Some jit, Some invokeApply ->
+                try
+                    let contFtIdx = Js.Runtime.FuncTable.register continuationAddr
+                    let contFnBits = createOsrFunctionValueFromIndex contFtIdx
+                    let argsBits = createOsrArgsArray [| snapshotBits |]
+                    let result = invokeApply jit contFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
+                    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                        eprintfn "[blv3-osr-invoke] ft=%d point=%d contFt=%d result=0x%X" ftIdx pointId contFtIdx (uint64 result)
+                    result
+                with ex ->
+                    eprintfn "[blv3-osr-invoke] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
+                    snapshotBits
+            | _ -> snapshotBits
+        else
+            snapshotBits
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
         let localsBits =
             try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 4)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
@@ -6535,10 +6589,9 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                 let rawLen = int32 lenBits
                 if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else -1
             with _ -> -1
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d cacheEntries=%d"
-            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen osrContinuationCache.Count
-    // TODO: invoke CPS continuation with a logical activation reconstructed from snapshot.
-    snapshotBits
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d cacheEntries=%d result=0x%X"
+            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen osrContinuationCache.Count (uint64 resultBits)
+    resultBits
 
 let initBaselineV3OsrEnter (jit: JitCompiler) =
     baselineV3OsrEnterDelegate <- BaselineV3OsrEnterDelegate(baselineV3OsrEnterCallback)

@@ -4726,11 +4726,20 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         patchRel32 buf jePendingPatch pendingPos
         emitOsrAwaitSnapshot state buf osrPointId
         emitOsrEnterSnapshot state buf
-        emitAwaitPendingAbort buf
-        emitPropagateThrow state buf
+        let pendingInvokeDonePatch =
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1" then
+                buf.Emit(X64.jmpRel32 0)
+                Some (buf.Position - 4)
+            else
+                emitAwaitPendingAbort buf
+                emitPropagateThrow state buf
+                None
 
         let donePos = buf.Position
         patchRel32 buf jmpDonePatch donePos
+        match pendingInvokeDonePatch with
+        | Some patch -> patchRel32 buf patch donePos
+        | None -> ()
         setSingleJsResultFromRax buf
     | EAssign(EProperty(obj, name), rhs) ->
         if name.StartsWith("blv3_tmp_", StringComparison.Ordinal) then
