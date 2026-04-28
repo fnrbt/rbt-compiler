@@ -4611,6 +4611,17 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
     else
         None
 
+/// Baseline-v3 deliberately does not own async/generator lowering yet.
+///
+/// Async/await and generators require resumable activations: await suspension,
+/// generator yield state, promise continuation wiring, and eventually OSR/deopt
+/// metadata for suspended frames. The existing HL/CPS pipeline already models
+/// those control-flow splits naturally, while b-v3 is an AST-direct baseline
+/// intended for straight-line/common JS execution with native runtime helpers.
+///
+/// Therefore any script containing these features is routed to the CPS path
+/// before b-v3 code generation. This is a feature-level bailout, not a name- or
+/// source-pattern special case.
 let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
         match expr with
@@ -4633,11 +4644,11 @@ let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
         | Js.Lang.Ast.EObject props ->
             props
             |> List.exists (fun (k, v) ->
-                let keyHasGenerator =
+                let keyHasCpsOnlyFeature =
                     match k with
                     | Js.Lang.Ast.PropExpr e -> exprHasCpsOnlyFeature e
                     | _ -> false
-                keyHasGenerator || exprHasCpsOnlyFeature v)
+                keyHasCpsOnlyFeature || exprHasCpsOnlyFeature v)
         | Js.Lang.Ast.EArray items
         | Js.Lang.Ast.EComma items ->
             List.exists exprHasCpsOnlyFeature items

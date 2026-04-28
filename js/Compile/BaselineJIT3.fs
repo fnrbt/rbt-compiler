@@ -2646,9 +2646,12 @@ let private traceArgsBuild =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_ARGS") = "1"
 
 let private emitAwaitPendingAbort (buf: CodeBuffer) =
-    // Pending await needs OSR/suspension support. Until that exists, keep the
-    // runtime path native-only by converting the unsupported state into the
-    // ordinary JS throw path instead of escaping through a managed delegate.
+    // Defensive fallback only. Normal b-v3 entry rejects async/await before
+    // codegen and routes it to the HL/CPS path, because correct await semantics
+    // require resumable activations/state-machine continuation support. If an
+    // EAwait reaches this emitter anyway, keep the runtime path native-only:
+    // report through the ordinary JS throw machinery rather than calling a
+    // managed trampoline/delegate.
     buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 typeErrorUndefinedDisp)
     storeControlStateFromRax buf PendingThrow
 
