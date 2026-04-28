@@ -7829,6 +7829,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
+        define "blv3_osr_enter_snapshot" <@ fun (snapshot: Val) ->
+            // Placeholder OSR runtime hook. Returning the snapshot keeps it live
+            // across the call and gives B3 a concrete call site to replace with
+            // CPS continuation dispatch.
+            snapshot
+        @>
+
         // =========================================================================
         // Date.now builtin (returns 0 as Smi - real time requires host callback)
         // Uses allocPtr as a very rough proxy for "time passing"

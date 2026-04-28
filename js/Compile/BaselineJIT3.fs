@@ -2490,6 +2490,7 @@ let private emitBuiltinCall2RdiRsi (buf: CodeBuffer) (addr: int64) =
             || addr = getBuiltinAddr "obj_symbol_keys"
             || addr = getBuiltinAddr "js_object_get_own_property_symbols"
             || addr = getBuiltinAddr "blv3_osr_snapshot2"
+            || addr = getBuiltinAddr "blv3_osr_enter_snapshot"
         then
             emitGcSafeRawCallSyncAndRefreshAllocPtr
         else
@@ -2727,6 +2728,11 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.orImm32 Reg.RCX 1)
     loadLocalSlotToReg buf localsArrDisp Reg.R8
     emitBuiltinCall5RdiRsiRdxRcxR8 buf (getBuiltinAddr "blv3_osr_snapshot5")
+    storeRootedValueSlotFromRax state buf RootedValue
+
+let private emitOsrEnterSnapshot (state: CompilerState) (buf: CodeBuffer) =
+    loadRootedValueSlotToRax state buf RootedValue
+    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "blv3_osr_enter_snapshot")
     storeRootedValueSlotFromRax state buf RootedValue
 
 let private emitAwaitPendingAbort (buf: CodeBuffer) =
@@ -4697,6 +4703,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         let pendingPos = buf.Position
         patchRel32 buf jePendingPatch pendingPos
         emitOsrAwaitSnapshot state buf osrPointId
+        emitOsrEnterSnapshot state buf
         emitAwaitPendingAbort buf
         emitPropagateThrow state buf
 
