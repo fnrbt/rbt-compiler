@@ -213,7 +213,12 @@ let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
         FunctionName = defaultArg state.CurrentFunctionName "<script>"
         FunctionIndex = state.CurrentFunctionIndex
         Kind = kind
-        Locals = state.Scope.Locals |> Map.toList |> List.map fst |> List.sort
+        Locals =
+            state.Scope.Locals
+            |> Map.toList
+            |> List.filter (fun (name, disp) -> disp < 0 && not (name.StartsWith("__blv3_tmp_", StringComparison.Ordinal)))
+            |> List.map fst
+            |> List.sort
         Captures = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
         Parameters = state.CurrentParameters
         EvalStackDepth = state.JsEvalStackDepth
@@ -2769,7 +2774,6 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         loadLocalSlotToReg buf disp Reg.RDX
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-        storeLocalSlotFromRax buf localsArrDisp
 
     let parameterSlots =
         state.CurrentParameters
@@ -2786,7 +2790,6 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         loadLocalSlotToReg buf disp Reg.RDX
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-        storeLocalSlotFromRax buf argsArrDisp
 
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 2)))
     emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
@@ -2796,13 +2799,11 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     loadControlStateToReg buf PendingThrow Reg.RDX
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-    storeLocalSlotFromRax buf controlArrDisp
     loadLocalSlotToReg buf controlArrDisp Reg.RDI
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 1)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     loadControlStateToReg buf PendingThrowMode Reg.RDX
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-    storeLocalSlotFromRax buf controlArrDisp
 
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi evalDepth)))
     emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
@@ -2813,7 +2814,6 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         emitLoadStagedJsEvalStackItemToReg buf evalDepth Reg.RDX i
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-        storeLocalSlotFromRax buf evalArrDisp
 
     let captureSlots = state.Scope.Captures |> Map.toList |> List.sortBy fst
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi captureSlots.Length)))
@@ -2832,11 +2832,10 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
         buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-        storeLocalSlotFromRax buf captureArrDisp
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
         buf.Emit(X64.movImm64 Reg.RAX 0UL)
-        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "promise_create")
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "blv3_promise_create_managed")
         storeLocalSlotFromRax buf outerPromiseDisp
     else
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
@@ -4865,10 +4864,16 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitOsrAwaitSnapshot state buf osrPointId
         emitOsrEnterSnapshot state buf
         let pendingInvokeDonePatch =
-            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1"
-               || System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
-                if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
-                    loadRootedValueSlotToRax state buf RootedOuterCallReceiver
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+                // Real suspension scaffold: osr_enter has installed a resume
+                // continuation on the awaited promise and snapshot slot 10 holds
+                // the async function's outer promise. Return that promise from
+                // the current B3 activation immediately; do not continue executing
+                // the post-await body in B3.
+                loadRootedValueSlotToRax state buf RootedOuterCallReceiver
+                emitFrameEpilogue buf (functionFrameSize state)
+                None
+            elif System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1" then
                 buf.Emit(X64.jmpRel32 0)
                 Some (buf.Position - 4)
             else

@@ -3777,6 +3777,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         value.IsObject || value.IsFunction || value.IsArray
     let queuePromiseJob jobBits =
         enqueueMicrotaskDirect jobBits
+    let mutable promiseThenMethodBits = 0L
     let promiseSlotOffset slotIndex = nativeint (8 + slotIndex * 4)
     let promiseStateSlot = 0
     let promiseValueSlot = 1
@@ -3840,6 +3841,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 Properties = []
             }
         Js.Runtime.NetRuntime.setHiddenSlot promiseBits Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow promiseProto
+        setPrototypeNative promiseBits promiseProto
+        if promiseThenMethodBits <> 0L then
+            NetRuntime.setNamedPropertySafe promiseBits "then" promiseThenMethodBits
         let ptr = actualTargetPtr promiseBits
         Marshal.WriteInt32(ptr + promiseSlotOffset promiseStateSlot, int32 stateBits)
         Marshal.WriteInt32(ptr + promiseSlotOffset promiseValueSlot, int32 valueBits)
@@ -4124,7 +4128,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     | None ->
                         resolvePromise resultBits itemBits |> ignore
             resultBits)
-    ignore (defineMethodProperty jit promiseProto "then" PropertyFlags.method_ (fun selfBits args ->
+    promiseThenMethodBits <- defineMethodProperty jit promiseProto "then" PropertyFlags.method_ (fun selfBits args ->
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+            eprintfn "[promise-then] self=0x%X argc=%d state=%d" (uint64 selfBits) args.Length (promiseStateValue selfBits)
         let onFulfilledBits = if args.Length > 0 then args.[0] else int64 jsUndefined
         let onRejectedBits = if args.Length > 1 then args.[1] else int64 jsUndefined
         let childBits = createPromiseInstance "Promise.then.child" (int64 (mkSmi 1)) (int64 jsUndefined) onFulfilledBits onRejectedBits
@@ -4157,7 +4163,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             queuePromiseJob jobBits
         else
             appendPromiseChild selfBits childBits
-        childBits))
+        childBits)
     ignore (defineMethodProperty jit promiseProto "finally" PropertyFlags.method_ (fun selfBits args ->
         let onFinallyBits = if args.Length > 0 then args.[0] else int64 jsUndefined
         let fulfilledBits =
