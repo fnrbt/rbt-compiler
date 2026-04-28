@@ -3895,7 +3895,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadCurrentExprResultToRax buf
             emitBuiltinCall1WithRawRax buf (getBuiltinAddr "method_str_trimEnd")
             setSingleJsResultFromRax buf
-        | EProperty(obj, "split") when args.Length = 1 ->
+        | EProperty(obj, "split") when false && args.Length = 1 ->
             emitExpr state buf obj
             storeRootedValueSlotFromCurrentExpr state buf RootedOuterCallReceiver
             emitExpr state buf args.Head

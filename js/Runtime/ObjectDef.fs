@@ -2392,6 +2392,70 @@ let private createRegexWithOptions (source: string) (options: RegexOptions) =
 let private createRegexForFlags (source: string) (flags: int) =
     createRegexWithOptions source (regexOptionsOfFlags flags)
 
+let private managedStringSplitBits (thisBits: int64) (args: int64 array) =
+    let self = Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 thisBits))
+    let limit =
+        match args |> Array.tryItem 1 with
+        | Some bits when bits <> int64 jsUndefined ->
+            let n = Js.Value.Tagged.toNumber (int32 bits)
+            if Double.IsNaN n || n <= 0.0 then 0
+            elif n >= 2147483647.0 then Int32.MaxValue
+            else int n
+        | _ -> Int32.MaxValue
+    let arrBits = arrayValue [||]
+    if limit = 0 then
+        arrBits
+    else
+        let pushString (s: string) =
+            arrayPushValue arrBits (int64 (allocStringValue s).Bits) |> ignore
+        match args |> Array.tryItem 0 with
+        | None ->
+            pushString self
+            arrBits
+        | Some bits when bits = int64 jsUndefined ->
+            pushString self
+            arrBits
+        | Some sepBits ->
+            match tryGetRegexState sepBits with
+            | Some(_, source, flags) ->
+                let regex = createRegexForFlags source flags
+                let mutable last = 0
+                let mutable count = 0
+                for m in regex.Matches(self) do
+                    if count < limit then
+                        pushString (self.Substring(last, m.Index - last))
+                        count <- count + 1
+                    let mutable gi = 1
+                    while gi < m.Groups.Count && count < limit do
+                        let g = m.Groups.[gi]
+                        if g.Success then pushString g.Value else arrayPushValue arrBits (int64 jsUndefined) |> ignore
+                        count <- count + 1
+                        gi <- gi + 1
+                    last <- m.Index + m.Length
+                if count < limit then
+                    pushString (self.Substring(last))
+                arrBits
+            | None ->
+                let sep = Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 sepBits))
+                if sep = "" then
+                    let mutable i = 0
+                    while i < self.Length && i < limit do
+                        pushString (string self.[i])
+                        i <- i + 1
+                    arrBits
+                else
+                    let mutable start = 0
+                    let mutable count = 0
+                    let mutable found = self.IndexOf(sep, start, StringComparison.Ordinal)
+                    while found >= 0 && count + 1 < limit do
+                        pushString (self.Substring(start, found - start))
+                        count <- count + 1
+                        start <- found + sep.Length
+                        found <- self.IndexOf(sep, start, StringComparison.Ordinal)
+                    if count < limit then
+                        pushString (self.Substring(start))
+                    arrBits
+
 let private regexFlagsText (flags: int) =
     let sb = System.Text.StringBuilder()
     if (flags &&& 1) <> 0 then sb.Append('g') |> ignore
@@ -3588,25 +3652,46 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 pushString self
                 arrBits
             | Some sepBits ->
-                let sep = Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 sepBits))
-                if sep = "" then
-                    let mutable i = 0
-                    while i < self.Length && i < limit do
-                        pushString (string self.[i])
-                        i <- i + 1
-                    arrBits
-                else
-                    let mutable start = 0
+                match tryGetRegexState sepBits with
+                | Some(_, source, flags) ->
+                    let regex = createRegexForFlags source flags
+                    let mutable last = 0
                     let mutable count = 0
-                    let mutable found = self.IndexOf(sep, start, StringComparison.Ordinal)
-                    while found >= 0 && count + 1 < limit do
-                        pushString (self.Substring(start, found - start))
-                        count <- count + 1
-                        start <- found + sep.Length
-                        found <- self.IndexOf(sep, start, StringComparison.Ordinal)
+                    let matches = regex.Matches(self)
+                    for m in matches do
+                        if count < limit then
+                            pushString (self.Substring(last, m.Index - last))
+                            count <- count + 1
+                        let mutable gi = 1
+                        while gi < m.Groups.Count && count < limit do
+                            let g = m.Groups.[gi]
+                            if g.Success then pushString g.Value else arrayPushValue arrBits (int64 jsUndefined) |> ignore
+                            count <- count + 1
+                            gi <- gi + 1
+                        last <- m.Index + m.Length
                     if count < limit then
-                        pushString (self.Substring(start))
+                        pushString (self.Substring(last))
                     arrBits
+                | None ->
+                    let sep = Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 sepBits))
+                    if sep = "" then
+                        let mutable i = 0
+                        while i < self.Length && i < limit do
+                            pushString (string self.[i])
+                            i <- i + 1
+                        arrBits
+                    else
+                        let mutable start = 0
+                        let mutable count = 0
+                        let mutable found = self.IndexOf(sep, start, StringComparison.Ordinal)
+                        while found >= 0 && count + 1 < limit do
+                            pushString (self.Substring(start, found - start))
+                            count <- count + 1
+                            start <- found + sep.Length
+                            found <- self.IndexOf(sep, start, StringComparison.Ordinal)
+                        if count < limit then
+                            pushString (self.Substring(start))
+                        arrBits
     publishGlobal "strSplitNative" (defineMethodValue jit "strSplitNative" managedStringSplit)
     let parseIntNativeFn = defineBuiltinFunctionValue1 jit "parseInt"
     let parseIntRadixNativeFn = defineBuiltinFunctionValue2 jit "parseInt_radix"
@@ -6488,7 +6573,7 @@ let registerCorePrototypeOverrides () =
                 p.NativeBuiltinMethod1("repeat", "method_str_repeat")
                 p.NativeBuiltinMethod2("padStart", "method_str_padStart")
                 p.NativeBuiltinMethod2("padEnd", "method_str_padEnd")
-                p.NativeBuiltinMethod1("split", "method_str_split")
+                p.MethodV("split", fun this args -> JsVal.FromBits(managedStringSplitBits this.Bits args.Values))
 
         definePrototype RegExpPrototype <|
             fun p ->
