@@ -6501,6 +6501,7 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let argsVar = Id.src "argsArr"
                 let controlVar = Id.src "controlArr"
                 let evalVar = Id.src "evalArr"
+                let captureVar = Id.src "captureArr"
                 let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
                 let arrGet idx = HL.Builtin("arr_get", [HL.Var snapshotParam; smi idx])
                 let localsArrGet idx = HL.Builtin("arr_get", [HL.Var localsVar; smi idx])
@@ -6515,7 +6516,8 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                           HL.Var ftIdxVar
                           HL.Var argsVar
                           HL.Var controlVar
-                          HL.Var evalVar ]
+                          HL.Var evalVar
+                          HL.Var captureVar ]
                         @ (userLocalIds |> List.map HL.Var))
                 let bindUserLocals body =
                     pointInfo.Locals
@@ -6532,11 +6534,12 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     HL.Let([argsVar], arrGet 6,
                     HL.Let([controlVar], arrGet 7,
                     HL.Let([evalVar], arrGet 8,
+                    HL.Let([captureVar], arrGet 9,
                         // Logical-frame scaffold: bind each user local from the
                         // locals array captured by B3 and return a materialized
                         // frame array. Later this frame becomes the input to the
                         // post-await tail instead of being returned.
-                        bindUserLocals frameArray)))))))))
+                        bindUserLocals frameArray))))))))))
                 let miniProg = {
                     HL.Main =
                         HL.LetRec(
@@ -6628,8 +6631,9 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         let argsLen = arrayLenAt 6
         let controlLen = arrayLenAt 7
         let evalLen = arrayLenAt 8
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d evalLen=%d cacheEntries=%d result=0x%X"
-            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen argsLen controlLen evalLen osrContinuationCache.Count (uint64 resultBits)
+        let captureLen = arrayLenAt 9
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d evalLen=%d captureLen=%d cacheEntries=%d result=0x%X"
+            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen argsLen controlLen evalLen captureLen osrContinuationCache.Count (uint64 resultBits)
     resultBits
 
 let private baselineV3PromiseStateCallback (promiseBits: int64) : int64 =

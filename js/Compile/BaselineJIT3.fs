@@ -2745,6 +2745,7 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     let argsArrDisp = rootedValueSlotDisp state RootedOuterObjectTarget
     let controlArrDisp = rootedValueSlotDisp state RootedCallReceiver
     let evalArrDisp = rootedValueSlotDisp state RootedCallValue
+    let captureArrDisp = rootedValueSlotDisp state RootedComputedKey
     let ftIdx = defaultArg state.CurrentFunctionIndex -1
     let evalDepth =
         match currentEmitterState with
@@ -2813,6 +2814,25 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
         storeLocalSlotFromRax buf evalArrDisp
 
+    let captureSlots = state.Scope.Captures |> Map.toList |> List.sortBy fst
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi captureSlots.Length)))
+    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
+    storeLocalSlotFromRax buf captureArrDisp
+    for i, (_, slot) in List.indexed captureSlots do
+        loadLocalSlotToReg buf captureArrDisp Reg.RDI
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi i)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 -8L))
+        buf.Emit(andRegReg Reg.RAX Reg.RDX)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        let captOff = 16 + slot * 4
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX captOff)
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
+        buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+        storeLocalSlotFromRax buf captureArrDisp
+
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi osrPointId)))
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     loadLocalSlotToReg buf awaitedDisp Reg.RSI
@@ -2837,6 +2857,12 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 8)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     loadLocalSlotToReg buf evalArrDisp Reg.RDX
+    emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+    loadRootedValueSlotToRax state buf RootedValue
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 9)))
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+    loadLocalSlotToReg buf captureArrDisp Reg.RDX
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
 
 let private emitOsrEnterSnapshot (state: CompilerState) (buf: CodeBuffer) =
