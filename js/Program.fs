@@ -166,6 +166,8 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initLazyCompilation jit
         // Initialize dynamic compilation (new Function("...") support)
         Js.Compile.Compile.initDynCompile jit
+        // Initialize BaselineJIT3 OSR enter hook (overrides placeholder builtin)
+        Js.Compile.Compile.initBaselineV3OsrEnter jit
         // Initialize dynamic import (import() expression support)
         Js.Compile.Compile.initDynImport jit
         // Register minimal DOM bridge builtin(s) used by browser script execution.

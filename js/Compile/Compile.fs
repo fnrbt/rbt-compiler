@@ -6425,6 +6425,59 @@ let compileDynamicFunctionFromArgsArray (argsArrayBits: int64) : int64 =
 
 /// Initialize dynamic compilation infrastructure
 /// Creates the callback delegate, assembles a thin trampoline, registers builtin
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type BaselineV3OsrEnterDelegate = delegate of int64 -> int64
+
+let mutable private baselineV3OsrEnterDelegate: BaselineV3OsrEnterDelegate = null
+let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
+let mutable private osrEnterCount = 0L
+
+let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
+    osrEnterCount <- osrEnterCount + 1L
+    let snapshotBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue snapshotBits
+    let pointBits =
+        try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 0)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        with _ -> int64 Js.Value.Tagged.jsUndefined
+    let pointId =
+        let raw = int32 pointBits
+        if (raw &&& 7) = int Js.Value.Tagged.Tag.Smi then raw >>> 3 else -1
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+        let localsBits =
+            try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 4)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            with _ -> int64 Js.Value.Tagged.jsUndefined
+        let localsLen =
+            try
+                let lenBits = Js.Runtime.NetRuntime.getNamedProperty localsBits "length"
+                let rawLen = int32 lenBits
+                if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else -1
+            with _ -> -1
+        eprintfn "[blv3-osr-enter] count=%d point=%d snapshot=0x%X localsLen=%d cacheEntries=%d"
+            osrEnterCount pointId (uint64 snapshotBits) localsLen osrContinuationCache.Count
+    // TODO: lookup/compile CPS continuation for (function, pointId) and invoke it.
+    snapshotBits
+
+let initBaselineV3OsrEnter (jit: JitCompiler) =
+    baselineV3OsrEnterDelegate <- BaselineV3OsrEnterDelegate(baselineV3OsrEnterCallback)
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(baselineV3OsrEnterDelegate)
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    let addr = jit.WriteCode(buf.ToArray())
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "blv3_osr_enter_snapshot" funcAddr 1
+    eprintfn "  registered blv3_osr_enter_snapshot(1 params) @ 0x%X" funcAddr
+
 let initDynCompile (jit: JitCompiler) =
     dynCompileJit <- Some jit
     dynCompileCache <- System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
