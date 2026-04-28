@@ -6458,6 +6458,63 @@ let private createOsrFunctionValueFromIndex (funcTableIdx: int) : int64 =
     Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
     int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
 
+type private BaselineV3AwaitResumeShape =
+    | AwaitExpressionOnly
+    | AwaitAssignTo of string
+    | AwaitReturn
+
+let rec private exprContainsAwaitForOsr = function
+    | Js.Lang.Ast.EAwait _ -> true
+    | Js.Lang.Ast.EBinary(_, a, b)
+    | Js.Lang.Ast.EAssign(a, b)
+    | Js.Lang.Ast.ECompoundAssign(_, a, b)
+    | Js.Lang.Ast.EIndex(a, b) -> exprContainsAwaitForOsr a || exprContainsAwaitForOsr b
+    | Js.Lang.Ast.EUnary(_, e)
+    | Js.Lang.Ast.EProperty(e, _)
+    | Js.Lang.Ast.ENew(e, _)
+    | Js.Lang.Ast.ESpread e
+    | Js.Lang.Ast.EYield e
+    | Js.Lang.Ast.EYieldStar e -> exprContainsAwaitForOsr e
+    | Js.Lang.Ast.ECall(fn, args) -> exprContainsAwaitForOsr fn || List.exists exprContainsAwaitForOsr args
+    | Js.Lang.Ast.EObject props -> props |> List.exists (fun (k, v) ->
+        let keyHasAwait = match k with Js.Lang.Ast.PropExpr e -> exprContainsAwaitForOsr e | _ -> false
+        keyHasAwait || exprContainsAwaitForOsr v)
+    | Js.Lang.Ast.EArray items
+    | Js.Lang.Ast.EComma items -> List.exists exprContainsAwaitForOsr items
+    | Js.Lang.Ast.ETernary(a, b, c) -> exprContainsAwaitForOsr a || exprContainsAwaitForOsr b || exprContainsAwaitForOsr c
+    | Js.Lang.Ast.ETemplateLiteral(_, exprs) -> List.exists exprContainsAwaitForOsr exprs
+    | Js.Lang.Ast.EBuiltinCall(_, args) -> List.exists exprContainsAwaitForOsr args
+    | Js.Lang.Ast.EFunction _
+    | Js.Lang.Ast.EArrowFunction _
+    | Js.Lang.Ast.EAsyncFunction _
+    | Js.Lang.Ast.EGeneratorFunction _ -> false
+    | _ -> false
+
+let private tryPlanTopLevelAwaitResume (body: Js.Lang.Ast.Stmt list) : (BaselineV3AwaitResumeShape * Js.Lang.Ast.Stmt list) option =
+    let rec loop prefix remaining =
+        match remaining with
+        | [] -> None
+        | stmt :: tail ->
+            match stmt with
+            | Js.Lang.Ast.SVar(name, Some(Js.Lang.Ast.EAwait _))
+            | Js.Lang.Ast.SLet(name, Some(Js.Lang.Ast.EAwait _)) -> Some(AwaitAssignTo name, tail)
+            | Js.Lang.Ast.SExpr(Js.Lang.Ast.EAwait _) -> Some(AwaitExpressionOnly, tail)
+            | Js.Lang.Ast.SReturn(Some(Js.Lang.Ast.EAwait _)) -> Some(AwaitReturn, [])
+            | _ when
+                (match stmt with
+                 | Js.Lang.Ast.SExpr e
+                 | Js.Lang.Ast.SReturn(Some e)
+                 | Js.Lang.Ast.SThrow e
+                 | Js.Lang.Ast.SExportDefault e -> exprContainsAwaitForOsr e
+                 | Js.Lang.Ast.SVar(_, Some e)
+                 | Js.Lang.Ast.SLet(_, Some e)
+                 | Js.Lang.Ast.SConst(_, e) -> exprContainsAwaitForOsr e
+                 | _ -> false) ->
+                // Await exists but is not yet tail-splittable by the initial planner.
+                Some(AwaitExpressionOnly, tail)
+            | _ -> loop (stmt :: prefix) tail
+    loop [] body
+
 let private createOsrArgsArray (items: int64 array) : int64 =
     let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots items
     try
@@ -6490,6 +6547,13 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 // The body decodes the snapshot into logical frame bindings; later
                 // it will bind user locals and jump to the post-await tail.
                 let contLabel = sprintf "__blv3_osr_cont_%d_%d" ftIdx osrPointId
+                let resumePlan = tryPlanTopLevelAwaitResume fnInfo.Body
+                let resumeShapeCode, resumeTailLen =
+                    match resumePlan with
+                    | Some(AwaitExpressionOnly, tail) -> 0, tail.Length
+                    | Some(AwaitAssignTo _, tail) -> 1, tail.Length
+                    | Some(AwaitReturn, tail) -> 2, tail.Length
+                    | None -> -1, -1
                 let snapshotParam = Id.src "snapshot"
                 let contIdent = Id.src contLabel
                 let pointIdVar = Id.src "osrPoint"
@@ -6502,6 +6566,8 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let controlVar = Id.src "controlArr"
                 let evalVar = Id.src "evalArr"
                 let captureVar = Id.src "captureArr"
+                let resumeShapeVar = Id.src "resumeShape"
+                let resumeTailLenVar = Id.src "resumeTailLen"
                 let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
                 let arrGet idx = HL.Builtin("arr_get", [HL.Var snapshotParam; smi idx])
                 let localsArrGet idx = HL.Builtin("arr_get", [HL.Var localsVar; smi idx])
@@ -6517,7 +6583,9 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                           HL.Var argsVar
                           HL.Var controlVar
                           HL.Var evalVar
-                          HL.Var captureVar ]
+                          HL.Var captureVar
+                          HL.Var resumeShapeVar
+                          HL.Var resumeTailLenVar ]
                         @ (userLocalIds |> List.map HL.Var))
                 let bindUserLocals body =
                     pointInfo.Locals
@@ -6535,11 +6603,13 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     HL.Let([controlVar], arrGet 7,
                     HL.Let([evalVar], arrGet 8,
                     HL.Let([captureVar], arrGet 9,
+                    HL.Let([resumeShapeVar], smi resumeShapeCode,
+                    HL.Let([resumeTailLenVar], smi resumeTailLen,
                         // Logical-frame scaffold: bind each user local from the
                         // locals array captured by B3 and return a materialized
                         // frame array. Later this frame becomes the input to the
                         // post-await tail instead of being returned.
-                        bindUserLocals frameArray))))))))))
+                        bindUserLocals frameArray))))))))))))
                 let miniProg = {
                     HL.Main =
                         HL.LetRec(
@@ -6565,8 +6635,8 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                             0L
                 osrContinuationCache.[key] <- addr
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s cont=%s addr=0x%X ms=%d"
-                        ftIdx osrPointId pointInfo.Kind fnInfo.Name contLabel addr sw.ElapsedMilliseconds
+                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s cont=%s addr=0x%X resumeShape=%d tailLen=%d ms=%d"
+                        ftIdx osrPointId pointInfo.Kind fnInfo.Name contLabel addr resumeShapeCode resumeTailLen sw.ElapsedMilliseconds
                 addr
             with ex ->
                 eprintfn "[blv3-osr-compile] ERROR ft=%d point=%d: %s" ftIdx osrPointId ex.Message
