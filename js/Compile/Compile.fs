@@ -6444,6 +6444,7 @@ let mutable private baselineV3OsrMicrotaskDelegate: BaselineV3OsrMicrotaskDelega
 let mutable private baselineV3OsrMicrotaskFuncIdx: int option = None
 let mutable private baselineV3OsrEnterCallbackRef : (int64 -> int64) = fun _ -> int64 Js.Value.Tagged.jsUndefined
 let mutable private baselineV3SetPromiseContinuationRef : (int64 -> int64 -> bool) = fun _ _ -> false
+let mutable private baselineV3ResolveRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
 let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
@@ -6632,6 +6633,7 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let controlVar = Id.src "controlArr"
                 let evalVar = Id.src "evalArr"
                 let captureVar = Id.src "captureArr"
+                let outerPromiseVar = Id.src "outerPromise"
                 let resumeShapeVar = Id.src "resumeShape"
                 let resumeTailLenVar = Id.src "resumeTailLen"
                 let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
@@ -6650,6 +6652,7 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                           HL.Var controlVar
                           HL.Var evalVar
                           HL.Var captureVar
+                          HL.Var outerPromiseVar
                           HL.Var resumeShapeVar
                           HL.Var resumeTailLenVar ]
                         @ (userLocalIds |> List.map HL.Var))
@@ -6677,13 +6680,14 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     HL.Let([controlVar], arrGet 7,
                     HL.Let([evalVar], arrGet 8,
                     HL.Let([captureVar], arrGet 9,
+                    HL.Let([outerPromiseVar], arrGet 10,
                     HL.Let([resumeShapeVar], smi resumeShapeCode,
                     HL.Let([resumeTailLenVar], smi resumeTailLen,
                         // Logical-frame scaffold: bind each user local from the
                         // locals array captured by B3. For recognized simple tails,
                         // return the lowered post-await expression; otherwise return
                         // the materialized frame array.
-                        bindUserLocals scaffoldResult))))))))))))
+                        bindUserLocals scaffoldResult)))))))))))))
                 let miniProg = {
                     HL.Main =
                         HL.LetRec(
@@ -6777,6 +6781,14 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
             | _ -> snapshotBits
         else
             snapshotBits
+    if baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending && resultBits <> snapshotBits then
+        try
+            let outerPromiseBits = Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 10)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let ok = baselineV3ResolveRawPromiseRef outerPromiseBits resultBits
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                eprintfn "[blv3-osr-outer-resolve] point=%d ft=%d ok=%b outer=0x%X value=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 resultBits)
+        with ex ->
+            eprintfn "[blv3-osr-outer-resolve] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
         let localsBits =
             try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 4)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
@@ -6835,6 +6847,25 @@ let private baselineV3OsrMicrotaskCallback (closureBits: int64) : int64 =
     with ex ->
         eprintfn "[blv3-osr-microtask] ERROR: %s" ex.Message
         int64 Js.Value.Tagged.jsUndefined
+
+let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int64) : bool =
+    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits
+    let raw = int32 bits
+    if raw <> 0 && Js.Value.Tagged.isHeap raw then
+        try
+            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+            let tag = int (Js.Value.Tagged.readHeapTagVal raw)
+            let header = Marshal.ReadInt32(ptr)
+            let slots = header >>> 16
+            if tag = 2 && slots >= 8 && Marshal.ReadInt32(ptr + 32n) = Js.Runtime.Promise.PromiseMarkerVal then
+                Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi Js.Runtime.Promise.StateResolved))
+                Marshal.WriteInt32(ptr + 12n, int32 valueBits)
+                true
+            else false
+        with _ -> false
+    else false
+
+do baselineV3ResolveRawPromiseRef <- tryResolveRawBaselineV3Promise
 
 let private baselineV3PromiseStateCallback (promiseBits: int64) : int64 =
     let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits

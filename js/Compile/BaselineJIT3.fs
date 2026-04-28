@@ -2746,6 +2746,7 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     let controlArrDisp = rootedValueSlotDisp state RootedCallReceiver
     let evalArrDisp = rootedValueSlotDisp state RootedCallValue
     let captureArrDisp = rootedValueSlotDisp state RootedComputedKey
+    let outerPromiseDisp = rootedValueSlotDisp state RootedOuterCallReceiver
     let ftIdx = defaultArg state.CurrentFunctionIndex -1
     let evalDepth =
         match currentEmitterState with
@@ -2833,6 +2834,14 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
         storeLocalSlotFromRax buf captureArrDisp
 
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+        buf.Emit(X64.movImm64 Reg.RAX 0UL)
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "promise_create")
+        storeLocalSlotFromRax buf outerPromiseDisp
+    else
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        storeLocalSlotFromRax buf outerPromiseDisp
+
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi osrPointId)))
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     loadLocalSlotToReg buf awaitedDisp Reg.RSI
@@ -2863,6 +2872,12 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 9)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     loadLocalSlotToReg buf captureArrDisp Reg.RDX
+    emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+    loadRootedValueSlotToRax state buf RootedValue
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 10)))
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+    loadLocalSlotToReg buf outerPromiseDisp Reg.RDX
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
 
 let private emitOsrEnterSnapshot (state: CompilerState) (buf: CodeBuffer) =
@@ -4852,6 +4867,8 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         let pendingInvokeDonePatch =
             if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1"
                || System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+                    loadRootedValueSlotToRax state buf RootedOuterCallReceiver
                 buf.Emit(X64.jmpRel32 0)
                 Some (buf.Position - 4)
             else
