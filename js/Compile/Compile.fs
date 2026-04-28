@@ -6848,7 +6848,7 @@ let private baselineV3OsrMicrotaskCallback (closureBits: int64) : int64 =
         eprintfn "[blv3-osr-microtask] ERROR: %s" ex.Message
         int64 Js.Value.Tagged.jsUndefined
 
-let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int64) : bool =
+let private tryPromisePtrForBaselineV3Osr (promiseBits: int64) : nativeint option =
     let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits
     let raw = int32 bits
     if raw <> 0 && Js.Value.Tagged.isHeap raw then
@@ -6857,13 +6857,52 @@ let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int6
             let tag = int (Js.Value.Tagged.readHeapTagVal raw)
             let header = Marshal.ReadInt32(ptr)
             let slots = header >>> 16
-            if tag = 2 && slots >= 8 && Marshal.ReadInt32(ptr + 32n) = Js.Runtime.Promise.PromiseMarkerVal then
+            if tag = 2 && slots >= 8 && Marshal.ReadInt32(ptr + 32n) = Js.Runtime.Promise.PromiseMarkerVal then Some ptr else None
+        with _ -> None
+    else None
+
+let private isFunctionBitsForBaselineV3Osr (bits: int64) =
+    let raw = int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits)
+    raw <> 0 && Js.Value.Tagged.isHeap raw && int (Js.Value.Tagged.readHeapTagVal raw) = 3
+
+let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int64) : bool =
+    let rec resolveOne (promiseBits: int64) (valueBits: int64) : bool =
+        match tryPromisePtrForBaselineV3Osr promiseBits with
+        | None -> false
+        | Some ptr ->
+            let stateRaw = Marshal.ReadInt32(ptr + 8n)
+            let state = if Js.Value.Tagged.isSmi stateRaw then stateRaw >>> 3 else stateRaw
+            if state <> Js.Runtime.Promise.StatePending then true
+            else
                 Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi Js.Runtime.Promise.StateResolved))
                 Marshal.WriteInt32(ptr + 12n, int32 valueBits)
+                let childrenBits = int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let processChild childBits =
+                    match tryPromisePtrForBaselineV3Osr childBits with
+                    | None -> ()
+                    | Some childPtr ->
+                        let onFulfilled = int64 (Marshal.ReadInt32(childPtr + 24n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let mapped =
+                            if isFunctionBitsForBaselineV3Osr onFulfilled then
+                                match tierUpJit, invokeFnApplyManagedRef with
+                                | Some jit, Some invokeApply ->
+                                    let argsBits = createOsrArgsArray [| valueBits |]
+                                    invokeApply jit onFulfilled (int64 Js.Value.Tagged.jsUndefined) argsBits
+                                | _ -> valueBits
+                            else valueBits
+                        ignore (resolveOne childBits mapped)
+                if childrenBits <> 0L && childrenBits <> int64 Js.Value.Tagged.jsUndefined && childrenBits <> int64 Js.Value.Tagged.jsNull then
+                    if tryPromisePtrForBaselineV3Osr childrenBits |> Option.isSome then
+                        processChild childrenBits
+                    else
+                        let lenBits = Js.Runtime.Builtins.arr_len_smi childrenBits
+                        let rawLen = int32 lenBits
+                        let len = if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else 0
+                        for i = 0 to max 0 (len - 1) do
+                            let childBits = Js.Runtime.Builtins.arr_get childrenBits (int64 (Js.Value.Tagged.mkSmi i)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            processChild childBits
                 true
-            else false
-        with _ -> false
-    else false
+    try resolveOne promiseBits valueBits with _ -> false
 
 do baselineV3ResolveRawPromiseRef <- tryResolveRawBaselineV3Promise
 
