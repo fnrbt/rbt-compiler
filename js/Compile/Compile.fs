@@ -4611,92 +4611,92 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
     else
         None
 
-let private programContainsGenerators (program: Js.Lang.Ast.Program) =
-    let rec exprHasGeneratorFeature (expr: Js.Lang.Ast.Expr) =
+let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
+    let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
         match expr with
         | Js.Lang.Ast.EYield _
         | Js.Lang.Ast.EYieldStar _
-        | Js.Lang.Ast.EGeneratorFunction _ -> true
+        | Js.Lang.Ast.EGeneratorFunction _
+        | Js.Lang.Ast.EAwait _
+        | Js.Lang.Ast.EAsyncFunction _ -> true
         | Js.Lang.Ast.EBinary(_, a, b)
         | Js.Lang.Ast.EAssign(a, b)
         | Js.Lang.Ast.ECompoundAssign(_, a, b)
         | Js.Lang.Ast.EIndex(a, b) ->
-            exprHasGeneratorFeature a || exprHasGeneratorFeature b
+            exprHasCpsOnlyFeature a || exprHasCpsOnlyFeature b
         | Js.Lang.Ast.EUnary(_, e)
-        | Js.Lang.Ast.EAwait e
-        | Js.Lang.Ast.ESpread e -> exprHasGeneratorFeature e
-        | Js.Lang.Ast.EProperty(obj, _) -> exprHasGeneratorFeature obj
+        | Js.Lang.Ast.ESpread e -> exprHasCpsOnlyFeature e
+        | Js.Lang.Ast.EProperty(obj, _) -> exprHasCpsOnlyFeature obj
         | Js.Lang.Ast.ECall(fn, args)
         | Js.Lang.Ast.ENew(fn, args) ->
-            exprHasGeneratorFeature fn || List.exists exprHasGeneratorFeature args
+            exprHasCpsOnlyFeature fn || List.exists exprHasCpsOnlyFeature args
         | Js.Lang.Ast.EObject props ->
             props
             |> List.exists (fun (k, v) ->
                 let keyHasGenerator =
                     match k with
-                    | Js.Lang.Ast.PropExpr e -> exprHasGeneratorFeature e
+                    | Js.Lang.Ast.PropExpr e -> exprHasCpsOnlyFeature e
                     | _ -> false
-                keyHasGenerator || exprHasGeneratorFeature v)
+                keyHasGenerator || exprHasCpsOnlyFeature v)
         | Js.Lang.Ast.EArray items
         | Js.Lang.Ast.EComma items ->
-            List.exists exprHasGeneratorFeature items
+            List.exists exprHasCpsOnlyFeature items
         | Js.Lang.Ast.ETernary(c, t, f) ->
-            exprHasGeneratorFeature c || exprHasGeneratorFeature t || exprHasGeneratorFeature f
+            exprHasCpsOnlyFeature c || exprHasCpsOnlyFeature t || exprHasCpsOnlyFeature f
         | Js.Lang.Ast.EFunction(_, _, body)
-        | Js.Lang.Ast.EAsyncFunction(_, _, body)
         | Js.Lang.Ast.EArrowFunction(_, body) ->
-            List.exists stmtHasGeneratorFeature body
+            List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.ETemplateLiteral(_, exprs)
         | Js.Lang.Ast.EBuiltinCall(_, exprs) ->
-            List.exists exprHasGeneratorFeature exprs
+            List.exists exprHasCpsOnlyFeature exprs
         | _ -> false
-    and stmtHasGeneratorFeature (stmt: Js.Lang.Ast.Stmt) =
+    and stmtHasCpsOnlyFeature (stmt: Js.Lang.Ast.Stmt) =
         match stmt with
-        | Js.Lang.Ast.SGeneratorFunction _ -> true
-        | Js.Lang.Ast.SExpr e -> exprHasGeneratorFeature e
+        | Js.Lang.Ast.SGeneratorFunction _
+        | Js.Lang.Ast.SAsyncFunction _ -> true
+        | Js.Lang.Ast.SExpr e -> exprHasCpsOnlyFeature e
         | Js.Lang.Ast.SVar(_, init)
         | Js.Lang.Ast.SLet(_, init) ->
-            init |> Option.exists exprHasGeneratorFeature
+            init |> Option.exists exprHasCpsOnlyFeature
         | Js.Lang.Ast.SConst(_, e)
         | Js.Lang.Ast.SThrow e
-        | Js.Lang.Ast.SExportDefault e -> exprHasGeneratorFeature e
+        | Js.Lang.Ast.SExportDefault e -> exprHasCpsOnlyFeature e
         | Js.Lang.Ast.SBlock stmts
-        | Js.Lang.Ast.SSeq stmts -> List.exists stmtHasGeneratorFeature stmts
+        | Js.Lang.Ast.SSeq stmts -> List.exists stmtHasCpsOnlyFeature stmts
         | Js.Lang.Ast.SIf(cond, thn, els) ->
-            exprHasGeneratorFeature cond
-            || stmtHasGeneratorFeature thn
-            || (els |> Option.exists stmtHasGeneratorFeature)
+            exprHasCpsOnlyFeature cond
+            || stmtHasCpsOnlyFeature thn
+            || (els |> Option.exists stmtHasCpsOnlyFeature)
         | Js.Lang.Ast.SWhile(cond, body)
         | Js.Lang.Ast.SDoWhile(body, cond) ->
-            exprHasGeneratorFeature cond || stmtHasGeneratorFeature body
+            exprHasCpsOnlyFeature cond || stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.SFor(init, cond, incr, body) ->
-            (init |> Option.exists stmtHasGeneratorFeature)
-            || (cond |> Option.exists exprHasGeneratorFeature)
-            || (incr |> Option.exists exprHasGeneratorFeature)
-            || stmtHasGeneratorFeature body
+            (init |> Option.exists stmtHasCpsOnlyFeature)
+            || (cond |> Option.exists exprHasCpsOnlyFeature)
+            || (incr |> Option.exists exprHasCpsOnlyFeature)
+            || stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.SForIn(_, obj, body)
         | Js.Lang.Ast.SForOf(_, obj, body) ->
-            exprHasGeneratorFeature obj || stmtHasGeneratorFeature body
-        | Js.Lang.Ast.SFunction(_, _, body)
-        | Js.Lang.Ast.SAsyncFunction(_, _, body) ->
-            List.exists stmtHasGeneratorFeature body
+            exprHasCpsOnlyFeature obj || stmtHasCpsOnlyFeature body
+        | Js.Lang.Ast.SFunction(_, _, body) ->
+            List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.STry(body, _, handler, cleanup) ->
-            List.exists stmtHasGeneratorFeature body
-            || List.exists stmtHasGeneratorFeature handler
-            || (cleanup |> Option.exists (List.exists stmtHasGeneratorFeature))
+            List.exists stmtHasCpsOnlyFeature body
+            || List.exists stmtHasCpsOnlyFeature handler
+            || (cleanup |> Option.exists (List.exists stmtHasCpsOnlyFeature))
         | Js.Lang.Ast.SSwitch(e, cases) ->
-            exprHasGeneratorFeature e
+            exprHasCpsOnlyFeature e
             || (cases |> List.exists (fun c ->
-                (c.Test |> Option.exists exprHasGeneratorFeature)
-                || List.exists stmtHasGeneratorFeature c.Body))
+                (c.Test |> Option.exists exprHasCpsOnlyFeature)
+                || List.exists stmtHasCpsOnlyFeature c.Body))
         | Js.Lang.Ast.SWith(e, body) ->
-            exprHasGeneratorFeature e || List.exists stmtHasGeneratorFeature body
+            exprHasCpsOnlyFeature e || List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.SExport clause ->
             match clause with
-            | Js.Lang.Ast.ExportDecl stmt -> stmtHasGeneratorFeature stmt
+            | Js.Lang.Ast.ExportDecl stmt -> stmtHasCpsOnlyFeature stmt
             | _ -> false
         | _ -> false
-    List.exists stmtHasGeneratorFeature program
+    List.exists stmtHasCpsOnlyFeature program
 
 let private programContainsTryNew (program: Js.Lang.Ast.Program) =
     let rec exprContainsNew = function
@@ -6273,8 +6273,8 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
             |> desugarSimpleGeneratorsForBaselineV3
             |> desugarThrowingConstructorsForBaselineV3
             |> preserveFinalTryCompletionForBaselineV3
-        if programContainsGenerators baselineAst then
-            eprintfn "[baseline-v3] generator syntax detected; bailing out to legacy path"
+        if programContainsCpsOnlyFeatures baselineAst then
+            eprintfn "[baseline-v3] async/generator syntax detected; bailing out to CPS path"
             compileAstViaHlPath allowGlobalConstFold true jit compileShapes baselineAst
         else
             compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script baselineAst
@@ -6802,8 +6802,8 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
         if useBaselineJIT then
             let compileShapes = createCompileShapeRegistry ()
             if baselineV3Enabled() && baselineV3BuiltinAccessEnabled() then
-                if programContainsGenerators ast then
-                    eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3 bailout=generator" tParse
+                if programContainsCpsOnlyFeatures ast then
+                    eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3 bailout=async/generator" tParse
                     compileAstViaHlPath true true jit compileShapes ast
                 else
                     eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3" tParse
@@ -6851,8 +6851,8 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
                 if source.Length <= 220 then source
                 else source.Substring(0, 220) + "..."
             eprintfn "[page-ast-v3] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-            if programContainsGenerators ast then
-                eprintfn "[page-ast-v3] bailout=generator"
+            if programContainsCpsOnlyFeatures ast then
+                eprintfn "[page-ast-v3] bailout=async/generator"
                 compileAstViaHlPath true true jit compileShapes ast
             else
                 compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
