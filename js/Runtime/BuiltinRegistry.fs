@@ -7808,6 +7808,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // =========================================================================
+        // Baseline v3 OSR snapshot scaffolding
+        // =========================================================================
+        define "blv3_osr_snapshot2" <@ fun (osrPoint: Val) (awaited: Val) ->
+            let a = Arr.create 2L
+            store32i (a + 4L) (mkSmi 2) |> ignore
+            Arr.set a 0L osrPoint
+            Arr.set a 1L awaited
+            Arr.finish a
+        @>
+
+        // =========================================================================
         // Date.now builtin (returns 0 as Smi - real time requires host callback)
         // Uses allocPtr as a very rough proxy for "time passing"
         // =========================================================================

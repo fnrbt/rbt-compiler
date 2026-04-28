@@ -2489,6 +2489,7 @@ let private emitBuiltinCall2RdiRsi (buf: CodeBuffer) (addr: int64) =
             || addr = getBuiltinAddr "obj_entries"
             || addr = getBuiltinAddr "obj_symbol_keys"
             || addr = getBuiltinAddr "js_object_get_own_property_symbols"
+            || addr = getBuiltinAddr "blv3_osr_snapshot2"
         then
             emitGcSafeRawCallSyncAndRefreshAllocPtr
         else
@@ -2687,6 +2688,21 @@ let private traceItFlow =
 
 let private traceArgsBuild =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_ARGS") = "1"
+
+let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPointId: int) =
+    // Phase-2 OSR scaffolding: create a GC-safe heap snapshot carrying the
+    // point id and awaited value. Later this grows to locals/captures/eval-stack
+    // and is passed to osr_enter; for now it exercises snapshot allocation at
+    // the exact await safepoint while preserving existing fallback behavior.
+    let awaitedDisp = rootedValueSlotDisp state RootedValue
+    loadRootedValueSlotToRax state buf RootedValue
+    storeRootedValueSlotFromRax state buf RootedValue
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi osrPointId)))
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    loadLocalSlot buf awaitedDisp
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+    emitBuiltinCall2RdiRsi buf (getBuiltinAddr "blv3_osr_snapshot2")
+    storeRootedValueSlotFromRax state buf RootedValue
 
 let private emitAwaitPendingAbort (buf: CodeBuffer) =
     // Defensive fallback only. Normal b-v3 entry rejects async/await before
@@ -4629,7 +4645,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr actualGetByValBuiltinName)
             setSingleJsResultFromRax buf
     | EAwait awaited ->
-        registerOsrPoint state AwaitPoint |> ignore
+        let osrPointId = registerOsrPoint state AwaitPoint
         emitExpr state buf awaited
         storeRootedValueSlotFromRax state buf RootedValue
         loadRootedValueSlotToRax state buf RootedValue
@@ -4655,6 +4671,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
 
         let pendingPos = buf.Position
         patchRel32 buf jePendingPatch pendingPos
+        emitOsrAwaitSnapshot state buf osrPointId
         emitAwaitPendingAbort buf
         emitPropagateThrow state buf
 
