@@ -6644,6 +6644,8 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
                 let arrGet idx = HL.Builtin("arr_get", [HL.Var snapshotParam; smi idx])
                 let localsArrGet idx = HL.Builtin("arr_get", [HL.Var localsVar; smi idx])
+                let argsArrGet idx = HL.Builtin("arr_get", [HL.Var argsVar; smi idx])
+                let captureArrGet idx = HL.Builtin("arr_get", [HL.Var captureVar; smi idx])
                 let userLocalIds = pointInfo.Locals |> List.map Id.src
                 let frameArray =
                     HL.JsNewArray(
@@ -6663,6 +6665,10 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                         @ (userLocalIds |> List.map HL.Var))
                 let localIndexByName =
                     pointInfo.Locals |> List.mapi (fun i name -> name, i) |> Map.ofList
+                let parameterIndexByName =
+                    pointInfo.Parameters |> List.mapi (fun i name -> name, i) |> Map.ofList
+                let captureIndexByName =
+                    pointInfo.Captures |> List.mapi (fun i name -> name, i) |> Map.ofList
                 let rec lowerTailWithSnapshot assignedName expr =
                     let bin op a b =
                         match lowerTailWithSnapshot assignedName a, lowerTailWithSnapshot assignedName b with
@@ -6671,7 +6677,13 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     match expr with
                     | Js.Lang.Ast.EVar name when name = assignedName -> Some(HL.Var awaitedVar)
                     | Js.Lang.Ast.EVar name ->
-                        if Map.containsKey name localIndexByName then Some(HL.Var(Id.src name)) else None
+                        match Map.tryFind name localIndexByName with
+                        | Some _ -> Some(HL.Var(Id.src name))
+                        | None ->
+                            match Map.tryFind name parameterIndexByName with
+                            | Some idx -> Some(argsArrGet idx)
+                            | None ->
+                                Map.tryFind name captureIndexByName |> Option.map captureArrGet
                     | Js.Lang.Ast.ENumber n when n = Math.Truncate n && n >= -268435456.0 && n <= 268435455.0 -> Some(smi (int n))
                     | Js.Lang.Ast.EBinary(Js.Lang.Ast.Add, a, b) -> bin JsAdd a b
                     | Js.Lang.Ast.EBinary(Js.Lang.Ast.Sub, a, b) -> bin JsSub a b
