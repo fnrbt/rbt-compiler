@@ -6447,6 +6447,7 @@ let mutable private baselineV3OsrMicrotaskFuncIdx: int option = None
 let mutable private baselineV3OsrEnterCallbackRef : (int64 -> int64) = fun _ -> int64 Js.Value.Tagged.jsUndefined
 let mutable private baselineV3SetPromiseContinuationRef : (int64 -> int64 -> bool) = fun _ _ -> false
 let mutable private baselineV3ResolveRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
+let mutable private baselineV3RejectRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
 let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
@@ -6788,7 +6789,9 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         else false
     let shouldInvokeContinuation =
         baselineV3OsrInvokeScaffoldEnabled()
-        || (baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending)
+        || (baselineV3OsrPromiseResumeScaffoldEnabled()
+            && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending
+            && awaitedStateForResume <> int64 Js.Runtime.Promise.StateRejected)
     let resultBits =
         if shouldInvokeContinuation && continuationAddr <> 0L then
             match tierUpJit, invokeFnApplyManagedRef with
@@ -6807,14 +6810,27 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
             | _ -> snapshotBits
         else
             snapshotBits
-    if baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending && resultBits <> snapshotBits then
+    if baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending then
         try
             let outerPromiseBits = Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 10)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            let ok = baselineV3ResolveRawPromiseRef outerPromiseBits resultBits
-            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                eprintfn "[blv3-osr-outer-resolve] point=%d ft=%d ok=%b outer=0x%X value=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 resultBits)
+            if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected then
+                let reasonBits =
+                    let raw = int32 awaitedBitsForResume
+                    if raw <> 0 && Js.Value.Tagged.isHeap raw then
+                        try
+                            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+                            int64 (Marshal.ReadInt32(ptr + 12n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        with _ -> awaitedBitsForResume
+                    else awaitedBitsForResume
+                let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                    eprintfn "[blv3-osr-outer-reject] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
+            elif resultBits <> snapshotBits then
+                let ok = baselineV3ResolveRawPromiseRef outerPromiseBits resultBits
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                    eprintfn "[blv3-osr-outer-resolve] point=%d ft=%d ok=%b outer=0x%X value=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 resultBits)
         with ex ->
-            eprintfn "[blv3-osr-outer-resolve] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
+            eprintfn "[blv3-osr-outer-settle] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
         let localsBits =
             try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 4)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
@@ -6891,8 +6907,8 @@ let private isFunctionBitsForBaselineV3Osr (bits: int64) =
     let raw = int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits)
     raw <> 0 && Js.Value.Tagged.isHeap raw && int (Js.Value.Tagged.readHeapTagVal raw) = 3
 
-let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int64) : bool =
-    let rec resolveOne (promiseBits: int64) (valueBits: int64) : bool =
+let private trySettleRawBaselineV3Promise (settledState: int) (promiseBits: int64) (settledBits: int64) : bool =
+    let rec settleOne (stateToWrite: int) (promiseBits: int64) (valueBits: int64) : bool =
         match tryPromisePtrForBaselineV3Osr promiseBits with
         | None -> false
         | Some ptr ->
@@ -6900,27 +6916,31 @@ let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int6
             let state = if Js.Value.Tagged.isSmi stateRaw then stateRaw >>> 3 else stateRaw
             if state <> Js.Runtime.Promise.StatePending then true
             else
-                Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi Js.Runtime.Promise.StateResolved))
+                Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi stateToWrite))
                 Marshal.WriteInt32(ptr + 12n, int32 valueBits)
                 let childrenBits = int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                    eprintfn "[blv3-osr-outer-children] promise=0x%X children=0x%X" (uint64 promiseBits) (uint64 childrenBits)
+                    eprintfn "[blv3-osr-outer-children] promise=0x%X state=%d children=0x%X" (uint64 promiseBits) stateToWrite (uint64 childrenBits)
                 let processChild childBits =
                     match tryPromisePtrForBaselineV3Osr childBits with
                     | None -> ()
                     | Some childPtr ->
-                        let onFulfilled = int64 (Marshal.ReadInt32(childPtr + 24n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let handlerSlot = if stateToWrite = Js.Runtime.Promise.StateResolved then 24n else 28n
+                        let handler = int64 (Marshal.ReadInt32(childPtr + handlerSlot)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
                         if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                            eprintfn "[blv3-osr-outer-child] child=0x%X onFulfilled=0x%X isFn=%b" (uint64 childBits) (uint64 onFulfilled) (isFunctionBitsForBaselineV3Osr onFulfilled)
-                        let mapped =
-                            if isFunctionBitsForBaselineV3Osr onFulfilled then
-                                match tierUpJit, invokeFnApplyManagedRef with
-                                | Some jit, Some invokeApply ->
+                            eprintfn "[blv3-osr-outer-child] child=0x%X state=%d handler=0x%X isFn=%b" (uint64 childBits) stateToWrite (uint64 handler) (isFunctionBitsForBaselineV3Osr handler)
+                        if isFunctionBitsForBaselineV3Osr handler then
+                            match tierUpJit, invokeFnApplyManagedRef with
+                            | Some jit, Some invokeApply ->
+                                try
                                     let argsBits = createOsrArgsArray [| valueBits |]
-                                    invokeApply jit onFulfilled (int64 Js.Value.Tagged.jsUndefined) argsBits
-                                | _ -> valueBits
-                            else valueBits
-                        ignore (resolveOne childBits mapped)
+                                    let mapped = invokeApply jit handler (int64 Js.Value.Tagged.jsUndefined) argsBits
+                                    ignore (settleOne Js.Runtime.Promise.StateResolved childBits mapped)
+                                with _ ->
+                                    ignore (settleOne Js.Runtime.Promise.StateRejected childBits (int64 Js.Value.Tagged.jsUndefined))
+                            | _ -> ignore (settleOne stateToWrite childBits valueBits)
+                        else
+                            ignore (settleOne stateToWrite childBits valueBits)
                 if childrenBits <> 0L && childrenBits <> int64 Js.Value.Tagged.jsUndefined && childrenBits <> int64 Js.Value.Tagged.jsNull then
                     if tryPromisePtrForBaselineV3Osr childrenBits |> Option.isSome then
                         processChild childrenBits
@@ -6932,9 +6952,16 @@ let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int6
                             let childBits = Js.Runtime.Builtins.arr_get childrenBits (int64 (Js.Value.Tagged.mkSmi i)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
                             processChild childBits
                 true
-    try resolveOne promiseBits valueBits with _ -> false
+    try settleOne settledState promiseBits settledBits with _ -> false
+
+let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int64) : bool =
+    trySettleRawBaselineV3Promise Js.Runtime.Promise.StateResolved promiseBits valueBits
+
+let private tryRejectRawBaselineV3Promise (promiseBits: int64) (reasonBits: int64) : bool =
+    trySettleRawBaselineV3Promise Js.Runtime.Promise.StateRejected promiseBits reasonBits
 
 do baselineV3ResolveRawPromiseRef <- tryResolveRawBaselineV3Promise
+do baselineV3RejectRawPromiseRef <- tryRejectRawBaselineV3Promise
 
 let private baselineV3PromiseCreateCallback (_dummy: int64) : int64 =
     match baselineV3OsrJit, invokeFnApplyManagedRef with
