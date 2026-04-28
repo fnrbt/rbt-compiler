@@ -6449,6 +6449,7 @@ let mutable private baselineV3SetPromiseContinuationRef : (int64 -> int64 -> boo
 let mutable private baselineV3ResolveRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
 let mutable private baselineV3RejectRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
 let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
+let private baselineV3OsrThrowCompletionMarker = -424242
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
 
@@ -6681,6 +6682,9 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     match resumePlan with
                     | Some(AwaitAssignTo name, [Js.Lang.Ast.SReturn(Some expr)]) ->
                         lowerTailWithSnapshot name expr
+                    | Some(AwaitAssignTo name, [Js.Lang.Ast.SThrow expr]) ->
+                        lowerTailWithSnapshot name expr
+                        |> Option.map (fun reason -> HL.JsNewArray([smi baselineV3OsrThrowCompletionMarker; reason]))
                     | Some(AwaitReturn, []) -> Some(HL.Var awaitedVar)
                     | _ -> None
                 let scaffoldResult = defaultArg resumeResult frameArray
@@ -6810,6 +6814,23 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
             | _ -> snapshotBits
         else
             snapshotBits
+    let tryOsrThrowCompletion (bits: int64) =
+        try
+            let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+            let raw = int32 normalized
+            if raw <> 0 && Js.Value.Tagged.isHeap raw && int (Js.Value.Tagged.readHeapTagVal raw) = 4 then
+                let lenBits = Js.Runtime.Builtins.arr_len_smi normalized
+                let lenRaw = int32 lenBits
+                let len = if (lenRaw &&& 7) = int Js.Value.Tagged.Tag.Smi then lenRaw >>> 3 else 0
+                if len >= 2 then
+                    let markerBits = Js.Runtime.Builtins.arr_get normalized (int64 (Js.Value.Tagged.mkSmi 0)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let markerRaw = int32 markerBits
+                    if (markerRaw &&& 7) = int Js.Value.Tagged.Tag.Smi && (markerRaw >>> 3) = baselineV3OsrThrowCompletionMarker then
+                        Some(Js.Runtime.Builtins.arr_get normalized (int64 (Js.Value.Tagged.mkSmi 1)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
+                    else None
+                else None
+            else None
+        with _ -> None
     if baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending then
         try
             let outerPromiseBits = Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 10)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
@@ -6825,10 +6846,17 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                 let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
                     eprintfn "[blv3-osr-outer-reject] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
-            elif resultBits <> snapshotBits then
-                let ok = baselineV3ResolveRawPromiseRef outerPromiseBits resultBits
-                if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                    eprintfn "[blv3-osr-outer-resolve] point=%d ft=%d ok=%b outer=0x%X value=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 resultBits)
+            else
+                match tryOsrThrowCompletion resultBits with
+                | Some reasonBits ->
+                    let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
+                    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                        eprintfn "[blv3-osr-outer-throw] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
+                | None when resultBits <> snapshotBits ->
+                    let ok = baselineV3ResolveRawPromiseRef outerPromiseBits resultBits
+                    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                        eprintfn "[blv3-osr-outer-resolve] point=%d ft=%d ok=%b outer=0x%X value=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 resultBits)
+                | None -> ()
         with ex ->
             eprintfn "[blv3-osr-outer-settle] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
