@@ -6441,25 +6441,47 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
         | Some jit, Some compile, Some fnInfo, Some pointInfo ->
             try
                 let sw = System.Diagnostics.Stopwatch.StartNew()
-                // First milestone scaffold: compile the original function through the
-                // HL/CPS/optimized path and cache its code address. This proves the
-                // metadata/cache/compile leg; the continuation entry and logical frame
-                // reconstruction from the snapshot are the next step.
-                let astProgram = buildBaselineV3TierUpProgram fnInfo
-                let miniProg = Js.Compile.JsToHL.compileProgramToIR astProgram
+                // First milestone scaffold: compile an HL/CPS continuation-shaped
+                // entry that accepts the snapshot as its sole logical activation.
+                // The body decodes the snapshot into logical frame bindings; later
+                // it will bind user locals and jump to the post-await tail.
+                let contLabel = sprintf "__blv3_osr_cont_%d_%d" ftIdx osrPointId
+                let snapshotParam = Id.src "snapshot"
+                let contIdent = Id.src contLabel
+                let pointIdVar = Id.src "osrPoint"
+                let awaitedVar = Id.src "awaited"
+                let thisVar = Id.src "thisVal"
+                let argcVar = Id.src "argcSmi"
+                let localsVar = Id.src "localsArr"
+                let ftIdxVar = Id.src "ftIdxSmi"
+                let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
+                let arrGet idx = HL.Builtin("arr_get", [HL.Var snapshotParam; smi idx])
+                let continuationBody =
+                    HL.Let([pointIdVar], arrGet 0,
+                    HL.Let([awaitedVar], arrGet 1,
+                    HL.Let([thisVar], arrGet 2,
+                    HL.Let([argcVar], arrGet 3,
+                    HL.Let([localsVar], arrGet 4,
+                    HL.Let([ftIdxVar], arrGet 5,
+                        // Keep all decoded bindings live until this point. Returning
+                        // the awaited slot gives the next invocation milestone a
+                        // useful smoke-test value without pretending to resume yet.
+                        HL.Var awaitedVar))))))
+                let miniProg = {
+                    HL.Main =
+                        HL.LetRec(
+                            [ (contIdent, [snapshotParam], None, continuationBody) ],
+                            HL.Var contIdent)
+                }
+                let (codeBase, labelOffsets, _codeSize) = compile jit miniProg
                 let addr =
-                    match tryResolveBaselineV3TierUpLabel miniProg fnInfo with
-                    | Some targetLabel ->
-                        tierUpPreseed <- [(targetLabel, ftIdx)]
-                        let (_codeBase, _labelOffsets, _codeSize) = compile jit miniProg
-                        Js.Runtime.FuncTable.lookup ftIdx
-                    | None ->
-                        let (_codeBase, _labelOffsets, _codeSize) = compile jit miniProg
-                        Js.Runtime.FuncTable.lookup ftIdx
+                    match Map.tryFind contLabel labelOffsets with
+                    | Some offset -> int64 codeBase + int64 offset
+                    | None -> 0L
                 osrContinuationCache.[key] <- addr
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s addr=0x%X ms=%d"
-                        ftIdx osrPointId pointInfo.Kind fnInfo.Name addr sw.ElapsedMilliseconds
+                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s cont=%s addr=0x%X ms=%d"
+                        ftIdx osrPointId pointInfo.Kind fnInfo.Name contLabel addr sw.ElapsedMilliseconds
                 addr
             with ex ->
                 eprintfn "[blv3-osr-compile] ERROR ft=%d point=%d: %s" ftIdx osrPointId ex.Message

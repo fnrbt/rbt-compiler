@@ -2479,7 +2479,12 @@ let private emitBuiltinCall1FromRax (buf: CodeBuffer) (addr: int64) =
 
 let private emitBuiltinCall1WithRawRax (buf: CodeBuffer) (addr: int64) =
     buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
-    emitGcSafeRawCall buf addr 1 (fun () ->
+    let emitCall =
+        if addr = getBuiltinAddr "blv3_osr_enter_snapshot" then
+            emitGcSafeRawCallSyncAndRefreshAllocPtr
+        else
+            emitGcSafeRawCall
+    emitCall buf addr 1 (fun () ->
         buf.Emit(X64.push Reg.RCX)
     )
 
