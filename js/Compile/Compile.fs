@@ -6490,6 +6490,27 @@ let rec private exprContainsAwaitForOsr = function
     | Js.Lang.Ast.EGeneratorFunction _ -> false
     | _ -> false
 
+let rec private tryLowerSimpleOsrTailExpr (expr: Js.Lang.Ast.Expr) : HL.Expr option =
+    let smi n = HL.Const((int64 n <<< 3) ||| Js.Value.Tagged.Tag.Smi)
+    let bin op a b =
+        match tryLowerSimpleOsrTailExpr a, tryLowerSimpleOsrTailExpr b with
+        | Some a', Some b' -> Some(HL.JsOp(op, [a'; b']))
+        | _ -> None
+    match expr with
+    | Js.Lang.Ast.EVar name -> Some(HL.Var(Id.src name))
+    | Js.Lang.Ast.ENumber n when n = Math.Truncate n && n >= -268435456.0 && n <= 268435455.0 -> smi (int64 n) |> Some
+    | Js.Lang.Ast.EBool true -> Some(HL.Const(SpecialValues.trueValue()))
+    | Js.Lang.Ast.EBool false -> Some(HL.Const(SpecialValues.falseValue()))
+    | Js.Lang.Ast.ENull -> Some(HL.Const(SpecialValues.nullValue()))
+    | Js.Lang.Ast.EUndefined -> Some(HL.Const(SpecialValues.undefinedValue()))
+    | Js.Lang.Ast.EBinary(Js.Lang.Ast.Add, a, b) -> bin JsAdd a b
+    | Js.Lang.Ast.EBinary(Js.Lang.Ast.Sub, a, b) -> bin JsSub a b
+    | Js.Lang.Ast.EBinary(Js.Lang.Ast.Mul, a, b) -> bin JsMul a b
+    | Js.Lang.Ast.EBinary(Js.Lang.Ast.Div, a, b) -> bin JsDiv a b
+    | Js.Lang.Ast.EBinary(Js.Lang.Ast.StrictEq, a, b) -> bin JsStrictEq a b
+    | Js.Lang.Ast.EBinary(Js.Lang.Ast.StrictNe, a, b) -> bin JsStrictNe a b
+    | _ -> None
+
 let private tryPlanTopLevelAwaitResume (body: Js.Lang.Ast.Stmt list) : (BaselineV3AwaitResumeShape * Js.Lang.Ast.Stmt list) option =
     let rec loop prefix remaining =
         match remaining with
@@ -6587,6 +6608,14 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                           HL.Var resumeShapeVar
                           HL.Var resumeTailLenVar ]
                         @ (userLocalIds |> List.map HL.Var))
+                let resumeResult =
+                    match resumePlan with
+                    | Some(AwaitAssignTo name, [Js.Lang.Ast.SReturn(Some expr)]) ->
+                        tryLowerSimpleOsrTailExpr expr
+                        |> Option.map (fun lowered -> HL.Let([Id.src name], HL.Var awaitedVar, lowered))
+                    | Some(AwaitReturn, []) -> Some(HL.Var awaitedVar)
+                    | _ -> None
+                let scaffoldResult = defaultArg resumeResult frameArray
                 let bindUserLocals body =
                     pointInfo.Locals
                     |> List.mapi (fun i name -> i, Id.src name)
@@ -6606,10 +6635,10 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     HL.Let([resumeShapeVar], smi resumeShapeCode,
                     HL.Let([resumeTailLenVar], smi resumeTailLen,
                         // Logical-frame scaffold: bind each user local from the
-                        // locals array captured by B3 and return a materialized
-                        // frame array. Later this frame becomes the input to the
-                        // post-await tail instead of being returned.
-                        bindUserLocals frameArray))))))))))))
+                        // locals array captured by B3. For recognized simple tails,
+                        // return the lowered post-await expression; otherwise return
+                        // the materialized frame array.
+                        bindUserLocals scaffoldResult))))))))))))
                 let miniProg = {
                     HL.Main =
                         HL.LetRec(
@@ -6635,8 +6664,8 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                             0L
                 osrContinuationCache.[key] <- addr
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s cont=%s addr=0x%X resumeShape=%d tailLen=%d ms=%d"
-                        ftIdx osrPointId pointInfo.Kind fnInfo.Name contLabel addr resumeShapeCode resumeTailLen sw.ElapsedMilliseconds
+                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s cont=%s addr=0x%X resumeShape=%d tailLen=%d tailLowered=%b ms=%d"
+                        ftIdx osrPointId pointInfo.Kind fnInfo.Name contLabel addr resumeShapeCode resumeTailLen (resumeResult.IsSome) sw.ElapsedMilliseconds
                 addr
             with ex ->
                 eprintfn "[blv3-osr-compile] ERROR ft=%d point=%d: %s" ftIdx osrPointId ex.Message
