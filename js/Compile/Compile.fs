@@ -6432,6 +6432,43 @@ let mutable private baselineV3OsrEnterDelegate: BaselineV3OsrEnterDelegate = nul
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
 
+let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : int64 =
+    let key = (ftIdx, osrPointId)
+    match osrContinuationCache.TryGetValue key with
+    | true, addr -> addr
+    | _ ->
+        match tierUpJit, tierUpCompileMiniModule, Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo ftIdx, Js.Compile.BaselineJIT3.tryGetOsrPointInfo osrPointId with
+        | Some jit, Some compile, Some fnInfo, Some pointInfo ->
+            try
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                // First milestone scaffold: compile the original function through the
+                // HL/CPS/optimized path and cache its code address. This proves the
+                // metadata/cache/compile leg; the continuation entry and logical frame
+                // reconstruction from the snapshot are the next step.
+                let astProgram = buildBaselineV3TierUpProgram fnInfo
+                let miniProg = Js.Compile.JsToHL.compileProgramToIR astProgram
+                let addr =
+                    match tryResolveBaselineV3TierUpLabel miniProg fnInfo with
+                    | Some targetLabel ->
+                        tierUpPreseed <- [(targetLabel, ftIdx)]
+                        let (_codeBase, _labelOffsets, _codeSize) = compile jit miniProg
+                        Js.Runtime.FuncTable.lookup ftIdx
+                    | None ->
+                        let (_codeBase, _labelOffsets, _codeSize) = compile jit miniProg
+                        Js.Runtime.FuncTable.lookup ftIdx
+                osrContinuationCache.[key] <- addr
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                    eprintfn "[blv3-osr-compile] ft=%d point=%d kind=%A fn=%s addr=0x%X ms=%d"
+                        ftIdx osrPointId pointInfo.Kind fnInfo.Name addr sw.ElapsedMilliseconds
+                addr
+            with ex ->
+                eprintfn "[blv3-osr-compile] ERROR ft=%d point=%d: %s" ftIdx osrPointId ex.Message
+                0L
+        | _ ->
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                eprintfn "[blv3-osr-compile] missing metadata ft=%d point=%d" ftIdx osrPointId
+            0L
+
 let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     osrEnterCount <- osrEnterCount + 1L
     let snapshotBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue snapshotBits
@@ -6441,6 +6478,14 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let pointId =
         let raw = int32 pointBits
         if (raw &&& 7) = int Js.Value.Tagged.Tag.Smi then raw >>> 3 else -1
+    let ftBits =
+        try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 5)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        with _ -> int64 Js.Value.Tagged.jsUndefined
+    let ftIdx =
+        let rawFt = int32 ftBits
+        if (rawFt &&& 7) = int Js.Value.Tagged.Tag.Smi then rawFt >>> 3 else -1
+    let continuationAddr =
+        if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation ftIdx pointId else 0L
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
         let localsBits =
             try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 4)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
@@ -6451,15 +6496,9 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                 let rawLen = int32 lenBits
                 if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else -1
             with _ -> -1
-        let ftBits =
-            try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 5)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            with _ -> int64 Js.Value.Tagged.jsUndefined
-        let ftIdx =
-            let rawFt = int32 ftBits
-            if (rawFt &&& 7) = int Js.Value.Tagged.Tag.Smi then rawFt >>> 3 else -1
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d snapshot=0x%X localsLen=%d cacheEntries=%d"
-            osrEnterCount pointId ftIdx (uint64 snapshotBits) localsLen osrContinuationCache.Count
-    // TODO: lookup/compile CPS continuation for (function, pointId) and invoke it.
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d cacheEntries=%d"
+            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen osrContinuationCache.Count
+    // TODO: invoke CPS continuation with a logical activation reconstructed from snapshot.
     snapshotBits
 
 let initBaselineV3OsrEnter (jit: JitCompiler) =

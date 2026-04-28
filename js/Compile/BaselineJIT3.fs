@@ -225,6 +225,11 @@ let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
 let getOsrPointsSnapshot () : OsrPointInfo list =
     osrPoints.Values |> Seq.toList |> List.sortBy (fun p -> p.Id)
 
+let tryGetOsrPointInfo (id: int) : OsrPointInfo option =
+    match osrPoints.TryGetValue id with
+    | true, info -> Some info
+    | _ -> None
+
 let clearOsrPoints () =
     osrPoints.Clear()
     nextOsrPointId <- 1
