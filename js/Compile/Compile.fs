@@ -4622,14 +4622,18 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
 /// Therefore any script containing these features is routed to the CPS path
 /// before b-v3 code generation. This is a feature-level bailout, not a name- or
 /// source-pattern special case.
+let private baselineV3AwaitOsrScaffoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
+
 let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
+    let allowAwaitOsrScaffold = baselineV3AwaitOsrScaffoldEnabled()
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
         match expr with
         | Js.Lang.Ast.EYield _
         | Js.Lang.Ast.EYieldStar _
-        | Js.Lang.Ast.EGeneratorFunction _
+        | Js.Lang.Ast.EGeneratorFunction _ -> true
         | Js.Lang.Ast.EAwait _
-        | Js.Lang.Ast.EAsyncFunction _ -> true
+        | Js.Lang.Ast.EAsyncFunction _ -> not allowAwaitOsrScaffold
         | Js.Lang.Ast.EBinary(_, a, b)
         | Js.Lang.Ast.EAssign(a, b)
         | Js.Lang.Ast.ECompoundAssign(_, a, b)
@@ -4663,8 +4667,8 @@ let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
         | _ -> false
     and stmtHasCpsOnlyFeature (stmt: Js.Lang.Ast.Stmt) =
         match stmt with
-        | Js.Lang.Ast.SGeneratorFunction _
-        | Js.Lang.Ast.SAsyncFunction _ -> true
+        | Js.Lang.Ast.SGeneratorFunction _ -> true
+        | Js.Lang.Ast.SAsyncFunction _ -> not allowAwaitOsrScaffold
         | Js.Lang.Ast.SExpr e -> exprHasCpsOnlyFeature e
         | Js.Lang.Ast.SVar(_, init)
         | Js.Lang.Ast.SLet(_, init) ->
