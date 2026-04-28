@@ -4850,7 +4850,8 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitOsrAwaitSnapshot state buf osrPointId
         emitOsrEnterSnapshot state buf
         let pendingInvokeDonePatch =
-            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1" then
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1"
+               || System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
                 buf.Emit(X64.jmpRel32 0)
                 Some (buf.Position - 4)
             else

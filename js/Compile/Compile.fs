@@ -6434,14 +6434,25 @@ type BaselineV3AwaitTraceDelegate = delegate of int64 * int64 -> int64
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type BaselineV3PromiseStateDelegate = delegate of int64 -> int64
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type BaselineV3OsrMicrotaskDelegate = delegate of int64 -> int64
+
 let mutable private baselineV3OsrEnterDelegate: BaselineV3OsrEnterDelegate = null
 let mutable private baselineV3AwaitTraceDelegate: BaselineV3AwaitTraceDelegate = null
 let mutable private baselineV3PromiseStateDelegate: BaselineV3PromiseStateDelegate = null
+let mutable private baselineV3OsrMicrotaskDelegate: BaselineV3OsrMicrotaskDelegate = null
+let mutable private baselineV3OsrMicrotaskFuncIdx: int option = None
+let mutable private baselineV3OsrEnterCallbackRef : (int64 -> int64) = fun _ -> int64 Js.Value.Tagged.jsUndefined
+let mutable private baselineV3SetPromiseContinuationRef : (int64 -> int64 -> bool) = fun _ _ -> false
+let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
 let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, int64>()
 let mutable private osrEnterCount = 0L
 
 let private baselineV3OsrInvokeScaffoldEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1"
+
+let private baselineV3OsrPromiseResumeScaffoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1"
 
 let private createOsrFunctionValueFromIndex (funcTableIdx: int) : int64 =
     let heap = Js.Runtime.Heap.get()
@@ -6536,6 +6547,40 @@ let private tryPlanTopLevelAwaitResume (body: Js.Lang.Ast.Stmt list) : (Baseline
             | _ -> loop (stmt :: prefix) tail
     loop [] body
 
+let private createOsrFunctionValueWithCompanion (funcTableIdx: int) (companionBits: int64) : int64 =
+    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| companionBits |]
+    try
+        let heap = Js.Runtime.Heap.get()
+        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
+        if jitAllocPtr > 0L then
+            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
+        let rootedCompanion = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1 |> fun xs -> xs.[0]
+        let rawCompanion = int32 rootedCompanion
+        if rawCompanion <> 0 && Js.Value.Tagged.isHeap rawCompanion then
+            let objPtr = nativeint (int64 (heap.FromSpaceBase()) + int64 rawCompanion)
+            let header = Marshal.ReadInt32(objPtr)
+            let tag = header &&& 0xFF
+            let slots = header >>> 16
+            let size =
+                if tag = 4 then
+                    let lenRaw = Marshal.ReadInt32(objPtr + 4n)
+                    let len = if (lenRaw &&& 7) = 1 then lenRaw >>> 3 else slots
+                    (8 + len * 4 + 7) &&& ~~~7
+                else
+                    (4 + slots * 4 + 7) &&& ~~~7
+            heap.SyncWithJitAllocPtr(objPtr + nativeint size)
+        let ptr = heap.AllocRaw(16)
+        let gcSlotCount = 3
+        let header = 3 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
+        Marshal.WriteInt32(ptr, header)
+        Marshal.WriteInt32(ptr + 4n, (funcTableIdx <<< 3) ||| 1)
+        Marshal.WriteInt32(ptr + 8n, int32 rootedCompanion)
+        Marshal.WriteInt32(ptr + 12n, 0)
+        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
+        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+    finally
+        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+
 let private createOsrArgsArray (items: int64 array) : int64 =
     let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots items
     try
@@ -6623,7 +6668,7 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                         HL.Let([localId], localsArrGet i, acc)) <| body
                 let continuationBody =
                     HL.Let([pointIdVar], arrGet 0,
-                    HL.Let([awaitedVar], arrGet 1,
+                    HL.Let([awaitedVar], HL.Builtin("promise_get_value", [arrGet 1]),
                     HL.Let([thisVar], arrGet 2,
                     HL.Let([argcVar], arrGet 3,
                     HL.Let([localsVar], arrGet 4,
@@ -6692,8 +6737,30 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         if (rawFt &&& 7) = int Js.Value.Tagged.Tag.Smi then rawFt >>> 3 else -1
     let continuationAddr =
         if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation ftIdx pointId else 0L
+    let awaitedBitsForResume =
+        try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 1)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        with _ -> int64 Js.Value.Tagged.jsUndefined
+    let awaitedStateForResume = baselineV3PromiseStateRef awaitedBitsForResume
+    let resumeQueued =
+        if baselineV3OsrPromiseResumeScaffoldEnabled() && continuationAddr <> 0L && awaitedStateForResume = int64 Js.Runtime.Promise.StatePending then
+            match baselineV3OsrMicrotaskFuncIdx with
+            | Some contIdx ->
+                try
+                    let closureBits = createOsrFunctionValueWithCompanion contIdx snapshotBits
+                    let ok = baselineV3SetPromiseContinuationRef awaitedBitsForResume closureBits
+                    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                        eprintfn "[blv3-osr-resume-queue] point=%d ft=%d ok=%b awaited=0x%X closure=0x%X" pointId ftIdx ok (uint64 awaitedBitsForResume) (uint64 closureBits)
+                    ok
+                with ex ->
+                    eprintfn "[blv3-osr-resume-queue] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
+                    false
+            | None -> false
+        else false
+    let shouldInvokeContinuation =
+        baselineV3OsrInvokeScaffoldEnabled()
+        || (baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending)
     let resultBits =
-        if baselineV3OsrInvokeScaffoldEnabled() && continuationAddr <> 0L then
+        if shouldInvokeContinuation && continuationAddr <> 0L then
             match tierUpJit, invokeFnApplyManagedRef with
             | Some jit, Some invokeApply ->
                 try
@@ -6731,9 +6798,43 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         let controlLen = arrayLenAt 7
         let evalLen = arrayLenAt 8
         let captureLen = arrayLenAt 9
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d evalLen=%d captureLen=%d cacheEntries=%d result=0x%X"
-            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen argsLen controlLen evalLen captureLen osrContinuationCache.Count (uint64 resultBits)
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d evalLen=%d captureLen=%d queued=%b cacheEntries=%d result=0x%X"
+            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen argsLen controlLen evalLen captureLen resumeQueued osrContinuationCache.Count (uint64 resultBits)
     resultBits
+
+let private trySetBaselineV3PromiseContinuation (promiseBits: int64) (closureBits: int64) : bool =
+    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits
+    let raw = int32 bits
+    if raw <> 0 && Js.Value.Tagged.isHeap raw then
+        try
+            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+            let tag = int (Js.Value.Tagged.readHeapTagVal raw)
+            let header = Marshal.ReadInt32(ptr)
+            let slots = header >>> 16
+            if tag = 2 && slots >= 8 && Marshal.ReadInt32(ptr + 32n) = Js.Runtime.Promise.PromiseMarkerVal then
+                Marshal.WriteInt32(ptr + 16n, int32 closureBits)
+                true
+            else false
+        with _ -> false
+    else false
+
+do baselineV3SetPromiseContinuationRef <- trySetBaselineV3PromiseContinuation
+
+let private baselineV3OsrMicrotaskCallback (closureBits: int64) : int64 =
+    try
+        let liveClosureBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue closureBits
+        let raw = int32 liveClosureBits
+        if raw <> 0 && Js.Value.Tagged.isHeap raw then
+            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+            let snapshotBits = int64 (Marshal.ReadInt32(ptr + 8n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                eprintfn "[blv3-osr-microtask] closure=0x%X snapshot=0x%X" (uint64 liveClosureBits) (uint64 snapshotBits)
+            baselineV3OsrEnterCallbackRef snapshotBits
+        else
+            int64 Js.Value.Tagged.jsUndefined
+    with ex ->
+        eprintfn "[blv3-osr-microtask] ERROR: %s" ex.Message
+        int64 Js.Value.Tagged.jsUndefined
 
 let private baselineV3PromiseStateCallback (promiseBits: int64) : int64 =
     let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits
@@ -6775,6 +6876,8 @@ let private baselineV3AwaitTraceCallback (stateBits: int64) (awaitedBits: int64)
     stateBits
 
 let initBaselineV3OsrEnter (jit: JitCompiler) =
+    baselineV3PromiseStateRef <- baselineV3PromiseStateCallback
+    baselineV3OsrEnterCallbackRef <- baselineV3OsrEnterCallback
     baselineV3OsrEnterDelegate <- BaselineV3OsrEnterDelegate(baselineV3OsrEnterCallback)
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(baselineV3OsrEnterDelegate)
     let buf = CodeBuffer()
@@ -6831,6 +6934,25 @@ let initBaselineV3OsrEnter (jit: JitCompiler) =
     stateBuf.Emit(X64.ret ())
     let stateAddr = int64 (jit.WriteCode(stateBuf.ToArray()))
     Js.Runtime.BuiltinRegistry.registerByAddress "blv3_promise_get_state_managed" stateAddr 1
+
+    baselineV3OsrMicrotaskDelegate <- BaselineV3OsrMicrotaskDelegate(baselineV3OsrMicrotaskCallback)
+    let microPtr = Marshal.GetFunctionPointerForDelegate(baselineV3OsrMicrotaskDelegate)
+    let microBuf = CodeBuffer()
+    microBuf.Emit(X64.push Reg.RBX)
+    microBuf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    microBuf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    // JS-call frame from microtask caller: [rbx+8]=ret, [rbx+16]=this, [rbx+24]=argc, [rbx+32]=closure/env
+    microBuf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 32y)
+    microBuf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    microBuf.Emit(andImm32 Reg.RSP -16)
+    microBuf.Emit(X64.movImm64 Reg.RAX (uint64 microPtr))
+    microBuf.Emit(X64.callReg Reg.RAX)
+    microBuf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    microBuf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    microBuf.Emit(X64.pop Reg.RBX)
+    microBuf.Emit(X64.ret ())
+    let microAddr = int64 (jit.WriteCode(microBuf.ToArray()))
+    baselineV3OsrMicrotaskFuncIdx <- Some (Js.Runtime.FuncTable.register microAddr)
 
     Js.Compile.BaselineJIT3.clearBuiltinAddrCache()
     eprintfn "  registered blv3_osr_enter_snapshot(1 params) @ 0x%X" funcAddr

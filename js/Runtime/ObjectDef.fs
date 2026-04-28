@@ -3886,6 +3886,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         else
             setPromiseField promiseBits "state" (int64 (mkSmi 0))
             setPromiseField promiseBits "value" valueBits
+            let contBits = getPromiseField promiseBits "continuation"
+            if contBits <> 0L && contBits <> int64 jsUndefined && contBits <> int64 jsNull then
+                setPromiseField promiseBits "continuation" 0L
+                enqueueMicrotaskDirect contBits
             drainPromiseChildren promiseBits
             promiseBits
     and rejectPromise promiseBits reasonBits =
@@ -3893,6 +3897,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         else
             setPromiseField promiseBits "state" (int64 (mkSmi 2))
             setPromiseField promiseBits "value" reasonBits
+            let contBits = getPromiseField promiseBits "continuation"
+            if contBits <> 0L && contBits <> int64 jsUndefined && contBits <> int64 jsNull then
+                setPromiseField promiseBits "continuation" 0L
+                enqueueMicrotaskDirect contBits
             drainPromiseChildren promiseBits
             promiseBits
     and drainPromiseChildren promiseBits =
