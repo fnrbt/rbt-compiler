@@ -183,6 +183,49 @@ let private cleanParameterNames (parameters: string list) =
 let private tierUpFunctions = Dictionary<int, TierUpFunctionInfo>()
 let private tieredUpFunctions = HashSet<int>()
 
+type OsrPointKind =
+    | AwaitPoint
+    | YieldPoint
+    | HotLoopPoint
+
+type OsrPointInfo = {
+    Id: int
+    FunctionName: string
+    Kind: OsrPointKind
+    Locals: string list
+    Captures: string list
+    EvalStackDepth: int
+    IsAsyncFunction: bool
+}
+
+let private osrPoints = Dictionary<int, OsrPointInfo>()
+let mutable private nextOsrPointId = 1
+
+let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
+    let id = nextOsrPointId
+    nextOsrPointId <- nextOsrPointId + 1
+    let info = {
+        Id = id
+        FunctionName = defaultArg state.CurrentFunctionName "<script>"
+        Kind = kind
+        Locals = state.Scope.Locals |> Map.toList |> List.map fst |> List.sort
+        Captures = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
+        EvalStackDepth = state.JsEvalStackDepth
+        IsAsyncFunction = state.IsAsyncFunction
+    }
+    osrPoints.[id] <- info
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+        eprintfn "[blv3-osr] point=%d kind=%A fn=%s locals=%d captures=%d stackDepth=%d async=%b"
+            id kind info.FunctionName info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
+    id
+
+let getOsrPointsSnapshot () : OsrPointInfo list =
+    osrPoints.Values |> Seq.toList |> List.sortBy (fun p -> p.Id)
+
+let clearOsrPoints () =
+    osrPoints.Clear()
+    nextOsrPointId <- 1
+
 let private tryMakeImmediateNumberBits (n: float) : int64 option =
     let isNegativeZero = n = 0.0 && BitConverter.DoubleToInt64Bits(n) = BitConverter.DoubleToInt64Bits(-0.0)
     if not isNegativeZero && Math.Floor(n) = n && n >= -268435456.0 && n <= 268435455.0 then
@@ -4586,6 +4629,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr actualGetByValBuiltinName)
             setSingleJsResultFromRax buf
     | EAwait awaited ->
+        registerOsrPoint state AwaitPoint |> ignore
         emitExpr state buf awaited
         storeRootedValueSlotFromRax state buf RootedValue
         loadRootedValueSlotToRax state buf RootedValue
