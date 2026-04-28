@@ -13,18 +13,6 @@ open System.Runtime.InteropServices
 
 exception BaselineV3NotYetImplemented of string
 
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private AwaitPendingAbortDelegate = delegate of unit -> int64
-
-let private awaitPendingAbort () : int64 =
-    raise (BaselineV3NotYetImplemented "BaselineJIT3 pending await requires OSR handoff")
-
-let private awaitPendingAbortDelegate =
-    AwaitPendingAbortDelegate(fun () -> awaitPendingAbort ())
-
-let private awaitPendingAbortAddr =
-    Marshal.GetFunctionPointerForDelegate(awaitPendingAbortDelegate)
-
 type EntryKind =
     | Script
     | Module
@@ -2658,7 +2646,11 @@ let private traceArgsBuild =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_ARGS") = "1"
 
 let private emitAwaitPendingAbort (buf: CodeBuffer) =
-    emitGcSafeRawCall buf (int64 awaitPendingAbortAddr) 0 (fun () -> ())
+    // Pending await needs OSR/suspension support. Until that exists, keep the
+    // runtime path native-only by converting the unsupported state into the
+    // ordinary JS throw path instead of escaping through a managed delegate.
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 typeErrorUndefinedDisp)
+    storeControlStateFromRax buf PendingThrow
 
 let private emitReturnFromFunction (buf: CodeBuffer) =
     match currentEmitterState with
@@ -4608,6 +4600,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         let pendingPos = buf.Position
         patchRel32 buf jePendingPatch pendingPos
         emitAwaitPendingAbort buf
+        emitPropagateThrow state buf
 
         let donePos = buf.Position
         patchRel32 buf jmpDonePatch donePos
