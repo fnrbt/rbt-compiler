@@ -1856,8 +1856,7 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
                     Js.Runtime.NetRuntime.popTemporaryRoots rootStart)))
         ensureMethod "create" (fun () ->
             ignore (defineBuiltinFunctionProperty2 jit objectCtor "create" PropertyFlags.method_ "js_object_create_static_native"))
-        ensureMethod "getOwnPropertySymbols" (fun () ->
-            ignore (defineBuiltinFunctionProperty1 jit objectCtor "getOwnPropertySymbols" PropertyFlags.method_ "js_object_get_own_property_symbols"))
+        ignore (defineBuiltinFunctionProperty1 jit objectCtor "getOwnPropertySymbols" PropertyFlags.method_ "js_object_get_own_property_symbols")
         ensureMethod "freeze" (fun () ->
             let freezeImpl (_this: int64) (args: int64 array) =
                 let objBits = if args.Length > 0 then args[0] else int64 jsUndefined
@@ -1910,6 +1909,11 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
             ignore (defineMethodProperty jit objectCtor "isExtensible" PropertyFlags.method_ isExtensibleImpl))
         ensureMethod "hasOwn" (fun () ->
             ignore (defineObjectHasOwnMethod jit objectCtor))
+        // Keep the managed global root store aligned with the repaired live
+        // constructor. Navigation/test reset replays the store onto globalThis;
+        // without this, late-added statics can disappear after checkpoint reset.
+        NetRuntime.setGlobal "Object" objectCtor
+        NetRuntime.setGlobalPropertySafe "Object" objectCtor
         let objectProtoBits = readCtx64 (int ContextOffsets.ObjectProtoAddr) |> NetRuntime.normalizeForwardedHeapValue
         if objectProtoBits <> 0L && objectProtoBits <> int64 jsUndefined then
             let ensureProtoMethod name define =
@@ -3263,6 +3267,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let objectKeysFn = defineBuiltinFunctionValue1 jit "obj_keys_enum"
     let objectValuesFn = defineBuiltinFunctionValue1 jit "obj_values"
     let objectEntriesFn = defineBuiltinFunctionValue1 jit "obj_entries"
+    let objectSymbolsFn = defineBuiltinFunctionValue1 jit "js_object_get_own_property_symbols"
     let objectClass =
         Js.Runtime.JsEntityDef.classDefWithHidden
             "Object"
@@ -3282,6 +3287,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 Js.Runtime.JsEntityDef.valueMember
                     (Js.Runtime.JsEntityDef.StringKey "entries")
                     objectEntriesFn
+                    Js.Runtime.JsEntityDef.PropertyAttrs.method_
+                Js.Runtime.JsEntityDef.valueMember
+                    (Js.Runtime.JsEntityDef.StringKey "getOwnPropertySymbols")
+                    objectSymbolsFn
                     Js.Runtime.JsEntityDef.PropertyAttrs.method_
                 Js.Runtime.JsEntityDef.methodSource
                     "getOwnPropertyNames"
