@@ -89,6 +89,7 @@ type CompilerState = {
     EntryKind: EntryKind
     IsAsyncFunction: bool
     CurrentFunctionName: string option
+    CurrentFunctionIndex: int option
     Scope: ScopeLayout
     ScriptGlobals: Set<string>
     JsEvalStackCapacity: int
@@ -191,6 +192,7 @@ type OsrPointKind =
 type OsrPointInfo = {
     Id: int
     FunctionName: string
+    FunctionIndex: int option
     Kind: OsrPointKind
     Locals: string list
     Captures: string list
@@ -207,6 +209,7 @@ let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
     let info = {
         Id = id
         FunctionName = defaultArg state.CurrentFunctionName "<script>"
+        FunctionIndex = state.CurrentFunctionIndex
         Kind = kind
         Locals = state.Scope.Locals |> Map.toList |> List.map fst |> List.sort
         Captures = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
@@ -215,8 +218,8 @@ let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
     }
     osrPoints.[id] <- info
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-        eprintfn "[blv3-osr] point=%d kind=%A fn=%s locals=%d captures=%d stackDepth=%d async=%b"
-            id kind info.FunctionName info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
+        eprintfn "[blv3-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b"
+            id kind info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
     id
 
 let getOsrPointsSnapshot () : OsrPointInfo list =
@@ -234,6 +237,9 @@ let private tryMakeImmediateNumberBits (n: float) : int64 option =
         None
 let private stringLiteralBitsCache = Dictionary<string, int64>(StringComparer.Ordinal)
 let private builtinAddrCache = Dictionary<string, int64>(StringComparer.Ordinal)
+
+let clearBuiltinAddrCache () =
+    builtinAddrCache.Clear()
 
 let private getStringLiteralBits (value: string) =
     match stringLiteralBitsCache.TryGetValue value with
@@ -456,6 +462,7 @@ let private createState (jit: JitCompiler) (builtins: BuiltinRegistry) (entryKin
     EntryKind = entryKind
     IsAsyncFunction = false
     CurrentFunctionName = None
+    CurrentFunctionIndex = None
     Scope = emptyScope
     ScriptGlobals = Set.empty
     JsEvalStackCapacity = jsEvalStackCapacity
@@ -1926,6 +1933,7 @@ let private createFunctionState
     (plan: FunctionCompilePlan)
     (nameOpt: string option)
     (isAsync: bool)
+    (functionIndex: int option)
     (body: Stmt list)
     =
     let localBindings =
@@ -1948,6 +1956,7 @@ let private createFunctionState
         EntryKind = FunctionBody
         IsAsyncFunction = isAsync
         CurrentFunctionName = nameOpt
+        CurrentFunctionIndex = functionIndex
         Scope = { Locals = locals; Captures = captures; CaptureKinds = captureKinds }
         ScriptGlobals = parent.ScriptGlobals
         JsEvalStackCapacity = jsEvalStackCapacity
@@ -2570,7 +2579,8 @@ let private emitBuiltinCall5RdiRsiRdxRcxR8 (buf: CodeBuffer) (addr: int64) =
 let private emitBuiltinCall6RdiRsiRdxRcxR8R9 (buf: CodeBuffer) (addr: int64) =
     buf.Emit(X64.movRegReg Reg.R10 Reg.RDX)
     let emitCall =
-        if addr = getBuiltinAddr "closure_create3" then
+        if addr = getBuiltinAddr "closure_create3"
+           || addr = getBuiltinAddr "blv3_osr_snapshot6" then
             emitGcSafeRawCallSyncAndRefreshAllocPtr
         else
             emitGcSafeRawCall
@@ -2699,6 +2709,7 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     // while preserving existing fallback behavior.
     let awaitedDisp = rootedValueSlotDisp state RootedValue
     let localsArrDisp = rootedValueSlotDisp state RootedObjectTarget
+    let ftIdx = defaultArg state.CurrentFunctionIndex -1
     let localSlots =
         state.Scope.Locals
         |> Map.toList
@@ -2727,7 +2738,8 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
     loadLocalSlotToReg buf localsArrDisp Reg.R8
-    emitBuiltinCall5RdiRsiRdxRcxR8 buf (getBuiltinAddr "blv3_osr_snapshot5")
+    buf.Emit(X64.movImm64 Reg.R9 (uint64 (Js.Value.Tagged.mkSmi ftIdx)))
+    emitBuiltinCall6RdiRsiRdxRcxR8R9 buf (getBuiltinAddr "blv3_osr_snapshot6")
     storeRootedValueSlotFromRax state buf RootedValue
 
 let private emitOsrEnterSnapshot (state: CompilerState) (buf: CodeBuffer) =
@@ -6260,16 +6272,17 @@ and private compileFunctionInfo
             // Generators are compiled through the shared HL pipeline on demand.
             Js.Runtime.FuncTable.register 0L
         else
-            let state = createFunctionState parent plan nameOpt isAsync body
+            let idx = Js.Runtime.FuncTable.allocSlot()
+            let state = createFunctionState parent plan nameOpt isAsync (Some idx) body
             let code = emitFunctionBody state parameters body
             let addr = int64 (parent.Jit.WriteCode(code))
             if activationLazy && baselineV3ActivationStubsEnabled() then
-                let idx = Js.Runtime.FuncTable.allocSlot()
                 let stubAddr = compileActivationStub parent.Jit idx addr
                 Js.Runtime.FuncTable.patch idx stubAddr
                 idx
             else
-                Js.Runtime.FuncTable.register addr
+                Js.Runtime.FuncTable.patch idx addr
+                idx
     let functionKind =
         match isGenerator, thisBinding, isAsync with
         | true, _, _ -> GeneratorFunction

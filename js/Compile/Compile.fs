@@ -6451,8 +6451,14 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                 let rawLen = int32 lenBits
                 if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else -1
             with _ -> -1
-        eprintfn "[blv3-osr-enter] count=%d point=%d snapshot=0x%X localsLen=%d cacheEntries=%d"
-            osrEnterCount pointId (uint64 snapshotBits) localsLen osrContinuationCache.Count
+        let ftBits =
+            try Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 5)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            with _ -> int64 Js.Value.Tagged.jsUndefined
+        let ftIdx =
+            let rawFt = int32 ftBits
+            if (rawFt &&& 7) = int Js.Value.Tagged.Tag.Smi then rawFt >>> 3 else -1
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d snapshot=0x%X localsLen=%d cacheEntries=%d"
+            osrEnterCount pointId ftIdx (uint64 snapshotBits) localsLen osrContinuationCache.Count
     // TODO: lookup/compile CPS continuation for (function, pointId) and invoke it.
     snapshotBits
 
@@ -6476,6 +6482,7 @@ let initBaselineV3OsrEnter (jit: JitCompiler) =
     let addr = jit.WriteCode(buf.ToArray())
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "blv3_osr_enter_snapshot" funcAddr 1
+    Js.Compile.BaselineJIT3.clearBuiltinAddrCache()
     eprintfn "  registered blv3_osr_enter_snapshot(1 params) @ 0x%X" funcAddr
 
 let initDynCompile (jit: JitCompiler) =

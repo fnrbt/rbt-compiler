@@ -327,7 +327,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     heapTag <- load8i absP
                 let slotCount = int64 (load32i absP >>> 16)
                 if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    load32i (absP + PromiseStateOffset)
+                    let state = load32i (absP + PromiseStateOffset)
+                    if (state &&& 7) = 1 then state >>> 3 else state
                 else
                     StateResolved
             else
@@ -7826,6 +7827,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.set a 2L thisVal
             Arr.set a 3L argcSmi
             Arr.set a 4L localsArr
+            Arr.finish a
+        @>
+
+        define "blv3_osr_snapshot6" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) ->
+            let a = Arr.create 6L
+            store32i (a + 4L) (mkSmi 6) |> ignore
+            Arr.set a 0L osrPoint
+            Arr.set a 1L awaited
+            Arr.set a 2L thisVal
+            Arr.set a 3L argcSmi
+            Arr.set a 4L localsArr
+            Arr.set a 5L ftIdxSmi
             Arr.finish a
         @>
 
