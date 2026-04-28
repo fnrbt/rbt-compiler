@@ -4129,8 +4129,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                         resolvePromise resultBits itemBits |> ignore
             resultBits)
     promiseThenMethodBits <- defineMethodProperty jit promiseProto "then" PropertyFlags.method_ (fun selfBits args ->
-        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-            eprintfn "[promise-then] self=0x%X argc=%d state=%d" (uint64 selfBits) args.Length (promiseStateValue selfBits)
         let onFulfilledBits = if args.Length > 0 then args.[0] else int64 jsUndefined
         let onRejectedBits = if args.Length > 1 then args.[1] else int64 jsUndefined
         let childBits = createPromiseInstance "Promise.then.child" (int64 (mkSmi 1)) (int64 jsUndefined) onFulfilledBits onRejectedBits

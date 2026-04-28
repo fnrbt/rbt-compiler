@@ -317,6 +317,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             toOffset baseAddr  // return offset from heap base
         @>
 
+        define "closure_companion" <@ fun (fn: Val) ->
+            let tag = fn &&& 7
+            if tag = 0 && fn <> 0 then
+                let mutable absFn = toAbsolute fn
+                let mutable heapTag = load8i absFn
+                while heapTag = 7L do
+                    absFn <- toAbsolute (load32i (absFn + 4L))
+                    heapTag <- load8i absFn
+                if heapTag = 3L then load32i (absFn + 8L) else 3
+            else
+                3
+        @>
+
         define "promise_get_state" <@ fun (promise: Val) ->
             let tag = promise &&& 7
             if tag = 0 && promise <> 0 then
