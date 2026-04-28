@@ -90,6 +90,7 @@ type CompilerState = {
     IsAsyncFunction: bool
     CurrentFunctionName: string option
     CurrentFunctionIndex: int option
+    CurrentParameters: string list
     Scope: ScopeLayout
     ScriptGlobals: Set<string>
     JsEvalStackCapacity: int
@@ -196,6 +197,7 @@ type OsrPointInfo = {
     Kind: OsrPointKind
     Locals: string list
     Captures: string list
+    Parameters: string list
     EvalStackDepth: int
     IsAsyncFunction: bool
 }
@@ -213,6 +215,7 @@ let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
         Kind = kind
         Locals = state.Scope.Locals |> Map.toList |> List.map fst |> List.sort
         Captures = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
+        Parameters = state.CurrentParameters
         EvalStackDepth = state.JsEvalStackDepth
         IsAsyncFunction = state.IsAsyncFunction
     }
@@ -469,6 +472,7 @@ let private createState (jit: JitCompiler) (builtins: BuiltinRegistry) (entryKin
     IsAsyncFunction = false
     CurrentFunctionName = None
     CurrentFunctionIndex = None
+    CurrentParameters = []
     Scope = emptyScope
     ScriptGlobals = Set.empty
     JsEvalStackCapacity = jsEvalStackCapacity
@@ -1963,6 +1967,7 @@ let private createFunctionState
         IsAsyncFunction = isAsync
         CurrentFunctionName = nameOpt
         CurrentFunctionIndex = functionIndex
+        CurrentParameters = plan.Parameters |> cleanParameterNames |> List.filter (fun p -> not (String.IsNullOrWhiteSpace p))
         Scope = { Locals = locals; Captures = captures; CaptureKinds = captureKinds }
         ScriptGlobals = parent.ScriptGlobals
         JsEvalStackCapacity = jsEvalStackCapacity
@@ -2604,6 +2609,23 @@ let private emitBuiltinCall6RdiRsiRdxRcxR8R9 (buf: CodeBuffer) (addr: int64) =
         buf.Emit(X64.push Reg.RDI)
     )
 
+let private emitBuiltinCall7RdiRsiRdxRcxR8R9R10 (buf: CodeBuffer) (addr: int64) =
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+    let emitCall =
+        if addr = getBuiltinAddr "blv3_osr_snapshot7" then
+            emitGcSafeRawCallSyncAndRefreshAllocPtr
+        else
+            emitGcSafeRawCall
+    emitCall buf addr 7 (fun () ->
+        buf.Emit(X64.push Reg.R10)
+        buf.Emit(X64.push Reg.R9)
+        buf.Emit(X64.push Reg.R8)
+        buf.Emit(X64.push Reg.RCX)
+        buf.Emit(X64.push Reg.R11)
+        buf.Emit(X64.push Reg.RSI)
+        buf.Emit(X64.push Reg.RDI)
+    )
+
 let private emitBuiltinCallNFromJsEvalStack (buf: CodeBuffer) (addr: int64) (argc: int) =
     emitGcSafeRawCall buf addr argc (fun () ->
         for i = argc - 1 downto 0 do
@@ -2720,6 +2742,7 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     // while preserving existing fallback behavior.
     let awaitedDisp = rootedValueSlotDisp state RootedValue
     let localsArrDisp = rootedValueSlotDisp state RootedObjectTarget
+    let argsArrDisp = rootedValueSlotDisp state RootedOuterObjectTarget
     let ftIdx = defaultArg state.CurrentFunctionIndex -1
     let localSlots =
         state.Scope.Locals
@@ -2740,6 +2763,23 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
         storeLocalSlotFromRax buf localsArrDisp
 
+    let parameterSlots =
+        state.CurrentParameters
+        |> List.choose (fun name ->
+            match tryResolveLocal state name with
+            | Some disp when disp < 0 -> Some(name, disp)
+            | _ -> None)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi parameterSlots.Length)))
+    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
+    storeLocalSlotFromRax buf argsArrDisp
+    for i, (_, disp) in List.indexed parameterSlots do
+        loadLocalSlotToReg buf argsArrDisp Reg.RDI
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi i)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        loadLocalSlotToReg buf disp Reg.RDX
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+        storeLocalSlotFromRax buf argsArrDisp
+
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi osrPointId)))
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     loadLocalSlotToReg buf awaitedDisp Reg.RSI
@@ -2750,7 +2790,8 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.orImm32 Reg.RCX 1)
     loadLocalSlotToReg buf localsArrDisp Reg.R8
     buf.Emit(X64.movImm64 Reg.R9 (uint64 (Js.Value.Tagged.mkSmi ftIdx)))
-    emitBuiltinCall6RdiRsiRdxRcxR8R9 buf (getBuiltinAddr "blv3_osr_snapshot6")
+    loadLocalSlotToReg buf argsArrDisp Reg.R10
+    emitBuiltinCall7RdiRsiRdxRcxR8R9R10 buf (getBuiltinAddr "blv3_osr_snapshot7")
     storeRootedValueSlotFromRax state buf RootedValue
 
 let private emitOsrEnterSnapshot (state: CompilerState) (buf: CodeBuffer) =

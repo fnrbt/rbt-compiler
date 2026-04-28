@@ -6498,6 +6498,7 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                 let argcVar = Id.src "argcSmi"
                 let localsVar = Id.src "localsArr"
                 let ftIdxVar = Id.src "ftIdxSmi"
+                let argsVar = Id.src "argsArr"
                 let smi n = HL.Const(int64 (Js.Value.Tagged.mkSmi n))
                 let arrGet idx = HL.Builtin("arr_get", [HL.Var snapshotParam; smi idx])
                 let localsArrGet idx = HL.Builtin("arr_get", [HL.Var localsVar; smi idx])
@@ -6509,7 +6510,8 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                           HL.Var thisVar
                           HL.Var argcVar
                           HL.Var localsVar
-                          HL.Var ftIdxVar ]
+                          HL.Var ftIdxVar
+                          HL.Var argsVar ]
                         @ (userLocalIds |> List.map HL.Var))
                 let bindUserLocals body =
                     pointInfo.Locals
@@ -6523,11 +6525,12 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : in
                     HL.Let([argcVar], arrGet 3,
                     HL.Let([localsVar], arrGet 4,
                     HL.Let([ftIdxVar], arrGet 5,
+                    HL.Let([argsVar], arrGet 6,
                         // Logical-frame scaffold: bind each user local from the
                         // locals array captured by B3 and return a materialized
                         // frame array. Later this frame becomes the input to the
                         // post-await tail instead of being returned.
-                        bindUserLocals frameArray))))))
+                        bindUserLocals frameArray)))))))
                 let miniProg = {
                     HL.Main =
                         HL.LetRec(
@@ -6609,8 +6612,15 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                 let rawLen = int32 lenBits
                 if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else -1
             with _ -> -1
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d cacheEntries=%d result=0x%X"
-            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen osrContinuationCache.Count (uint64 resultBits)
+        let argsLen =
+            try
+                let argsBits = Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi 6)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let lenBits = Js.Runtime.Builtins.arr_len_smi argsBits
+                let rawLen = int32 lenBits
+                if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else -1
+            with _ -> -1
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X snapshot=0x%X localsLen=%d argsLen=%d cacheEntries=%d result=0x%X"
+            osrEnterCount pointId ftIdx continuationAddr (uint64 snapshotBits) localsLen argsLen osrContinuationCache.Count (uint64 resultBits)
     resultBits
 
 let private baselineV3PromiseStateCallback (promiseBits: int64) : int64 =
