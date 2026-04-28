@@ -7843,8 +7843,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "blv3_osr_snapshot7" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) (argsArr: Val) ->
-            let a = Arr.create 7L
-            store32i (a + 4L) (mkSmi 7) |> ignore
+            let a = Arr.create 9L
+            store32i (a + 4L) (mkSmi 9) |> ignore
             Arr.set a 0L osrPoint
             Arr.set a 1L awaited
             Arr.set a 2L thisVal
@@ -7852,6 +7852,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.set a 4L localsArr
             Arr.set a 5L ftIdxSmi
             Arr.set a 6L argsArr
+            Arr.set a 7L 3
+            Arr.set a 8L 3
             Arr.finish a
         @>
 
