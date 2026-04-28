@@ -3089,6 +3089,15 @@ let private emitCreateSizedArray (buf: CodeBuffer) (length: int) =
 let private emitCreateSizedArrayFromRawRax (buf: CodeBuffer) =
     emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
 
+let private emitInitializeLocalSlotsToUndefined
+    (state: CompilerState)
+    (buf: CodeBuffer)
+    =
+    for KeyValue(_, disp) in state.Scope.Locals do
+        if disp < 0 then
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+            storeLocalSlotFromRax buf disp
+
 let private emitInitializeFixedParameters
     (state: CompilerState)
     (parameters: string list)
@@ -5446,19 +5455,14 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         for item in body do
             emitStmt state buf item
     | SVar(name, None) ->
+        // `var x;` is a declaration, not an assignment. Slots/globals are
+        // initialized during environment setup, so executing this statement
+        // must not clobber an earlier write in the same function.
         if name.StartsWith("blv3_tmp_", StringComparison.Ordinal) then
-            eprintfn "[blv3-svar-none] %s local=%b scriptGlobal=%b"
+            eprintfn "[blv3-svar-none] %s local=%b scriptGlobal=%b no-op"
                 name
                 (tryResolveLocal state name |> Option.isSome)
                 (isScriptGlobalName state name)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-        match tryResolveLocal state name with
-        | Some disp when Set.contains name state.NeedsBoxing ->
-            emitStoreLocalBoxValueFromRax buf disp
-        | Some disp ->
-            storeLocalSlotFromRax buf disp
-        | None ->
-            emitStoreGlobalNamedFromRax state buf name
         normalizeJoinNoResult ()
     | SVar(name, Some initExpr) ->
         if name.StartsWith("blv3_tmp_", StringComparison.Ordinal) then
@@ -6126,6 +6130,7 @@ and private emitFunctionBody (state: CompilerState) (parameters: string list) (b
     try
         emitFramePrologue buf (functionFrameSize state)
         emitInitializeJsRootRegion state buf
+        emitInitializeLocalSlotsToUndefined state buf
         emitInitializeFixedParameters state parameters buf
         emitInitializeRestParameters state parameters buf
         for KeyValue(name, disp) in state.Scope.Locals do
