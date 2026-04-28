@@ -3833,26 +3833,36 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         let raw = int32 (getPromiseField promiseBits "state")
         if Js.Value.Tagged.isSmi raw then Js.Value.Tagged.smiValue raw else -1
     let createPromiseInstance debugName stateBits valueBits onFulfilledBits onRejectedBits =
+        let internalPromiseProps =
+            [ "state"; "value"; "continuation"; "children"; "onFulfilled"; "onRejected"; "marker" ]
+            |> List.map (fun name -> { Name = name; Value = int64 jsUndefined; Flags = PropertyFlags.frozen })
         let promiseBits =
             defineObjectRaw {
                 DebugName = Some debugName
                 Prototype = None
                 SlotCapacity = Some 8
-                Properties = []
+                Properties = internalPromiseProps
             }
-        Js.Runtime.NetRuntime.setHiddenSlot promiseBits Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow promiseProto
-        setPrototypeNative promiseBits promiseProto
-        if promiseThenMethodBits <> 0L then
-            NetRuntime.setNamedPropertySafe promiseBits "then" promiseThenMethodBits
-        let ptr = actualTargetPtr promiseBits
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseStateSlot, int32 stateBits)
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseValueSlot, int32 valueBits)
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseContinuationSlot, 0)
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseChildrenSlot, int32 jsUndefined)
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseOnFulfilledSlot, int32 onFulfilledBits)
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseOnRejectedSlot, int32 onRejectedBits)
-        Marshal.WriteInt32(ptr + promiseSlotOffset promiseMarkerSlot, Js.Runtime.Promise.PromiseMarkerVal)
-        promiseBits
+        let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| promiseBits; stateBits; valueBits; onFulfilledBits; onRejectedBits; promiseThenMethodBits |]
+        try
+            let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 6
+            let livePromise = rooted[0]
+            Js.Runtime.NetRuntime.setHiddenSlot livePromise Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow promiseProto
+            let rootedAfterHidden = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 6
+            let livePromise = rootedAfterHidden[0]
+            let ptr = actualTargetPtr livePromise
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseStateSlot, int32 rootedAfterHidden[1])
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseValueSlot, int32 rootedAfterHidden[2])
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseContinuationSlot, 0)
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseChildrenSlot, int32 jsUndefined)
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseOnFulfilledSlot, int32 rootedAfterHidden[3])
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseOnRejectedSlot, int32 rootedAfterHidden[4])
+            Marshal.WriteInt32(ptr + promiseSlotOffset promiseMarkerSlot, Js.Runtime.Promise.PromiseMarkerVal)
+            if rootedAfterHidden[5] <> 0L then
+                NetRuntime.setNamedPropertySafe livePromise "then" rootedAfterHidden[5]
+            Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
+        finally
+            Js.Runtime.NetRuntime.popTemporaryRoots rootStart
     let appendPromiseChild parentBits childBits =
         let childrenBits = getPromiseField parentBits "children"
         if childrenBits = int64 jsUndefined || childrenBits = int64 jsNull || childrenBits = 0L then
