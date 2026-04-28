@@ -2553,7 +2553,8 @@ let private emitBuiltinCall5RdiRsiRdxRcxR8 (buf: CodeBuffer) (addr: int64) =
     buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
     buf.Emit(X64.movRegReg Reg.R10 Reg.RDX)
     let emitCall =
-        if addr = getBuiltinAddr "proxy_create" then
+        if addr = getBuiltinAddr "proxy_create"
+           || addr = getBuiltinAddr "blv3_osr_snapshot5" then
             emitGcSafeRawCallSyncAndRefreshAllocPtr
         else
             emitGcSafeRawCall
@@ -2691,17 +2692,41 @@ let private traceArgsBuild =
 
 let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPointId: int) =
     // Phase-2 OSR scaffolding: create a GC-safe heap snapshot carrying the
-    // point id and awaited value. Later this grows to locals/captures/eval-stack
-    // and is passed to osr_enter; for now it exercises snapshot allocation at
-    // the exact await safepoint while preserving existing fallback behavior.
+    // point id, awaited value, this, argc, and a locals value array. Later this
+    // grows to captures/eval-stack/control state and is passed to osr_enter;
+    // for now it exercises snapshot allocation at the exact await safepoint
+    // while preserving existing fallback behavior.
     let awaitedDisp = rootedValueSlotDisp state RootedValue
+    let localsArrDisp = rootedValueSlotDisp state RootedObjectTarget
+    let localSlots =
+        state.Scope.Locals
+        |> Map.toList
+        |> List.filter (fun (name, disp) -> disp < 0 && not (name.StartsWith("__blv3_tmp_", StringComparison.Ordinal)))
+        |> List.sortBy fst
     loadRootedValueSlotToRax state buf RootedValue
     storeRootedValueSlotFromRax state buf RootedValue
+
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi localSlots.Length)))
+    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
+    storeLocalSlotFromRax buf localsArrDisp
+    for i, (_, disp) in List.indexed localSlots do
+        loadLocalSlotToReg buf localsArrDisp Reg.RDI
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi i)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        loadLocalSlotToReg buf disp Reg.RDX
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+        storeLocalSlotFromRax buf localsArrDisp
+
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi osrPointId)))
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
-    loadLocalSlot buf awaitedDisp
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-    emitBuiltinCall2RdiRsi buf (getBuiltinAddr "blv3_osr_snapshot2")
+    loadLocalSlotToReg buf awaitedDisp Reg.RSI
+    emitLoadCurrentThis state buf
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.RBP callFrameArgcDisp)
+    buf.Emit(X64.shlImm Reg.RCX 3)
+    buf.Emit(X64.orImm32 Reg.RCX 1)
+    loadLocalSlotToReg buf localsArrDisp Reg.R8
+    emitBuiltinCall5RdiRsiRdxRcxR8 buf (getBuiltinAddr "blv3_osr_snapshot5")
     storeRootedValueSlotFromRax state buf RootedValue
 
 let private emitAwaitPendingAbort (buf: CodeBuffer) =

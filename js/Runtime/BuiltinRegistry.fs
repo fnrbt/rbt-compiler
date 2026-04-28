@@ -7818,6 +7818,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
+        define "blv3_osr_snapshot5" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) ->
+            let a = Arr.create 5L
+            store32i (a + 4L) (mkSmi 5) |> ignore
+            Arr.set a 0L osrPoint
+            Arr.set a 1L awaited
+            Arr.set a 2L thisVal
+            Arr.set a 3L argcSmi
+            Arr.set a 4L localsArr
+            Arr.finish a
+        @>
+
         // =========================================================================
         // Date.now builtin (returns 0 as Smi - real time requires host callback)
         // Uses allocPtr as a very rough proxy for "time passing"
