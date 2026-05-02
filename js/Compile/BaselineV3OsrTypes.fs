@@ -1,0 +1,65 @@
+module Js.Compile.BaselineV3OsrTypes
+
+/// Descriptor-selected value source used to materialize real await-resume
+/// continuation captures from a B3 OSR snapshot.
+type BaselineV3OsrCaptureAtom =
+    | OsrCaptureUnresolved of string
+    | OsrCaptureClosure of string
+    | OsrCaptureBox of string * BaselineV3OsrCaptureAtom
+    | OsrCaptureConst of int64
+    | OsrCaptureThis
+    | OsrCaptureArg of int
+    | OsrCaptureLocal of int
+    | OsrCaptureCapture of int
+    | OsrCaptureEval of int
+    | OsrCaptureControl of int
+    | OsrCaptureGlobalThis
+    | OsrCaptureEnv
+    | OsrCaptureEnvSlot of int
+    | OsrCaptureAsyncPromise
+    | OsrCapturePending
+    | OsrCaptureResumeValue
+    | OsrCaptureAwaitControl of int
+    | OsrCaptureProperty of BaselineV3OsrCaptureAtom * string
+
+let rec formatOsrCaptureAtom = function
+    | OsrCaptureUnresolved label -> sprintf "unresolved(%s)" label
+    | OsrCaptureClosure label -> sprintf "closure(%s)" label
+    | OsrCaptureBox(label, initial) -> sprintf "box(%s=%s)" label (formatOsrCaptureAtom initial)
+    | OsrCaptureConst bits -> sprintf "const(0x%X)" (uint64 bits)
+    | OsrCaptureThis -> "this"
+    | OsrCaptureArg i -> sprintf "arg[%d]" i
+    | OsrCaptureLocal i -> sprintf "local[%d]" i
+    | OsrCaptureCapture i -> sprintf "capture[%d]" i
+    | OsrCaptureEval i -> sprintf "eval[%d]" i
+    | OsrCaptureControl i -> sprintf "control[%d]" i
+    | OsrCaptureGlobalThis -> "globalThis"
+    | OsrCaptureEnv -> "env"
+    | OsrCaptureEnvSlot i -> sprintf "env[%d]" i
+    | OsrCaptureAsyncPromise -> "asyncPromise"
+    | OsrCapturePending -> "pending"
+    | OsrCaptureResumeValue -> "resumeValue"
+    | OsrCaptureAwaitControl i -> sprintf "awaitControl[%d]" i
+    | OsrCaptureProperty(baseAtom, name) -> sprintf "%s.%s" (formatOsrCaptureAtom baseAtom) name
+
+type BaselineV3OsrCompiledContinuation = {
+    Address: int64
+    RealAwaitResume: bool
+    CaptureLabels: string list
+    CaptureAtoms: BaselineV3OsrCaptureAtom list
+    InnerContinuationAddress: int64 option
+    ContinuationClosures: Map<string, string * BaselineV3OsrCaptureAtom list>
+    FunctionTableIndices: Map<string, int>
+    OriginalEnvCaptures: BaselineV3OsrCaptureAtom list option
+}
+
+let emptyCompiledContinuation = {
+    Address = 0L
+    RealAwaitResume = false
+    CaptureLabels = []
+    CaptureAtoms = []
+    InnerContinuationAddress = None
+    ContinuationClosures = Map.empty
+    FunctionTableIndices = Map.empty
+    OriginalEnvCaptures = None
+}

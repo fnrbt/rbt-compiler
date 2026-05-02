@@ -8,6 +8,7 @@ module Js.IR.Linearity
 
 open Js.IR.Ident
 open Js.IR.CpsConvert
+open Js.IR.FrameState
 open System.Threading
 
 // ============================================================================
@@ -55,7 +56,7 @@ type LExpr =
 
     // Closure operations (will lower to memory)
     | LLetMakeClosure of var: Ident * funcName: Ident * captures: LValue list * body: LExpr
-    | LLetEnvGet of var: Ident * slot: int * body: LExpr
+    | LLetEnvGet of var: Ident * env: Ident * slot: int * body: LExpr
 
     // JS structural
     | LLetJsPropGet of var: Ident * obj: LValue * prop: string * body: LExpr
@@ -117,8 +118,8 @@ let private detectFunParams (ps: Ident list) : bool * bool =
         | [] -> false
     let hasEnv =
         match ps with
-        | _ :: second :: _ when hasThis -> second = Ident.gen "env"
-        | first :: _ -> first = Ident.gen "env"
+        | _ :: second :: _ when hasThis -> Ident.name second = "env" || (Ident.name second).StartsWith("env_")
+        | first :: _ -> Ident.name first = "env" || (Ident.name first).StartsWith("env_")
         | [] -> false
     hasThis, hasEnv
 
@@ -167,8 +168,8 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LLetMakeClosure(var, _, captures, body) ->
         Set.union (freeValues captures) (Set.remove var (freeVarsL body))
 
-    | LLetEnvGet(var, _, body) ->
-        Set.remove var (freeVarsL body)
+    | LLetEnvGet(var, env, _, body) ->
+        Set.add env (Set.remove var (freeVarsL body))
 
     | LLetJsPropGet(var, obj, _, body) ->
         Set.union (freeValue obj) (Set.remove var (freeVarsL body))
@@ -244,6 +245,341 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LHalt v ->
         freeValue v
 
+type AwaitResumeInfo = {
+    EnclosingFunction: Ident option
+    ContName: Ident
+    ContParams: Ident list
+    AwaitResultVar: Ident option
+    AwaitPromiseVar: Ident option
+    AwaitPendingOrigin: FrameSlotOrigin option
+    AwaitResumeOrigin: FrameSlotOrigin option
+    AwaitControlStack: FrameSlotOrigin list
+    AsyncPromise: Ident option
+    ResumeCont: Ident option
+    FreeVars: Ident list
+    ResumeBodyFreeVars: Ident list
+    EnvBindings: (Ident * int) list
+    ClosureCaptures: Ident list
+    ClosureCaptureValues: LValue list
+    // Placeholder for the OSR frame-state migration. These origins are still
+    // mostly unknown until B3 safepoints export their abstract frame slots, but
+    // the metadata shape is now present so callers stop treating source names as
+    // the OSR contract.
+    ClosureCaptureOrigins: FrameSlotOrigin list
+    ClosureCaptureDescriptors: FrameState.ContinuationCaptureDescriptor list
+    HasEnvParam: bool
+}
+
+let private valueVars = function
+    | LVar id -> Set.singleton id
+    | LConst _ -> Set.empty
+
+let private originOfLValue = function
+    | LConst bits -> FrameConst bits
+    | LVar id -> FrameState.getOrUnknown id
+
+let private bindIfMissing (id: Ident) (origin: FrameSlotOrigin) =
+    match FrameState.tryGet id, origin with
+    | Some (FrameUnknown _), FrameEval _ -> FrameState.set id origin
+    | Some _ , _ -> ()
+    | None, _ -> FrameState.set id origin
+
+let private bindJsResultIfMissing (id: Ident) (kind: FrameResultKind) =
+    match FrameState.tryGet id with
+    | Some _ -> ()
+    | None ->
+        match FrameState.tryTakeJsResultOriginKind kind with
+        | Some origin -> FrameState.set id origin
+        | None -> FrameState.set id (FrameUnknown(Ident.toLabel id))
+
+let private valuesVars values = values |> List.map valueVars |> Set.unionMany
+
+let private collectContLiveParamSets (prog: LProgram) =
+    let live = System.Collections.Generic.Dictionary<Ident, Ident list * Set<Ident>>()
+    let rec walk = function
+        | LLetCont(name, pars, _, contBody, body) ->
+            live.[name] <- (pars, Set.intersect (Set.ofList pars) (freeVarsL contBody))
+            walk contBody; walk body
+        | LLetVal(_, _, body)
+        | LLetPrim(_, _, _, body)
+        | LLetDup(_, _, _, body)
+        | LDrop(_, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LLetAwait(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> walk body
+        | LIf(_, thn, els) -> walk thn; walk els
+        | LTry(body, catches, catchAll) -> walk body; for (_, _, h) in catches do walk h; catchAll |> Option.iter walk
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    for f in prog.Functions do walk f.Body
+    walk prog.Main
+    live |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+
+let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>) (expr: LExpr) =
+    let rec loop e =
+        match e with
+        | LLetVal(var, value, body) -> Set.union (valueVars value) (Set.remove var (loop body))
+        | LLetPrim(var, _, args, body) -> Set.union (valuesVars args) (Set.remove var (loop body))
+        | LLetDup(var1, var2, _, body) -> loop body |> Set.remove var1 |> Set.remove var2
+        | LDrop(_, body) -> loop body
+        | LLetLoad(var, _, ptr, body) -> Set.union (valueVars ptr) (Set.remove var (loop body))
+        | LStore(_, ptr, value, body) -> Set.unionMany [valueVars ptr; valueVars value; loop body]
+        | LLetAllocBox(var, initial, body) -> Set.union (valueVars initial) (Set.remove var (loop body))
+        | LLetLoadBox(var, box, body) -> Set.union (valueVars box) (Set.remove var (loop body))
+        | LStoreBox(box, value, body) -> Set.unionMany [valueVars box; valueVars value; loop body]
+        | LLetMakeClosure(var, _, captures, body) -> Set.union (valuesVars captures) (Set.remove var (loop body))
+        | LLetEnvGet(var, env, _, body) -> Set.add env (Set.remove var (loop body))
+        | LLetJsPropGet(var, obj, _, body) -> Set.union (valueVars obj) (Set.remove var (loop body))
+        | LJsPropSet(obj, _, value, body) -> Set.unionMany [valueVars obj; valueVars value; loop body]
+        | LLetJsPropGetDyn(var, obj, key, body) -> Set.unionMany [valueVars obj; valueVars key; Set.remove var (loop body)]
+        | LJsPropSetDyn(obj, key, value, body) -> Set.unionMany [valueVars obj; valueVars key; valueVars value; loop body]
+        | LLetJsArrayGet(var, arr, idx, body) -> Set.unionMany [valueVars arr; valueVars idx; Set.remove var (loop body)]
+        | LJsArraySet(arr, idx, value, body) -> Set.unionMany [valueVars arr; valueVars idx; valueVars value; loop body]
+        | LLetJsNewArray(var, elems, body) -> Set.union (valuesVars elems) (Set.remove var (loop body))
+        | LLetJsNewObject(var, props, body) -> Set.union (props |> List.map snd |> valuesVars) (Set.remove var (loop body))
+        | LLetFuncAddr(var, _, body) -> Set.remove var (loop body)
+        | LLetICGet(var, obj, _, _, body) -> Set.union (valueVars obj) (Set.remove var (loop body))
+        | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) -> Set.unionMany [valueVars promise; Set.ofList [asyncPromise; resumeCont]; Set.remove var (loop resumeBody)]
+        | LLetCont(name, pars, _, contBody, body) ->
+            let contUses = pars |> List.fold (fun s p -> Set.remove p s) (loop contBody) |> Set.remove name
+            Set.union contUses (loop body)
+        | LAppCont(cont, args) ->
+            match Map.tryFind cont liveParams with
+            | Some (pars, live) ->
+                args
+                |> List.mapi (fun i a -> i, a)
+                |> List.choose (fun (i, a) ->
+                    match List.tryItem i pars with
+                    | Some p when not (Set.contains p live) -> None
+                    | _ -> Some a)
+                |> valuesVars
+            | None -> valuesVars args
+        | LIf(cond, thn, els) -> Set.unionMany [valueVars cond; loop thn; loop els]
+        | LCall(var, _, args, body) -> Set.union (valuesVars args) (Set.remove var (loop body))
+        | LCallIndirect(var, addr, args, body) -> Set.unionMany [valueVars addr; valuesVars args; Set.remove var (loop body)]
+        | LClosureCall(var, closure, args, body) ->
+            let argUses =
+                match closure with
+                | LVar cont ->
+                    match Map.tryFind cont liveParams with
+                    | Some (pars, live) ->
+                        // Closure calls to lifted continuations carry an explicit thisArg
+                        // in args[0]. Escaping/lifted continuations also have an implicit
+                        // env param which is supplied by the closure object, not by args.
+                        // Therefore args[1] maps to params[1] when params[0] is env.
+                        let callPars =
+                            match pars with
+                            | p :: rest when Ident.name p = "env" || (Ident.name p).StartsWith("env_") -> rest
+                            | _ -> pars
+                        args
+                        |> List.mapi (fun i a -> i, a)
+                        |> List.choose (fun (i, a) ->
+                            if i = 0 then Some a
+                            else
+                                match List.tryItem (i - 1) callPars with
+                                | Some p when not (Set.contains p live) -> None
+                                | _ -> Some a)
+                        |> valuesVars
+                    | None -> valuesVars args
+                | _ -> valuesVars args
+            Set.unionMany [valueVars closure; argUses; Set.remove var (loop body)]
+        | LTry(body, catches, catchAll) ->
+            Set.unionMany ([loop body] @ (catches |> List.map (fun (_, _, h) -> loop h)) @ [catchAll |> Option.map loop |> Option.defaultValue Set.empty])
+        | LThrow(_, payload) -> valuesVars payload
+        | LRethrow _ -> Set.empty
+        | LHalt v -> valueVars v
+    loop expr
+
+let private tryFindClosureCaptureValuesInExpr (name: Ident) (e: LExpr) : LValue list option =
+    let rec loop = function
+        | LLetMakeClosure(var, funcName, captures, _) when var = name && funcName = name ->
+            Some captures
+        | LLetVal(_, _, body)
+        | LLetPrim(_, _, _, body)
+        | LLetDup(_, _, _, body)
+        | LDrop(_, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LLetAwait(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> loop body
+        | LIf(_, thn, els) -> match loop thn with Some x -> Some x | None -> loop els
+        | LTry(body, catches, catchAll) ->
+            match loop body with
+            | Some x -> Some x
+            | None -> catches |> List.tryPick (fun (_, _, h) -> loop h) |> Option.orElseWith (fun () -> catchAll |> Option.bind loop)
+        | LLetCont(_, _, _, contBody, body) -> match loop contBody with Some x -> Some x | None -> loop body
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+    loop e
+
+let tryFindClosureCaptureValues (name: Ident) (prog: LProgram) : LValue list option =
+    prog.Functions
+    |> List.tryPick (fun f -> tryFindClosureCaptureValuesInExpr name f.Body)
+    |> Option.orElseWith (fun () -> tryFindClosureCaptureValuesInExpr name prog.Main)
+
+type ContinuationCaptureInfo = {
+    Values: LValue list
+    Labels: string list
+    Descriptors: FrameState.ContinuationCaptureDescriptor list
+}
+
+let propagateLinearFrameOrigins (prog: LProgram) =
+    let originOfValue = function
+        | LConst bits -> FrameConst bits
+        | LVar id -> FrameState.getOrUnknown id
+    let bindIfUnknown id origin =
+        match FrameState.tryGet id with
+        | Some (FrameUnknown _) -> FrameState.set id origin
+        | Some _ -> ()
+        | None -> FrameState.set id origin
+    let rec walk contParams expr =
+        match expr with
+        | LLetVal(var, value, body) ->
+            bindIfUnknown var (originOfValue value)
+            walk contParams body
+        | LLetDup(_, copy, value, body) ->
+            bindIfUnknown copy (originOfValue value)
+            walk contParams body
+        | LLetAllocBox(var, initial, body) ->
+            bindIfUnknown var (FrameBox(Ident.toLabel var, originOfValue initial))
+            walk contParams body
+        | LLetCont(name, pars, _, contBody, body) ->
+            let contParamsForBody = Map.add name pars contParams
+            walk contParamsForBody body
+            walk contParamsForBody contBody
+        | LAppCont(k, args) ->
+            match Map.tryFind k contParams with
+            | Some pars -> (pars, args) ||> List.iter2 (fun p a -> bindIfUnknown p (originOfValue a))
+            | None -> ()
+        | LLetPrim(_, _, _, body)
+        | LDrop(_, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LLetAwait(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> walk contParams body
+        | LIf(_, thn, els) -> walk contParams thn; walk contParams els
+        | LTry(body, catches, catchAll) ->
+            walk contParams body
+            catches |> List.iter (fun (_, _, h) -> walk contParams h)
+            catchAll |> Option.iter (walk contParams)
+        | LThrow _ | LRethrow _ | LHalt _ -> ()
+    prog.Functions |> List.iter (fun f -> walk Map.empty f.Body)
+    walk Map.empty prog.Main
+
+let private collectLinearityEnvParams (prog: LProgram) =
+    let rec walk acc = function
+        | LLetEnvGet(_, env, _, body) -> walk (Set.add env acc) body
+        | LLetVal(_, _, body)
+        | LLetPrim(_, _, _, body)
+        | LLetDup(_, _, _, body)
+        | LDrop(_, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LLetAwait(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> walk acc body
+        | LLetCont(_, _, _, contBody, body) -> walk (walk acc body) contBody
+        | LIf(_, thn, els) -> walk (walk acc thn) els
+        | LTry(body, catches, catchAll) ->
+            let acc = walk acc body
+            let acc = catches |> List.fold (fun a (_, _, h) -> walk a h) acc
+            catchAll |> Option.map (walk acc) |> Option.defaultValue acc
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> acc
+    let acc = prog.Functions |> List.fold (fun a f -> walk a f.Body) Set.empty
+    walk acc prog.Main
+
+let describeCaptureValuesWithOrigins (values: LValue list) (priorOrigins: Map<string, FrameSlotOrigin>) : ContinuationCaptureInfo =
+    let originOfValue = function
+        | LConst bits -> FrameConst bits
+        | LVar id ->
+            let label = Ident.toLabel id
+            let origin = FrameState.getOrUnknown id
+            priorOrigins |> Map.tryFind label |> Option.defaultValue origin
+    let labels = values |> List.map (function LVar id -> Ident.toLabel id | LConst bits -> sprintf "#const:0x%X" (uint64 bits))
+    let descriptors = values |> List.mapi (fun i value -> { FrameState.Index = i; FrameState.Origin = originOfValue value })
+    { Values = values; Labels = labels; Descriptors = descriptors }
+
+let describeContinuationCapturesWithOrigins (name: Ident) (priorOrigins: Map<string, FrameSlotOrigin>) (prog: LProgram) : ContinuationCaptureInfo option =
+    let envParams = collectLinearityEnvParams prog
+    let priorOrigins =
+        envParams
+        |> Set.fold (fun acc id -> Map.add (Ident.toLabel id) FrameEnv acc) priorOrigins
+    tryFindClosureCaptureValues name prog
+    |> Option.map (fun values -> describeCaptureValuesWithOrigins values priorOrigins)
+
+let describeContinuationCaptures (name: Ident) (prog: LProgram) : ContinuationCaptureInfo option =
+    describeContinuationCapturesWithOrigins name Map.empty prog
+
+let private leadingEnvBindings (e: LExpr) : (Ident * int) list =
+    let rec loop acc = function
+        | LLetEnvGet(var, env, slot, body) -> loop ((var, slot) :: acc) body
+        | other -> List.rev acc
+    loop [] e
+
 let rec private containsEnvGet (e: LExpr) : bool =
     match e with
     | LLetEnvGet _ -> true
@@ -278,6 +614,319 @@ let rec private containsEnvGet (e: LExpr) : bool =
         containsEnvGet body
         || (catches |> List.exists (fun (_, _, h) -> containsEnvGet h))
         || (catchAll |> Option.exists containsEnvGet)
+
+let makeAwaitResumeOsrProgram (contName: Ident) (resumeValueParam: Ident) (throwMarkerBits: int64) (prog: LProgram) : LProgram =
+    let dropStaleCatchPops expr =
+        let rec go catchDepth = function
+            | LLetVal(v, x, body) -> LLetVal(v, x, go catchDepth body)
+            | LLetPrim(v, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
+                LLetPrim(v, LBuiltin name, [], go (catchDepth + 1) body)
+            | LLetPrim(_, LBuiltin "pop_catch", [], body) when catchDepth = 0 ->
+                go catchDepth body
+            | LLetPrim(v, LBuiltin "pop_catch", [], body) ->
+                LLetPrim(v, LBuiltin "pop_catch", [], go (catchDepth - 1) body)
+            | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args, go catchDepth body)
+            | LLetDup(a, b, v, body) -> LLetDup(a, b, v, go catchDepth body)
+            | LDrop(v, body) -> LDrop(v, go catchDepth body)
+            | LLetLoad(v, w, p, body) -> LLetLoad(v, w, p, go catchDepth body)
+            | LStore(p, w, v, body) -> LStore(p, w, v, go catchDepth body)
+            | LLetAllocBox(v, init, body) -> LLetAllocBox(v, init, go catchDepth body)
+            | LLetLoadBox(v, bx, body) -> LLetLoadBox(v, bx, go catchDepth body)
+            | LStoreBox(bx, v, body) -> LStoreBox(bx, v, go catchDepth body)
+            | LLetMakeClosure(v, f, caps, body) -> LLetMakeClosure(v, f, caps, go catchDepth body)
+            | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, go catchDepth body)
+            | LLetJsPropGet(v, o, p, body) -> LLetJsPropGet(v, o, p, go catchDepth body)
+            | LJsPropSet(o, p, v, body) -> LJsPropSet(o, p, v, go catchDepth body)
+            | LLetJsPropGetDyn(v, o, k, body) -> LLetJsPropGetDyn(v, o, k, go catchDepth body)
+            | LJsPropSetDyn(o, k, v, body) -> LJsPropSetDyn(o, k, v, go catchDepth body)
+            | LLetJsArrayGet(v, a, i, body) -> LLetJsArrayGet(v, a, i, go catchDepth body)
+            | LJsArraySet(a, i, v, body) -> LJsArraySet(a, i, v, go catchDepth body)
+            | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, go catchDepth body)
+            | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, go catchDepth body)
+            | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, go catchDepth body)
+            | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, o, h, ic, go catchDepth body)
+            | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, go catchDepth body)
+            | LCall(v, f, args, body) -> LCall(v, f, args, go catchDepth body)
+            | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, go catchDepth body)
+            | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, go catchDepth body)
+            | LIf(c, t, e) -> LIf(c, go catchDepth t, go catchDepth e)
+            | LTry(body, catches, catchAll) ->
+                LTry(go catchDepth body, catches |> List.map (fun (tag, ps, h) -> tag, ps, go catchDepth h), catchAll |> Option.map (go catchDepth))
+            | LLetCont(n, ps, k, cb, body) -> LLetCont(n, ps, k, go catchDepth cb, go catchDepth body)
+            | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ as e -> e
+        go 0 expr
+
+    let rec replaceAwait = function
+        | LLetAwait(var, _, _, _, resumeBody) -> dropStaleCatchPops (rewriteAsyncResolve (LLetVal(var, LVar resumeValueParam, resumeBody))), true
+        | LLetVal(v, x, body) -> let b, ok = replaceAwait body in LLetVal(v, x, b), ok
+        | LLetPrim(v, p, args, body) -> let b, ok = replaceAwait body in LLetPrim(v, p, args, b), ok
+        | LLetDup(a, b, v, body) -> let bd, ok = replaceAwait body in LLetDup(a, b, v, bd), ok
+        | LDrop(v, body) -> let b, ok = replaceAwait body in LDrop(v, b), ok
+        | LLetLoad(v, w, p, body) -> let b, ok = replaceAwait body in LLetLoad(v, w, p, b), ok
+        | LStore(p, w, v, body) -> let b, ok = replaceAwait body in LStore(p, w, v, b), ok
+        | LLetAllocBox(v, init, body) -> let b, ok = replaceAwait body in LLetAllocBox(v, init, b), ok
+        | LLetLoadBox(v, bx, body) -> let b, ok = replaceAwait body in LLetLoadBox(v, bx, b), ok
+        | LStoreBox(bx, v, body) -> let b, ok = replaceAwait body in LStoreBox(bx, v, b), ok
+        | LLetMakeClosure(v, f, caps, body) -> let b, ok = replaceAwait body in LLetMakeClosure(v, f, caps, b), ok
+        | LLetEnvGet(v, env, slot, body) -> let b, ok = replaceAwait body in LLetEnvGet(v, env, slot, b), ok
+        | LLetJsPropGet(v, o, p, body) -> let b, ok = replaceAwait body in LLetJsPropGet(v, o, p, b), ok
+        | LJsPropSet(o, p, v, body) -> let b, ok = replaceAwait body in LJsPropSet(o, p, v, b), ok
+        | LLetJsPropGetDyn(v, o, k, body) -> let b, ok = replaceAwait body in LLetJsPropGetDyn(v, o, k, b), ok
+        | LJsPropSetDyn(o, k, v, body) -> let b, ok = replaceAwait body in LJsPropSetDyn(o, k, v, b), ok
+        | LLetJsArrayGet(v, a, i, body) -> let b, ok = replaceAwait body in LLetJsArrayGet(v, a, i, b), ok
+        | LJsArraySet(a, i, v, body) -> let b, ok = replaceAwait body in LJsArraySet(a, i, v, b), ok
+        | LLetJsNewArray(v, elems, body) -> let b, ok = replaceAwait body in LLetJsNewArray(v, elems, b), ok
+        | LLetJsNewObject(v, props, body) -> let b, ok = replaceAwait body in LLetJsNewObject(v, props, b), ok
+        | LLetFuncAddr(v, f, body) -> let b, ok = replaceAwait body in LLetFuncAddr(v, f, b), ok
+        | LLetICGet(v, o, h, ic, body) -> let b, ok = replaceAwait body in LLetICGet(v, o, h, ic, b), ok
+        | LCall(v, f, args, body) -> let b, ok = replaceAwait body in LCall(v, f, args, b), ok
+        | LCallIndirect(v, f, args, body) -> let b, ok = replaceAwait body in LCallIndirect(v, f, args, b), ok
+        | LClosureCall(v, f, args, body) -> let b, ok = replaceAwait body in LClosureCall(v, f, args, b), ok
+        | LIf(c, t, e) ->
+            let t', okT = replaceAwait t
+            if okT then LIf(c, t', e), true else let e', okE = replaceAwait e in LIf(c, t, e'), okE
+        | LTry(body, catches, catchAll) ->
+            let body', ok = replaceAwait body
+            if ok then LTry(body', catches, catchAll), true
+            else
+                let mutable found = false
+                let catches' = catches |> List.map (fun (tag, ps, h) -> if found then (tag, ps, h) else let h', ok = replaceAwait h in found <- ok; (tag, ps, h'))
+                if found then LTry(body, catches', catchAll), true
+                else
+                    match catchAll with
+                    | Some h -> let h', ok = replaceAwait h in LTry(body, catches, Some h'), ok
+                    | None -> LTry(body, catches, None), false
+        | LLetCont(n, ps, k, cb, body) ->
+            let cb', okCb = replaceAwait cb
+            if okCb then LLetCont(n, ps, k, cb', body), true else let b', ok = replaceAwait body in LLetCont(n, ps, k, cb, b'), ok
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ as e -> e, false
+
+    and rewriteAsyncResolve = function
+        | LLetVal(v, x, body) -> LLetVal(v, x, rewriteAsyncResolve body)
+        | LLetPrim(_, LBuiltin "promise_resolve", [_asyncPromise; value], LHalt _) -> LHalt value
+        | LLetPrim(tmp, LBuiltin "promise_resolve", [_asyncPromise; value], LDrop(dropVar, LHalt _)) when tmp = dropVar -> LHalt value
+        | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args, rewriteAsyncResolve body)
+        | LLetDup(a, b, v, body) -> LLetDup(a, b, v, rewriteAsyncResolve body)
+        | LDrop(v, body) -> LDrop(v, rewriteAsyncResolve body)
+        | LLetLoad(v, w, p, body) -> LLetLoad(v, w, p, rewriteAsyncResolve body)
+        | LStore(p, w, v, body) -> LStore(p, w, v, rewriteAsyncResolve body)
+        | LLetAllocBox(v, init, body) -> LLetAllocBox(v, init, rewriteAsyncResolve body)
+        | LLetLoadBox(v, bx, body) -> LLetLoadBox(v, bx, rewriteAsyncResolve body)
+        | LStoreBox(bx, v, body) -> LStoreBox(bx, v, rewriteAsyncResolve body)
+        | LLetMakeClosure(v, f, caps, body) -> LLetMakeClosure(v, f, caps, rewriteAsyncResolve body)
+        | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, rewriteAsyncResolve body)
+        | LLetJsPropGet(v, o, p, body) -> LLetJsPropGet(v, o, p, rewriteAsyncResolve body)
+        | LJsPropSet(o, p, v, body) -> LJsPropSet(o, p, v, rewriteAsyncResolve body)
+        | LLetJsPropGetDyn(v, o, k, body) -> LLetJsPropGetDyn(v, o, k, rewriteAsyncResolve body)
+        | LJsPropSetDyn(o, k, v, body) -> LJsPropSetDyn(o, k, v, rewriteAsyncResolve body)
+        | LLetJsArrayGet(v, a, i, body) -> LLetJsArrayGet(v, a, i, rewriteAsyncResolve body)
+        | LJsArraySet(a, i, v, body) -> LJsArraySet(a, i, v, rewriteAsyncResolve body)
+        | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, rewriteAsyncResolve body)
+        | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, rewriteAsyncResolve body)
+        | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, rewriteAsyncResolve body)
+        | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, o, h, ic, rewriteAsyncResolve body)
+        | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, rewriteAsyncResolve body)
+        | LCall(v, f, args, body) -> LCall(v, f, args, rewriteAsyncResolve body)
+        | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, rewriteAsyncResolve body)
+        | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, rewriteAsyncResolve body)
+        | LIf(c, t, e) -> LIf(c, rewriteAsyncResolve t, rewriteAsyncResolve e)
+        | LTry(body, catches, catchAll) -> LTry(rewriteAsyncResolve body, catches |> List.map (fun (t, ps, h) -> t, ps, rewriteAsyncResolve h), catchAll |> Option.map rewriteAsyncResolve)
+        | LLetCont(n, ps, k, cb, body) -> LLetCont(n, ps, k, rewriteAsyncResolve cb, rewriteAsyncResolve body)
+        | LThrow(_, value :: _) ->
+            let arr = Ident.gen "osrThrow"
+            LLetJsNewArray(arr, [LConst throwMarkerBits; value], LHalt(LVar arr))
+        | LThrow _ ->
+            let arr = Ident.gen "osrThrow"
+            LLetJsNewArray(arr, [LConst throwMarkerBits; LConst 3L], LHalt(LVar arr))
+        | LAppCont _ | LRethrow _ | LHalt _ as e -> e
+
+    let rec mapExpr = function
+        | LLetCont(n, pars, AwaitResume, contBody, body) when n = contName ->
+            let contBody', _ = replaceAwait contBody
+            LLetCont(n, pars @ [resumeValueParam], AwaitResume, contBody', mapExpr body)
+        | LLetVal(v, x, body) -> LLetVal(v, x, mapExpr body)
+        | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args, mapExpr body)
+        | LLetDup(a, b, v, body) -> LLetDup(a, b, v, mapExpr body)
+        | LDrop(v, body) -> LDrop(v, mapExpr body)
+        | LLetLoad(v, w, p, body) -> LLetLoad(v, w, p, mapExpr body)
+        | LStore(p, w, v, body) -> LStore(p, w, v, mapExpr body)
+        | LLetAllocBox(v, init, body) -> LLetAllocBox(v, init, mapExpr body)
+        | LLetLoadBox(v, bx, body) -> LLetLoadBox(v, bx, mapExpr body)
+        | LStoreBox(bx, v, body) -> LStoreBox(bx, v, mapExpr body)
+        | LLetMakeClosure(v, f, caps, body) -> LLetMakeClosure(v, f, caps, mapExpr body)
+        | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, mapExpr body)
+        | LLetJsPropGet(v, o, p, body) -> LLetJsPropGet(v, o, p, mapExpr body)
+        | LJsPropSet(o, p, v, body) -> LJsPropSet(o, p, v, mapExpr body)
+        | LLetJsPropGetDyn(v, o, k, body) -> LLetJsPropGetDyn(v, o, k, mapExpr body)
+        | LJsPropSetDyn(o, k, v, body) -> LJsPropSetDyn(o, k, v, mapExpr body)
+        | LLetJsArrayGet(v, a, i, body) -> LLetJsArrayGet(v, a, i, mapExpr body)
+        | LJsArraySet(a, i, v, body) -> LJsArraySet(a, i, v, mapExpr body)
+        | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, mapExpr body)
+        | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, mapExpr body)
+        | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, mapExpr body)
+        | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, o, h, ic, mapExpr body)
+        | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, mapExpr body)
+        | LCall(v, f, args, body) -> LCall(v, f, args, mapExpr body)
+        | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, mapExpr body)
+        | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, mapExpr body)
+        | LIf(c, t, e) -> LIf(c, mapExpr t, mapExpr e)
+        | LTry(body, catches, catchAll) -> LTry(mapExpr body, catches |> List.map (fun (t, ps, h) -> t, ps, mapExpr h), catchAll |> Option.map mapExpr)
+        | LLetCont(n, ps, k, cb, body) -> LLetCont(n, ps, k, rewriteAsyncResolve (mapExpr cb), mapExpr body)
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ as e -> e
+    { prog with Functions = prog.Functions |> List.map (fun f -> { f with Body = mapExpr f.Body }); Main = mapExpr prog.Main }
+
+let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
+    let infos = ResizeArray<AwaitResumeInfo>()
+    let liveParams = lazy (collectContLiveParamSets prog)
+    let envParams = collectLinearityEnvParams prog
+
+    let rec tryFindAwait = function
+        | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+            Some(var, promise, asyncPromise, resumeCont, resumeBody)
+        | LLetVal(_, _, body)
+        | LLetPrim(_, _, _, body)
+        | LLetDup(_, _, _, body)
+        | LDrop(_, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> tryFindAwait body
+        | LIf(_, thn, els) ->
+            match tryFindAwait thn with Some x -> Some x | None -> tryFindAwait els
+        | LTry(body, catches, catchAll) ->
+            match tryFindAwait body with
+            | Some x -> Some x
+            | None ->
+                catches
+                |> List.tryPick (fun (_, _, h) -> tryFindAwait h)
+                |> Option.orElseWith (fun () -> catchAll |> Option.bind tryFindAwait)
+        | LLetCont(_, _, _, contBody, body) ->
+            match tryFindAwait contBody with Some x -> Some x | None -> tryFindAwait body
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+
+    let rec walk enclosing e =
+        match e with
+        | LLetCont(name, pars, AwaitResume, contBody, body) ->
+            let awaitInfo = tryFindAwait contBody
+            let contFree = Set.difference (freeVarsL contBody) (Set.ofList (name :: pars)) |> Set.toList
+            let resumeFree =
+                match awaitInfo with
+                | Some(_, _, _, _, resumeBody) -> Set.difference (freeVarsL resumeBody) (Set.ofList pars) |> Set.toList
+                | None -> []
+            let envBindings = leadingEnvBindings contBody
+            let envUses = meaningfulValueUses liveParams.Value contBody
+            let captureValues = defaultArg (tryFindClosureCaptureValuesInExpr name body) []
+            let resumeUses =
+                match awaitInfo with
+                | Some(_, _, _, _, resumeBody) -> meaningfulValueUses liveParams.Value resumeBody
+                | None -> Set.empty
+            let captureOrigin slot value =
+                match value with
+                | LConst bits -> FrameConst bits
+                | LVar id ->
+                    let isRequiredRuntimeCapture =
+                        match awaitInfo with
+                        | Some(_, promise, asyncPromise, resumeCont, _) ->
+                            id = asyncPromise || id = resumeCont || (match promise with LVar p -> id = p | _ -> false)
+                        | None -> false
+                    let origin = FrameState.getOrUnknown id
+                    let label = Ident.toLabel id
+                    let root =
+                        let dollar = label.IndexOf('$')
+                        let baseLabel = if dollar >= 0 then label.Substring(0, dollar) else label
+                        let parts = baseLabel.Split('_')
+                        if parts.Length >= 3 && parts.[0] = "r" then String.concat "_" parts.[0..1]
+                        elif parts.Length >= 3 then String.concat "_" parts.[0..parts.Length-3]
+                        else baseLabel
+                    let origin =
+                        if Set.contains id envParams then FrameEnv
+                        elif isRequiredRuntimeCapture then
+                            match awaitInfo with
+                            | Some(_, _, asyncPromise, _, _) when id = asyncPromise -> FrameAsyncPromise
+                            | _ -> origin
+                        else origin
+                    match origin with
+                    | FrameUnknown _ when not isRequiredRuntimeCapture ->
+                        match envBindings |> List.tryFind (fun (_, s) -> s = slot) with
+                        | Some (envVar, _) when not (Set.contains envVar envUses) -> FrameConst Js.IR.Types.Tag.Undefined
+                        | _ when not (Set.contains id resumeUses) -> FrameConst Js.IR.Types.Tag.Undefined
+                        | _ -> origin
+                    | _ -> origin
+            let closureCaptureOrigins = captureValues |> List.mapi captureOrigin
+            infos.Add({
+                EnclosingFunction = enclosing
+                ContName = name
+                ContParams = pars
+                AwaitResultVar = awaitInfo |> Option.map (fun (v, _, _, _, _) -> v)
+                AwaitPromiseVar = awaitInfo |> Option.bind (fun (_, p, _, _, _) -> match p with LVar id -> Some id | _ -> None)
+                AwaitPendingOrigin = awaitInfo |> Option.map (fun (_, p, _, _, _) -> originOfLValue p)
+                AwaitResumeOrigin = awaitInfo |> Option.map (fun (v, _, _, _, _) -> FrameState.getOrUnknown v)
+                AwaitControlStack = awaitInfo |> Option.bind (fun (v, _, _, _, _) -> FrameState.tryGetAwaitControlStack v) |> Option.defaultValue []
+                AsyncPromise = awaitInfo |> Option.map (fun (_, _, p, _, _) -> p)
+                ResumeCont = awaitInfo |> Option.map (fun (_, _, _, k, _) -> k)
+                FreeVars = contFree
+                ResumeBodyFreeVars = resumeFree
+                EnvBindings = envBindings
+                ClosureCaptureValues = captureValues
+                ClosureCaptures = captureValues |> List.choose (function LVar id -> Some id | _ -> None)
+                ClosureCaptureOrigins = closureCaptureOrigins
+                ClosureCaptureDescriptors = closureCaptureOrigins |> List.mapi (fun i origin -> { FrameState.Index = i; FrameState.Origin = origin })
+                HasEnvParam = pars |> List.exists (fun p -> Set.contains p envParams)
+            })
+            walk enclosing contBody
+            walk enclosing body
+        | LLetCont(_, _, _, contBody, body) -> walk enclosing contBody; walk enclosing body
+        | LLetVal(_, _, body)
+        | LLetPrim(_, _, _, body)
+        | LLetDup(_, _, _, body)
+        | LDrop(_, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body)
+        | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LLetAwait(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body) -> walk enclosing body
+        | LIf(_, thn, els) -> walk enclosing thn; walk enclosing els
+        | LTry(body, catches, catchAll) ->
+            walk enclosing body
+            for (_, _, h) in catches do walk enclosing h
+            catchAll |> Option.iter (walk enclosing)
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+
+    for f in prog.Functions do walk (Some f.Name) f.Body
+    walk None prog.Main
+    infos |> Seq.toList
 
 // ============================================================================
 // Use counting
@@ -488,10 +1137,10 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
     let push ctx expr stack cont =
         work.Push({ Ctx = ctx; Expr = expr; Stack = stack; Cont = cont })
 
-    let rec addEnvGets (slot: int) (fvs: Ident list) (innerBody: LExpr) : LExpr =
+    let rec addEnvGets (envParam: Ident) (slot: int) (fvs: Ident list) (innerBody: LExpr) : LExpr =
         match fvs with
         | [] -> innerBody
-        | fv :: rest -> LLetEnvGet(fv, slot, addEnvGets (slot + 1) rest innerBody)
+        | fv :: rest -> LLetEnvGet(fv, envParam, slot, addEnvGets envParam (slot + 1) rest innerBody)
 
     let rec scheduleCatchHandlers (curCtx: LinearCtx) (catches: (int * Ident list * CpsExpr) list)
                                  (acc: (int * Ident list * LExpr) list)
@@ -515,6 +1164,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
             match curExpr with
             | CpsLetVal(var, value, body) ->
                 let lv = linearizeValue curCtx value
+                bindIfMissing var (originOfLValue lv)
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -522,6 +1172,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 curExpr <- body
             | CpsLetPrim(var, prim, args, body) ->
                 let largs = linearizeValues curCtx args
+                bindJsResultIfMissing var ResultEval
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -566,13 +1217,18 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 curStack <- (fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)) :: curStack
                 curExpr <- body
             | CpsLetEnvGet(var, slot, body) ->
+                bindIfMissing var (FrameEnvSlot slot)
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetEnvGet(var, slot, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetEnvGet(var, Ident.gen "env", slot, wrapper result)) :: curStack
                 curExpr <- body
             | CpsLetJsPropGet(var, obj, prop, body) ->
                 let lobj = linearizeValue curCtx obj
+                match originOfLValue lobj with
+                | FrameGlobalThis
+                | FrameEnvSlot 1 -> bindIfMissing var (FrameLocal prop)
+                | baseOrigin -> bindIfMissing var (FrameProperty(baseOrigin, prop))
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -586,6 +1242,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
             | CpsLetJsPropGetDyn(var, obj, key, body) ->
                 let lobj = linearizeValue curCtx obj
                 let lkey = linearizeValue curCtx key
+                bindJsResultIfMissing var ResultPropGetDyn
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -600,6 +1257,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
             | CpsLetJsArrayGet(var, arr, idx, body) ->
                 let larr = linearizeValue curCtx arr
                 let lidx = linearizeValue curCtx idx
+                bindJsResultIfMissing var ResultArrayGet
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -613,6 +1271,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 curExpr <- body
             | CpsLetJsNewArray(var, elems, body) ->
                 let lelems = linearizeValues curCtx elems
+                bindJsResultIfMissing var ResultNewArray
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -620,6 +1279,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 curExpr <- body
             | CpsLetJsNewObject(var, props, body) ->
                 let lprops = props |> List.map (fun (name, v) -> (name, linearizeValue curCtx v))
+                bindJsResultIfMissing var ResultNewObject
                 let uses = getUseCount var
                 let copies, wrapper = createCopies curCtx.Fresh var uses
                 curCtx.Copies.[var] <- copies
@@ -709,9 +1369,9 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                             item.Cont (applyStack (LLetCont(name, [], AwaitResume, awaitBody,
                                 LLetMakeClosure(name, name, [], awaitBody))) curStack)
                         else
-                            let envParam = Ident.gen "env"
+                            let envParam = Ident.gen ("env_" + Ident.toLabel name)
                             let envParams = [envParam]
-                            let awaitBodyWithEnv = addEnvGets 0 captureVars awaitBody
+                            let awaitBodyWithEnv = addEnvGets envParam 0 captureVars awaitBody
                             let awaitBodyFinal =
                                 if isSelfRef then LLetVal(name, LVar envParam, awaitBodyWithEnv)
                                 else awaitBodyWithEnv
@@ -732,9 +1392,9 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                                     LLetMakeClosure(name, name, [], result))
                         push curCtx body (frame :: curStack) item.Cont
                     else
-                        let envParam = Ident.gen "env"
+                        let envParam = Ident.gen ("env_" + Ident.toLabel name)
                         let envParams = envParam :: pars
-                        let lcontBodyWithEnv = addEnvGets 0 captureVars lcontBody
+                        let lcontBodyWithEnv = addEnvGets envParam 0 captureVars lcontBody
                         let lcontBodyFinal =
                             if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
                             else lcontBodyWithEnv
@@ -780,6 +1440,7 @@ and createCopies (fresh: FreshGen) (var: Ident) (uses: int) : Ident list * (LExp
                 prev :: acc, wrappers
             else
                 let copy = fresh.Fresh "dup"
+                FrameState.copy copy prev
                 let wrapper body = LLetDup(prev, copy, LVar prev, body)
                 makeDups copy (remaining - 1) (prev :: acc) (wrapper :: wrappers)
         let copies, wrappers = makeDups var n [] []
@@ -792,8 +1453,56 @@ and createCopies (fresh: FreshGen) (var: Ident) (uses: int) : Ident list * (LExp
 // Entry points
 // ============================================================================
 
+let private propagateContParamOrigins (prog: CpsProgram) =
+    let originOfCpsValue = function
+        | CpsConst bits -> FrameConst bits
+        | CpsVar id -> FrameState.getOrUnknown id
+    let bindParamOrigin param arg =
+        match FrameState.tryGet param with
+        | Some (FrameUnknown _) -> FrameState.set param (originOfCpsValue arg)
+        | Some _ -> ()
+        | None -> FrameState.set param (originOfCpsValue arg)
+    let rec walk contParams expr =
+        match expr with
+        | CpsLetCont(name, pars, _, contBody, body) ->
+            walk (Map.add name pars contParams) contBody
+            walk contParams body
+        | CpsAppCont(k, args) ->
+            match Map.tryFind k contParams with
+            | Some pars -> (pars, args) ||> List.iter2 bindParamOrigin
+            | None -> ()
+        | CpsLetVal(_, _, body)
+        | CpsLetPrim(_, _, _, body)
+        | CpsLetLoad(_, _, _, body)
+        | CpsStore(_, _, _, body)
+        | CpsLetAllocBox(_, _, body)
+        | CpsLetLoadBox(_, _, body)
+        | CpsStoreBox(_, _, body)
+        | CpsLetMakeClosure(_, _, _, body)
+        | CpsLetEnvGet(_, _, body)
+        | CpsLetJsPropGet(_, _, _, body)
+        | CpsJsPropSet(_, _, _, body)
+        | CpsLetJsPropGetDyn(_, _, _, body)
+        | CpsJsPropSetDyn(_, _, _, body)
+        | CpsLetJsArrayGet(_, _, _, body)
+        | CpsJsArraySet(_, _, _, body)
+        | CpsLetJsNewArray(_, _, body)
+        | CpsLetJsNewObject(_, _, body)
+        | CpsLetFuncAddr(_, _, body)
+        | CpsLetICGet(_, _, _, _, body) -> walk contParams body
+        | CpsIf(_, thn, els) -> walk contParams thn; walk contParams els
+        | CpsAppFun(_, _, _) | CpsAppFunIndirect(_, _, _) | CpsAppClosure(_, _, _) -> ()
+        | CpsTry(body, catches, catchAll) ->
+            walk contParams body
+            catches |> List.iter (fun (_, _, h) -> walk contParams h)
+            catchAll |> Option.iter (walk contParams)
+        | CpsThrow _ | CpsRethrow _ | CpsHalt _ -> ()
+    for f in prog.Functions do walk Map.empty f.Body
+    walk Map.empty prog.Main
+
 /// Linearize a CPS program
 let private linearizeProgramDirect (prog: CpsProgram) : LProgram =
+    propagateContParamOrigins prog
     let fresh = FreshGen()
     let hoisted = ResizeArray<LFunDef>()
 
@@ -920,6 +1629,6 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%stry =\n%s\n%s%s" indent (prettyExpr i body) catchesStr catchAllStr
     | LClosureCall(x, clo, args, body) ->
         sprintf "%slet %s = closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | LLetEnvGet(x, slot, body) ->
-        sprintf "%slet %s = env[%d]\n%s" indent (Ident.toLabel x) slot (prettyExpr indent body)
+    | LLetEnvGet(x, env, slot, body) ->
+        sprintf "%slet %s = %s[%d]\n%s" indent (Ident.toLabel x) (Ident.toLabel env) slot (prettyExpr indent body)
     | _ -> sprintf "%s<unhandled>" indent

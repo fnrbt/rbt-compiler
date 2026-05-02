@@ -972,15 +972,12 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
 
     // --- Await ---
     | EAwait inner ->
-        // Desugar to call __awaitSync(value) which extracts resolved promise values
         let (e, pre) = compileExpr ctx inner
-        let (awaitFn, awaitPre) = emitGlobalVarRead ctx "__awaitSync"
-        let globalThisObj =
-            if ctx.GeneratorStateVar.IsSome then HL.Builtin("load_global_this", [])
-            else HL.Var ctx.GlobalThisIdent
-        let result = fresh ctx "awaited"
-        let callExpr = HL.Call(awaitFn, [globalThisObj; e])
-        (HL.Var result, pre @ awaitPre @ [HL.Set(result, callExpr)])
+        match ctx.AsyncPromiseVar with
+        | Some asyncPromise ->
+            (HL.Await(e, asyncPromise), pre)
+        | None ->
+            failwith "await outside async function reached JsToHL"
 
     // --- Yield ---
     | EYield inner ->
@@ -2254,27 +2251,11 @@ and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: Ident op
     // For async functions, implicit return must be a resolved Promise
     let implicitReturn =
         if isAsync then
-            let promTmp = fresh ctx "aprom"
-            let (newObj, newObjPre) = emitNewObject ctx
-            let stateKey = getPermanentPropString "__state"
-            let valueKey = getPermanentPropString "__value"
-            let childrenKey = getPermanentPropString "__children"
-            let onFulfilledKey = getPermanentPropString "__onFulfilled"
-            let onRejectedKey = getPermanentPropString "__onRejected"
-            let protoKey = getPermanentPropString "__proto__"
-            let promProto = fresh ctx "pproto"
-            let (promProtoExpr, promProtoPre) = emitGlobalVarRead ctx "_PromProto"
-            let resolvedSmi = int64 ((0 <<< 3) ||| 1)
-            newObjPre @ [HL.Set(promTmp, newObj)] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const stateKey; HL.Const resolvedSmi]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const valueKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const childrenKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const onFulfilledKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const onRejectedKey; jsUndefined]))] @
-                promProtoPre @
-                [HL.Set(promProto, promProtoExpr)] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const protoKey; HL.Var promProto]))] @
-                [HL.Return [HL.Var promTmp]]
+            match ctx.AsyncPromiseVar with
+            | Some asyncPromise ->
+                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var asyncPromise; jsUndefined]))] @
+                [HL.Return [HL.Var asyncPromise]]
+            | None -> [HL.Return [jsUndefined]]
         else
             [HL.Return [jsUndefined]]
     HL.seqList (restPrologue @ asyncPrologue @ genPrologue @ funcInitCode @ mainCode @ implicitReturn)
@@ -2693,59 +2674,19 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
     | SReturn(Some expr) ->
         let (v, pre) = compileExpr ctx expr
         match ctx.AsyncPromiseVar with
-        | Some _ ->
-            // Async function: return a proper JS Promise.resolve(value)
-            // Emit: var p = {__state: 0, __value: value, __children: undefined, ...}
-            // p.__proto__ = _PromProto
-            let promTmp = fresh ctx "aprom"
-            let (newObj, newObjPre) = emitNewObject ctx
-            let stateKey = getPermanentPropString "__state"
-            let valueKey = getPermanentPropString "__value"
-            let childrenKey = getPermanentPropString "__children"
-            let onFulfilledKey = getPermanentPropString "__onFulfilled"
-            let onRejectedKey = getPermanentPropString "__onRejected"
-            let protoKey = getPermanentPropString "__proto__"
-            let promProto = fresh ctx "pproto"
-            let (promProtoExpr, promProtoPre) = emitGlobalVarRead ctx "_PromProto"
-            let resolvedSmi = int64 ((0 <<< 3) ||| 1) // Smi(0) = resolved state
-            HL.seqList(pre @ newObjPre @ [HL.Set(promTmp, newObj)] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const stateKey; HL.Const resolvedSmi]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const valueKey; v]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const childrenKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const onFulfilledKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const onRejectedKey; jsUndefined]))] @
-                promProtoPre @
-                [HL.Set(promProto, promProtoExpr)] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const protoKey; HL.Var promProto]))] @
-                [HL.Return [HL.Var promTmp]])
+        | Some asyncPromise ->
+            HL.seqList(pre @
+                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var asyncPromise; v]))] @
+                [HL.Return [HL.Var asyncPromise]])
         | None ->
             HL.seqList (pre @ [HL.Return [v]])
 
     | SReturn None ->
         match ctx.AsyncPromiseVar with
-        | Some _ ->
-            // Async function: return Promise.resolve(undefined)
-            let promTmp = fresh ctx "aprom"
-            let (newObj, newObjPre) = emitNewObject ctx
-            let stateKey = getPermanentPropString "__state"
-            let valueKey = getPermanentPropString "__value"
-            let childrenKey = getPermanentPropString "__children"
-            let onFulfilledKey = getPermanentPropString "__onFulfilled"
-            let onRejectedKey = getPermanentPropString "__onRejected"
-            let protoKey = getPermanentPropString "__proto__"
-            let promProto = fresh ctx "pproto"
-            let (promProtoExpr, promProtoPre) = emitGlobalVarRead ctx "_PromProto"
-            let resolvedSmi = int64 ((0 <<< 3) ||| 1) // Smi(0) = resolved state
-            HL.seqList(newObjPre @ [HL.Set(promTmp, newObj)] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const stateKey; HL.Const resolvedSmi]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const valueKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const childrenKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const onFulfilledKey; jsUndefined]))] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const onRejectedKey; jsUndefined]))] @
-                promProtoPre @
-                [HL.Set(promProto, promProtoExpr)] @
-                [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var promTmp; HL.Const protoKey; HL.Var promProto]))] @
-                [HL.Return [HL.Var promTmp]])
+        | Some asyncPromise ->
+            HL.seqList(
+                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var asyncPromise; jsUndefined]))] @
+                [HL.Return [HL.Var asyncPromise]])
         | None ->
             HL.Return [jsUndefined]
 
@@ -2961,7 +2902,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     // try { BODY } catch(e) { CATCH } finally { FIN }
                     // Inner try-catch with returns transformed in both bodies
                     // Catch variable is block-scoped — rename it to avoid conflict with outer vars
-                    let catchId = Id.gen (exnVar + "_catch")
+                    let catchId = Id.src exnVar
                     let catchCtx0, catchWrap = alphaRenameLetConst catchBody ctx
                     let catchCtx = { catchCtx0 with Renames = Map.add exnVar catchId catchCtx0.Renames }
                     let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> catchWrap
@@ -3013,7 +2954,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         | None ->
             // No finally — simple try/catch
             // Catch variable is block-scoped — rename to avoid conflict with outer vars
-            let catchId = Id.gen (exnVar + "_catch")
+            let catchId = Id.src exnVar
             let catchCtx0, catchWrap = alphaRenameLetConst catchBody ctx
             let catchCtx = { catchCtx0 with Renames = Map.add exnVar catchId catchCtx0.Renames }
             let catchCode = catchBody |> List.map (compileStmt catchCtx) |> HL.seqList |> catchWrap

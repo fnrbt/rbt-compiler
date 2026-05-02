@@ -3,6 +3,7 @@
 module Js.IR.CoreUniquify
 
 open Js.IR.Ident
+module FrameState = Js.IR.FrameState
 
 module C = Js.IR.Core
 
@@ -31,6 +32,7 @@ let private bindFresh (gen: FreshGen) (env: Env) (oldId: Ident) : Ident * Env =
     let fresh =
         if Ident.isSource oldId then gen.FreshSourceLike oldId
         else oldId
+    if fresh <> oldId then FrameState.copy fresh oldId
     fresh, push env oldId fresh
 
 let rec private maxNsExpr (e: C.Expr) : int =

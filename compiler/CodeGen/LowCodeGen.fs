@@ -6741,19 +6741,19 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
                 | Throw(contLabel, value) ->
                     jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
-                    let tgt = jitLabel cfg contLabel
+                    let tgt = jitLabel cfg (jitScopedLabelKey contLabel)
                     jitTerm cfg curBlock (CJmp tgt)
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 
                 | LowIR.Goto(name) ->
-                    let tgt = jitLabel cfg name
+                    let tgt = jitLabel cfg (jitScopedLabelKey name)
                     jitTerm cfg curBlock (CJmp tgt)
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 
                 | Label(name, body) ->
-                    let labelBlock = jitLabel cfg name
+                    let labelBlock = jitLabel cfg (jitScopedLabelKey name)
                     if cfg.Blocks.[curBlock].Term.IsNone then
                         jitTerm cfg curBlock (CJmp labelBlock)
                     iterBlock <- labelBlock
@@ -6763,7 +6763,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     for (_, paramVregs, _) in blocks do
                         for vr in paramVregs do
                             allocate ctx vr |> ignore
-                    let labelBlocks = blocks |> List.map (fun (name, _, _) -> jitLabel cfg name)
+                    let labelBlocks = blocks |> List.map (fun (name, _, _) -> jitLabel cfg (jitScopedLabelKey name))
                     if cfg.Blocks.[curBlock].Term.IsNone then
                         jitTerm cfg curBlock (CJmp labelBlocks.[0])
                     let continuation = ref (jitNewBlock cfg)

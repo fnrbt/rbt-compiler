@@ -732,6 +732,9 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
     // Collect all catch binding variable names — we pre-define them before the try
     // so they dominate all paths (including post-letrec-call continuations in finally lowering)
     let allBindVars = catches |> List.collect (fun (_, binds, _) -> binds)
+    for bind in allBindVars do
+        if Ident.isSource bind then
+            Js.IR.FrameState.set bind (Js.IR.FrameState.FrameLocal(Ident.name bind))
     let handlerTerm =
         match catches, catchAll with
         | [(_, binds, handler)], None ->

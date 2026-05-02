@@ -142,7 +142,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LLetLoadBox(_, _, body) -> containsAppCont contName body
     | LStoreBox(_, _, body) -> containsAppCont contName body
     | LLetMakeClosure(_, _, _, body) -> containsAppCont contName body
-    | LLetEnvGet(_, _, body) -> containsAppCont contName body
+    | LLetEnvGet(_, _, _, body) -> containsAppCont contName body
     | LLetJsPropGet(_, _, _, body) -> containsAppCont contName body
     | LJsPropSet(_, _, _, body) -> containsAppCont contName body
     | LLetJsPropGetDyn(_, _, _, body) -> containsAppCont contName body
@@ -172,7 +172,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
     | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-    | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, body)
+    | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
     | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
     | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
     | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
@@ -203,7 +203,7 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
         | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, body)
+        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
         | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
@@ -246,7 +246,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
         | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, body)
+        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
         | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
@@ -516,29 +516,31 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                                 Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit companionVal,
                                                     Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal, cont)))))))))
                     cur <- body
-                | LLetEnvGet(var, slot, body) ->
+                | LLetEnvGet(var, env, slot, body) ->
                     let vreg = bindVar ctx var
-                    let envReg = getVar ctx (Ident.gen "env")
+                    let envReg = getVar ctx env
                     frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
                     cur <- body
                 | LLetJsPropGet(var, obj, prop, body) ->
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
-                    frames.Add(fun b -> Low.LetJsPropGet(vreg, objAtom, prop, b)); cur <- body
+                    let keyAtom = Low.Lit(allocPermanentString prop)
+                    frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
                 | LJsPropSet(obj, prop, value, body) ->
                     let objAtom = lowerValue ctx obj
+                    let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.JsPropSet(objAtom, prop, valAtom, b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.LowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
-                    frames.Add(fun b -> Low.LetJsPropGetDyn(vreg, objAtom, keyAtom, b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
                 | LJsPropSetDyn(obj, key, value, body) ->
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.JsPropSetDyn(objAtom, keyAtom, valAtom, b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.LowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsArrayGet(var, arr, idx, body) ->
                     let vreg = bindVar ctx var
                     let arrAtom = lowerValue ctx arr
@@ -649,7 +651,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | Linearity.AwaitResume | Linearity.Escaping ->
                     let contHasEnvParam =
                         match pars with
-                        | first :: _ -> first = Ident.gen "env"
+                        | first :: _ -> Ident.name first = "env" || (Ident.name first).StartsWith("env_")
                         | [] -> false
                     let contCtx = {
                         FuncName = ctx.FuncName + "/" + nameLabel
@@ -697,6 +699,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         reg
                 let resumeClosureAtom = lowerValue ctx (LVar resumeCont)
                 push ctx resumeBody (fun lowResumeBody ->
+                    let promiseGetStateBuiltin =
+                        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1" then "blv3_promise_get_state_managed"
+                        else "promise_get_state"
                     let pendingBody =
                         Low.LetPrim(fresh ctx, Low.LowBuiltin "promise_set_continuation", [Low.Vreg promiseReg; resumeClosureAtom],
                             Low.Return(Low.Vreg asyncPromiseReg))
@@ -705,7 +710,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg resultReg))
                     let low =
                         Low.LetAtom(promiseReg, promiseAtom,
-                            Low.LetPrim(stateReg, Low.LowBuiltin "promise_get_state", [Low.Vreg promiseReg],
+                            Low.LetPrim(stateReg, Low.LowBuiltin promiseGetStateBuiltin, [Low.Vreg promiseReg],
                                 Low.LetPrim(isResolvedReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg stateReg; Low.Lit 0L],
                                     Low.Case(Low.Vreg isResolvedReg,
                                         Low.LetPrim(resultReg, Low.LowBuiltin "promise_get_value", [Low.Vreg promiseReg], lowResumeBody),
@@ -915,7 +920,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             | Linearity.LLetVal(_, _, body) | Linearity.LLetPrim(_, _, _, body) | Linearity.LLetDup(_, _, _, body)
             | Linearity.LDrop(_, body) | Linearity.LLetLoad(_, _, _, body) | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body) | Linearity.LLetLoadBox(_, _, body) | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body) | Linearity.LLetEnvGet(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body) | Linearity.LLetEnvGet(_, _, _, body)
             | Linearity.LLetJsPropGet(_, _, _, body) | Linearity.LJsPropSet(_, _, _, body)
             | Linearity.LLetJsPropGetDyn(_, _, _, body) | Linearity.LJsPropSetDyn(_, _, _, body)
             | Linearity.LLetJsArrayGet(_, _, _, body) | Linearity.LJsArraySet(_, _, _, body)

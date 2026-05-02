@@ -6,6 +6,7 @@ open Js.Asm.Jit
 open Js.Asm.X64Codec
 open Js.IR.Ident
 open Js.IR.Types
+open Js.IR.FrameState
 open Js.Lang.Ast
 open System
 open System.Collections.Generic
@@ -97,6 +98,7 @@ type CompilerState = {
     JsEvalStackDepth: int
     HasTos: bool
     HasNext: bool
+    CanonicalPhysicalEvalSlots: Set<int>
     ThisBindings: ThisBinding list
     MutableLocals: Set<string>
     NeedsBoxing: Set<string>
@@ -190,6 +192,20 @@ type OsrPointKind =
     | YieldPoint
     | HotLoopPoint
 
+type OsrFrameSlotKind =
+    | OsrThisSlot
+    | OsrArgSlot of int
+    | OsrLocalSlot of int
+    | OsrCaptureSlot of int
+    | OsrEvalSlot of int
+    | OsrControlSlot of int
+
+type OsrFrameSlot = {
+    Kind: OsrFrameSlotKind
+    Name: string option
+    Origin: FrameSlotOrigin
+}
+
 type OsrPointInfo = {
     Id: int
     FunctionName: string
@@ -199,35 +215,99 @@ type OsrPointInfo = {
     Captures: string list
     Parameters: string list
     EvalStackDepth: int
+    FrameSlots: OsrFrameSlot list
+    CanonicalEvalStack: FrameSlotOrigin list
+    CanonicalControlStack: FrameSlotOrigin list
+    CanonicalPending: FrameSlotOrigin option
+    CanonicalResume: FrameSlotOrigin option
     IsAsyncFunction: bool
 }
 
 let private osrPoints = Dictionary<int, OsrPointInfo>()
 let mutable private nextOsrPointId = 1
+let private jsirFrameSafepointsByFunction = Dictionary<string, Js.Compile.JsIRFrameState.Safepoint list>()
+let private jsirFrameSafepointCursor = Dictionary<string, int>()
+
+let private buildOsrFrameSlots (parameters: string list) (locals: string list) (captures: string list) (evalDepth: int) (canonicalEvalStack: FrameSlotOrigin list) (controlDepth: int) (canonicalControlStack: FrameSlotOrigin list) =
+    [ yield { Kind = OsrThisSlot; Name = Some "this"; Origin = FrameThis }
+      yield! parameters |> List.mapi (fun i name -> { Kind = OsrArgSlot i; Name = Some name; Origin = FrameArg i })
+      yield! locals |> List.mapi (fun i name -> { Kind = OsrLocalSlot i; Name = Some name; Origin = FrameLocal name })
+      yield! captures |> List.mapi (fun i name -> { Kind = OsrCaptureSlot i; Name = Some name; Origin = FrameCapture i })
+      yield! [0 .. max 0 evalDepth - 1] |> List.map (fun i -> { Kind = OsrEvalSlot i; Name = None; Origin = canonicalEvalStack |> List.tryItem i |> Option.defaultValue (FrameEval i) })
+      yield! [0 .. max 0 controlDepth - 1] |> List.map (fun i -> { Kind = OsrControlSlot i; Name = None; Origin = canonicalControlStack |> List.tryItem i |> Option.defaultValue (FrameControl i) }) ]
+
+let private updateOsrPointEvalDepth (id: int) (evalDepth: int) =
+    match osrPoints.TryGetValue id with
+    | true, info ->
+        let depth = max evalDepth info.CanonicalEvalStack.Length
+        let controlDepth = max 2 info.CanonicalControlStack.Length
+        let info' = { info with EvalStackDepth = depth; FrameSlots = buildOsrFrameSlots info.Parameters info.Locals info.Captures depth info.CanonicalEvalStack controlDepth info.CanonicalControlStack }
+        osrPoints.[id] <- info'
+    | _ -> ()
+
+let private tryTakeCanonicalSafepoint (functionName: string) =
+    match jsirFrameSafepointsByFunction.TryGetValue functionName with
+    | true, points when points.Length > 0 ->
+        let idx = match jsirFrameSafepointCursor.TryGetValue functionName with true, v -> v | _ -> 0
+        jsirFrameSafepointCursor.[functionName] <- idx + 1
+        if idx < points.Length then Some points.[idx] else None
+    | _ -> None
+
+let private seedJsIrFrameSafepoints (program: Program) =
+    jsirFrameSafepointsByFunction.Clear()
+    jsirFrameSafepointCursor.Clear()
+    try
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram program
+        let byFn = Js.Compile.JsIRFrameState.collectFunctionSafepoints jsir
+        for KeyValue(name, points) in byFn do
+            jsirFrameSafepointsByFunction.[name] <- points
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") with
+        | "1" ->
+            for KeyValue(name, points) in byFn do
+                for p in points do
+                    eprintfn "[blv3-osr-jsir-frame] fn=%s %s" name (Js.Compile.JsIRFrameState.formatSafepoint p)
+        | _ -> ()
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+            eprintfn "[blv3-osr-jsir-frame] unavailable: %s" ex.Message
 
 let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
     let id = nextOsrPointId
     nextOsrPointId <- nextOsrPointId + 1
+    let localNames =
+        state.Scope.Locals
+        |> Map.toList
+        |> List.filter (fun (name, disp) -> disp < 0 && not (name.StartsWith("__blv3_tmp_", StringComparison.Ordinal)))
+        |> List.map fst
+        |> List.sort
+    let captureNames = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
+    let canonical = tryTakeCanonicalSafepoint (defaultArg state.CurrentFunctionName "<script>")
+    let canonicalEvalStack = canonical |> Option.map (fun p -> p.EvalStack) |> Option.defaultValue []
+    let canonicalControlStack = canonical |> Option.map (fun p -> p.ControlStack) |> Option.defaultValue []
+    let evalDepth = max state.JsEvalStackDepth canonicalEvalStack.Length
+    let controlDepth = max 2 canonicalControlStack.Length
+    let frameSlots = buildOsrFrameSlots state.CurrentParameters localNames captureNames evalDepth canonicalEvalStack controlDepth canonicalControlStack
     let info = {
         Id = id
         FunctionName = defaultArg state.CurrentFunctionName "<script>"
         FunctionIndex = state.CurrentFunctionIndex
         Kind = kind
-        Locals =
-            state.Scope.Locals
-            |> Map.toList
-            |> List.filter (fun (name, disp) -> disp < 0 && not (name.StartsWith("__blv3_tmp_", StringComparison.Ordinal)))
-            |> List.map fst
-            |> List.sort
-        Captures = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
+        Locals = localNames
+        Captures = captureNames
         Parameters = state.CurrentParameters
-        EvalStackDepth = state.JsEvalStackDepth
+        EvalStackDepth = evalDepth
+        FrameSlots = frameSlots
+        CanonicalEvalStack = canonicalEvalStack
+        CanonicalControlStack = canonicalControlStack
+        CanonicalPending = canonical |> Option.map (fun p -> p.Pending)
+        CanonicalResume = canonical |> Option.map (fun p -> p.ResumeValue)
         IsAsyncFunction = state.IsAsyncFunction
     }
     osrPoints.[id] <- info
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-        eprintfn "[blv3-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b"
+        eprintfn "[blv3-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b localNames=[%s] captureNames=[%s] params=[%s]"
             id kind info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
+            (String.concat "," info.Locals) (String.concat "," info.Captures) (String.concat "," info.Parameters)
     id
 
 let getOsrPointsSnapshot () : OsrPointInfo list =
@@ -484,6 +564,7 @@ let private createState (jit: JitCompiler) (builtins: BuiltinRegistry) (entryKin
     JsEvalStackDepth = 0
     HasTos = false
     HasNext = false
+    CanonicalPhysicalEvalSlots = Set.empty
     ThisBindings =
         match entryKind with
         | Script
@@ -1979,6 +2060,7 @@ let private createFunctionState
         JsEvalStackDepth = 0
         HasTos = false
         HasNext = false
+        CanonicalPhysicalEvalSlots = Set.empty
         ThisBindings = [plan.ThisBinding]
         MutableLocals = collectMutableLocals (cleanParameterNames plan.Parameters) body
         NeedsBoxing = collectNeedsBoxing (cleanParameterNames plan.Parameters) body
@@ -2753,10 +2835,66 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     let captureArrDisp = rootedValueSlotDisp state RootedComputedKey
     let outerPromiseDisp = rootedValueSlotDisp state RootedOuterCallReceiver
     let ftIdx = defaultArg state.CurrentFunctionIndex -1
-    let evalDepth =
+    let physicalEvalDepth =
         match currentEmitterState with
         | Some s -> s.JsEvalStackDepth
         | None -> state.JsEvalStackDepth
+    let canonicalEvalStack, canonicalControlStack =
+        match osrPoints.TryGetValue osrPointId with
+        | true, info -> info.CanonicalEvalStack, info.CanonicalControlStack
+        | _ -> [], []
+    let canonicalPhysicalEvalSlots =
+        match currentEmitterState with
+        | Some s -> s.CanonicalPhysicalEvalSlots
+        | None -> state.CanonicalPhysicalEvalSlots
+    let evalDepth = max physicalEvalDepth canonicalEvalStack.Length
+    updateOsrPointEvalDepth osrPointId evalDepth
+    let emitLoadCaptureSlotToRdx slot =
+        buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 -8L))
+        buf.Emit(andRegReg Reg.RAX Reg.RDX)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        let captOff = 16 + slot * 4
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX captOff)
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
+        buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    let rec emitLoadCanonicalOriginToRdx origin =
+        match origin with
+        | FrameConst bits -> buf.Emit(X64.movImm64 Reg.RDX (uint64 bits))
+        | FrameCompletionKind kind -> buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi (Js.IR.FrameState.completionKindCode kind))))
+        | FrameCompletionValue valueOrigin -> emitLoadCanonicalOriginToRdx valueOrigin
+        | FrameThis -> emitLoadCurrentThis state buf; buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        | FrameGlobalThis -> emitLoadGlobalThis buf; buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        | FrameArg idx ->
+            match state.CurrentParameters |> List.tryItem idx |> Option.bind (tryResolveLocal state) with
+            | Some disp -> loadLocalSlotToReg buf disp Reg.RDX
+            | None -> buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+        | FrameLocal name ->
+            if isScriptGlobalName state name then
+                emitLoadGlobalNamed buf name
+                buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+            else
+                match tryResolveLocal state name with
+                | Some disp -> loadLocalSlotToReg buf disp Reg.RDX
+                | None ->
+                    match tryResolveCapture state name with
+                    | Some slot -> emitLoadCaptureSlotToRdx slot
+                    | None -> emitLoadGlobalNamed buf name; buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        | FrameCapture slot -> emitLoadCaptureSlotToRdx slot
+        | FrameEval idx when idx < physicalEvalDepth -> emitLoadStagedJsEvalStackItemToReg buf physicalEvalDepth Reg.RDX idx
+        | FrameControl 0 -> loadControlStateToReg buf PendingThrow Reg.RDX
+        | FrameControl 1 -> loadControlStateToReg buf PendingThrowMode Reg.RDX
+        | FrameEnvSlot 0 ->
+            buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
+            emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
+            buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        | FrameProperty(baseOrigin, name) ->
+            emitLoadCanonicalOriginToRdx baseOrigin
+            buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
+            buf.Emit(X64.movImm64 Reg.RSI (uint64 (getStringLiteralBits name)))
+            emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
+            buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        | _ -> buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
     let localSlots =
         state.Scope.Locals
         |> Map.toList
@@ -2791,19 +2929,22 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         loadLocalSlotToReg buf disp Reg.RDX
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
 
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 2)))
+    let controlDepth = max 2 canonicalControlStack.Length
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi controlDepth)))
     emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
     storeLocalSlotFromRax buf controlArrDisp
-    loadLocalSlotToReg buf controlArrDisp Reg.RDI
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-    loadControlStateToReg buf PendingThrow Reg.RDX
-    emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
-    loadLocalSlotToReg buf controlArrDisp Reg.RDI
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 1)))
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-    loadControlStateToReg buf PendingThrowMode Reg.RDX
-    emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+    for i = 0 to controlDepth - 1 do
+        loadLocalSlotToReg buf controlArrDisp Reg.RDI
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi i)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        match canonicalControlStack |> List.tryItem i with
+        | Some origin -> emitLoadCanonicalOriginToRdx origin
+        | None ->
+            match i with
+            | 0 -> loadControlStateToReg buf PendingThrow Reg.RDX
+            | 1 -> loadControlStateToReg buf PendingThrowMode Reg.RDX
+            | _ -> buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
 
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi evalDepth)))
     emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
@@ -2812,7 +2953,11 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         loadLocalSlotToReg buf evalArrDisp Reg.RDI
         buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi i)))
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-        emitLoadStagedJsEvalStackItemToReg buf evalDepth Reg.RDX i
+        match canonicalEvalStack |> List.tryItem i with
+        | Some _ when Set.contains i canonicalPhysicalEvalSlots && i < physicalEvalDepth -> emitLoadStagedJsEvalStackItemToReg buf physicalEvalDepth Reg.RDX i
+        | Some (FrameEval _) when i < physicalEvalDepth -> emitLoadStagedJsEvalStackItemToReg buf physicalEvalDepth Reg.RDX i
+        | Some origin -> emitLoadCanonicalOriginToRdx origin
+        | None -> emitLoadStagedJsEvalStackItemToReg buf physicalEvalDepth Reg.RDX i
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
 
     let captureSlots = state.Scope.Captures |> Map.toList |> List.sortBy fst
@@ -2877,6 +3022,12 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 10)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     loadLocalSlotToReg buf outerPromiseDisp Reg.RDX
+    emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
+    loadRootedValueSlotToRax state buf RootedValue
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 11)))
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP callFrameEnvDisp)
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "arr_set")
 
 let private emitOsrEnterSnapshot (state: CompilerState) (buf: CodeBuffer) =
@@ -3900,6 +4051,40 @@ and private replaceStmtVar (name: string) (replacement: Expr) = function
         SConst(varName, replaceExprVar name replacement expr)
     | stmt -> stmt
 
+let rec private exprContainsAwait = function
+    | EAwait _ -> true
+    | EBinary(_, a, b)
+    | EAssign(a, b)
+    | ECompoundAssign(_, a, b)
+    | EIndex(a, b) -> exprContainsAwait a || exprContainsAwait b
+    | EUnary(_, e)
+    | EProperty(e, _)
+    | ESpread e
+    | EYield e
+    | EYieldStar e -> exprContainsAwait e
+    | ETernary(c, t, e) -> exprContainsAwait c || exprContainsAwait t || exprContainsAwait e
+    | ECall(target, args)
+    | ENew(target, args) -> exprContainsAwait target || List.exists exprContainsAwait args
+    | EObject props ->
+        props |> List.exists (fun (key, valueExpr) ->
+            let keyHasAwait = match key with | PropExpr keyExpr -> exprContainsAwait keyExpr | _ -> false
+            keyHasAwait || exprContainsAwait valueExpr)
+    | EArray items
+    | EComma items
+    | EBuiltinCall(_, items)
+    | ETemplateLiteral(_, items) -> List.exists exprContainsAwait items
+    | EFunction _
+    | EArrowFunction _
+    | EAsyncFunction _
+    | EGeneratorFunction _ -> false
+    | _ -> false
+
+let private argContainsAwait = function
+    | ESpread e -> exprContainsAwait e
+    | e -> exprContainsAwait e
+
+let private argsContainAwait args = args |> List.exists argContainsAwait
+
 let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
     match expr with
     | EUndefined
@@ -4011,14 +4196,17 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             storeRootedValueSlotFromRax state buf RootedOuterCallValue
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
             storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
-            loadRootedValueSlotToRax state buf RootedOuterCallValue
-            loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
-            emitPushTemporaryRootsFromRaxRdx buf
-            emitBuildArgsArray state buf args
-            emitPopTemporaryRootsToRaxRdx buf
-            storeRootedValueSlotFromRax state buf RootedOuterCallValue
-            buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-            storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
+            if argsContainAwait args then
+                emitBuildArgsArray state buf args
+            else
+                loadRootedValueSlotToRax state buf RootedOuterCallValue
+                loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
+                emitPushTemporaryRootsFromRaxRdx buf
+                emitBuildArgsArray state buf args
+                emitPopTemporaryRootsToRaxRdx buf
+                storeRootedValueSlotFromRax state buf RootedOuterCallValue
+                buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+                storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
@@ -4031,14 +4219,17 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             storeRootedValueSlotFromRax state buf RootedOuterCallValue
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
             storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
-            loadRootedValueSlotToRax state buf RootedOuterCallValue
-            loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
-            emitPushTemporaryRootsFromRaxRdx buf
-            emitBuildArgsArray state buf args
-            emitPopTemporaryRootsToRaxRdx buf
-            storeRootedValueSlotFromRax state buf RootedOuterCallValue
-            buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-            storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
+            if argsContainAwait args then
+                emitBuildArgsArray state buf args
+            else
+                loadRootedValueSlotToRax state buf RootedOuterCallValue
+                loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
+                emitPushTemporaryRootsFromRaxRdx buf
+                emitBuildArgsArray state buf args
+                emitPopTemporaryRootsToRaxRdx buf
+                storeRootedValueSlotFromRax state buf RootedOuterCallValue
+                buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+                storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
@@ -4069,10 +4260,16 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadCurrentExprResultToRax buf
             emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
             emitNullishPropertyReceiverGuard state buf
-            emitPushTemporaryRootFromRax buf
-            emitExpr state buf args.Head
-            storeRootedValueSlotFromRax state buf RootedValue
-            emitPopTemporaryRootToRax buf
+            if exprContainsAwait args.Head then
+                storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
+                emitExpr state buf args.Head
+                storeRootedValueSlotFromRax state buf RootedValue
+                loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RAX
+            else
+                emitPushTemporaryRootFromRax buf
+                emitExpr state buf args.Head
+                storeRootedValueSlotFromRax state buf RootedValue
+                emitPopTemporaryRootToRax buf
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
             loadRootedValueSlotToReg state buf RootedValue Reg.RSI
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "method_arr_fill")
@@ -4396,14 +4593,22 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
             storeRootedValueSlotFromRax state buf RootedOuterCallValue
-            loadRootedValueSlotToRax state buf RootedOuterCallValue
-            loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
-            emitPushTemporaryRootsFromRaxRdx buf
-            emitBuildArgsArray state buf args
-            emitPopTemporaryRootsToRaxRdx buf
-            storeRootedValueSlotFromRax state buf RootedOuterCallValue
-            buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-            storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
+            if argsContainAwait args then
+                loadRootedValueSlotToRax state buf RootedOuterCallValue
+                storeJsEvalSpillFromRax buf 0
+                loadRootedValueSlotToRax state buf RootedOuterCallReceiver
+                storeJsEvalSpillFromRax buf 1
+                updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth (args.Length + 2); HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = s.CanonicalPhysicalEvalSlots |> Set.add 0 |> Set.add 1 })
+                emitBuildArgsArray state buf args
+            else
+                loadRootedValueSlotToRax state buf RootedOuterCallValue
+                loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
+                emitPushTemporaryRootsFromRaxRdx buf
+                emitBuildArgsArray state buf args
+                emitPopTemporaryRootsToRaxRdx buf
+                storeRootedValueSlotFromRax state buf RootedOuterCallValue
+                buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+                storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
@@ -4429,14 +4634,22 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                 buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
                 emitBuiltinCall2RdiRsi buf (getBuiltinAddr actualGetByValBuiltinName)
                 storeRootedValueSlotFromRax state buf RootedOuterCallValue
-                loadRootedValueSlotToRax state buf RootedOuterCallValue
-                loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
-                emitPushTemporaryRootsFromRaxRdx buf
-                emitBuildArgsArray state buf args
-                emitPopTemporaryRootsToRaxRdx buf
-                storeRootedValueSlotFromRax state buf RootedOuterCallValue
-                buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-                storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
+                if argsContainAwait args then
+                    loadRootedValueSlotToRax state buf RootedOuterCallValue
+                    storeJsEvalSpillFromRax buf 0
+                    loadRootedValueSlotToRax state buf RootedOuterCallReceiver
+                    storeJsEvalSpillFromRax buf 1
+                    updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth (args.Length + 2); HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = s.CanonicalPhysicalEvalSlots |> Set.add 0 |> Set.add 1 })
+                    emitBuildArgsArray state buf args
+                else
+                    loadRootedValueSlotToRax state buf RootedOuterCallValue
+                    loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
+                    emitPushTemporaryRootsFromRaxRdx buf
+                    emitBuildArgsArray state buf args
+                    emitPopTemporaryRootsToRaxRdx buf
+                    storeRootedValueSlotFromRax state buf RootedOuterCallValue
+                    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+                    storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
                 loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
                 loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
                 loadArgsArrayTargetToReg buf Reg.RDX
@@ -4449,14 +4662,20 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             storeRootedValueSlotFromCurrentExpr state buf RootedOuterCallValue
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
             storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
-            loadRootedValueSlotToRax state buf RootedOuterCallValue
-            loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
-            emitPushTemporaryRootsFromRaxRdx buf
-            emitBuildArgsArray state buf args
-            emitPopTemporaryRootsToRaxRdx buf
-            storeRootedValueSlotFromRax state buf RootedOuterCallValue
-            buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-            storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
+            if argsContainAwait args then
+                loadRootedValueSlotToRax state buf RootedOuterCallValue
+                storeJsEvalSpillFromRax buf 0
+                updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth 3; HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = Set.add 0 s.CanonicalPhysicalEvalSlots })
+                emitBuildArgsArray state buf args
+            else
+                loadRootedValueSlotToRax state buf RootedOuterCallValue
+                loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RDX
+                emitPushTemporaryRootsFromRaxRdx buf
+                emitBuildArgsArray state buf args
+                emitPopTemporaryRootsToRaxRdx buf
+                storeRootedValueSlotFromRax state buf RootedOuterCallValue
+                buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+                storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
@@ -4513,14 +4732,20 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "obj_create")
         storeLocalSlotFromRax buf thisObjDisp
-        loadLocalSlotToReg buf ctorDisp Reg.RAX
-        loadLocalSlotToReg buf thisObjDisp Reg.RDX
-        emitPushTemporaryRootsFromRaxRdx buf
-        emitBuildArgsArray state buf args
-        emitPopTemporaryRootsToRaxRdx buf
-        storeLocalSlotFromRax buf ctorDisp
-        buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-        storeLocalSlotFromRax buf thisObjDisp
+        if argsContainAwait args then
+            loadLocalSlotToReg buf ctorDisp Reg.RAX
+            storeJsEvalSpillFromRax buf 0
+            updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth 3; HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = Set.add 0 s.CanonicalPhysicalEvalSlots })
+            emitBuildArgsArray state buf args
+        else
+            loadLocalSlotToReg buf ctorDisp Reg.RAX
+            loadLocalSlotToReg buf thisObjDisp Reg.RDX
+            emitPushTemporaryRootsFromRaxRdx buf
+            emitBuildArgsArray state buf args
+            emitPopTemporaryRootsToRaxRdx buf
+            storeLocalSlotFromRax buf ctorDisp
+            buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+            storeLocalSlotFromRax buf thisObjDisp
         loadLocalSlotToReg buf ctorDisp Reg.RDI
         loadLocalSlotToReg buf thisObjDisp Reg.RSI
         loadArgsArrayTargetToReg buf Reg.RDX
@@ -4553,10 +4778,16 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             | _ :: tail -> tail
             | [] -> []
         for (expr, suffix) in List.zip exprs suffixes do
-            buf.Emit(X64.push Reg.RAX)
-            emitExpr state buf expr
-            storeJsEvalSpillFromRax buf 0
-            buf.Emit(X64.pop Reg.RAX)
+            if exprContainsAwait expr then
+                storeLocalSlotFromRax buf leftDisp
+                emitExpr state buf expr
+                storeJsEvalSpillFromRax buf 0
+                loadLocalSlot buf leftDisp
+            else
+                buf.Emit(X64.push Reg.RAX)
+                emitExpr state buf expr
+                storeJsEvalSpillFromRax buf 0
+                buf.Emit(X64.pop Reg.RAX)
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
             loadJsEvalSpillToReg buf Reg.RSI 0
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "js_add_slow")
@@ -4674,12 +4905,19 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         currentEmitterState <- savedState |> Option.map stageJsEvalStackState
         emitExpr state buf left
         loadCurrentExprResultToRax buf
-        emitPushTemporaryRootFromRax buf
-        emitExpr state buf right
-        loadCurrentExprResultToRax buf
-        storeRootedValueSlotFromRax state buf RootedValue
-        emitPopTemporaryRootToRax buf
-        storeRootedValueSlotFromRax state buf RootedComputedKey
+        if exprContainsAwait right then
+            storeRootedValueSlotFromRax state buf RootedComputedKey
+            emitExpr state buf right
+            loadCurrentExprResultToRax buf
+            storeRootedValueSlotFromRax state buf RootedValue
+            loadRootedValueSlotToReg state buf RootedComputedKey Reg.RAX
+        else
+            emitPushTemporaryRootFromRax buf
+            emitExpr state buf right
+            loadCurrentExprResultToRax buf
+            storeRootedValueSlotFromRax state buf RootedValue
+            emitPopTemporaryRootToRax buf
+            storeRootedValueSlotFromRax state buf RootedComputedKey
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         loadRootedValueSlotToReg state buf RootedValue Reg.RDI
         emitBuiltinCall2RdiRsi buf (getBuiltinAddr "proxy_prepare_has_call")
@@ -4812,11 +5050,15 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadRootedValueSlotToRax state buf RootedReceiver
             emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
             storeRootedValueSlotFromRax state buf RootedReceiver
-            buf.Emit(X64.push Reg.RAX)
-            emitExpr state buf key
-            storeRootedValueSlotFromCurrentExpr state buf RootedValue
-            buf.Emit(X64.pop Reg.RAX)
-            storeRootedValueSlotFromRax state buf RootedReceiver
+            if exprContainsAwait key then
+                emitExpr state buf key
+                storeRootedValueSlotFromCurrentExpr state buf RootedValue
+            else
+                buf.Emit(X64.push Reg.RAX)
+                emitExpr state buf key
+                storeRootedValueSlotFromCurrentExpr state buf RootedValue
+                buf.Emit(X64.pop Reg.RAX)
+                storeRootedValueSlotFromRax state buf RootedReceiver
             loadRootedValueSlotToRax state buf RootedReceiver
             emitNullishPropertyReceiverGuard state buf
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -4870,7 +5112,11 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                 // the async function's outer promise. Return that promise from
                 // the current B3 activation immediately; do not continue executing
                 // the post-await body in B3.
-                loadRootedValueSlotToRax state buf RootedOuterCallReceiver
+                // osr_enter returns the async function's outer promise for a
+                // pending suspension. Do not reload RootedOuterCallReceiver here:
+                // that scratch root is reused by normal expression lowering and
+                // may have been clobbered when await appears inside a larger
+                // expression/loop.
                 emitFrameEpilogue buf (functionFrameSize state)
                 None
             elif System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1" then
@@ -4896,11 +5142,15 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitExpr state buf obj
         storeRootedValueSlotFromCurrentExpr state buf RootedAssignReceiver
         loadRootedValueSlotToRax state buf RootedAssignReceiver
-        emitPushTemporaryRootFromRax buf
-        emitExpr state buf rhs
-        storeRootedValueSlotFromCurrentExpr state buf RootedValue
-        emitPopTemporaryRootToRax buf
-        storeRootedValueSlotFromRax state buf RootedAssignReceiver
+        if exprContainsAwait rhs then
+            emitExpr state buf rhs
+            storeRootedValueSlotFromCurrentExpr state buf RootedValue
+        else
+            emitPushTemporaryRootFromRax buf
+            emitExpr state buf rhs
+            storeRootedValueSlotFromCurrentExpr state buf RootedValue
+            emitPopTemporaryRootToRax buf
+            storeRootedValueSlotFromRax state buf RootedAssignReceiver
         loadRootedValueSlotToRax state buf RootedAssignReceiver
         loadRootedValueSlotToReg state buf RootedValue Reg.RDX
         emitPushTemporaryRootsFromRaxRdx buf
@@ -5186,11 +5436,17 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                 match key with
                 | PropName name ->
                     loadLocalSlot buf objectDisp
-                    emitPushTemporaryRootFromRax buf
-                    emitExpr state buf valueExpr
-                    storeRootedValueSlotFromCurrentExpr state buf RootedValue
-                    emitPopTemporaryRootToRax buf
-                    storeRootedValueSlotFromRax state buf RootedObjectTarget
+                    if exprContainsAwait valueExpr then
+                        storeJsEvalSpillFromRax buf 0
+                        updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth 2; HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = Set.add 0 s.CanonicalPhysicalEvalSlots })
+                        emitExpr state buf valueExpr
+                        storeRootedValueSlotFromCurrentExpr state buf RootedValue
+                    else
+                        emitPushTemporaryRootFromRax buf
+                        emitExpr state buf valueExpr
+                        storeRootedValueSlotFromCurrentExpr state buf RootedValue
+                        emitPopTemporaryRootToRax buf
+                        storeRootedValueSlotFromRax state buf RootedObjectTarget
                     loadLocalSlot buf valueDisp
                     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
                     emitLoadStringLiteral buf name
@@ -5202,11 +5458,17 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                     emitObjectProps tail
                 | PropExpr keyExpr ->
                     loadLocalSlot buf objectDisp
-                    emitPushTemporaryRootFromRax buf
-                    emitExpr state buf keyExpr
-                    storeRootedValueSlotFromCurrentExpr state buf RootedComputedKey
-                    emitPopTemporaryRootToRax buf
-                    storeRootedValueSlotFromRax state buf RootedObjectTarget
+                    if exprContainsAwait keyExpr then
+                        storeJsEvalSpillFromRax buf 0
+                        updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth 2; HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = Set.add 0 s.CanonicalPhysicalEvalSlots })
+                        emitExpr state buf keyExpr
+                        storeRootedValueSlotFromCurrentExpr state buf RootedComputedKey
+                    else
+                        emitPushTemporaryRootFromRax buf
+                        emitExpr state buf keyExpr
+                        storeRootedValueSlotFromCurrentExpr state buf RootedComputedKey
+                        emitPopTemporaryRootToRax buf
+                        storeRootedValueSlotFromRax state buf RootedObjectTarget
                     loadLocalSlot buf objectDisp
                     loadLocalSlot buf tempDisp
                     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
@@ -5244,11 +5506,15 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                     match getterExprOpt, setterExprOpt with
                     | Some getterExpr, None ->
                         loadLocalSlot buf objectDisp
-                        emitPushTemporaryRootFromRax buf
-                        emitExpr state buf getterExpr
-                        storeRootedValueSlotFromCurrentExpr state buf RootedValue
-                        emitPopTemporaryRootToRax buf
-                        storeRootedValueSlotFromRax state buf RootedObjectTarget
+                        if exprContainsAwait getterExpr then
+                            emitExpr state buf getterExpr
+                            storeRootedValueSlotFromCurrentExpr state buf RootedValue
+                        else
+                            emitPushTemporaryRootFromRax buf
+                            emitExpr state buf getterExpr
+                            storeRootedValueSlotFromCurrentExpr state buf RootedValue
+                            emitPopTemporaryRootToRax buf
+                            storeRootedValueSlotFromRax state buf RootedObjectTarget
                         loadLocalSlot buf valueDisp
                         buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
                         emitLoadStringLiteral buf name
@@ -5340,12 +5606,17 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                         emitAppendSpreadFromRax buf ArrayLiteralTarget
                     | _ ->
                         loadCollectionTargetToReg buf ArrayLiteralTarget Reg.RAX
-                        buf.Emit(X64.push Reg.RAX)
-                        emitExpr state buf item
-                        loadCurrentExprResultToRax buf
-                        storeJsEvalSpillFromRax buf 0
-                        buf.Emit(X64.pop Reg.RAX)
-                        storeCollectionTargetWithRawRax buf ArrayLiteralTarget
+                        if exprContainsAwait item then
+                            emitExpr state buf item
+                            loadCurrentExprResultToRax buf
+                            storeJsEvalSpillFromRax buf 0
+                        else
+                            buf.Emit(X64.push Reg.RAX)
+                            emitExpr state buf item
+                            loadCurrentExprResultToRax buf
+                            storeJsEvalSpillFromRax buf 0
+                            buf.Emit(X64.pop Reg.RAX)
+                            storeCollectionTargetWithRawRax buf ArrayLiteralTarget
                         loadJsEvalSpillToReg buf Reg.RAX 0
                         setSingleJsResultFromRax buf
                         emitAppendCurrentExprValueByIndex buf ArrayLiteralTarget
@@ -5456,21 +5727,29 @@ and private emitBuildArgsArray (state: CompilerState) (buf: CodeBuffer) (args: E
                 match arg with
                 | ESpread inner ->
                     loadArgsArrayTargetToReg buf Reg.RAX
-                    emitPushTemporaryRootFromRax buf
-                    emitExpr state buf inner
-                    storeRootedValueSlotFromRax state buf RootedValue
-                    emitPopTemporaryRootToRax buf
-                    storeArgsArrayTargetWithRawRax buf
+                    if exprContainsAwait inner then
+                        emitExpr state buf inner
+                        storeRootedValueSlotFromRax state buf RootedValue
+                    else
+                        emitPushTemporaryRootFromRax buf
+                        emitExpr state buf inner
+                        storeRootedValueSlotFromRax state buf RootedValue
+                        emitPopTemporaryRootToRax buf
+                        storeArgsArrayTargetWithRawRax buf
                     loadRootedValueSlotToRax state buf RootedValue
                     setSingleJsResultFromRax buf
                     emitAppendSpreadFromRax buf ArgsArrayTarget
                 | _ ->
                     loadArgsArrayTargetToReg buf Reg.RAX
-                    emitPushTemporaryRootFromRax buf
-                    emitExpr state buf arg
-                    storeRootedValueSlotFromRax state buf RootedValue
-                    emitPopTemporaryRootToRax buf
-                    storeArgsArrayTargetWithRawRax buf
+                    if exprContainsAwait arg then
+                        emitExpr state buf arg
+                        storeRootedValueSlotFromRax state buf RootedValue
+                    else
+                        emitPushTemporaryRootFromRax buf
+                        emitExpr state buf arg
+                        storeRootedValueSlotFromRax state buf RootedValue
+                        emitPopTemporaryRootToRax buf
+                        storeArgsArrayTargetWithRawRax buf
                     loadRootedValueSlotToRax state buf RootedValue
                     setSingleJsResultFromRax buf
                     emitAppendCurrentExprValueByIndex buf ArgsArrayTarget
@@ -5479,11 +5758,15 @@ and private emitBuildArgsArray (state: CompilerState) (buf: CodeBuffer) (args: E
         storeArgsArrayTargetWithRawRax buf
         for i, arg in List.indexed args do
             loadArgsArrayTargetToReg buf Reg.RAX
-            emitPushTemporaryRootFromRax buf
-            emitExpr state buf arg
-            storeRootedValueSlotFromRax state buf RootedValue
-            emitPopTemporaryRootToRax buf
-            storeArgsArrayTargetWithRawRax buf
+            if exprContainsAwait arg then
+                emitExpr state buf arg
+                storeRootedValueSlotFromRax state buf RootedValue
+            else
+                emitPushTemporaryRootFromRax buf
+                emitExpr state buf arg
+                storeRootedValueSlotFromRax state buf RootedValue
+                emitPopTemporaryRootToRax buf
+                storeArgsArrayTargetWithRawRax buf
             loadRootedValueSlotToRax state buf RootedValue
             if traceArgsBuild then
                 loadRootedValueSlotToRax state buf RootedValue
@@ -5505,13 +5788,20 @@ and private emitBuildNonSpreadCollectionFromExprList
     =
         for i, item in List.indexed items do
             loadCollectionTargetToReg buf target Reg.RAX
-            buf.Emit(X64.push Reg.RAX)
-            emitExpr state buf item
-            loadCurrentExprResultToRax buf
-            storeJsEvalSpillFromRax buf 0
-            buf.Emit(X64.pop Reg.RAX)
-            storeCollectionTargetWithRawRax buf target
-            loadJsEvalSpillToReg buf Reg.RAX 0
+            if exprContainsAwait item then
+                storeJsEvalSpillFromRax buf 0
+                updateCurrentEmitterState (fun s -> { s with JsEvalStackDepth = max s.JsEvalStackDepth 2; HasTos = false; HasNext = false; CanonicalPhysicalEvalSlots = Set.add 0 s.CanonicalPhysicalEvalSlots })
+                emitExpr state buf item
+                loadCurrentExprResultToRax buf
+                storeJsEvalSpillFromRax buf 1
+            else
+                buf.Emit(X64.push Reg.RAX)
+                emitExpr state buf item
+                loadCurrentExprResultToRax buf
+                storeJsEvalSpillFromRax buf 0
+                buf.Emit(X64.pop Reg.RAX)
+                storeCollectionTargetWithRawRax buf target
+            loadJsEvalSpillToReg buf Reg.RAX (if exprContainsAwait item then 1 else 0)
             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
             loadCollectionTargetToReg buf target Reg.RDI
             buf.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi i)))
@@ -5528,11 +5818,18 @@ and private emitBinaryBuiltinViaSpill
     currentEmitterState <- savedState |> Option.map stageJsEvalStackState
     emitExpr state buf left
     loadCurrentExprResultToRax buf
-    emitPushTemporaryRootFromRax buf
-    emitExpr state buf right
-    loadCurrentExprResultToRax buf
-    storeRootedValueSlotFromRax state buf RootedValue
-    emitPopTemporaryRootToRax buf
+    if exprContainsAwait right then
+        storeRootedValueSlotFromRax state buf RootedBinaryLeft
+        emitExpr state buf right
+        loadCurrentExprResultToRax buf
+        storeRootedValueSlotFromRax state buf RootedValue
+        loadRootedValueSlotToReg state buf RootedBinaryLeft Reg.RAX
+    else
+        emitPushTemporaryRootFromRax buf
+        emitExpr state buf right
+        loadCurrentExprResultToRax buf
+        storeRootedValueSlotFromRax state buf RootedValue
+        emitPopTemporaryRootToRax buf
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     loadRootedValueSlotToReg state buf RootedValue Reg.RSI
     let builtinAddr =
@@ -5587,11 +5884,18 @@ and private emitJsAddViaSpill
     currentEmitterState <- savedState |> Option.map stageJsEvalStackState
     emitExpr state buf left
     loadCurrentExprResultToRax buf
-    emitPushTemporaryRootFromRax buf
-    emitExpr state buf right
-    loadCurrentExprResultToRax buf
-    storeRootedValueSlotFromRax state buf RootedValue
-    emitPopTemporaryRootToRax buf
+    if exprContainsAwait right then
+        storeRootedValueSlotFromRax state buf RootedBinaryLeft
+        emitExpr state buf right
+        loadCurrentExprResultToRax buf
+        storeRootedValueSlotFromRax state buf RootedValue
+        loadRootedValueSlotToReg state buf RootedBinaryLeft Reg.RAX
+    else
+        emitPushTemporaryRootFromRax buf
+        emitExpr state buf right
+        loadCurrentExprResultToRax buf
+        storeRootedValueSlotFromRax state buf RootedValue
+        emitPopTemporaryRootToRax buf
     storeRootedValueSlotFromRax state buf RootedReceiver
     emitToPrimitiveStringForRootedSlot state buf RootedReceiver
     emitToPrimitiveStringForRootedSlot state buf RootedValue
@@ -5807,6 +6111,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         match tryResolveLocal state name with
         | Some disp ->
             storeLocalSlotFromRax buf disp
+            if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
         | None -> emitStoreGlobalNamedFromRax state buf name
         match skipPatch with
         | Some patch -> patchRel32 buf patch buf.Position
@@ -5832,6 +6137,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         match tryResolveLocal state name with
         | Some disp ->
             storeLocalSlotFromRax buf disp
+            if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
         | None -> emitStoreGlobalNamedFromRax state buf name
         match skipPatch with
         | Some patch -> patchRel32 buf patch buf.Position
@@ -5857,6 +6163,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         match tryResolveLocal state name with
         | Some disp ->
             storeLocalSlotFromRax buf disp
+            if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
         | None -> emitStoreGlobalNamedFromRax state buf name
         match skipPatch with
         | Some patch -> patchRel32 buf patch buf.Position
@@ -6374,6 +6681,7 @@ and private emitHoistedFunctionDeclarations (state: CompilerState) (buf: CodeBuf
             match tryResolveLocal state name with
             | Some disp ->
                 storeLocalSlotFromRax buf disp
+                if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
             | None -> emitStoreGlobalNamedFromRax state buf name
             normalizeJoinNoResult ()
         | SAsyncFunction(name, parameters, fnBody) ->
@@ -6381,6 +6689,7 @@ and private emitHoistedFunctionDeclarations (state: CompilerState) (buf: CodeBuf
             match tryResolveLocal state name with
             | Some disp ->
                 storeLocalSlotFromRax buf disp
+                if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
             | None -> emitStoreGlobalNamedFromRax state buf name
             normalizeJoinNoResult ()
         | SGeneratorFunction(name, parameters, fnBody) ->
@@ -6388,6 +6697,7 @@ and private emitHoistedFunctionDeclarations (state: CompilerState) (buf: CodeBuf
             match tryResolveLocal state name with
             | Some disp ->
                 storeLocalSlotFromRax buf disp
+                if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
             | None -> emitStoreGlobalNamedFromRax state buf name
             normalizeJoinNoResult ()
         | _ ->
@@ -6677,6 +6987,7 @@ let private emitScriptBody (state: CompilerState) (program: Program) =
     { Code = buf.ToArray(); LabelOffsets = Map.empty }
 
 let compileScriptAst (jit: JitCompiler) (builtins: BuiltinRegistry) (program: Program) : CompileResult =
+    seedJsIrFrameSafepoints program
     let program = normalizeWithProgram program
     let state =
         createState jit builtins Script
@@ -6688,6 +6999,7 @@ let compileScriptAst (jit: JitCompiler) (builtins: BuiltinRegistry) (program: Pr
     emitScriptBody state program
 
 let compileModuleAst (jit: JitCompiler) (builtins: BuiltinRegistry) (program: Program) : CompileResult =
+    seedJsIrFrameSafepoints program
     let program = normalizeWithProgram program
     let state =
         createState jit builtins Module

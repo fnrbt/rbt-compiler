@@ -6,6 +6,7 @@ open Js.IR.CfgIR
 open Js.IR.CFG
 open Js.IR.Dominators
 open Js.IR.Ident
+module FrameState = Js.IR.FrameState
 
 // ============================================================================
 // SSA types
@@ -112,7 +113,9 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
-        Ident.gen (Ident.name v + "_" + string counter)
+        let n = Ident.gen (Ident.name v + "_" + string counter)
+        FrameState.copy n v
+        n
 
     // Per-variable stack of current SSA name
     let stacks = System.Collections.Generic.Dictionary<Ident, Ident list>()
