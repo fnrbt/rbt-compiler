@@ -22,6 +22,10 @@ type BaselineV3OsrCaptureAtom =
     | OsrCaptureAwaitControl of int
     | OsrCaptureProperty of BaselineV3OsrCaptureAtom * string
 
+type BaselineV3OsrResumeMode =
+    | FulfilledAwaitResume
+    | RejectedAwaitResume
+
 let rec formatOsrCaptureAtom = function
     | OsrCaptureUnresolved label -> sprintf "unresolved(%s)" label
     | OsrCaptureClosure label -> sprintf "closure(%s)" label

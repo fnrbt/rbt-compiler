@@ -6507,7 +6507,7 @@ let mutable private baselineV3NotifyRejectedPromiseRef : (int64 -> int64 -> bool
 let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
 let private baselineV3OsrThrowCompletionMarker = -424242
 
-let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int, BaselineV3OsrCompiledContinuation>()
+let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int * BaselineV3OsrResumeMode, BaselineV3OsrCompiledContinuation>()
 let mutable private osrEnterCount = 0L
 
 let private baselineV3OsrInvokeScaffoldEnabled () =
@@ -6527,7 +6527,7 @@ let private osrCaptureAtomFromSnapshot boxCache pointInfo snapshotBits awaitedVa
         plan
         atom
 
-let private tryCompileRealBaselineV3AwaitContinuation (jit: JitCompiler) (fnInfo: Js.Compile.BaselineJIT3.TierUpFunctionInfo) (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo) : BaselineV3OsrCompiledContinuation option =
+let private tryCompileRealBaselineV3AwaitContinuation (jit: JitCompiler) (resumeMode: BaselineV3OsrResumeMode) (fnInfo: Js.Compile.BaselineJIT3.TierUpFunctionInfo) (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo) : BaselineV3OsrCompiledContinuation option =
     let env : Js.Compile.BaselineV3OsrContinuation.ContinuationCompileEnv = {
         CompileModuleToCps = compileModuleToCps
         ConfigureIndirectCallSafety = configureIndirectCallSafety
@@ -6537,10 +6537,10 @@ let private tryCompileRealBaselineV3AwaitContinuation (jit: JitCompiler) (fnInfo
         BuiltinRegistry = getBuiltinRegistry
         ThrowCompletionMarker = baselineV3OsrThrowCompletionMarker
     }
-    Js.Compile.BaselineV3OsrContinuation.tryCompileRealAwaitContinuation env jit fnInfo pointInfo
+    Js.Compile.BaselineV3OsrContinuation.tryCompileRealAwaitContinuation env jit resumeMode fnInfo pointInfo
 
-let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : BaselineV3OsrCompiledContinuation =
-    let key = (ftIdx, osrPointId)
+let private compileBaselineV3OsrContinuation (resumeMode: BaselineV3OsrResumeMode) (ftIdx: int) (osrPointId: int) : BaselineV3OsrCompiledContinuation =
+    let key = (ftIdx, osrPointId, resumeMode)
     let cacheEmptyContinuation () =
         osrContinuationCache.[key] <- emptyCompiledContinuation
         emptyCompiledContinuation
@@ -6549,7 +6549,7 @@ let private compileBaselineV3OsrContinuation (ftIdx: int) (osrPointId: int) : Ba
     | _ ->
         match tierUpJit, tierUpCompileMiniModule, Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo ftIdx, Js.Compile.BaselineJIT3.tryGetOsrPointInfo osrPointId with
         | Some jit, Some _, Some fnInfo, Some pointInfo ->
-            match tryCompileRealBaselineV3AwaitContinuation jit fnInfo pointInfo with
+            match tryCompileRealBaselineV3AwaitContinuation jit resumeMode fnInfo pointInfo with
             | Some realPlan ->
                 osrContinuationCache.[key] <- realPlan
                 if Js.Compile.BaselineV3OsrRuntime.traceEnabled() && realPlan.Address <> 0L then
@@ -6575,16 +6575,23 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let pointId = Js.Compile.BaselineV3OsrRuntime.snapshotPointId snapshotBits
     let ftIdx = Js.Compile.BaselineV3OsrRuntime.snapshotFtIdx snapshotBits
     let pointInfoOpt = if pointId >= 0 then Js.Compile.BaselineJIT3.tryGetOsrPointInfo pointId else None
-    let continuationPlan =
-        if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation ftIdx pointId
-        else emptyCompiledContinuation
-    let continuationAddr = continuationPlan.Address
+    let isCompletionOsrPoint =
+        pointInfoOpt
+        |> Option.map (fun pointInfo -> (Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack).Kind.IsSome)
+        |> Option.defaultValue false
     let isThrowCompletionOsrPoint =
         pointInfoOpt
         |> Option.bind (fun pointInfo -> Js.Compile.BaselineV3OsrCompletion.tryThrowCompletionState pointInfo.CanonicalControlStack)
         |> Option.isSome
     let awaitedBitsForResume = Js.Compile.BaselineV3OsrRuntime.snapshotAwaitedBits snapshotBits
     let awaitedStateForResume = baselineV3PromiseStateRef awaitedBitsForResume
+    let resumeMode =
+        if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected && isCompletionOsrPoint then RejectedAwaitResume
+        else FulfilledAwaitResume
+    let continuationPlan =
+        if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation resumeMode ftIdx pointId
+        else emptyCompiledContinuation
+    let continuationAddr = continuationPlan.Address
     let resumeQueued =
         if baselineV3OsrPromiseResumeScaffoldEnabled() && continuationAddr <> 0L && awaitedStateForResume = int64 Js.Runtime.Promise.StatePending then
             match baselineV3OsrMicrotaskFuncIdx with
@@ -6605,13 +6612,19 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         || (baselineV3OsrPromiseResumeScaffoldEnabled()
             && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending
             && (awaitedStateForResume <> int64 Js.Runtime.Promise.StateRejected
-                || (continuationPlan.RealAwaitResume && isThrowCompletionOsrPoint)))
+                || (continuationPlan.RealAwaitResume && isCompletionOsrPoint)))
     let resultBits =
         if shouldInvokeContinuation && continuationAddr <> 0L then
             match tierUpJit, invokeFnApplyManagedRef, invokeClosureCallManaged0Ref, invokeClosureCallManaged1Ref with
             | Some jit, Some invokeApply, invokeClosure0Opt, invokeClosure1Opt ->
                 try
                     let awaitedValue = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBitsForResume awaitedBitsForResume
+                    let awaitedValueForContinuation =
+                        match resumeMode, pointInfoOpt |> Option.map (fun pointInfo -> Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack) with
+                        | RejectedAwaitResume, Some { Kind = Some Js.IR.FrameState.CompletionReturn } ->
+                            let markerBits = int64 (Js.Value.Tagged.mkSmi baselineV3OsrThrowCompletionMarker)
+                            Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| markerBits; awaitedValue |]
+                        | _ -> awaitedValue
                     let contFtIdx, contFnBits =
                         if continuationPlan.RealAwaitResume then
                             let innerAddr = defaultArg continuationPlan.InnerContinuationAddress continuationAddr
@@ -6627,7 +6640,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                                         |> List.zip continuationPlan.CaptureAtoms
                                         |> List.map (fun (atom, (bits, label)) -> sprintf "%s/%s=0x%X" label (formatOsrCaptureAtom atom) (uint64 bits))
                                         |> String.concat ","
-                                    eprintfn "[blv3-osr-real-captures] %s awaitedValue=0x%X" pairs (uint64 awaitedValue)
+                                    eprintfn "[blv3-osr-real-captures] %s awaitedValue=0x%X contAwaited=0x%X" pairs (uint64 awaitedValue) (uint64 awaitedValueForContinuation)
                                 innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx captures
                             | None -> innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx [||]
                         else
@@ -6637,7 +6650,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                         if continuationPlan.RealAwaitResume then
                             let wrapperFtIdx = Js.Runtime.FuncTable.register continuationAddr
                             let wrapperFnBits = Js.Compile.BaselineV3OsrMaterialize.createFunctionValueFromIndex wrapperFtIdx
-                            let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; awaitedValue |]
+                            let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; awaitedValueForContinuation |]
                             invokeApply jit wrapperFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
                         else
                             let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [||]
@@ -6665,7 +6678,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         try
             let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
             if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected
-               && not (continuationPlan.RealAwaitResume && isThrowCompletionOsrPoint && resultBits <> snapshotBits) then
+               && not (continuationPlan.RealAwaitResume && isCompletionOsrPoint && resultBits <> snapshotBits) then
                 let reasonBits = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBitsForResume awaitedBitsForResume
                 let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                 if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
@@ -7337,7 +7350,7 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
                 if source.Length <= 220 then source
                 else source.Substring(0, 220) + "..."
             eprintfn "[page-ast-v3-fallback] legacy unavailable, using v3 for source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-            if programContainsGenerators ast then
+            if programContainsCpsOnlyFeatures ast then
                 compileAstViaHlPath true true jit compileShapes ast
             else
                 compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast

@@ -4391,11 +4391,6 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadCurrentExprResultToRax buf
             emitBuiltinCall1WithRawRax buf (getBuiltinAddr "obj_keys_enum")
             setSingleJsResultFromRax buf
-        | EProperty(EVar "Object", "getOwnPropertySymbols") when args.Length = 1 ->
-            emitExpr state buf args[0]
-            loadCurrentExprResultToRax buf
-            emitBuiltinCall1WithRawRax buf (getBuiltinAddr "js_object_get_own_property_symbols")
-            setSingleJsResultFromRax buf
         | EProperty(EVar "Object", "values") when args.Length = 1 ->
             emitExpr state buf args[0]
             loadCurrentExprResultToRax buf

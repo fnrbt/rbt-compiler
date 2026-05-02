@@ -63,6 +63,7 @@ type CapturePlan = {
 let build
     (functionName: string)
     (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo)
+    (resumeMode: BaselineV3OsrResumeMode)
     (osrLinearProg: Linearity.LProgram)
     (info: Linearity.AwaitResumeInfo)
     (selectedCaptureInfo: Linearity.ContinuationCaptureInfo option)
@@ -239,9 +240,13 @@ let build
 
     let rec atomOfFrameOrigin origin =
         let origin = resolveFrameOrigin origin
-        match origin with
-        | Js.IR.FrameState.FrameCompletionKind kind -> OsrCaptureConst(int64 (Js.Value.Tagged.mkSmi (Js.IR.FrameState.completionKindCode kind)))
-        | Js.IR.FrameState.FrameCompletionValue valueOrigin -> atomOfFrameOrigin valueOrigin
+        match resumeMode, origin with
+        | RejectedAwaitResume, Js.IR.FrameState.FrameCompletionKind _ ->
+            OsrCaptureConst(int64 (Js.Value.Tagged.mkSmi (Js.IR.FrameState.completionKindCode Js.IR.FrameState.CompletionThrow)))
+        | RejectedAwaitResume, Js.IR.FrameState.FrameCompletionValue _ ->
+            OsrCaptureResumeValue
+        | _, Js.IR.FrameState.FrameCompletionKind kind -> OsrCaptureConst(int64 (Js.Value.Tagged.mkSmi (Js.IR.FrameState.completionKindCode kind)))
+        | _, Js.IR.FrameState.FrameCompletionValue valueOrigin -> atomOfFrameOrigin valueOrigin
         | _ ->
             match pointInfo.CanonicalResume with
             | Some resume when resume = origin -> OsrCaptureResumeValue

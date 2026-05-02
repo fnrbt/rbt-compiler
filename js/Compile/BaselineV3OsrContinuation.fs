@@ -44,6 +44,7 @@ let private descriptorsAndResultEvents fnName pointInfo stmt =
 let tryCompileRealAwaitContinuation
     (env: ContinuationCompileEnv)
     (jit: JitCompiler)
+    (resumeMode: BaselineV3OsrResumeMode)
     (fnInfo: Js.Compile.BaselineJIT3.TierUpFunctionInfo)
     (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo) : BaselineV3OsrCompiledContinuation option =
     try
@@ -81,7 +82,7 @@ let tryCompileRealAwaitContinuation
                 Some emptyCompiledContinuation
             | _ ->
             let osrShape = Js.Compile.BaselineV3OsrContinuationShape.buildAwaitResumeProgram env.ThrowCompletionMarker linearProg info
-            let capturePlan = Js.Compile.BaselineV3OsrCapturePlan.build fnInfo.Name pointInfo osrShape.Program info osrShape.SelectedCaptureInfo jsResultEvents
+            let capturePlan = Js.Compile.BaselineV3OsrCapturePlan.build fnInfo.Name pointInfo resumeMode osrShape.Program info osrShape.SelectedCaptureInfo jsResultEvents
             let selectedCaptureAtoms = capturePlan.SelectedCaptureAtoms
             let closurePlans = capturePlan.ClosurePlans
             let originalEnvCaptures = capturePlan.OriginalEnvCaptures
