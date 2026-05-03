@@ -664,41 +664,44 @@ let rec private exprUses names = function
     | LRethrow _ -> false
     | LHalt v -> valueUses names v
 
+let private tryPickOsrSearchChild visit = function
+    | LLetVal(_, _, body)
+    | LLetPrim(_, _, _, body)
+    | LLetDup(_, _, _, body)
+    | LDrop(_, body)
+    | LLetLoad(_, _, _, body)
+    | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body)
+    | LLetLoadBox(_, _, body)
+    | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body)
+    | LLetEnvGet(_, _, _, body)
+    | LLetJsPropGet(_, _, _, body)
+    | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body)
+    | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body)
+    | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body)
+    | LLetJsNewObject(_, _, body)
+    | LLetFuncAddr(_, _, body)
+    | LLetICGet(_, _, _, _, body)
+    | LLetAwait(_, _, _, _, body)
+    | LCall(_, _, _, body)
+    | LCallIndirect(_, _, _, body)
+    | LClosureCall(_, _, _, body) -> visit body
+    | LIf(_, t, e) -> visit t |> Option.orElseWith (fun () -> visit e)
+    | LTry(body, catches, catchAll) ->
+        visit body
+        |> Option.orElseWith (fun () -> catches |> List.tryPick (fun (_, _, h) -> visit h))
+        |> Option.orElseWith (fun () -> catchAll |> Option.bind visit)
+    | LLetCont(_, _, _, contBody, body) -> visit body |> Option.orElseWith (fun () -> visit contBody)
+    | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+
 let private tryDeadParamContBody target expr =
     let rec go = function
         | LLetCont(name, pars, _, contBody, body) when name = target && not (exprUses (Set.ofList pars) contBody) -> Some contBody
-        | LLetVal(_, _, body)
-        | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
-        | LLetLoad(_, _, _, body)
-        | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body)
-        | LLetLoadBox(_, _, body)
-        | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body)
-        | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body)
-        | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body)
-        | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetJsNewObject(_, _, body)
-        | LLetFuncAddr(_, _, body)
-        | LLetICGet(_, _, _, _, body)
-        | LLetAwait(_, _, _, _, body)
-        | LCall(_, _, _, body)
-        | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> go body
-        | LIf(_, t, e) -> go t |> Option.orElseWith (fun () -> go e)
-        | LTry(body, catches, catchAll) ->
-            go body
-            |> Option.orElseWith (fun () -> catches |> List.tryPick (fun (_, _, h) -> go h))
-            |> Option.orElseWith (fun () -> catchAll |> Option.bind go)
-        | LLetCont(_, _, _, contBody, body) -> go body |> Option.orElseWith (fun () -> go contBody)
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+        | expr -> tryPickOsrSearchChild go expr
     go expr
 
 let private substituteContParams (resumeValueParam: Ident) target expr =
@@ -755,38 +758,7 @@ let private substituteContParams (resumeValueParam: Ident) target expr =
                 |> List.mapi (fun i p -> p, if i = 0 then LVar resumeValueParam else LConst 3L)
                 |> Map.ofList
             Some(substExpr replacements contBody)
-        | LLetVal(_, _, body)
-        | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
-        | LLetLoad(_, _, _, body)
-        | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body)
-        | LLetLoadBox(_, _, body)
-        | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body)
-        | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body)
-        | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body)
-        | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body)
-        | LLetJsNewObject(_, _, body)
-        | LLetFuncAddr(_, _, body)
-        | LLetICGet(_, _, _, _, body)
-        | LLetAwait(_, _, _, _, body)
-        | LCall(_, _, _, body)
-        | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> go body
-        | LIf(_, t, e) -> go t |> Option.orElseWith (fun () -> go e)
-        | LTry(body, catches, catchAll) ->
-            go body
-            |> Option.orElseWith (fun () -> catches |> List.tryPick (fun (_, _, h) -> go h))
-            |> Option.orElseWith (fun () -> catchAll |> Option.bind go)
-        | LLetCont(_, _, _, contBody, body) -> go body |> Option.orElseWith (fun () -> go contBody)
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+        | expr -> tryPickOsrSearchChild go expr
     go expr
 
 let private findRejectedContinuationBody resumeValueParam rejectedContName prog =
