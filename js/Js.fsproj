@@ -70,6 +70,7 @@
     <Compile Include="Compile\BaselineV3OsrCompletion.fs" />
     <Compile Include="Compile\BaselineV3OsrPromise.fs" />
     <Compile Include="Compile\BaselineV3OsrRuntime.fs" />
+    <Compile Include="Compile\BaselineV3OsrSettlement.fs" />
     <Compile Include="Compile\BaselineV3OsrContinuation.fs" />
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
