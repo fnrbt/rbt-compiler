@@ -106,6 +106,29 @@ let canHandleRejectedAwaitOutcome (completionKind: Js.IR.FrameState.CompletionKi
 let shouldSuppressRejectedAwaitOuterChildren (completionKind: Js.IR.FrameState.CompletionKind option) (plan: BaselineV3OsrCompiledContinuation) =
     completionKind.IsNone && plan.RejectedControlEntry
 
+type BaselineV3OsrResumeDecision = {
+    SuspendPendingAwait: bool
+    InvokeContinuation: bool
+    SuppressRejectedOuterChildren: bool
+}
+
+let decideBaselineV3OsrResume promiseResumeEnabled invokeScaffoldEnabled awaitOutcome completionKind continuationPlan =
+    let suspendPendingAwait =
+        promiseResumeEnabled && isPendingAwaitOutcome awaitOutcome
+    let invokeContinuation =
+        (invokeScaffoldEnabled && not suspendPendingAwait)
+        || (promiseResumeEnabled
+            && not (isPendingAwaitOutcome awaitOutcome)
+            && (not (isRejectedAwaitOutcome awaitOutcome)
+                || canHandleRejectedAwaitOutcome completionKind continuationPlan))
+    let suppressRejectedOuterChildren =
+        invokeContinuation
+        && isRejectedAwaitOutcome awaitOutcome
+        && shouldSuppressRejectedAwaitOuterChildren completionKind continuationPlan
+    { SuspendPendingAwait = suspendPendingAwait
+      InvokeContinuation = invokeContinuation
+      SuppressRejectedOuterChildren = suppressRejectedOuterChildren }
+
 let emptyCompiledContinuation = {
     Address = 0L
     RealAwaitResume = false

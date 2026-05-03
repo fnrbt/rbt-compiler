@@ -6582,11 +6582,8 @@ let private baselineV3AwaitOutcomeFromPromise hasPointInfo awaitedBits =
         if awaitedState = int64 Js.Runtime.Promise.StateRejected && hasPointInfo then OsrAwaitRejected awaitedValue
         else OsrAwaitFulfilled awaitedValue
 
-let private baselineV3ShouldSuspendForPendingAwait promiseResumeEnabled awaitedOutcome =
-    promiseResumeEnabled && isPendingAwaitOutcome awaitedOutcome
-
-let private baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx awaitedOutcome awaitedBitsForResume continuationAddr =
-    if baselineV3ShouldSuspendForPendingAwait (baselineV3OsrPromiseResumeScaffoldEnabled()) awaitedOutcome && continuationAddr <> 0L then
+let private baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx resumeDecision awaitedBitsForResume continuationAddr =
+    if resumeDecision.SuspendPendingAwait && continuationAddr <> 0L then
         match baselineV3OsrMicrotaskFuncIdx with
         | Some contIdx ->
             try
@@ -6600,14 +6597,6 @@ let private baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx awai
                 false
         | None -> false
     else false
-
-let private baselineV3ShouldInvokeOsrContinuation promiseResumeEnabled awaitedOutcome completionKind continuationPlan =
-    (baselineV3OsrInvokeScaffoldEnabled()
-     && not (baselineV3ShouldSuspendForPendingAwait promiseResumeEnabled awaitedOutcome))
-    || (promiseResumeEnabled
-        && not (isPendingAwaitOutcome awaitedOutcome)
-        && (not (isRejectedAwaitOutcome awaitedOutcome)
-            || canHandleRejectedAwaitOutcome completionKind continuationPlan))
 
 let private baselineV3AwaitedValueForContinuation completionKind awaitedOutcome =
     let awaitedValue = valueOfAwaitOutcome awaitedOutcome
@@ -6672,18 +6661,14 @@ let private baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfo
     else
         snapshotBits
 
-let private baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation =
-    let suppressOuterChildren =
-        shouldInvokeContinuation
-        && isRejectedAwaitOutcome awaitedOutcome
-        && shouldSuppressRejectedAwaitOuterChildren completionKind continuationPlan
+let private baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr resumeDecision =
     let suppressedOuterChildren =
-        if suppressOuterChildren then
+        if resumeDecision.SuppressRejectedOuterChildren then
             let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
             Js.Compile.BaselineV3OsrPromise.detachChildren outerPromiseBits
         else None
     let resultBits =
-        baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation
+        baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr resumeDecision.InvokeContinuation
     suppressedOuterChildren
     |> Option.iter Js.Compile.BaselineV3OsrPromise.restoreChildren
     resultBits
@@ -6719,15 +6704,15 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation awaitedOutcome ftIdx pointId
         else emptyCompiledContinuation
     let continuationAddr = continuationPlan.Address
-    let resumeQueued =
-        baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx awaitedOutcome awaitedBitsForResume continuationAddr
     let promiseResumeEnabled = baselineV3OsrPromiseResumeScaffoldEnabled()
-    let shouldInvokeContinuation =
-        baselineV3ShouldInvokeOsrContinuation promiseResumeEnabled awaitedOutcome completionKind continuationPlan
+    let resumeDecision =
+        decideBaselineV3OsrResume promiseResumeEnabled (baselineV3OsrInvokeScaffoldEnabled()) awaitedOutcome completionKind continuationPlan
+    let resumeQueued =
+        baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx resumeDecision awaitedBitsForResume continuationAddr
     let resultBits =
-        baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation
+        baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr resumeDecision
     let resultBits =
-        if baselineV3ShouldSuspendForPendingAwait promiseResumeEnabled awaitedOutcome then
+        if resumeDecision.SuspendPendingAwait then
             Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
         else resultBits
     let resultBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue resultBits
