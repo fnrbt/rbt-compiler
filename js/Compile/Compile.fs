@@ -6606,49 +6606,58 @@ let private baselineV3ShouldInvokeOsrContinuation promiseResumeEnabled awaitedOu
         && (not (isRejectedAwaitOutcome awaitedOutcome)
             || canHandleRejectedAwaitOutcome completionKind continuationPlan))
 
+let private baselineV3AwaitedValueForContinuation completionKind awaitedOutcome =
+    let awaitedValue = valueOfAwaitOutcome awaitedOutcome
+    match awaitedOutcome, completionKind with
+    | OsrAwaitRejected _, Some Js.IR.FrameState.CompletionReturn ->
+        let markerBits = int64 (Js.Value.Tagged.mkSmi baselineV3OsrThrowCompletionMarker)
+        Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| markerBits; awaitedValue |]
+    | _ -> awaitedValue
+
+let private baselineV3MaterializeOsrContinuation snapshotBits pointInfoOpt awaitedValue awaitedValueForContinuation continuationPlan continuationAddr =
+    if continuationPlan.RealAwaitResume then
+        let innerAddr = defaultArg continuationPlan.InnerContinuationAddress continuationAddr
+        let innerFtIdx = Js.Runtime.FuncTable.register innerAddr
+        match pointInfoOpt with
+        | Some pointInfo ->
+            let boxCache = Collections.Generic.Dictionary<string, int64>()
+            let captures = continuationPlan.CaptureAtoms |> List.map (osrCaptureAtomFromSnapshot boxCache pointInfo snapshotBits awaitedValue continuationPlan) |> List.toArray
+            if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
+                let pairs =
+                    continuationPlan.CaptureLabels
+                    |> List.zip (captures |> Array.toList)
+                    |> List.zip continuationPlan.CaptureAtoms
+                    |> List.map (fun (atom, (bits, label)) -> sprintf "%s/%s=0x%X" label (formatOsrCaptureAtom atom) (uint64 bits))
+                    |> String.concat ","
+                eprintfn "[blv3-osr-real-captures] %s awaitedValue=0x%X contAwaited=0x%X" pairs (uint64 awaitedValue) (uint64 awaitedValueForContinuation)
+            innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx captures
+        | None -> innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx [||]
+    else
+        let idx = Js.Runtime.FuncTable.register continuationAddr
+        idx, Js.Compile.BaselineV3OsrMaterialize.createFunctionValueWithCompanion idx snapshotBits
+
+let private baselineV3InvokeMaterializedOsrContinuation jit invokeApply awaitedOutcome awaitedValueForContinuation continuationPlan continuationAddr contFnBits =
+    if continuationPlan.RealAwaitResume then
+        let wrapperFtIdx = Js.Runtime.FuncTable.register continuationAddr
+        let wrapperFnBits = Js.Compile.BaselineV3OsrMaterialize.createFunctionValueFromIndex wrapperFtIdx
+        let outcomeTagBits = tagBitsOfAwaitOutcome awaitedOutcome
+        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; outcomeTagBits; awaitedValueForContinuation |]
+        invokeApply jit wrapperFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
+    else
+        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [||]
+        invokeApply jit contFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
+
 let private baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation =
     if shouldInvokeContinuation && continuationAddr <> 0L then
-        match tierUpJit, invokeFnApplyManagedRef, invokeClosureCallManaged0Ref, invokeClosureCallManaged1Ref with
-        | Some jit, Some invokeApply, invokeClosure0Opt, invokeClosure1Opt ->
+        match tierUpJit, invokeFnApplyManagedRef with
+        | Some jit, Some invokeApply ->
             try
                 let awaitedValue = valueOfAwaitOutcome awaitedOutcome
-                let awaitedValueForContinuation =
-                    match awaitedOutcome, completionKind with
-                    | OsrAwaitRejected _, Some Js.IR.FrameState.CompletionReturn ->
-                        let markerBits = int64 (Js.Value.Tagged.mkSmi baselineV3OsrThrowCompletionMarker)
-                        Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| markerBits; awaitedValue |]
-                    | _ -> awaitedValue
+                let awaitedValueForContinuation = baselineV3AwaitedValueForContinuation completionKind awaitedOutcome
                 let contFtIdx, contFnBits =
-                    if continuationPlan.RealAwaitResume then
-                        let innerAddr = defaultArg continuationPlan.InnerContinuationAddress continuationAddr
-                        let innerFtIdx = Js.Runtime.FuncTable.register innerAddr
-                        match pointInfoOpt with
-                        | Some pointInfo ->
-                            let boxCache = Collections.Generic.Dictionary<string, int64>()
-                            let captures = continuationPlan.CaptureAtoms |> List.map (osrCaptureAtomFromSnapshot boxCache pointInfo snapshotBits awaitedValue continuationPlan) |> List.toArray
-                            if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                                let pairs =
-                                    continuationPlan.CaptureLabels
-                                    |> List.zip (captures |> Array.toList)
-                                    |> List.zip continuationPlan.CaptureAtoms
-                                    |> List.map (fun (atom, (bits, label)) -> sprintf "%s/%s=0x%X" label (formatOsrCaptureAtom atom) (uint64 bits))
-                                    |> String.concat ","
-                                eprintfn "[blv3-osr-real-captures] %s awaitedValue=0x%X contAwaited=0x%X" pairs (uint64 awaitedValue) (uint64 awaitedValueForContinuation)
-                            innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx captures
-                        | None -> innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx [||]
-                    else
-                        let idx = Js.Runtime.FuncTable.register continuationAddr
-                        idx, Js.Compile.BaselineV3OsrMaterialize.createFunctionValueWithCompanion idx snapshotBits
+                    baselineV3MaterializeOsrContinuation snapshotBits pointInfoOpt awaitedValue awaitedValueForContinuation continuationPlan continuationAddr
                 let result =
-                    if continuationPlan.RealAwaitResume then
-                        let wrapperFtIdx = Js.Runtime.FuncTable.register continuationAddr
-                        let wrapperFnBits = Js.Compile.BaselineV3OsrMaterialize.createFunctionValueFromIndex wrapperFtIdx
-                        let outcomeTagBits = tagBitsOfAwaitOutcome awaitedOutcome
-                        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; outcomeTagBits; awaitedValueForContinuation |]
-                        invokeApply jit wrapperFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
-                    else
-                        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [||]
-                        invokeApply jit contFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
+                    baselineV3InvokeMaterializedOsrContinuation jit invokeApply awaitedOutcome awaitedValueForContinuation continuationPlan continuationAddr contFnBits
                 if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
                     let resultInfo = Js.Compile.BaselineV3OsrRuntime.describeValueBits result
                     eprintfn "[blv3-osr-invoke] ft=%d point=%d contFt=%d result=0x%X %s" ftIdx pointId contFtIdx (uint64 result) resultInfo
