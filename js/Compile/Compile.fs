@@ -6652,6 +6652,18 @@ let private baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfo
     else
         snapshotBits
 
+let private baselineV3TraceOsrEnter snapshotBits pointId ftIdx continuationAddr continuationPlan resumeQueued resultBits =
+    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
+        let localsLen = Js.Compile.BaselineV3OsrRuntime.snapshotLocalsLength snapshotBits
+        let argsLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 6
+        let controlLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 7
+        let evalLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 8
+        let captureLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 9
+        let evalSummary = Js.Compile.BaselineV3OsrRuntime.snapshotArraySummary 4 snapshotBits 8
+        let controlSummary = Js.Compile.BaselineV3OsrRuntime.snapshotArraySummary 4 snapshotBits 7
+        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X real=%b snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d control=[%s] evalLen=%d eval=[%s] captureLen=%d queued=%b cacheEntries=%d result=0x%X"
+            osrEnterCount pointId ftIdx continuationAddr continuationPlan.RealAwaitResume (uint64 snapshotBits) localsLen argsLen controlLen controlSummary evalLen evalSummary captureLen resumeQueued osrContinuationCache.Count (uint64 resultBits)
+
 let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     osrEnterCount <- osrEnterCount + 1L
     let snapshotBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue snapshotBits
@@ -6713,16 +6725,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         PointId = pointId
         FtIdx = ftIdx
     }
-    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-        let localsLen = Js.Compile.BaselineV3OsrRuntime.snapshotLocalsLength snapshotBits
-        let argsLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 6
-        let controlLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 7
-        let evalLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 8
-        let captureLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 9
-        let evalSummary = Js.Compile.BaselineV3OsrRuntime.snapshotArraySummary 4 snapshotBits 8
-        let controlSummary = Js.Compile.BaselineV3OsrRuntime.snapshotArraySummary 4 snapshotBits 7
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X real=%b snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d control=[%s] evalLen=%d eval=[%s] captureLen=%d queued=%b cacheEntries=%d result=0x%X"
-            osrEnterCount pointId ftIdx continuationAddr continuationPlan.RealAwaitResume (uint64 snapshotBits) localsLen argsLen controlLen controlSummary evalLen evalSummary captureLen resumeQueued osrContinuationCache.Count (uint64 resultBits)
+    baselineV3TraceOsrEnter snapshotBits pointId ftIdx continuationAddr continuationPlan resumeQueued resultBits
     resultBits
 
 do baselineV3SetPromiseContinuationRef <- Js.Compile.BaselineV3OsrPromise.trySetContinuation
