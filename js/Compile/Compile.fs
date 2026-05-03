@@ -6580,10 +6580,9 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let pointId = Js.Compile.BaselineV3OsrRuntime.snapshotPointId snapshotBits
     let ftIdx = Js.Compile.BaselineV3OsrRuntime.snapshotFtIdx snapshotBits
     let pointInfoOpt = if pointId >= 0 then Js.Compile.BaselineJIT3.tryGetOsrPointInfo pointId else None
-    let isCompletionOsrPoint =
+    let completionKind =
         pointInfoOpt
-        |> Option.map (fun pointInfo -> (Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack).Kind.IsSome)
-        |> Option.defaultValue false
+        |> Option.bind (fun pointInfo -> (Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack).Kind)
     let isThrowCompletionOsrPoint =
         pointInfoOpt
         |> Option.bind (fun pointInfo -> Js.Compile.BaselineV3OsrCompletion.tryThrowCompletionState pointInfo.CanonicalControlStack)
@@ -6602,7 +6601,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         else emptyCompiledContinuation
     let continuationAddr = continuationPlan.Address
     let resumeQueued =
-        if baselineV3OsrPromiseResumeScaffoldEnabled() && continuationAddr <> 0L && awaitedStateForResume = int64 Js.Runtime.Promise.StatePending then
+        if baselineV3OsrPromiseResumeScaffoldEnabled() && continuationAddr <> 0L && isPendingAwaitOutcome awaitedOutcome then
             match baselineV3OsrMicrotaskFuncIdx with
             | Some contIdx ->
                 try
@@ -6619,17 +6618,13 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let shouldInvokeContinuation =
         baselineV3OsrInvokeScaffoldEnabled()
         || (baselineV3OsrPromiseResumeScaffoldEnabled()
-            && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending
-            && (awaitedStateForResume <> int64 Js.Runtime.Promise.StateRejected
-                || (continuationPlan.RealAwaitResume
-                    && (isCompletionOsrPoint
-                        || (resumeMode = RejectedAwaitResume
-                            && continuationPlan.RejectedControlEntry)))))
+            && not (isPendingAwaitOutcome awaitedOutcome)
+            && (not (isRejectedAwaitOutcome awaitedOutcome)
+                || canHandleRejectedAwaitOutcome completionKind continuationPlan))
     let suppressOuterChildren =
         shouldInvokeContinuation
-        && resumeMode = RejectedAwaitResume
-        && not isCompletionOsrPoint
-        && continuationPlan.RejectedControlEntry
+        && isRejectedAwaitOutcome awaitedOutcome
+        && shouldSuppressRejectedAwaitOuterChildren completionKind continuationPlan
     let suppressedOuterChildren =
         if suppressOuterChildren then
             let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
@@ -6647,8 +6642,8 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                 try
                     let awaitedValue = valueOfAwaitOutcome awaitedOutcome
                     let awaitedValueForContinuation =
-                        match resumeMode, pointInfoOpt |> Option.map (fun pointInfo -> Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack) with
-                        | RejectedAwaitResume, Some { Kind = Some Js.IR.FrameState.CompletionReturn } ->
+                        match awaitedOutcome, completionKind with
+                        | OsrAwaitRejected _, Some Js.IR.FrameState.CompletionReturn ->
                             let markerBits = int64 (Js.Value.Tagged.mkSmi baselineV3OsrThrowCompletionMarker)
                             Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| markerBits; awaitedValue |]
                         | _ -> awaitedValue
@@ -6694,7 +6689,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         else
             snapshotBits
     let resultBits =
-        if baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume = int64 Js.Runtime.Promise.StatePending then
+        if baselineV3OsrPromiseResumeScaffoldEnabled() && isPendingAwaitOutcome awaitedOutcome then
             Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
         else resultBits
     let resultBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue resultBits
@@ -6704,11 +6699,11 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         Js.Compile.BaselineV3OsrCompletion.tryReadPromiseStateValue bits
     let tryOsrThrowCompletion bits =
         Js.Compile.BaselineV3OsrCompletion.tryReadThrowCompletion baselineV3OsrThrowCompletionMarker bits
-    if baselineV3OsrPromiseResumeScaffoldEnabled() && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending then
+    if baselineV3OsrPromiseResumeScaffoldEnabled() && not (isPendingAwaitOutcome awaitedOutcome) then
         try
             let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
-            if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected
-               && not (continuationPlan.RealAwaitResume && (isCompletionOsrPoint || resumeMode = RejectedAwaitResume) && resultBits <> snapshotBits) then
+            if isRejectedAwaitOutcome awaitedOutcome
+               && not (canHandleRejectedAwaitOutcome completionKind continuationPlan && resultBits <> snapshotBits) then
                 let reasonBits = valueOfAwaitOutcome awaitedOutcome
                 let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                 if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
@@ -6719,8 +6714,8 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                     let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                     if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
                         eprintfn "[blv3-osr-outer-throw] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
-                | None when resumeMode = RejectedAwaitResume
-                            && not isCompletionOsrPoint
+                | None when isRejectedAwaitOutcome awaitedOutcome
+                            && completionKind.IsNone
                             && resultBits = int64 Js.Value.Tagged.jsUndefined
                             && continuationPlan.RejectedControlEntry ->
                     let reasonBits = valueOfAwaitOutcome awaitedOutcome

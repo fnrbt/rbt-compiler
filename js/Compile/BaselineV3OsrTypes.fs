@@ -53,6 +53,16 @@ let tagOfAwaitOutcome = function
 let tagBitsOfAwaitOutcome outcome =
     int64 (Js.Value.Tagged.mkSmi (tagOfAwaitOutcome outcome))
 
+let isPendingAwaitOutcome = function
+    | OsrAwaitPending _ -> true
+    | OsrAwaitFulfilled _
+    | OsrAwaitRejected _ -> false
+
+let isRejectedAwaitOutcome = function
+    | OsrAwaitRejected _ -> true
+    | OsrAwaitPending _
+    | OsrAwaitFulfilled _ -> false
+
 let rec formatOsrCaptureAtom = function
     | OsrCaptureUnresolved label -> sprintf "unresolved(%s)" label
     | OsrCaptureClosure label -> sprintf "closure(%s)" label
@@ -84,6 +94,12 @@ type BaselineV3OsrCompiledContinuation = {
     FunctionTableIndices: Map<string, int>
     OriginalEnvCaptures: BaselineV3OsrCaptureAtom list option
 }
+
+let canHandleRejectedAwaitOutcome (completionKind: Js.IR.FrameState.CompletionKind option) (plan: BaselineV3OsrCompiledContinuation) =
+    plan.RealAwaitResume && (completionKind.IsSome || plan.RejectedControlEntry)
+
+let shouldSuppressRejectedAwaitOuterChildren (completionKind: Js.IR.FrameState.CompletionKind option) (plan: BaselineV3OsrCompiledContinuation) =
+    completionKind.IsNone && plan.RejectedControlEntry
 
 let emptyCompiledContinuation = {
     Address = 0L
