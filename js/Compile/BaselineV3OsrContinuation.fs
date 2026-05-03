@@ -44,10 +44,11 @@ let private descriptorsAndResultEvents fnName pointInfo stmt =
 let tryCompileRealAwaitContinuation
     (env: ContinuationCompileEnv)
     (jit: JitCompiler)
-    (resumeMode: BaselineV3OsrResumeMode)
+    (awaitOutcome: BaselineV3OsrAwaitOutcome)
     (fnInfo: Js.Compile.BaselineJIT3.TierUpFunctionInfo)
     (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo) : BaselineV3OsrCompiledContinuation option =
     try
+        let resumeMode = resumeModeOfAwaitOutcome awaitOutcome
         let stmt = stmtForFunction fnInfo
         dumpJsIrFrameStateIfRequested stmt
         let awaitSafepointDescriptors, jsResultEvents = descriptorsAndResultEvents fnInfo.Name pointInfo stmt
@@ -96,12 +97,8 @@ let tryCompileRealAwaitContinuation
                 Some emptyCompiledContinuation
             | _ ->
                 let completionState = Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack
-                let useRejectedControlEntry =
-                    resumeMode = RejectedAwaitResume
-                    && info.RejectedContName.IsSome
-                    && completionState.Kind.IsNone
-                let osrShape = Js.Compile.BaselineV3OsrContinuationShape.buildAwaitResumeProgram env.ThrowCompletionMarker useRejectedControlEntry linearProg info
-                let capturePlan = Js.Compile.BaselineV3OsrCapturePlan.build fnInfo.Name pointInfo resumeMode osrShape.Program info osrShape.SelectedCaptureInfo jsResultEvents
+                let osrShape = Js.Compile.BaselineV3OsrContinuationShape.buildAwaitResumeProgram env.ThrowCompletionMarker awaitOutcome completionState.Kind linearProg info
+                let capturePlan = Js.Compile.BaselineV3OsrCapturePlan.build fnInfo.Name pointInfo awaitOutcome osrShape.Program info osrShape.SelectedCaptureInfo jsResultEvents
                 let selectedCaptureAtoms = capturePlan.SelectedCaptureAtoms
                 let closurePlans = capturePlan.ClosurePlans
                 let originalEnvCaptures = capturePlan.OriginalEnvCaptures
@@ -140,7 +137,7 @@ let tryCompileRealAwaitContinuation
                 Some {
                     Address = compiledOsr.WrapperAddress
                     RealAwaitResume = true
-                    RejectedControlEntry = useRejectedControlEntry
+                    RejectedControlEntry = osrShape.RejectedControlEntry
                     CaptureLabels = capturePlan.SelectedCaptureLabels
                     CaptureAtoms = selectedCaptureAtoms
                     InnerContinuationAddress = Some compiledOsr.ContAddress

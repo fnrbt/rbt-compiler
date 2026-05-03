@@ -1,5 +1,7 @@
 module Js.Compile.BaselineV3OsrContinuationShape
 
+open Js.Compile.BaselineV3OsrTypes
+
 module Id = Js.IR.Ident
 module Linearity = Js.IR.Linearity
 
@@ -10,15 +12,31 @@ type AwaitResumeProgramShape = {
     WrapperLabel: string
     Program: Linearity.LProgram
     SelectedCaptureInfo: Linearity.ContinuationCaptureInfo option
+    RejectedControlEntry: bool
 }
 
 module Rewrite = Js.Compile.BaselineV3OsrLinearityRewrite
 
-let buildAwaitResumeProgram (throwCompletionMarker: int) (useRejectedControlEntry: bool) (linearProg: Linearity.LProgram) (info: Linearity.AwaitResumeInfo) =
+let buildAwaitResumeProgram
+    (throwCompletionMarker: int)
+    (awaitOutcome: BaselineV3OsrAwaitOutcome)
+    (completionKind: Js.IR.FrameState.CompletionKind option)
+    (linearProg: Linearity.LProgram)
+    (info: Linearity.AwaitResumeInfo) =
     let osrResumeParam = Id.gen "osrAwaited"
     let osrThrowMarkerBits = int64 (Js.Value.Tagged.mkSmi throwCompletionMarker)
+    let useRejectedControlEntry =
+        resumeModeOfAwaitOutcome awaitOutcome = RejectedAwaitResume
+        && info.RejectedContName.IsSome
+        && completionKind.IsNone
     let rejectedContName = if useRejectedControlEntry then info.RejectedContName else None
-    let osrLinearProg0 = Linearity.makeAwaitResumeOsrProgram info.ContName osrResumeParam osrThrowMarkerBits rejectedContName linearProg
+    let awaitResumeInput : Linearity.AwaitResumeOsrInput = {
+        ContName = info.ContName
+        ResumeValueParam = osrResumeParam
+        ThrowMarkerBits = osrThrowMarkerBits
+        RejectedContName = rejectedContName
+    }
+    let osrLinearProg0 = Linearity.makeAwaitResumeOsrProgram awaitResumeInput linearProg
     let osrLinearProg0 = Rewrite.rewriteThrowsToOsrMarkers osrThrowMarkerBits osrLinearProg0
     let osrLinearProg0 = Rewrite.propagateAlwaysThrowMarkerDirectCalls osrThrowMarkerBits osrLinearProg0
     let osrLinearProg0 =
@@ -61,7 +79,8 @@ let buildAwaitResumeProgram (throwCompletionMarker: int) (useRejectedControlEntr
       ContLabel = Id.toLabel info.ContName
       WrapperLabel = Id.toLabel wrapperName
       Program = program
-      SelectedCaptureInfo = Linearity.describeContinuationCapturesWithOrigins info.ContName priorOrigins program }
+      SelectedCaptureInfo = Linearity.describeContinuationCapturesWithOrigins info.ContName priorOrigins program
+      RejectedControlEntry = useRejectedControlEntry }
 
 let dumpLinearityIfRequested (path: string) (shape: AwaitResumeProgramShape) (info: Linearity.AwaitResumeInfo) =
     let text =

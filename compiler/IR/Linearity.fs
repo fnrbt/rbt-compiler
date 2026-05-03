@@ -110,6 +110,13 @@ type LProgram = {
     Main: LExpr
 }
 
+type AwaitResumeOsrInput = {
+    ContName: Ident
+    ResumeValueParam: Ident
+    ThrowMarkerBits: int64
+    RejectedContName: Ident option
+}
+
 let private detectFunParams (ps: Ident list) : bool * bool =
     let hasThis =
         match ps with
@@ -843,7 +850,11 @@ let private enterRejectedContinuation resumeValueParam rejectedContName resumeBo
         | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
     go resumeBody
 
-let makeAwaitResumeOsrProgram (contName: Ident) (resumeValueParam: Ident) (throwMarkerBits: int64) (rejectedContName: Ident option) (prog: LProgram) : LProgram =
+let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LProgram =
+    let contName = input.ContName
+    let resumeValueParam = input.ResumeValueParam
+    let throwMarkerBits = input.ThrowMarkerBits
+    let rejectedContName = input.RejectedContName
     let existingTargetCaptures = tryFindClosureCaptureValues contName prog |> Option.defaultValue []
     let existingTargetCaptureIds =
         existingTargetCaptures

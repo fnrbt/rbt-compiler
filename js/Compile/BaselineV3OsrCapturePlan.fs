@@ -63,11 +63,13 @@ type CapturePlan = {
 let build
     (functionName: string)
     (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo)
-    (resumeMode: BaselineV3OsrResumeMode)
+    (awaitOutcome: BaselineV3OsrAwaitOutcome)
     (osrLinearProg: Linearity.LProgram)
     (info: Linearity.AwaitResumeInfo)
     (selectedCaptureInfo: Linearity.ContinuationCaptureInfo option)
     (resultEvents: Js.Compile.JsIRFrameState.ResultOriginEvent list) =
+
+    let resumeMode = resumeModeOfAwaitOutcome awaitOutcome
 
     let frameOriginToAtom =
         pointInfo.FrameSlots

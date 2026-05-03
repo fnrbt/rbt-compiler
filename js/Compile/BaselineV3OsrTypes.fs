@@ -26,6 +26,21 @@ type BaselineV3OsrResumeMode =
     | FulfilledAwaitResume
     | RejectedAwaitResume
 
+type BaselineV3OsrAwaitOutcome =
+    | OsrAwaitPending of int64
+    | OsrAwaitFulfilled of int64
+    | OsrAwaitRejected of int64
+
+let resumeModeOfAwaitOutcome = function
+    | OsrAwaitRejected _ -> RejectedAwaitResume
+    | OsrAwaitPending _
+    | OsrAwaitFulfilled _ -> FulfilledAwaitResume
+
+let valueOfAwaitOutcome = function
+    | OsrAwaitPending bits
+    | OsrAwaitFulfilled bits
+    | OsrAwaitRejected bits -> bits
+
 let rec formatOsrCaptureAtom = function
     | OsrCaptureUnresolved label -> sprintf "unresolved(%s)" label
     | OsrCaptureClosure label -> sprintf "closure(%s)" label
