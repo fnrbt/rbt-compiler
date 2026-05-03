@@ -24,6 +24,7 @@ let buildAwaitResumeProgram
     (linearProg: Linearity.LProgram)
     (info: Linearity.AwaitResumeInfo) =
     let osrResumeParam = Id.gen "osrAwaited"
+    let osrOutcomeTagParam = Id.gen "osrOutcomeTag"
     let osrThrowMarkerBits = int64 (Js.Value.Tagged.mkSmi throwCompletionMarker)
     let useRejectedControlEntry =
         resumeModeOfAwaitOutcome awaitOutcome = RejectedAwaitResume
@@ -32,6 +33,8 @@ let buildAwaitResumeProgram
     let rejectedContName = if useRejectedControlEntry then info.RejectedContName else None
     let awaitResumeInput : Linearity.AwaitResumeOsrInput = {
         ContName = info.ContName
+        OutcomeTagParam = osrOutcomeTagParam
+        RejectedOutcomeTagBits = tagBitsOfAwaitOutcome (OsrAwaitRejected 3L)
         ResumeValueParam = osrResumeParam
         ThrowMarkerBits = osrThrowMarkerBits
         RejectedContName = rejectedContName
@@ -58,15 +61,13 @@ let buildAwaitResumeProgram
         HasThisParam = false
         HasEnvParam = true
         Body =
-            Linearity.LDrop(
-                wrapperEnvParam,
                 Linearity.LDrop(
-                    wrapperOutcomeTagParam,
+                    wrapperEnvParam,
                     Linearity.LClosureCall(
                         wrapperResult,
                         Linearity.LVar wrapperClosureParam,
-                        [Linearity.LConst(int64 Js.Value.Tagged.jsUndefined); Linearity.LVar wrapperValueParam],
-                        Linearity.LHalt(Linearity.LVar wrapperResult))))
+                        [Linearity.LConst(int64 Js.Value.Tagged.jsUndefined); Linearity.LVar wrapperOutcomeTagParam; Linearity.LVar wrapperValueParam],
+                        Linearity.LHalt(Linearity.LVar wrapperResult)))
     }
     let program = { osrLinearProg0 with Functions = osrLinearProg0.Functions @ [wrapperFun] }
     info.AwaitResumeOrigin |> Option.iter (fun origin -> Js.IR.FrameState.set osrResumeParam origin)

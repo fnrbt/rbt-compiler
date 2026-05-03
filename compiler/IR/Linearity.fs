@@ -112,6 +112,8 @@ type LProgram = {
 
 type AwaitResumeOsrInput = {
     ContName: Ident
+    OutcomeTagParam: Ident
+    RejectedOutcomeTagBits: int64
     ResumeValueParam: Ident
     ThrowMarkerBits: int64
     RejectedContName: Ident option
@@ -852,6 +854,8 @@ let private enterRejectedContinuation resumeValueParam rejectedContName resumeBo
 
 let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LProgram =
     let contName = input.ContName
+    let outcomeTagParam = input.OutcomeTagParam
+    let rejectedOutcomeTagBits = input.RejectedOutcomeTagBits
     let resumeValueParam = input.ResumeValueParam
     let throwMarkerBits = input.ThrowMarkerBits
     let rejectedContName = input.RejectedContName
@@ -889,6 +893,8 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
             | LLetVal(v, x, body) -> LLetVal(v, x, go catchDepth body)
             | LLetPrim(v, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
                 LLetPrim(v, LBuiltin name, [], go (catchDepth + 1) body)
+            | LLetPrim(v, LBuiltin "pop_catch", [], LDrop(dropVar, body)) when catchDepth = 0 && v = dropVar ->
+                go catchDepth body
             | LLetPrim(_, LBuiltin "pop_catch", [], body) when catchDepth = 0 ->
                 go catchDepth body
             | LLetPrim(v, LBuiltin "pop_catch", [], body) ->
@@ -930,18 +936,26 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
 
     let rec replaceAwait = function
         | LLetAwait(var, _, _, _, resumeBody) ->
+            let fulfilledReplacement = LLetVal(var, LVar resumeValueParam, resumeBody)
             let replacement =
                 match rejectedContName with
                 | Some rejected ->
                     let storeExnThen body =
                         let storeTmp = Ident.gen "osrStoreExn"
                         LLetPrim(storeTmp, LBuiltin "store_exn_value", [LVar resumeValueParam], rewriteAsyncResolve body)
-                    match rejectedContDeadBody with
-                    | Some body -> storeExnThen body
-                    | None ->
-                        enterRejectedContinuation resumeValueParam rejected resumeBody
-                        |> Option.defaultValue (LThrow(0, [LVar resumeValueParam]))
-                | None -> LLetVal(var, LVar resumeValueParam, resumeBody)
+                    let rejectedReplacement =
+                        match rejectedContDeadBody with
+                        | Some body -> storeExnThen body
+                        | None ->
+                            enterRejectedContinuation resumeValueParam rejected resumeBody
+                            |> Option.defaultValue (LThrow(0, [LVar resumeValueParam]))
+                    let isRejected = Ident.gen "osrIsRejectedOutcome"
+                    LLetPrim(
+                        isRejected,
+                        LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq)),
+                        [LVar outcomeTagParam; LConst rejectedOutcomeTagBits],
+                        LIf(LVar isRejected, rejectedReplacement, fulfilledReplacement))
+                | None -> fulfilledReplacement
             dropStaleCatchPops (rewriteAsyncResolve replacement), true
         | LLetVal(v, x, body) -> let b, ok = replaceAwait body in LLetVal(v, x, b), ok
         | LLetPrim(v, p, args, body) -> let b, ok = replaceAwait body in LLetPrim(v, p, args, b), ok
@@ -1028,7 +1042,7 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
     let rec mapExpr = function
         | LLetCont(n, pars, AwaitResume, contBody, body) when n = contName ->
             let contBody', _ = replaceAwait contBody
-            let pars' = pars @ [resumeValueParam]
+            let pars' = pars @ [outcomeTagParam; resumeValueParam]
             let contBody' =
                 match rejectedContDeadBody with
                 | Some _ ->
