@@ -698,6 +698,57 @@ let private tryPickOsrSearchChild visit = function
     | LLetCont(_, _, _, contBody, body) -> visit body |> Option.orElseWith (fun () -> visit contBody)
     | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
 
+let private tryMapOsrSearchChild visit = function
+    | LLetVal(v, x, body) -> visit body |> Option.map (fun body' -> LLetVal(v, x, body'))
+    | LLetPrim(v, p, args, body) -> visit body |> Option.map (fun body' -> LLetPrim(v, p, args, body'))
+    | LLetDup(a, b, x, body) -> visit body |> Option.map (fun body' -> LLetDup(a, b, x, body'))
+    | LDrop(v, body) -> visit body |> Option.map (fun body' -> LDrop(v, body'))
+    | LLetLoad(v, w, p, body) -> visit body |> Option.map (fun body' -> LLetLoad(v, w, p, body'))
+    | LStore(w, p, v, body) -> visit body |> Option.map (fun body' -> LStore(w, p, v, body'))
+    | LLetAllocBox(v, init, body) -> visit body |> Option.map (fun body' -> LLetAllocBox(v, init, body'))
+    | LLetLoadBox(v, bx, body) -> visit body |> Option.map (fun body' -> LLetLoadBox(v, bx, body'))
+    | LStoreBox(bx, v, body) -> visit body |> Option.map (fun body' -> LStoreBox(bx, v, body'))
+    | LLetMakeClosure(v, f, caps, body) -> visit body |> Option.map (fun body' -> LLetMakeClosure(v, f, caps, body'))
+    | LLetEnvGet(v, env, slot, body) -> visit body |> Option.map (fun body' -> LLetEnvGet(v, env, slot, body'))
+    | LLetJsPropGet(v, o, p, body) -> visit body |> Option.map (fun body' -> LLetJsPropGet(v, o, p, body'))
+    | LJsPropSet(o, p, v, body) -> visit body |> Option.map (fun body' -> LJsPropSet(o, p, v, body'))
+    | LLetJsPropGetDyn(v, o, k, body) -> visit body |> Option.map (fun body' -> LLetJsPropGetDyn(v, o, k, body'))
+    | LJsPropSetDyn(o, k, v, body) -> visit body |> Option.map (fun body' -> LJsPropSetDyn(o, k, v, body'))
+    | LLetJsArrayGet(v, a, i, body) -> visit body |> Option.map (fun body' -> LLetJsArrayGet(v, a, i, body'))
+    | LJsArraySet(a, i, v, body) -> visit body |> Option.map (fun body' -> LJsArraySet(a, i, v, body'))
+    | LLetJsNewArray(v, elems, body) -> visit body |> Option.map (fun body' -> LLetJsNewArray(v, elems, body'))
+    | LLetJsNewObject(v, props, body) -> visit body |> Option.map (fun body' -> LLetJsNewObject(v, props, body'))
+    | LLetFuncAddr(v, f, body) -> visit body |> Option.map (fun body' -> LLetFuncAddr(v, f, body'))
+    | LLetICGet(v, o, h, ic, body) -> visit body |> Option.map (fun body' -> LLetICGet(v, o, h, ic, body'))
+    | LLetAwait(v, p, ap, k, body) -> visit body |> Option.map (fun body' -> LLetAwait(v, p, ap, k, body'))
+    | LCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LCall(v, f, args, body'))
+    | LCallIndirect(v, f, args, body) -> visit body |> Option.map (fun body' -> LCallIndirect(v, f, args, body'))
+    | LClosureCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LClosureCall(v, f, args, body'))
+    | LIf(c, t, e) ->
+        match visit t with
+        | Some t' -> Some(LIf(c, t', e))
+        | None -> visit e |> Option.map (fun e' -> LIf(c, t, e'))
+    | LTry(body, catches, catchAll) ->
+        match visit body with
+        | Some body' -> Some(LTry(body', catches, catchAll))
+        | None ->
+            let mutable found = false
+            let catches' =
+                catches
+                |> List.map (fun (tag, ps, h) ->
+                    if found then tag, ps, h
+                    else
+                        match visit h with
+                        | Some h' -> found <- true; tag, ps, h'
+                        | None -> tag, ps, h)
+            if found then Some(LTry(body, catches', catchAll))
+            else catchAll |> Option.bind visit |> Option.map (fun h' -> LTry(body, catches, Some h'))
+    | LLetCont(name, pars, kind, contBody, body) ->
+        match visit body with
+        | Some body' -> Some(LLetCont(name, pars, kind, contBody, body'))
+        | None -> visit contBody |> Option.map (fun contBody' -> LLetCont(name, pars, kind, contBody', body))
+    | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+
 let private tryDeadParamContBody target expr =
     let rec go = function
         | LLetCont(name, pars, _, contBody, body) when name = target && not (exprUses (Set.ofList pars) contBody) -> Some contBody
@@ -777,55 +828,7 @@ let private enterRejectedContinuation resumeValueParam rejectedContName resumeBo
     let rec go = function
         | LLetCont(name, pars, kind, contBody, body) when name = rejectedContName && not (exprUses (Set.ofList pars) contBody) ->
             Some(LLetCont(name, pars, kind, contBody, storeExnThenJump pars.Length))
-        | LLetVal(v, x, body) -> go body |> Option.map (fun b -> LLetVal(v, x, b))
-        | LLetPrim(v, p, args, body) -> go body |> Option.map (fun b -> LLetPrim(v, p, args, b))
-        | LLetDup(a, b, v, body) -> go body |> Option.map (fun bd -> LLetDup(a, b, v, bd))
-        | LDrop(v, body) -> go body |> Option.map (fun b -> LDrop(v, b))
-        | LLetLoad(v, w, p, body) -> go body |> Option.map (fun b -> LLetLoad(v, w, p, b))
-        | LStore(p, w, v, body) -> go body |> Option.map (fun b -> LStore(p, w, v, b))
-        | LLetAllocBox(v, init, body) -> go body |> Option.map (fun b -> LLetAllocBox(v, init, b))
-        | LLetLoadBox(v, bx, body) -> go body |> Option.map (fun b -> LLetLoadBox(v, bx, b))
-        | LStoreBox(bx, v, body) -> go body |> Option.map (fun b -> LStoreBox(bx, v, b))
-        | LLetMakeClosure(v, f, caps, body) -> go body |> Option.map (fun b -> LLetMakeClosure(v, f, caps, b))
-        | LLetEnvGet(v, env, slot, body) -> go body |> Option.map (fun b -> LLetEnvGet(v, env, slot, b))
-        | LLetJsPropGet(v, o, p, body) -> go body |> Option.map (fun b -> LLetJsPropGet(v, o, p, b))
-        | LJsPropSet(o, p, v, body) -> go body |> Option.map (fun b -> LJsPropSet(o, p, v, b))
-        | LLetJsPropGetDyn(v, o, k, body) -> go body |> Option.map (fun b -> LLetJsPropGetDyn(v, o, k, b))
-        | LJsPropSetDyn(o, k, v, body) -> go body |> Option.map (fun b -> LJsPropSetDyn(o, k, v, b))
-        | LLetJsArrayGet(v, a, i, body) -> go body |> Option.map (fun b -> LLetJsArrayGet(v, a, i, b))
-        | LJsArraySet(a, i, v, body) -> go body |> Option.map (fun b -> LJsArraySet(a, i, v, b))
-        | LLetJsNewArray(v, elems, body) -> go body |> Option.map (fun b -> LLetJsNewArray(v, elems, b))
-        | LLetJsNewObject(v, props, body) -> go body |> Option.map (fun b -> LLetJsNewObject(v, props, b))
-        | LLetFuncAddr(v, f, body) -> go body |> Option.map (fun b -> LLetFuncAddr(v, f, b))
-        | LLetICGet(v, o, h, ic, body) -> go body |> Option.map (fun b -> LLetICGet(v, o, h, ic, b))
-        | LCall(v, f, args, body) -> go body |> Option.map (fun b -> LCall(v, f, args, b))
-        | LCallIndirect(v, f, args, body) -> go body |> Option.map (fun b -> LCallIndirect(v, f, args, b))
-        | LClosureCall(v, f, args, body) -> go body |> Option.map (fun b -> LClosureCall(v, f, args, b))
-        | LIf(c, t, e) ->
-            match go t with
-            | Some t' -> Some(LIf(c, t', e))
-            | None -> go e |> Option.map (fun e' -> LIf(c, t, e'))
-        | LTry(body, catches, catchAll) ->
-            match go body with
-            | Some body' -> Some(LTry(body', catches, catchAll))
-            | None ->
-                let mutable found = false
-                let catches' =
-                    catches
-                    |> List.map (fun (tag, ps, h) ->
-                        if found then tag, ps, h
-                        else
-                            match go h with
-                            | Some h' -> found <- true; tag, ps, h'
-                            | None -> tag, ps, h)
-                if found then Some(LTry(body, catches', catchAll))
-                else catchAll |> Option.bind go |> Option.map (fun h' -> LTry(body, catches, Some h'))
-        | LLetCont(name, pars, kind, contBody, body) ->
-            match go body with
-            | Some body' -> Some(LLetCont(name, pars, kind, contBody, body'))
-            | None -> go contBody |> Option.map (fun contBody' -> LLetCont(name, pars, kind, contBody', body))
-        | LLetAwait(v, p, ap, k, body) -> go body |> Option.map (fun b -> LLetAwait(v, p, ap, k, b))
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
+        | expr -> tryMapOsrSearchChild go expr
     go resumeBody
 
 let private dropStaleCatchPops expr =
