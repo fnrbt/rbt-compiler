@@ -6574,6 +6574,14 @@ let private compileBaselineV3OsrContinuation (awaitOutcome: BaselineV3OsrAwaitOu
                 eprintfn "[blv3-osr-compile] missing metadata ft=%d point=%d" ftIdx osrPointId
             cacheEmptyContinuation ()
 
+let private baselineV3AwaitOutcomeFromPromise hasPointInfo awaitedBits =
+    let awaitedState = baselineV3PromiseStateRef awaitedBits
+    if awaitedState = int64 Js.Runtime.Promise.StatePending then OsrAwaitPending awaitedBits
+    else
+        let awaitedValue = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBits awaitedBits
+        if awaitedState = int64 Js.Runtime.Promise.StateRejected && hasPointInfo then OsrAwaitRejected awaitedValue
+        else OsrAwaitFulfilled awaitedValue
+
 let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     osrEnterCount <- osrEnterCount + 1L
     let snapshotBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue snapshotBits
@@ -6588,14 +6596,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         |> Option.bind (fun pointInfo -> Js.Compile.BaselineV3OsrCompletion.tryThrowCompletionState pointInfo.CanonicalControlStack)
         |> Option.isSome
     let awaitedBitsForResume = Js.Compile.BaselineV3OsrRuntime.snapshotAwaitedBits snapshotBits
-    let awaitedStateForResume = baselineV3PromiseStateRef awaitedBitsForResume
-    let awaitedOutcome =
-        if awaitedStateForResume = int64 Js.Runtime.Promise.StatePending then OsrAwaitPending awaitedBitsForResume
-        else
-            let awaitedValue = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBitsForResume awaitedBitsForResume
-            if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected && pointInfoOpt.IsSome then OsrAwaitRejected awaitedValue
-            else OsrAwaitFulfilled awaitedValue
-    let resumeMode = resumeModeOfAwaitOutcome awaitedOutcome
+    let awaitedOutcome = baselineV3AwaitOutcomeFromPromise pointInfoOpt.IsSome awaitedBitsForResume
     let continuationPlan =
         if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation awaitedOutcome ftIdx pointId
         else emptyCompiledContinuation
@@ -6628,12 +6629,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let suppressedOuterChildren =
         if suppressOuterChildren then
             let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
-            match Js.Compile.BaselineV3OsrPromise.tryPromisePtr outerPromiseBits with
-            | Some ptr ->
-                let children = int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                Marshal.WriteInt32(ptr + 20n, int32 Js.Value.Tagged.jsUndefined)
-                Some(ptr, children)
-            | None -> None
+            Js.Compile.BaselineV3OsrPromise.detachChildren outerPromiseBits
         else None
     let resultBits =
         if shouldInvokeContinuation && continuationAddr <> 0L then
@@ -6694,7 +6690,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         else resultBits
     let resultBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue resultBits
     suppressedOuterChildren
-    |> Option.iter (fun (ptr, children) -> Marshal.WriteInt32(ptr + 20n, int32 children))
+    |> Option.iter Js.Compile.BaselineV3OsrPromise.restoreChildren
     let tryOsrPromiseStateValue bits =
         Js.Compile.BaselineV3OsrCompletion.tryReadPromiseStateValue bits
     let tryOsrThrowCompletion bits =
@@ -6719,9 +6715,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                             && resultBits = int64 Js.Value.Tagged.jsUndefined
                             && continuationPlan.RejectedControlEntry ->
                     let reasonBits = valueOfAwaitOutcome awaitedOutcome
-                    match Js.Compile.BaselineV3OsrPromise.tryPromisePtr outerPromiseBits with
-                    | Some ptr -> Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi Js.Runtime.Promise.StatePending))
-                    | None -> ()
+                    Js.Compile.BaselineV3OsrPromise.resetStateToPending outerPromiseBits
                     let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                     if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
                         eprintfn "[blv3-osr-outer-rejected-resume-preserve] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)

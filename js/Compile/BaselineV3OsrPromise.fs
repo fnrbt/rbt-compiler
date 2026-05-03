@@ -42,6 +42,22 @@ let promiseValueFromPtr (ptr: nativeint) =
 let promiseChildrenFromPtr (ptr: nativeint) =
     int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
 
+let detachChildren promiseBits =
+    match tryPromisePtr promiseBits with
+    | Some ptr ->
+        let children = promiseChildrenFromPtr ptr
+        Marshal.WriteInt32(ptr + 20n, int32 Js.Value.Tagged.jsUndefined)
+        Some(ptr, children)
+    | None -> None
+
+let restoreChildren (ptr: nativeint, childrenBits: int64) =
+    Marshal.WriteInt32(ptr + 20n, int32 childrenBits)
+
+let resetStateToPending promiseBits =
+    match tryPromisePtr promiseBits with
+    | Some ptr -> Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi Js.Runtime.Promise.StatePending))
+    | None -> ()
+
 let valueFromPromiseBitsOr fallback promiseBits =
     match tryPromisePtr promiseBits with
     | Some ptr -> promiseValueFromPtr ptr
