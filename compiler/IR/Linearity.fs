@@ -749,6 +749,38 @@ let private tryMapOsrSearchChild visit = function
         | None -> visit contBody |> Option.map (fun contBody' -> LLetCont(name, pars, kind, contBody', body))
     | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
 
+let private mapOsrChildrenWithDepth visit depth = function
+    | LLetVal(v, x, body) -> LLetVal(v, x, visit depth body)
+    | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args, visit depth body)
+    | LLetDup(a, b, x, body) -> LLetDup(a, b, x, visit depth body)
+    | LDrop(v, body) -> LDrop(v, visit depth body)
+    | LLetLoad(v, w, p, body) -> LLetLoad(v, w, p, visit depth body)
+    | LStore(w, p, v, body) -> LStore(w, p, v, visit depth body)
+    | LLetAllocBox(v, init, body) -> LLetAllocBox(v, init, visit depth body)
+    | LLetLoadBox(v, bx, body) -> LLetLoadBox(v, bx, visit depth body)
+    | LStoreBox(bx, v, body) -> LStoreBox(bx, v, visit depth body)
+    | LLetMakeClosure(v, f, caps, body) -> LLetMakeClosure(v, f, caps, visit depth body)
+    | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, visit depth body)
+    | LLetJsPropGet(v, o, p, body) -> LLetJsPropGet(v, o, p, visit depth body)
+    | LJsPropSet(o, p, v, body) -> LJsPropSet(o, p, v, visit depth body)
+    | LLetJsPropGetDyn(v, o, k, body) -> LLetJsPropGetDyn(v, o, k, visit depth body)
+    | LJsPropSetDyn(o, k, v, body) -> LJsPropSetDyn(o, k, v, visit depth body)
+    | LLetJsArrayGet(v, a, i, body) -> LLetJsArrayGet(v, a, i, visit depth body)
+    | LJsArraySet(a, i, v, body) -> LJsArraySet(a, i, v, visit depth body)
+    | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, visit depth body)
+    | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, visit depth body)
+    | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, visit depth body)
+    | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, o, h, ic, visit depth body)
+    | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, visit depth body)
+    | LCall(v, f, args, body) -> LCall(v, f, args, visit depth body)
+    | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, visit depth body)
+    | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, visit depth body)
+    | LIf(c, t, e) -> LIf(c, visit depth t, visit depth e)
+    | LTry(body, catches, catchAll) ->
+        LTry(visit depth body, catches |> List.map (fun (tag, ps, h) -> tag, ps, visit depth h), catchAll |> Option.map (visit depth))
+    | LLetCont(n, ps, k, cb, body) -> LLetCont(n, ps, k, visit depth cb, visit depth body)
+    | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ as expr -> expr
+
 let private tryDeadParamContBody target expr =
     let rec go = function
         | LLetCont(name, pars, _, contBody, body) when name = target && not (exprUses (Set.ofList pars) contBody) -> Some contBody
@@ -833,7 +865,6 @@ let private enterRejectedContinuation resumeValueParam rejectedContName resumeBo
 
 let private dropStaleCatchPops expr =
     let rec go catchDepth = function
-        | LLetVal(v, x, body) -> LLetVal(v, x, go catchDepth body)
         | LLetPrim(v, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
             LLetPrim(v, LBuiltin name, [], go (catchDepth + 1) body)
         | LLetPrim(v, LBuiltin "pop_catch", [], LDrop(dropVar, body)) when catchDepth = 0 && v = dropVar ->
@@ -842,35 +873,7 @@ let private dropStaleCatchPops expr =
             go catchDepth body
         | LLetPrim(v, LBuiltin "pop_catch", [], body) ->
             LLetPrim(v, LBuiltin "pop_catch", [], go (catchDepth - 1) body)
-        | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args, go catchDepth body)
-        | LLetDup(a, b, v, body) -> LLetDup(a, b, v, go catchDepth body)
-        | LDrop(v, body) -> LDrop(v, go catchDepth body)
-        | LLetLoad(v, w, p, body) -> LLetLoad(v, w, p, go catchDepth body)
-        | LStore(p, w, v, body) -> LStore(p, w, v, go catchDepth body)
-        | LLetAllocBox(v, init, body) -> LLetAllocBox(v, init, go catchDepth body)
-        | LLetLoadBox(v, bx, body) -> LLetLoadBox(v, bx, go catchDepth body)
-        | LStoreBox(bx, v, body) -> LStoreBox(bx, v, go catchDepth body)
-        | LLetMakeClosure(v, f, caps, body) -> LLetMakeClosure(v, f, caps, go catchDepth body)
-        | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, go catchDepth body)
-        | LLetJsPropGet(v, o, p, body) -> LLetJsPropGet(v, o, p, go catchDepth body)
-        | LJsPropSet(o, p, v, body) -> LJsPropSet(o, p, v, go catchDepth body)
-        | LLetJsPropGetDyn(v, o, k, body) -> LLetJsPropGetDyn(v, o, k, go catchDepth body)
-        | LJsPropSetDyn(o, k, v, body) -> LJsPropSetDyn(o, k, v, go catchDepth body)
-        | LLetJsArrayGet(v, a, i, body) -> LLetJsArrayGet(v, a, i, go catchDepth body)
-        | LJsArraySet(a, i, v, body) -> LJsArraySet(a, i, v, go catchDepth body)
-        | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, go catchDepth body)
-        | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, go catchDepth body)
-        | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, go catchDepth body)
-        | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, o, h, ic, go catchDepth body)
-        | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, go catchDepth body)
-        | LCall(v, f, args, body) -> LCall(v, f, args, go catchDepth body)
-        | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, go catchDepth body)
-        | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, go catchDepth body)
-        | LIf(c, t, e) -> LIf(c, go catchDepth t, go catchDepth e)
-        | LTry(body, catches, catchAll) ->
-            LTry(go catchDepth body, catches |> List.map (fun (tag, ps, h) -> tag, ps, go catchDepth h), catchAll |> Option.map (go catchDepth))
-        | LLetCont(n, ps, k, cb, body) -> LLetCont(n, ps, k, go catchDepth cb, go catchDepth body)
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ as e -> e
+        | expr -> mapOsrChildrenWithDepth go catchDepth expr
     go 0 expr
 
 let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LProgram =
