@@ -27,9 +27,7 @@ let buildAwaitResumeProgram
     let osrOutcomeTagParam = Id.gen "osrOutcomeTag"
     let osrThrowMarkerBits = int64 (Js.Value.Tagged.mkSmi throwCompletionMarker)
     let useRejectedControlEntry =
-        resumeModeOfAwaitOutcome awaitOutcome = RejectedAwaitResume
-        && info.RejectedContName.IsSome
-        && completionKind.IsNone
+        shouldUseRejectedControlEntry awaitOutcome completionKind info.RejectedContName.IsSome
     let rejectedContName = if useRejectedControlEntry then info.RejectedContName else None
     let awaitResumeInput : Linearity.AwaitResumeOsrInput = {
         ContName = info.ContName

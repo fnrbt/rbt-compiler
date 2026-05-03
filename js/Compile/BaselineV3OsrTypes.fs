@@ -63,6 +63,11 @@ let isRejectedAwaitOutcome = function
     | OsrAwaitPending _
     | OsrAwaitFulfilled _ -> false
 
+let shouldUseRejectedControlEntry awaitOutcome (completionKind: Js.IR.FrameState.CompletionKind option) hasRejectedContinuation =
+    resumeModeOfAwaitOutcome awaitOutcome = RejectedAwaitResume
+    && hasRejectedContinuation
+    && completionKind.IsNone
+
 let rec formatOsrCaptureAtom = function
     | OsrCaptureUnresolved label -> sprintf "unresolved(%s)" label
     | OsrCaptureClosure label -> sprintf "closure(%s)" label
