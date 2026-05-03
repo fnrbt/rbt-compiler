@@ -1439,7 +1439,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
 
     | C.TAwait(promise, asyncPromise, resultVar, cont) ->
         let p = exprToAtom ctx promise
-        bb.Emit(SAwait(resultVar, p, asyncPromise))
+        let rejectedHandler = ctx.TryStack |> List.tryHead |> Option.map (fun t -> t.HandlerBlock)
+        bb.Emit(SAwait(resultVar, p, asyncPromise, rejectedHandler))
         convertTerm ctx cont
 
     | C.TYield(value, genState, resultVar, cont) ->

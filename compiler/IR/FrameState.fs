@@ -68,10 +68,15 @@ type AwaitSafepointDescriptor = {
 
 let mutable private awaitSafepointQueue: AwaitSafepointDescriptor list = []
 let private awaitControlStacksByResult = Dictionary<Ident, FrameSlotOrigin list>()
+let private awaitRejectedContinuationsByResult = Dictionary<Ident, Ident>()
 let private jsResultQueuesByKind = Dictionary<FrameResultKind, FrameSlotOrigin list>()
 
 let clear () =
     origins.Clear()
+    // Await/result queues may be seeded immediately before compilation; clear only
+    // derived per-run lookup tables here.
+    awaitControlStacksByResult.Clear()
+    awaitRejectedContinuationsByResult.Clear()
     for KeyValue(k, v) in preseeds do origins.[k] <- v
     preseeds.Clear()
 
@@ -87,6 +92,14 @@ let setAwaitControlStack (awaitResult: Ident) (controlStack: FrameSlotOrigin lis
 let tryGetAwaitControlStack (awaitResult: Ident) =
     match awaitControlStacksByResult.TryGetValue awaitResult with
     | true, origins -> Some origins
+    | _ -> None
+
+let setAwaitRejectedContinuation (awaitResult: Ident) (contName: Ident) =
+    awaitRejectedContinuationsByResult.[awaitResult] <- contName
+
+let tryGetAwaitRejectedContinuation (awaitResult: Ident) =
+    match awaitRejectedContinuationsByResult.TryGetValue awaitResult with
+    | true, contName -> Some contName
     | _ -> None
 
 let seedAwaitSafepoints (descriptors: AwaitSafepointDescriptor list) =

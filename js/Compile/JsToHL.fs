@@ -453,7 +453,7 @@ let private emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.
     (HL.Op(ISub W64, [HL.Var ptrTmp; HL.HeapBase]), stmts)
 
 /// Cache for permanent property name strings (allocated once, never GC'd).
-/// Maps property name → heap offset (int64).
+/// Maps property name -> heap offset.
 let private permStringCache = System.Collections.Generic.Dictionary<string, int64>()
 let private traceGetPropStr = false
 
@@ -461,7 +461,7 @@ let private getPropLog fmt =
     Printf.kprintf (fun s -> if traceGetPropStr then eprintfn "%s" s) fmt
 
 /// Get or allocate a permanent heap string for a property name.
-/// Returns the heap offset ready for use as an obj_set_prop argument.
+/// Returns the heap offset ready for obj_get_by_name/obj_set_prop.
 let private getPermanentPropString (prop: string) : int64 =
     match permStringCache.TryGetValue(prop) with
     | true, offset ->

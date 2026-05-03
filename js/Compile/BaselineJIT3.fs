@@ -157,6 +157,10 @@ type TierUpFunctionInfo = {
 let private makeStringLiteralBits (s: string) : int64 =
     int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
 
+let private makePropertyNameOffset (s: string) : int64 =
+    let ptr = Js.Runtime.Heap.get().AllocPermanentString(s)
+    int64 ptr - int64 Js.Value.Tagged.heapBase
+
 let private forDeclName = function
     | ForVar name
     | ForLet name
@@ -329,6 +333,7 @@ let private tryMakeImmediateNumberBits (n: float) : int64 option =
     else
         None
 let private stringLiteralBitsCache = Dictionary<string, int64>(StringComparer.Ordinal)
+let private propertyNameOffsetCache = Dictionary<string, int64>(StringComparer.Ordinal)
 let private builtinAddrCache = Dictionary<string, int64>(StringComparer.Ordinal)
 
 let clearBuiltinAddrCache () =
@@ -346,6 +351,14 @@ let private getStringLiteralBits (value: string) =
         let norm = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
         stringLiteralBitsCache.[value] <- norm
         norm
+
+let private getPropertyNameOffset (value: string) =
+    match propertyNameOffsetCache.TryGetValue value with
+    | true, offset -> offset
+    | _ ->
+        let offset = makePropertyNameOffset value
+        propertyNameOffsetCache.[value] <- offset
+        offset
 
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with
@@ -1309,7 +1322,7 @@ let private reserveICSite (state: CompilerState) (kind: ICSlotKind) (nameHint: s
         | (NamedGet | NamedSet), Some name ->
             let icAddr = int64 (Js.Compile.JsToHL.allocICSlot())
             let propHash = Js.Runtime.Builtins.hashPropertyName name
-            let propNameVal = getStringLiteralBits name
+            let propNameVal = getPropertyNameOffset name
             Marshal.WriteInt32(nativeint icAddr + 72n, int32 propNameVal)
             Some icAddr, Some propHash
         | _ ->
@@ -2803,7 +2816,7 @@ let private emitLoadGlobalNamed (buf: CodeBuffer) (name: string) =
         eprintfn "[blv3-emit-load-global] %s" name
     emitLoadGlobalThis buf
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits name)))
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset name)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
 
@@ -2891,7 +2904,7 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         | FrameProperty(baseOrigin, name) ->
             emitLoadCanonicalOriginToRdx baseOrigin
             buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
-            buf.Emit(X64.movImm64 Reg.RSI (uint64 (getStringLiteralBits name)))
+            buf.Emit(X64.movImm64 Reg.RSI (uint64 (getPropertyNameOffset name)))
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
         | _ -> buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
@@ -3077,7 +3090,7 @@ let private emitNamedGetGeneric (buf: CodeBuffer) (name: string) =
     buf.Emit(X64.jeRel32 0)
     let jeProxyGetPatch = buf.Position - 4
     buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 proxyReceiverDisp)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits name)))
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset name)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
     let afterGetPos = buf.Position
@@ -3181,7 +3194,7 @@ let private emitNamedSetGeneric (buf: CodeBuffer) (receiverDisp: int) (valueDisp
     let normalSetPos = buf.Position
     patchRel32 buf jeNotProxySetPatch normalSetPos
     loadLocalSlotToReg buf valueDisp Reg.RDX
-    buf.Emit(X64.movImm64 Reg.RSI (uint64 (getStringLiteralBits name)))
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 (getPropertyNameOffset name)))
     loadLocalSlotToReg buf receiverDisp Reg.RDI
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "obj_set_prop")
     let afterSetPos = buf.Position
@@ -3196,7 +3209,7 @@ let private emitNamedSetGeneric (buf: CodeBuffer) (receiverDisp: int) (valueDisp
 
 let private emitGlobalNamedSetGeneric (buf: CodeBuffer) (receiverDisp: int) (valueDisp: int) (name: string) =
     loadLocalSlotToReg buf valueDisp Reg.RDX
-    buf.Emit(X64.movImm64 Reg.RSI (uint64 (getStringLiteralBits name)))
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 (getPropertyNameOffset name)))
     loadLocalSlotToReg buf receiverDisp Reg.RDI
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "obj_set_prop")
 
@@ -3450,6 +3463,9 @@ let private emitStoreGlobalNamedFromCurrentExpr (state: CompilerState) (buf: Cod
 let private emitLoadStringLiteral (buf: CodeBuffer) (value: string) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits value)))
 
+let private emitLoadPropertyNameOffset (buf: CodeBuffer) (value: string) =
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset value)))
+
 let private emitLoadNumberLiteral (buf: CodeBuffer) (value: float) =
     match tryMakeImmediateNumberBits value with
     | Some bits ->
@@ -3613,7 +3629,7 @@ let private emitWrapCurrentResultInPromiseStaticMethod
     storeRootedValueSlotFromRax state buf RootedReceiver
     loadLocalSlot buf promiseDisp
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
-    emitLoadStringLiteral buf methodName
+    emitLoadPropertyNameOffset buf methodName
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
     storeRootedValueSlotFromRax state buf RootedValue
@@ -3939,7 +3955,7 @@ let private emitDeleteHelperCall (state: CompilerState) (buf: CodeBuffer) (helpe
     let calleeDisp = rootedValueSlotDisp state RootedValue
     emitLoadGlobalThis buf
     storeRootedValueSlotFromRax state buf RootedReceiver
-    emitLoadStringLiteral buf helperName
+    emitLoadPropertyNameOffset buf helperName
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     loadLocalSlot buf receiverDisp
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -4458,12 +4474,12 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                         emitPopTemporaryRootToRax buf
                         storeRootedValueSlotFromRax state buf RootedObjectTarget
                         loadRootedValueSlotToReg state buf RootedValue Reg.RDX
-                        emitLoadStringLiteral buf name
+                        emitLoadPropertyNameOffset buf name
                         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                         loadRootedValueSlotToReg state buf RootedObjectTarget Reg.RDI
                         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "obj_set_prop")
                         buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi flags)))
-                        emitLoadStringLiteral buf name
+                        emitLoadPropertyNameOffset buf name
                         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                         loadRootedValueSlotToReg state buf RootedObjectTarget Reg.RDI
                         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "obj_set_prop_flags")
@@ -4589,7 +4605,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadRootedValueSlotToRax state buf RootedOuterCallReceiver
             emitNullishPropertyReceiverGuard state buf
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
-            emitLoadStringLiteral buf name
+            emitLoadPropertyNameOffset buf name
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
             storeRootedValueSlotFromRax state buf RootedOuterCallValue
@@ -4725,7 +4741,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitExpr state buf target
         loadCurrentExprResultToRax buf
         storeLocalSlotFromRax buf ctorDisp
-        emitLoadStringLiteral buf "prototype"
+        emitLoadPropertyNameOffset buf "prototype"
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         loadLocalSlot buf ctorDisp
         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5008,7 +5024,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             let normalGetPos = buf.Position
             patchRel32 buf jeNotProxyPatch normalGetPos
             loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
-            emitLoadStringLiteral buf name
+            emitLoadPropertyNameOffset buf name
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
             let donePos = buf.Position
@@ -5266,7 +5282,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             let jneKeepPatch = buf.Position - 4
             emitExpr state buf rhs
             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            emitLoadStringLiteral buf name
+            emitLoadPropertyNameOffset buf name
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             loadLocalSlot buf receiverDisp
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5285,7 +5301,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             let jeKeepPatch = buf.Position - 4
             emitExpr state buf rhs
             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            emitLoadStringLiteral buf name
+            emitLoadPropertyNameOffset buf name
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             loadLocalSlot buf receiverDisp
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5312,7 +5328,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             patchRel32 buf jeAssign2Patch assignPos
             emitExpr state buf rhs
             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            emitLoadStringLiteral buf name
+            emitLoadPropertyNameOffset buf name
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             loadLocalSlot buf receiverDisp
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5323,7 +5339,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitExpr state buf rhs
             emitApplyCompoundOpFromStagedLeft buf op
             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            emitLoadStringLiteral buf name
+            emitLoadPropertyNameOffset buf name
             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
             loadLocalSlot buf receiverDisp
             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5449,7 +5465,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                         storeRootedValueSlotFromRax state buf RootedObjectTarget
                     loadLocalSlot buf valueDisp
                     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-                    emitLoadStringLiteral buf name
+                    emitLoadPropertyNameOffset buf name
                     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                     loadLocalSlot buf objectDisp
                     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5517,13 +5533,13 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                             storeRootedValueSlotFromRax state buf RootedObjectTarget
                         loadLocalSlot buf valueDisp
                         buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-                        emitLoadStringLiteral buf name
+                        emitLoadPropertyNameOffset buf name
                         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                         loadLocalSlot buf objectDisp
                         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
                         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "obj_set_prop")
                         buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi 14)))
-                        emitLoadStringLiteral buf name
+                        emitLoadPropertyNameOffset buf name
                         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                         loadLocalSlot buf objectDisp
                         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5537,13 +5553,13 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "obj_create_default")
                         storeRootedValueSlotFromRax state buf RootedComputedKey
                         buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsTrue))
-                        emitLoadStringLiteral buf "enumerable"
+                        emitLoadPropertyNameOffset buf "enumerable"
                         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                         loadLocalSlot buf tempDisp
                         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
                         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "obj_set_prop")
                         buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsTrue))
-                        emitLoadStringLiteral buf "configurable"
+                        emitLoadPropertyNameOffset buf "configurable"
                         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                         loadLocalSlot buf tempDisp
                         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5554,7 +5570,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                             storeRootedValueSlotFromCurrentExpr state buf RootedValue
                             loadLocalSlot buf valueDisp
                             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-                            emitLoadStringLiteral buf "get"
+                            emitLoadPropertyNameOffset buf "get"
                             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                             loadLocalSlot buf tempDisp
                             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5566,7 +5582,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                             storeRootedValueSlotFromCurrentExpr state buf RootedValue
                             loadLocalSlot buf valueDisp
                             buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-                            emitLoadStringLiteral buf "set"
+                            emitLoadPropertyNameOffset buf "set"
                             buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
                             loadLocalSlot buf tempDisp
                             buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5678,7 +5694,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitExpr state buf objExpr
         storeRootedValueSlotFromRax state buf RootedReceiver
         buf.Emit(X64.movImm64 Reg.RDX 7UL)
-        emitLoadStringLiteral buf name
+        emitLoadPropertyNameOffset buf name
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         loadLocalSlot buf deleteArg0Disp
         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
@@ -5702,7 +5718,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         setSingleJsResultFromRax buf
     | EUnary(Delete, EVar name) ->
         buf.Emit(X64.movImm64 Reg.RDX 7UL)
-        emitLoadStringLiteral buf name
+        emitLoadPropertyNameOffset buf name
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         emitLoadGlobalThis buf
         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)

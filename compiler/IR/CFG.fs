@@ -84,7 +84,7 @@ let blockDefs (b: CoreBlock) : Var list =
         | SSet(v, _) -> [v]
         | SCall(r, _, _) | SCallIndirect(r, _, _)
         | SClosureCall(r, _, _) | SBuiltin(r, _, _)
-        | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [r]
+        | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [r]
         | SStore _ | SJsPropSet _ | SJsPropSetDyn _
         | SJsArraySet _ | SStoreBox _
         | SPushCatch _ | SPopCatch -> [])

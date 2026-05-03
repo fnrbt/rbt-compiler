@@ -275,7 +275,7 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     | SSet _ ->
         // Should not exist after SSA — SSet is converted to SLet during rename
         failwith "SSet should not exist after SSA construction"
-    | SAwait(r, p, ap) ->
+    | SAwait(r, p, ap, rejectedHandler) ->
         FrameState.set ap FrameAsyncPromise
         match FrameState.tryTakeAwaitSafepoint() with
         | Some sp ->
@@ -286,6 +286,8 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             FrameState.setAwaitControlStack r sp.ControlStack
         | None ->
             FrameState.set r (FrameEval 0)
+        rejectedHandler
+        |> Option.iter (fun handlerBlock -> FrameState.setAwaitRejectedContinuation r (contName handlerBlock))
         let k = callGen.Fresh("K_stmt")
         CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
     | SYield(r, v, genState) ->

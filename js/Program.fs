@@ -355,6 +355,7 @@ let run (code: string) : JsValue =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func = compileWithFunctions jit code
+    syncCoreGlobalsToGlobalThis ()
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
@@ -371,6 +372,7 @@ let runModule (entryPath: string) : JsValue =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func = Js.Compile.Compile.compileModuleFile jit entryPath
+    syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
@@ -381,6 +383,7 @@ let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsVa
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let func = Js.Compile.Compile.compileModuleGraph jit modules
+    syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
@@ -404,6 +407,7 @@ let runPageScript (code: string) : JsValue =
                 compiled
         else
             compilePageScript jit code
+    syncCoreGlobalsToGlobalThis ()
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] compile-done len=%d elapsed=%dms" code.Length ms

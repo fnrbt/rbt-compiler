@@ -218,6 +218,89 @@ let rewriteThrowsToOsrMarkers (throwMarkerBits: int64) (prog: Linearity.LProgram
         prog
 
 let propagateAlwaysThrowMarkerDirectCalls (throwMarkerBits: int64) (prog: Linearity.LProgram) =
+    let contBodies = System.Collections.Generic.Dictionary<string, Linearity.LExpr>()
+    let rec collectContBodies expr =
+        match expr with
+        | Linearity.LLetCont(name, _, _, contBody, body) ->
+            contBodies.[Js.IR.Ident.toLabel name] <- contBody
+            collectContBodies contBody
+            collectContBodies body
+        | Linearity.LLetVal(_, _, body)
+        | Linearity.LLetPrim(_, _, _, body)
+        | Linearity.LLetDup(_, _, _, body)
+        | Linearity.LDrop(_, body)
+        | Linearity.LLetLoad(_, _, _, body)
+        | Linearity.LStore(_, _, _, body)
+        | Linearity.LLetAllocBox(_, _, body)
+        | Linearity.LLetLoadBox(_, _, body)
+        | Linearity.LStoreBox(_, _, body)
+        | Linearity.LLetMakeClosure(_, _, _, body)
+        | Linearity.LLetEnvGet(_, _, _, body)
+        | Linearity.LLetJsPropGet(_, _, _, body)
+        | Linearity.LJsPropSet(_, _, _, body)
+        | Linearity.LLetJsPropGetDyn(_, _, _, body)
+        | Linearity.LJsPropSetDyn(_, _, _, body)
+        | Linearity.LLetJsArrayGet(_, _, _, body)
+        | Linearity.LJsArraySet(_, _, _, body)
+        | Linearity.LLetJsNewArray(_, _, body)
+        | Linearity.LLetJsNewObject(_, _, body)
+        | Linearity.LLetFuncAddr(_, _, body)
+        | Linearity.LLetICGet(_, _, _, _, body)
+        | Linearity.LLetAwait(_, _, _, _, body)
+        | Linearity.LCall(_, _, _, body)
+        | Linearity.LCallIndirect(_, _, _, body)
+        | Linearity.LClosureCall(_, _, _, body) -> collectContBodies body
+        | Linearity.LIf(_, t, e) -> collectContBodies t; collectContBodies e
+        | Linearity.LTry(body, catches, catchAll) ->
+            collectContBodies body
+            catches |> List.iter (fun (_, _, h) -> collectContBodies h)
+            catchAll |> Option.iter collectContBodies
+        | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> ()
+    for f in prog.Functions do collectContBodies f.Body
+    collectContBodies prog.Main
+
+    let rec continuationPathInvokesClosure seen expr =
+        match expr with
+        | Linearity.LClosureCall _ -> true
+        | Linearity.LAppCont(cont, _) ->
+            let label = Js.IR.Ident.toLabel cont
+            if Set.contains label seen then false
+            else
+                match contBodies.TryGetValue label with
+                | true, body -> continuationPathInvokesClosure (Set.add label seen) body
+                | _ -> false
+        | Linearity.LLetVal(_, _, body)
+        | Linearity.LLetPrim(_, _, _, body)
+        | Linearity.LLetDup(_, _, _, body)
+        | Linearity.LDrop(_, body)
+        | Linearity.LLetLoad(_, _, _, body)
+        | Linearity.LStore(_, _, _, body)
+        | Linearity.LLetAllocBox(_, _, body)
+        | Linearity.LLetLoadBox(_, _, body)
+        | Linearity.LStoreBox(_, _, body)
+        | Linearity.LLetMakeClosure(_, _, _, body)
+        | Linearity.LLetEnvGet(_, _, _, body)
+        | Linearity.LLetJsPropGet(_, _, _, body)
+        | Linearity.LJsPropSet(_, _, _, body)
+        | Linearity.LLetJsPropGetDyn(_, _, _, body)
+        | Linearity.LJsPropSetDyn(_, _, _, body)
+        | Linearity.LLetJsArrayGet(_, _, _, body)
+        | Linearity.LJsArraySet(_, _, _, body)
+        | Linearity.LLetJsNewArray(_, _, body)
+        | Linearity.LLetJsNewObject(_, _, body)
+        | Linearity.LLetFuncAddr(_, _, body)
+        | Linearity.LLetICGet(_, _, _, _, body)
+        | Linearity.LLetAwait(_, _, _, _, body)
+        | Linearity.LCall(_, _, _, body)
+        | Linearity.LCallIndirect(_, _, _, body) -> continuationPathInvokesClosure seen body
+        | Linearity.LLetCont(_, _, _, contBody, body) -> continuationPathInvokesClosure seen contBody || continuationPathInvokesClosure seen body
+        | Linearity.LIf(_, t, e) -> continuationPathInvokesClosure seen t || continuationPathInvokesClosure seen e
+        | Linearity.LTry(body, catches, catchAll) ->
+            continuationPathInvokesClosure seen body
+            || (catches |> List.exists (fun (_, _, h) -> continuationPathInvokesClosure seen h))
+            || (catchAll |> Option.exists (continuationPathInvokesClosure seen))
+        | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
+
     let rec alwaysThrowMarker = function
         | Linearity.LLetJsNewArray(arr, [Linearity.LConst marker; _], Linearity.LHalt(Linearity.LVar result)) when marker = throwMarkerBits && arr = result -> true
         | Linearity.LLetVal(_, _, body)
@@ -257,7 +340,7 @@ let propagateAlwaysThrowMarkerDirectCalls (throwMarkerBits: int64) (prog: Linear
         |> Set.ofList
     mapProgram
         (function
-        | Linearity.LCall(v, f, args, _body) when Set.contains (Js.IR.Ident.toLabel f) throwFns ->
+        | Linearity.LCall(v, f, args, body) when Set.contains (Js.IR.Ident.toLabel f) throwFns && not (continuationPathInvokesClosure Set.empty body) ->
             Some(Linearity.LCall(v, f, args, Linearity.LHalt(Linearity.LVar v)))
         | _ -> None)
         prog

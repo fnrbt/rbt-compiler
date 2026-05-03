@@ -69,7 +69,7 @@ type Stmt =
     | SClosureCall of Var * Atom * Atom list
     | SBuiltin of Var * string * Atom list
     | SIntrinsic of Var * Intrinsic * Atom list
-    | SAwait of Var * Atom * Ident
+    | SAwait of Var * Atom * Ident * BlockId option
     | SYield of Var * Atom * Ident   // resultVar, yieldedValue, genStateVar
     // Runtime catch frame push/pop (for cross-function throws like IC TypeError)
     | SPushCatch of handlerBlock: BlockId
@@ -163,7 +163,9 @@ let prettyStmt (s: Stmt) : string =
     | SClosureCall(r, clo, args) -> sprintf "let %s = closure_call(%s)(%s)" (Ident.toLabel r) (prettyAtom clo) (atoms args)
     | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" (Ident.toLabel r) name (atoms args)
     | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" (Ident.toLabel r) intr (atoms args)
-    | SAwait(r, p, ap) -> sprintf "let %s = await(%s, %s)" (Ident.toLabel r) (prettyAtom p) (Ident.toLabel ap)
+    | SAwait(r, p, ap, rejectedHandler) ->
+        let rejectedStr = rejectedHandler |> Option.map (sprintf ", rejected=B%d") |> Option.defaultValue ""
+        sprintf "let %s = await(%s, %s%s)" (Ident.toLabel r) (prettyAtom p) (Ident.toLabel ap) rejectedStr
     | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" (Ident.toLabel r) (prettyAtom v) (Ident.toLabel gs)
     | SPushCatch(hb) -> sprintf "push_catch(B%d)" hb
     | SPopCatch -> "pop_catch"

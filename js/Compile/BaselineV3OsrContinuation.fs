@@ -67,6 +67,20 @@ let tryCompileRealAwaitContinuation
 
         let cpsProg = env.CompileModuleToCps hlProg
         let linearProg = Linearity.linearizeProgram cpsProg
+        match Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_DUMP_SOURCE_LINEARITY") with
+        | null | "" -> ()
+        | path ->
+            try
+                let text =
+                    [ yield "=== Functions ==="
+                      for f in linearProg.Functions do
+                          yield sprintf "--- %s ---" (Js.IR.Ident.toLabel f.Name)
+                          yield Linearity.prettyExpr "" f.Body
+                      yield "=== Main ==="
+                      yield Linearity.prettyExpr "" linearProg.Main ]
+                    |> String.concat "\n"
+                IO.File.WriteAllText(path, text)
+            with ex -> eprintfn "[blv3-osr-source-dump-linearity] failed: %s" ex.Message
         let awaitInfos = Linearity.collectAwaitResumeInfos linearProg
         let selected, matchingAwaitInfos = Js.Compile.BaselineV3OsrDescriptors.trySelectAwaitResumeInfo fnInfo.Name pointInfo awaitInfos
         if selected.IsNone && Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
@@ -81,53 +95,59 @@ let tryCompileRealAwaitContinuation
                     eprintfn "[blv3-osr-real-compile] disabled throw-completion OSR fn=%s point=%d completion={%s}" fnInfo.Name pointInfo.Id (Js.Compile.BaselineV3OsrCompletion.formatCompletionState completionState)
                 Some emptyCompiledContinuation
             | _ ->
-            let osrShape = Js.Compile.BaselineV3OsrContinuationShape.buildAwaitResumeProgram env.ThrowCompletionMarker linearProg info
-            let capturePlan = Js.Compile.BaselineV3OsrCapturePlan.build fnInfo.Name pointInfo resumeMode osrShape.Program info osrShape.SelectedCaptureInfo jsResultEvents
-            let selectedCaptureAtoms = capturePlan.SelectedCaptureAtoms
-            let closurePlans = capturePlan.ClosurePlans
-            let originalEnvCaptures = capturePlan.OriginalEnvCaptures
-            let neededFunctionLabels = Set.add osrShape.WrapperLabel capturePlan.NeededFunctionLabels
+                let completionState = Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack
+                let useRejectedControlEntry =
+                    resumeMode = RejectedAwaitResume
+                    && info.RejectedContName.IsSome
+                    && completionState.Kind.IsNone
+                let osrShape = Js.Compile.BaselineV3OsrContinuationShape.buildAwaitResumeProgram env.ThrowCompletionMarker useRejectedControlEntry linearProg info
+                let capturePlan = Js.Compile.BaselineV3OsrCapturePlan.build fnInfo.Name pointInfo resumeMode osrShape.Program info osrShape.SelectedCaptureInfo jsResultEvents
+                let selectedCaptureAtoms = capturePlan.SelectedCaptureAtoms
+                let closurePlans = capturePlan.ClosurePlans
+                let originalEnvCaptures = capturePlan.OriginalEnvCaptures
+                let neededFunctionLabels = Set.add osrShape.WrapperLabel capturePlan.NeededFunctionLabels
 
-            if Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                eprintfn "[blv3-osr-stack-map] fn=%s point=%d captures=[%s] closures={%s}" fnInfo.Name pointInfo.Id capturePlan.CaptureOriginSummary capturePlan.ClosurePlanSummary
-            let unmappableCaptures = capturePlan.UnmappableCaptures
-            if not unmappableCaptures.IsEmpty then
                 if Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-                    eprintfn "[blv3-osr-real-compile] unsupported captures fn=%s point=%d [%s] details=[%s]" fnInfo.Name pointInfo.Id (String.concat "," unmappableCaptures) capturePlan.CaptureDetails
-                Some emptyCompiledContinuation
-            else
+                    eprintfn "[blv3-osr-stack-map] fn=%s point=%d captures=[%s] closures={%s}" fnInfo.Name pointInfo.Id capturePlan.CaptureOriginSummary capturePlan.ClosurePlanSummary
+                let unmappableCaptures = capturePlan.UnmappableCaptures
+                if not unmappableCaptures.IsEmpty then
+                    if Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
+                        eprintfn "[blv3-osr-real-compile] unsupported captures fn=%s point=%d [%s] details=[%s]" fnInfo.Name pointInfo.Id (String.concat "," unmappableCaptures) capturePlan.CaptureDetails
+                    Some emptyCompiledContinuation
+                else
 
-            match Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_DUMP_REAL_LINEARITY") with
-            | null | "" -> ()
-            | path ->
-                try Js.Compile.BaselineV3OsrContinuationShape.dumpLinearityIfRequested path osrShape info
-                with ex -> eprintfn "[blv3-osr-real-dump-linearity] failed: %s" ex.Message
+                match Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_DUMP_REAL_LINEARITY") with
+                | null | "" -> ()
+                | path ->
+                    try Js.Compile.BaselineV3OsrContinuationShape.dumpLinearityIfRequested path osrShape info
+                    with ex -> eprintfn "[blv3-osr-real-dump-linearity] failed: %s" ex.Message
 
-            let dumpLowPath =
-                match Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_DUMP_REAL_LOWIR") with
-                | null | "" -> None
-                | path -> Some path
-            let compiledOsr =
-                Js.Compile.BaselineV3OsrCodegen.compileAwaitResumeProgram
-                    jit.WriteCode
-                    env.PatchFuncTable
-                    (env.BuiltinRegistry())
-                    dumpLowPath
-                    neededFunctionLabels
-                    osrShape.ContLabel
-                    osrShape.WrapperLabel
-                    osrShape.Program
-            if compiledOsr.ContAddress = 0L || compiledOsr.WrapperAddress = 0L then None else
-            Some {
-                Address = compiledOsr.WrapperAddress
-                RealAwaitResume = true
-                CaptureLabels = capturePlan.SelectedCaptureLabels
-                CaptureAtoms = selectedCaptureAtoms
-                InnerContinuationAddress = Some compiledOsr.ContAddress
-                ContinuationClosures = closurePlans
-                FunctionTableIndices = compiledOsr.FunctionTableIndices
-                OriginalEnvCaptures = originalEnvCaptures
-            }
+                let dumpLowPath =
+                    match Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_DUMP_REAL_LOWIR") with
+                    | null | "" -> None
+                    | path -> Some path
+                let compiledOsr =
+                    Js.Compile.BaselineV3OsrCodegen.compileAwaitResumeProgram
+                        jit.WriteCode
+                        env.PatchFuncTable
+                        (env.BuiltinRegistry())
+                        dumpLowPath
+                        neededFunctionLabels
+                        osrShape.ContLabel
+                        osrShape.WrapperLabel
+                        osrShape.Program
+                if compiledOsr.ContAddress = 0L || compiledOsr.WrapperAddress = 0L then None else
+                Some {
+                    Address = compiledOsr.WrapperAddress
+                    RealAwaitResume = true
+                    RejectedControlEntry = useRejectedControlEntry
+                    CaptureLabels = capturePlan.SelectedCaptureLabels
+                    CaptureAtoms = selectedCaptureAtoms
+                    InnerContinuationAddress = Some compiledOsr.ContAddress
+                    ContinuationClosures = closurePlans
+                    FunctionTableIndices = compiledOsr.FunctionTableIndices
+                    OriginalEnvCaptures = originalEnvCaptures
+                }
     with ex ->
         if Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
             eprintfn "[blv3-osr-real-compile] ERROR fn=%s: %s" fnInfo.Name ex.Message

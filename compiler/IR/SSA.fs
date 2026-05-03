@@ -68,7 +68,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                     | SSet(v, _) -> [(v, [bid])]
                     | SCall(r, _, _) | SCallIndirect(r, _, _)
                     | SClosureCall(r, _, _) | SBuiltin(r, _, _)
-                    | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [(r, [bid])]
+                    | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [(r, [bid])]
                     | _ -> []))
         (paramDefs @ blockDefs)
         |> List.groupBy fst
@@ -212,12 +212,12 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SIntrinsic(n, intr, args'), [n]
-        | SAwait(r, p, ap) ->
+        | SAwait(r, p, ap, rejectedHandler) ->
             let p' = renameAtom p
             let ap' = currentName ap
             let n = freshSSA r
             pushVar r n
-            SAwait(n, p', ap'), [n]
+            SAwait(n, p', ap', rejectedHandler), [n]
         | SYield(r, v, gs) ->
             let v' = renameAtom v
             let gs' = currentName gs
@@ -269,7 +269,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             | SSet(v, _) -> [v]
             | SCall(r, _, _) | SCallIndirect(r, _, _)
             | SClosureCall(r, _, _) | SBuiltin(r, _, _)
-            | SIntrinsic(r, _, _) | SAwait(r, _, _) | SYield(r, _, _) -> [r]
+            | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [r]
             | _ -> [])
         for v in stmtDefs do
             trackPush v

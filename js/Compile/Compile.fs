@@ -29,6 +29,8 @@ open Js.Asm.X64Codec
 open Js.IR.Ident
 module Id = Js.IR.Ident
 
+let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int * BaselineV3OsrResumeMode, BaselineV3OsrCompiledContinuation>()
+
 // ============================================================================
 // Baseline JIT Mode Flag
 // ============================================================================
@@ -488,16 +490,18 @@ let private dumpLinearityAwaitResumeMap (phase: string) (linearProg: Linearity.L
             let fmtOrigin = Js.Compile.JsIRFrameState.formatOrigin
             let fmtOrigins xs = xs |> List.map fmtOrigin |> String.concat ","
             let fmtOriginOpt = function Some o -> fmtOrigin o | None -> "-"
-            sprintf "phase=%s enclosing=%s cont=%s params=[%s] result=%s promise=%s pendingOrigin=%s resumeOrigin=%s controlOrigins=[%s] asyncPromise=%s resumeCont=%s env=%b envBindings=[%s] captures=[%s] captureOrigins=[%s] free=[%s] resumeFree=[%s]"
+            sprintf "phase=%s enclosing=%s cont=%s params=[%s] result=%s resultUsed=%b promise=%s pendingOrigin=%s resumeOrigin=%s controlOrigins=[%s] rejectedCont=%s asyncPromise=%s resumeCont=%s env=%b envBindings=[%s] captures=[%s] captureOrigins=[%s] free=[%s] resumeFree=[%s]"
                 phase
                 (fmtOpt info.EnclosingFunction)
                 (Id.toLabel info.ContName)
                 (fmtList info.ContParams)
                 (fmtOpt info.AwaitResultVar)
+                info.AwaitResultUsed
                 (fmtOpt info.AwaitPromiseVar)
                 (fmtOriginOpt info.AwaitPendingOrigin)
                 (fmtOriginOpt info.AwaitResumeOrigin)
                 (fmtOrigins info.AwaitControlStack)
+                (fmtOpt info.RejectedContName)
                 (fmtOpt info.AsyncPromise)
                 (fmtOpt info.ResumeCont)
                 info.HasEnvParam
@@ -5745,6 +5749,7 @@ let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: Ji
     savedDeferredCfgFtIndices.Clear()
     savedDeferredBaselineFunctionsByName.Clear()
     savedDeferredBaselineFunctionsByFtIdx.Clear()
+    osrContinuationCache.Clear()
     deferredFunctionNames.Clear()
     lazyStubAddrByFtIdx.Clear()
     lazyCallCount <- 0
@@ -6507,7 +6512,6 @@ let mutable private baselineV3NotifyRejectedPromiseRef : (int64 -> int64 -> bool
 let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
 let private baselineV3OsrThrowCompletionMarker = -424242
 
-let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int * BaselineV3OsrResumeMode, BaselineV3OsrCompiledContinuation>()
 let mutable private osrEnterCount = 0L
 
 let private baselineV3OsrInvokeScaffoldEnabled () =
@@ -6586,7 +6590,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let awaitedBitsForResume = Js.Compile.BaselineV3OsrRuntime.snapshotAwaitedBits snapshotBits
     let awaitedStateForResume = baselineV3PromiseStateRef awaitedBitsForResume
     let resumeMode =
-        if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected && isCompletionOsrPoint then RejectedAwaitResume
+        if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected && pointInfoOpt.IsSome then RejectedAwaitResume
         else FulfilledAwaitResume
     let continuationPlan =
         if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation resumeMode ftIdx pointId
@@ -6612,7 +6616,25 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         || (baselineV3OsrPromiseResumeScaffoldEnabled()
             && awaitedStateForResume <> int64 Js.Runtime.Promise.StatePending
             && (awaitedStateForResume <> int64 Js.Runtime.Promise.StateRejected
-                || (continuationPlan.RealAwaitResume && isCompletionOsrPoint)))
+                || (continuationPlan.RealAwaitResume
+                    && (isCompletionOsrPoint
+                        || (resumeMode = RejectedAwaitResume
+                            && continuationPlan.RejectedControlEntry)))))
+    let suppressOuterChildren =
+        shouldInvokeContinuation
+        && resumeMode = RejectedAwaitResume
+        && not isCompletionOsrPoint
+        && continuationPlan.RejectedControlEntry
+    let suppressedOuterChildren =
+        if suppressOuterChildren then
+            let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
+            match Js.Compile.BaselineV3OsrPromise.tryPromisePtr outerPromiseBits with
+            | Some ptr ->
+                let children = int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                Marshal.WriteInt32(ptr + 20n, int32 Js.Value.Tagged.jsUndefined)
+                Some(ptr, children)
+            | None -> None
+        else None
     let resultBits =
         if shouldInvokeContinuation && continuationAddr <> 0L then
             match tierUpJit, invokeFnApplyManagedRef, invokeClosureCallManaged0Ref, invokeClosureCallManaged1Ref with
@@ -6670,6 +6692,8 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
             Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
         else resultBits
     let resultBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue resultBits
+    suppressedOuterChildren
+    |> Option.iter (fun (ptr, children) -> Marshal.WriteInt32(ptr + 20n, int32 children))
     let tryOsrPromiseStateValue bits =
         Js.Compile.BaselineV3OsrCompletion.tryReadPromiseStateValue bits
     let tryOsrThrowCompletion bits =
@@ -6678,7 +6702,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         try
             let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
             if awaitedStateForResume = int64 Js.Runtime.Promise.StateRejected
-               && not (continuationPlan.RealAwaitResume && isCompletionOsrPoint && resultBits <> snapshotBits) then
+               && not (continuationPlan.RealAwaitResume && (isCompletionOsrPoint || resumeMode = RejectedAwaitResume) && resultBits <> snapshotBits) then
                 let reasonBits = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBitsForResume awaitedBitsForResume
                 let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                 if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
@@ -6689,6 +6713,17 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                     let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
                     if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
                         eprintfn "[blv3-osr-outer-throw] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
+                | None when resumeMode = RejectedAwaitResume
+                            && not isCompletionOsrPoint
+                            && resultBits = int64 Js.Value.Tagged.jsUndefined
+                            && continuationPlan.RejectedControlEntry ->
+                    let reasonBits = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBitsForResume awaitedBitsForResume
+                    match Js.Compile.BaselineV3OsrPromise.tryPromisePtr outerPromiseBits with
+                    | Some ptr -> Marshal.WriteInt32(ptr + 8n, int32 (Js.Value.Tagged.mkSmi Js.Runtime.Promise.StatePending))
+                    | None -> ()
+                    let ok = baselineV3RejectRawPromiseRef outerPromiseBits reasonBits
+                    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
+                        eprintfn "[blv3-osr-outer-rejected-resume-preserve] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" pointId ftIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
                 | None when resultBits = outerPromiseBits && continuationPlan.RealAwaitResume ->
                     match tryOsrPromiseStateValue resultBits with
                     | Some(state, value) when state = Js.Runtime.Promise.StateResolved ->

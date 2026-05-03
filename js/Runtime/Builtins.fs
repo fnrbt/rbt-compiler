@@ -4323,6 +4323,55 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (obj: int64) ->
+            let isSymbolName (nameStr: int32) =
+                let nameBits = int64 nameStr
+                if (nameBits &&& 7L) <> 0L || nameBits = 0L then
+                    false
+                else
+                    let s = Str.open_ nameStr
+                    let slen = Str.length s
+                    let isWellKnownSymbolKey =
+                        slen = 3L &&
+                        Str.get s 0L = 0x40L &&
+                        Str.get s 1L = 0x40L &&
+                        Str.get s 2L >= 0x31L &&
+                        Str.get s 2L <= 0x34L
+                    let mutable isInternalSymbolKey =
+                        slen > 3L &&
+                        Str.get s 0L = 0x40L &&
+                        Str.get s 1L = 0x40L &&
+                        Str.get s 2L = 0x73L
+                    let mutable symOffset = 0L
+                    let mutable i = 3L
+                    while isInternalSymbolKey && i < slen do
+                        let ch = Str.get s i
+                        if ch < 0x30L || ch > 0x39L then isInternalSymbolKey <- false
+                        else
+                            let digit = ch - 0x30L
+                            if symOffset > (9223372036854775807L - digit) / 10L then isInternalSymbolKey <- false
+                            else symOffset <- symOffset * 10L + digit
+                        i <- i + 1L
+                    if isInternalSymbolKey then
+                        if symOffset = 0L || (symOffset &&& 7L) <> 0L then
+                            isInternalSymbolKey <- false
+                        else
+                            let heapBase = QMarkers.heapBase()
+                            let allocPtr = load64i(ctxAddr + 0L)
+                            let mutable symAbs = symOffset + heapBase
+                            if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                isInternalSymbolKey <- false
+                            else
+                                let mutable symTag = load8i symAbs
+                                while isInternalSymbolKey && symTag = 7L do
+                                    symOffset <- int64 (load32i(symAbs + 4L))
+                                    symAbs <- symOffset + heapBase
+                                    if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                        isInternalSymbolKey <- false
+                                    else
+                                        symTag <- load8i symAbs
+                                if isInternalSymbolKey && symTag <> 5L then isInternalSymbolKey <- false
+                    isWellKnownSymbolKey || isInternalSymbolKey
+
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 let mutable absPtr = obj + QMarkers.heapBase()
@@ -4372,17 +4421,9 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                                 if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
                                 else 7L
                             let hasAccessor0 = (effFlags0 &&& 0x18L) <> 0L
-                            let ns0 = int64 (load32i(pd0 + descNameStrOffset))
-                            if (slotVal0 <> 7L || hasAccessor0) && (ns0 &&& 7L) = 0L && ns0 <> 0L then
-                                let s0 = Str.open_ (int32 ns0)
-                                let isWellKnownSymbolKey =
-                                    Str.length s0 = 3L &&
-                                    Str.get s0 0L = 0x40L &&
-                                    Str.get s0 1L = 0x40L &&
-                                    Str.get s0 2L >= 0x31L &&
-                                    Str.get s0 2L <= 0x34L
-                                if not isWellKnownSymbolKey then
-                                    keyCount <- keyCount + 1L
+                            let ns0 = load32i(pd0 + descNameStrOffset)
+                            if (slotVal0 <> 7L || hasAccessor0) && not (isSymbolName ns0) then
+                                keyCount <- keyCount + 1L
                             j0 <- j0 + 1L
                             i0 <- i0 + 1L
                         let arr = Arr.create keyCount
@@ -4406,18 +4447,9 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                                 else 7L
                             let hasAccessor = (effFlags &&& 0x18L) <> 0L
                             let nameStr = load32i(pd + descNameStrOffset)
-                            let nameBits = int64 nameStr
-                            if (slotVal <> 7L || hasAccessor) && (nameBits &&& 7L) = 0L && nameBits <> 0L then
-                                let s = Str.open_ nameStr
-                                let isWellKnownSymbolKey =
-                                    Str.length s = 3L &&
-                                    Str.get s 0L = 0x40L &&
-                                    Str.get s 1L = 0x40L &&
-                                    Str.get s 2L >= 0x31L &&
-                                    Str.get s 2L <= 0x34L
-                                if not isWellKnownSymbolKey then
-                                    Arr.set arr ki nameStr
-                                    ki <- ki + 1L
+                            if (slotVal <> 7L || hasAccessor) && not (isSymbolName nameStr) then
+                                Arr.set arr ki nameStr
+                                ki <- ki + 1L
                             j <- j + 1L
                             i <- i + 1L
                         Arr.setLength arr keyCount
@@ -4482,11 +4514,48 @@ let createObjSymbolKeysBuiltin (ctxAddr: int64) : Builtin =
                         true
                     elif heapTag = 1L then
                         let s = Str.open_ (int32 nameBits)
-                        Str.length s = 3L &&
-                        Str.get s 0L = 0x40L &&
-                        Str.get s 1L = 0x40L &&
-                        Str.get s 2L >= 0x31L &&
-                        Str.get s 2L <= 0x34L
+                        let slen = Str.length s
+                        let isWellKnownSymbolKey =
+                            slen = 3L &&
+                            Str.get s 0L = 0x40L &&
+                            Str.get s 1L = 0x40L &&
+                            Str.get s 2L >= 0x31L &&
+                            Str.get s 2L <= 0x34L
+                        let mutable isInternalSymbolKey =
+                            slen > 3L &&
+                            Str.get s 0L = 0x40L &&
+                            Str.get s 1L = 0x40L &&
+                            Str.get s 2L = 0x73L
+                        let mutable symOffset = 0L
+                        let mutable i = 3L
+                        while isInternalSymbolKey && i < slen do
+                            let ch = Str.get s i
+                            if ch < 0x30L || ch > 0x39L then isInternalSymbolKey <- false
+                            else
+                                let digit = ch - 0x30L
+                                if symOffset > (9223372036854775807L - digit) / 10L then isInternalSymbolKey <- false
+                                else symOffset <- symOffset * 10L + digit
+                            i <- i + 1L
+                        if isInternalSymbolKey then
+                            if symOffset = 0L || (symOffset &&& 7L) <> 0L then
+                                isInternalSymbolKey <- false
+                            else
+                                let heapBase = QMarkers.heapBase()
+                                let allocPtr = load64i(ctxAddr + 0L)
+                                let mutable symAbs = symOffset + heapBase
+                                if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                    isInternalSymbolKey <- false
+                                else
+                                    let mutable symTag = load8i symAbs
+                                    while isInternalSymbolKey && symTag = 7L do
+                                        symOffset <- int64 (load32i(symAbs + 4L))
+                                        symAbs <- symOffset + heapBase
+                                        if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                            isInternalSymbolKey <- false
+                                        else
+                                            symTag <- load8i symAbs
+                                    if isInternalSymbolKey && symTag <> 5L then isInternalSymbolKey <- false
+                        isWellKnownSymbolKey || isInternalSymbolKey
                     else
                         false
 
@@ -5836,11 +5905,48 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                     true
                 elif heapTag = 1L then
                     let s = Str.open_ (int32 nameBits)
-                    Str.length s = 3L &&
-                    Str.get s 0L = 0x40L &&
-                    Str.get s 1L = 0x40L &&
-                    Str.get s 2L >= 0x31L &&
-                    Str.get s 2L <= 0x34L
+                    let slen = Str.length s
+                    let isWellKnownSymbolKey =
+                        slen = 3L &&
+                        Str.get s 0L = 0x40L &&
+                        Str.get s 1L = 0x40L &&
+                        Str.get s 2L >= 0x31L &&
+                        Str.get s 2L <= 0x34L
+                    let mutable isInternalSymbolKey =
+                        slen > 3L &&
+                        Str.get s 0L = 0x40L &&
+                        Str.get s 1L = 0x40L &&
+                        Str.get s 2L = 0x73L
+                    let mutable symOffset = 0L
+                    let mutable i = 3L
+                    while isInternalSymbolKey && i < slen do
+                        let ch = Str.get s i
+                        if ch < 0x30L || ch > 0x39L then isInternalSymbolKey <- false
+                        else
+                            let digit = ch - 0x30L
+                            if symOffset > (9223372036854775807L - digit) / 10L then isInternalSymbolKey <- false
+                            else symOffset <- symOffset * 10L + digit
+                        i <- i + 1L
+                    if isInternalSymbolKey then
+                        if symOffset = 0L || (symOffset &&& 7L) <> 0L then
+                            isInternalSymbolKey <- false
+                        else
+                            let heapBase = QMarkers.heapBase()
+                            let allocPtr = load64i(ctxAddr + 0L)
+                            let mutable symAbs = symOffset + heapBase
+                            if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                isInternalSymbolKey <- false
+                            else
+                                let mutable symTag = load8i symAbs
+                                while isInternalSymbolKey && symTag = 7L do
+                                    symOffset <- int64 (load32i(symAbs + 4L))
+                                    symAbs <- symOffset + heapBase
+                                    if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                        isInternalSymbolKey <- false
+                                    else
+                                        symTag <- load8i symAbs
+                                if isInternalSymbolKey && symTag <> 5L then isInternalSymbolKey <- false
+                    isWellKnownSymbolKey || isInternalSymbolKey
                 else
                     false
 
@@ -6440,11 +6546,48 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                         true
                     elif heapTag = 1L then
                         let s = Str.open_ (int32 nameBits)
-                        Str.length s = 3L &&
-                        Str.get s 0L = 0x40L &&
-                        Str.get s 1L = 0x40L &&
-                        Str.get s 2L >= 0x31L &&
-                        Str.get s 2L <= 0x34L
+                        let slen = Str.length s
+                        let isWellKnownSymbolKey =
+                            slen = 3L &&
+                            Str.get s 0L = 0x40L &&
+                            Str.get s 1L = 0x40L &&
+                            Str.get s 2L >= 0x31L &&
+                            Str.get s 2L <= 0x34L
+                        let mutable isInternalSymbolKey =
+                            slen > 3L &&
+                            Str.get s 0L = 0x40L &&
+                            Str.get s 1L = 0x40L &&
+                            Str.get s 2L = 0x73L
+                        let mutable symOffset = 0L
+                        let mutable i = 3L
+                        while isInternalSymbolKey && i < slen do
+                            let ch = Str.get s i
+                            if ch < 0x30L || ch > 0x39L then isInternalSymbolKey <- false
+                            else
+                                let digit = ch - 0x30L
+                                if symOffset > (9223372036854775807L - digit) / 10L then isInternalSymbolKey <- false
+                                else symOffset <- symOffset * 10L + digit
+                            i <- i + 1L
+                        if isInternalSymbolKey then
+                            if symOffset = 0L || (symOffset &&& 7L) <> 0L then
+                                isInternalSymbolKey <- false
+                            else
+                                let heapBase = QMarkers.heapBase()
+                                let allocPtr = load64i(ctxAddr + 0L)
+                                let mutable symAbs = symOffset + heapBase
+                                if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                    isInternalSymbolKey <- false
+                                else
+                                    let mutable symTag = load8i symAbs
+                                    while isInternalSymbolKey && symTag = 7L do
+                                        symOffset <- int64 (load32i(symAbs + 4L))
+                                        symAbs <- symOffset + heapBase
+                                        if symAbs < heapBase || symAbs + 8L > allocPtr then
+                                            isInternalSymbolKey <- false
+                                        else
+                                            symTag <- load8i symAbs
+                                    if isInternalSymbolKey && symTag <> 5L then isInternalSymbolKey <- false
+                        isWellKnownSymbolKey || isInternalSymbolKey
                     else
                         false
 

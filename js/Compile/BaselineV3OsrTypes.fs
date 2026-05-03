@@ -49,6 +49,7 @@ let rec formatOsrCaptureAtom = function
 type BaselineV3OsrCompiledContinuation = {
     Address: int64
     RealAwaitResume: bool
+    RejectedControlEntry: bool
     CaptureLabels: string list
     CaptureAtoms: BaselineV3OsrCaptureAtom list
     InnerContinuationAddress: int64 option
@@ -60,6 +61,7 @@ type BaselineV3OsrCompiledContinuation = {
 let emptyCompiledContinuation = {
     Address = 0L
     RealAwaitResume = false
+    RejectedControlEntry = false
     CaptureLabels = []
     CaptureAtoms = []
     InnerContinuationAddress = None

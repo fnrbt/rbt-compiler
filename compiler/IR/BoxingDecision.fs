@@ -46,7 +46,7 @@ let stmtReads (s: Stmt) : Set<Var> =
     | SClosureCall(_, clo, args) -> Set.union (atomReads clo) (args |> List.map atomReads |> Set.unionMany)
     | SBuiltin(_, _, args) -> args |> List.map atomReads |> Set.unionMany
     | SIntrinsic(_, _, args) -> args |> List.map atomReads |> Set.unionMany
-    | SAwait(_, p, _) -> atomReads p
+    | SAwait(_, p, _, _) -> atomReads p
     | SYield(_, v, _) -> atomReads v
     | SPushCatch _ | SPopCatch -> Set.empty
 

@@ -14,10 +14,11 @@ type AwaitResumeProgramShape = {
 
 module Rewrite = Js.Compile.BaselineV3OsrLinearityRewrite
 
-let buildAwaitResumeProgram (throwCompletionMarker: int) (linearProg: Linearity.LProgram) (info: Linearity.AwaitResumeInfo) =
+let buildAwaitResumeProgram (throwCompletionMarker: int) (useRejectedControlEntry: bool) (linearProg: Linearity.LProgram) (info: Linearity.AwaitResumeInfo) =
     let osrResumeParam = Id.gen "osrAwaited"
     let osrThrowMarkerBits = int64 (Js.Value.Tagged.mkSmi throwCompletionMarker)
-    let osrLinearProg0 = Linearity.makeAwaitResumeOsrProgram info.ContName osrResumeParam osrThrowMarkerBits linearProg
+    let rejectedContName = if useRejectedControlEntry then info.RejectedContName else None
+    let osrLinearProg0 = Linearity.makeAwaitResumeOsrProgram info.ContName osrResumeParam osrThrowMarkerBits rejectedContName linearProg
     let osrLinearProg0 = Rewrite.rewriteThrowsToOsrMarkers osrThrowMarkerBits osrLinearProg0
     let osrLinearProg0 = Rewrite.propagateAlwaysThrowMarkerDirectCalls osrThrowMarkerBits osrLinearProg0
     let osrLinearProg0 =
