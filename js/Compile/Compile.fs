@@ -6685,9 +6685,11 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let continuationAddr = continuationPlan.Address
     let resumeQueued =
         baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx awaitedOutcome awaitedBitsForResume continuationAddr
+    let promiseResumeEnabled = baselineV3OsrPromiseResumeScaffoldEnabled()
     let shouldInvokeContinuation =
-        baselineV3OsrInvokeScaffoldEnabled()
-        || (baselineV3OsrPromiseResumeScaffoldEnabled()
+        (baselineV3OsrInvokeScaffoldEnabled()
+         && not (promiseResumeEnabled && isPendingAwaitOutcome awaitedOutcome))
+        || (promiseResumeEnabled
             && not (isPendingAwaitOutcome awaitedOutcome)
             && (not (isRejectedAwaitOutcome awaitedOutcome)
                 || canHandleRejectedAwaitOutcome completionKind continuationPlan))
@@ -6703,7 +6705,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let resultBits =
         baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation
     let resultBits =
-        if baselineV3OsrPromiseResumeScaffoldEnabled() && isPendingAwaitOutcome awaitedOutcome then
+        if promiseResumeEnabled && isPendingAwaitOutcome awaitedOutcome then
             Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
         else resultBits
     let resultBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue resultBits
@@ -6714,7 +6716,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
         CompletionKind = completionKind
         IsThrowCompletionOsrPoint = isThrowCompletionOsrPoint
         ContinuationPlan = continuationPlan
-        PromiseResumeEnabled = baselineV3OsrPromiseResumeScaffoldEnabled()
+        PromiseResumeEnabled = promiseResumeEnabled
         ThrowCompletionMarker = baselineV3OsrThrowCompletionMarker
         ResolveRawPromise = baselineV3ResolveRawPromiseRef
         RejectRawPromise = baselineV3RejectRawPromiseRef
