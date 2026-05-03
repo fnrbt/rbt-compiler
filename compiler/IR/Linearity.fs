@@ -710,7 +710,11 @@ let private substituteContParams (resumeValueParam: Ident) target expr =
         | LLetVal(v, x, body) -> LLetVal(v, substValue subst x, substExpr (Map.remove v subst) body)
         | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
         | LLetDup(a, b, x, body) -> LLetDup(a, b, substValue subst x, substExpr (subst |> Map.remove a |> Map.remove b) body)
-        | LDrop(v, body) -> LDrop(v, substExpr subst body)
+        | LDrop(v, body) ->
+            match Map.tryFind v subst with
+            | Some (LVar replacement) -> LDrop(replacement, substExpr subst body)
+            | Some (LConst _) -> substExpr subst body
+            | None -> LDrop(v, substExpr subst body)
         | LLetLoad(v, w, p, body) -> LLetLoad(v, w, substValue subst p, substExpr (Map.remove v subst) body)
         | LStore(w, p, v, body) -> LStore(w, substValue subst p, substValue subst v, substExpr subst body)
         | LLetAllocBox(v, init, body) -> LLetAllocBox(v, substValue subst init, substExpr (Map.remove v subst) body)
