@@ -6582,8 +6582,11 @@ let private baselineV3AwaitOutcomeFromPromise hasPointInfo awaitedBits =
         if awaitedState = int64 Js.Runtime.Promise.StateRejected && hasPointInfo then OsrAwaitRejected awaitedValue
         else OsrAwaitFulfilled awaitedValue
 
+let private baselineV3ShouldSuspendForPendingAwait promiseResumeEnabled awaitedOutcome =
+    promiseResumeEnabled && isPendingAwaitOutcome awaitedOutcome
+
 let private baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx awaitedOutcome awaitedBitsForResume continuationAddr =
-    if baselineV3OsrPromiseResumeScaffoldEnabled() && continuationAddr <> 0L && isPendingAwaitOutcome awaitedOutcome then
+    if baselineV3ShouldSuspendForPendingAwait (baselineV3OsrPromiseResumeScaffoldEnabled()) awaitedOutcome && continuationAddr <> 0L then
         match baselineV3OsrMicrotaskFuncIdx with
         | Some contIdx ->
             try
@@ -6600,7 +6603,7 @@ let private baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx awai
 
 let private baselineV3ShouldInvokeOsrContinuation promiseResumeEnabled awaitedOutcome completionKind continuationPlan =
     (baselineV3OsrInvokeScaffoldEnabled()
-     && not (promiseResumeEnabled && isPendingAwaitOutcome awaitedOutcome))
+     && not (baselineV3ShouldSuspendForPendingAwait promiseResumeEnabled awaitedOutcome))
     || (promiseResumeEnabled
         && not (isPendingAwaitOutcome awaitedOutcome)
         && (not (isRejectedAwaitOutcome awaitedOutcome)
@@ -6724,7 +6727,7 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
     let resultBits =
         baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation
     let resultBits =
-        if promiseResumeEnabled && isPendingAwaitOutcome awaitedOutcome then
+        if baselineV3ShouldSuspendForPendingAwait promiseResumeEnabled awaitedOutcome then
             Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
         else resultBits
     let resultBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue resultBits
