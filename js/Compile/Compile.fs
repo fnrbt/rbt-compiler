@@ -6677,7 +6677,8 @@ let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
                         if continuationPlan.RealAwaitResume then
                             let wrapperFtIdx = Js.Runtime.FuncTable.register continuationAddr
                             let wrapperFnBits = Js.Compile.BaselineV3OsrMaterialize.createFunctionValueFromIndex wrapperFtIdx
-                            let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; awaitedValueForContinuation |]
+                            let outcomeTagBits = tagBitsOfAwaitOutcome awaitedOutcome
+                            let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; outcomeTagBits; awaitedValueForContinuation |]
                             invokeApply jit wrapperFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
                         else
                             let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [||]

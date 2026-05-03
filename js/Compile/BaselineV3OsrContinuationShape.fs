@@ -49,21 +49,24 @@ let buildAwaitResumeProgram
     let wrapperName = Id.gen "blv3_osr_real_wrapper"
     let wrapperEnvParam = Id.gen "osrWrapperEnv"
     let wrapperClosureParam = Id.gen "osrContClosure"
+    let wrapperOutcomeTagParam = Id.gen "osrOutcomeTag"
     let wrapperValueParam = Id.gen "osrAwaitedValue"
     let wrapperResult = Id.gen "osrResult"
     let wrapperFun : Linearity.LFunDef = {
         Name = wrapperName
-        Params = [wrapperEnvParam; wrapperClosureParam; wrapperValueParam]
+        Params = [wrapperEnvParam; wrapperClosureParam; wrapperOutcomeTagParam; wrapperValueParam]
         HasThisParam = false
         HasEnvParam = true
         Body =
             Linearity.LDrop(
                 wrapperEnvParam,
-                Linearity.LClosureCall(
-                    wrapperResult,
-                    Linearity.LVar wrapperClosureParam,
-                    [Linearity.LConst(int64 Js.Value.Tagged.jsUndefined); Linearity.LVar wrapperValueParam],
-                    Linearity.LHalt(Linearity.LVar wrapperResult)))
+                Linearity.LDrop(
+                    wrapperOutcomeTagParam,
+                    Linearity.LClosureCall(
+                        wrapperResult,
+                        Linearity.LVar wrapperClosureParam,
+                        [Linearity.LConst(int64 Js.Value.Tagged.jsUndefined); Linearity.LVar wrapperValueParam],
+                        Linearity.LHalt(Linearity.LVar wrapperResult))))
     }
     let program = { osrLinearProg0 with Functions = osrLinearProg0.Functions @ [wrapperFun] }
     info.AwaitResumeOrigin |> Option.iter (fun origin -> Js.IR.FrameState.set osrResumeParam origin)

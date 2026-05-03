@@ -31,6 +31,10 @@ type BaselineV3OsrAwaitOutcome =
     | OsrAwaitFulfilled of int64
     | OsrAwaitRejected of int64
 
+let osrAwaitOutcomePendingTag = 0
+let osrAwaitOutcomeFulfilledTag = 1
+let osrAwaitOutcomeRejectedTag = 2
+
 let resumeModeOfAwaitOutcome = function
     | OsrAwaitRejected _ -> RejectedAwaitResume
     | OsrAwaitPending _
@@ -40,6 +44,14 @@ let valueOfAwaitOutcome = function
     | OsrAwaitPending bits
     | OsrAwaitFulfilled bits
     | OsrAwaitRejected bits -> bits
+
+let tagOfAwaitOutcome = function
+    | OsrAwaitPending _ -> osrAwaitOutcomePendingTag
+    | OsrAwaitFulfilled _ -> osrAwaitOutcomeFulfilledTag
+    | OsrAwaitRejected _ -> osrAwaitOutcomeRejectedTag
+
+let tagBitsOfAwaitOutcome outcome =
+    int64 (Js.Value.Tagged.mkSmi (tagOfAwaitOutcome outcome))
 
 let rec formatOsrCaptureAtom = function
     | OsrCaptureUnresolved label -> sprintf "unresolved(%s)" label
