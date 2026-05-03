@@ -40,9 +40,9 @@ let settleOuterPromiseFromOsrResult input =
                     if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
                         eprintfn "[blv3-osr-outer-throw] point=%d ft=%d ok=%b outer=0x%X reason=0x%X" input.PointId input.FtIdx ok (uint64 outerPromiseBits) (uint64 reasonBits)
                 | None when isRejectedAwaitOutcome input.AwaitOutcome
-                            && input.CompletionKind.IsNone
+                            && shouldSuppressRejectedAwaitOuterChildren input.CompletionKind input.ContinuationPlan
                             && input.ResultBits = int64 Js.Value.Tagged.jsUndefined
-                            && input.ContinuationPlan.RejectedControlEntry ->
+                            ->
                     let reasonBits = valueOfAwaitOutcome input.AwaitOutcome
                     Js.Compile.BaselineV3OsrPromise.resetStateToPending outerPromiseBits
                     let ok = input.RejectRawPromise outerPromiseBits reasonBits
