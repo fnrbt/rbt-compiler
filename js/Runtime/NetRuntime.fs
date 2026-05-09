@@ -11,11 +11,23 @@ open Js.Runtime.Context
 let private propertyHashToName = Collections.Generic.Dictionary<int64, string>()
 
 let private descriptorNameMatches (expectedName: string) (nameHash: int64) (rawNameBits: int32) : bool =
-    if rawNameBits <> 0
-       && Js.Value.Tagged.isHeap rawNameBits
-       && Js.Value.Tagged.readHeapTagVal rawNameBits = HeapTag.String then
+    let mutable nameBits = rawNameBits
+    if nameBits <> 0 && Js.Value.Tagged.isHeap nameBits then
         try
-            let actualName = Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits))
+            let mutable ptr = nativeint (Js.Value.Tagged.heapAbsolute nameBits)
+            let mutable tag = int64 (Marshal.ReadInt32(ptr)) &&& 0xFFL
+            let mutable hops = 0
+            while tag = 7L && hops < 32 do
+                nameBits <- Marshal.ReadInt32(ptr + 4n)
+                ptr <- nativeint (Js.Value.Tagged.heapAbsolute nameBits)
+                tag <- int64 (Marshal.ReadInt32(ptr)) &&& 0xFFL
+                hops <- hops + 1
+        with _ -> ()
+    if nameBits <> 0
+       && Js.Value.Tagged.isHeap nameBits
+       && Js.Value.Tagged.readHeapTagVal nameBits = HeapTag.String then
+        try
+            let actualName = Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute nameBits))
             actualName = expectedName
         with _ ->
             false
@@ -25,6 +37,9 @@ let private descriptorNameMatches (expectedName: string) (nameHash: int64) (rawN
         | _ -> false
 
 let private hiddenCarrierByObjectBits = Collections.Generic.Dictionary<int64, int64>()
+let private hiddenCarrierRootSlotByObjectBits = Collections.Generic.Dictionary<int64, int>()
+let mutable private allocHiddenCarrierRootSlot : int64 -> int = fun _ -> -1
+let mutable private readHiddenCarrierRootSlot : int -> int64 = fun _ -> int64 jsUndefined
 let mutable private activeBaselineScopeId = -1
 let mutable private activeBaselineStmtIdx = -1
 let mutable private activeBaselineStmtKind = ""
@@ -108,6 +123,8 @@ let private hiddenSlotIndex = function
     | HiddenSlot.DocumentBodyNode -> 31
     | HiddenSlot.FunctionPrototypeProperty -> 32
 
+let private hiddenSlotCapacity = 40
+
 let hiddenSlotCode (slot: HiddenSlot) = hiddenSlotIndex slot
 let hiddenSlotSmi (slot: HiddenSlot) = int64 (mkSmi (hiddenSlotIndex slot))
 
@@ -118,6 +135,66 @@ let mutable private nextWeakMapNativeId = 1
 let mutable private customElementDefineHook: (int64 -> int64 -> int64 -> int64) option = None
 let mutable private createDefaultObjectHook: (unit -> int64) option = None
 let mutable private createObjectWithPrototypeHook: (int64 -> int64) option = None
+
+let snapshotHiddenCarriers () : (int64 * int64)[] =
+    hiddenCarrierByObjectBits
+    |> Seq.map (fun kv ->
+        let carrierBits =
+            match hiddenCarrierRootSlotByObjectBits.TryGetValue kv.Key with
+            | true, slot when slot >= 0 -> readHiddenCarrierRootSlot slot
+            | _ -> kv.Value
+        kv.Key, carrierBits)
+    |> Seq.toArray
+
+let restoreHiddenCarriers (snapshot: (int64 * int64)[]) =
+    hiddenCarrierByObjectBits.Clear()
+    hiddenCarrierRootSlotByObjectBits.Clear()
+    for key, value in snapshot do
+        hiddenCarrierByObjectBits.[key] <- value
+        let slot = allocHiddenCarrierRootSlot value
+        if slot >= 0 then hiddenCarrierRootSlotByObjectBits.[key] <- slot
+
+let snapshotAccessorGetters () : (int64 * string * int64)[] =
+    accessorGetterByObjectAndName
+    |> Seq.map (fun kv ->
+        let struct (objBits, name) = kv.Key
+        objBits, name, kv.Value)
+    |> Seq.toArray
+
+let restoreAccessorGetters (snapshot: (int64 * string * int64)[]) =
+    accessorGetterByObjectAndName.Clear()
+    for objBits, name, value in snapshot do
+        accessorGetterByObjectAndName.[struct (objBits, name)] <- value
+
+let snapshotAccessorSetters () : (int64 * string * int64)[] =
+    accessorSetterByObjectAndName
+    |> Seq.map (fun kv ->
+        let struct (objBits, name) = kv.Key
+        objBits, name, kv.Value)
+    |> Seq.toArray
+
+let restoreAccessorSetters (snapshot: (int64 * string * int64)[]) =
+    accessorSetterByObjectAndName.Clear()
+    for objBits, name, value in snapshot do
+        accessorSetterByObjectAndName.[struct (objBits, name)] <- value
+
+let snapshotWeakMapNativeStores () : (int * (int64 * int64)[])[] =
+    weakMapNativeStores
+    |> Seq.map (fun kv ->
+        kv.Key,
+        (kv.Value |> Seq.map (fun inner -> inner.Key, inner.Value) |> Seq.toArray))
+    |> Seq.toArray
+
+let restoreWeakMapNativeStores (snapshot: (int * (int64 * int64)[])[]) =
+    weakMapNativeStores.Clear()
+    for id, entries in snapshot do
+        let store = Collections.Generic.Dictionary<int64, int64>()
+        for key, value in entries do
+            store.[key] <- value
+        weakMapNativeStores.[id] <- store
+    nextWeakMapNativeId <-
+        if snapshot.Length = 0 then 1
+        else (snapshot |> Array.map fst |> Array.max) + 1
 
 let setCustomElementDefineHook (hook: int64 -> int64 -> int64 -> int64) =
     customElementDefineHook <- Some hook
@@ -188,9 +265,32 @@ let initGlobalThis () : int64 =
         printfn "  globalThis allocated at offset 0x%X (%d slots)" offset numSlots
     normalizeGlobalBits (int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)))
 
+let createFreshGlobalThis () : int64 =
+    let heap = Js.Runtime.Heap.get()
+    let numSlots = 8192
+    let size = objectSize numSlots
+    let objPtr = heap.AllocRaw(size)
+    let header = 2 ||| 0x4200 ||| (numSlots <<< 16)
+    Marshal.WriteInt32(objPtr, header)
+    Marshal.WriteInt32(objPtr + 4n, 0x02)
+    initSlots objPtr numSlots
+    let offset = int32 (int64 objPtr - int64 Js.Value.Tagged.heapBase)
+    Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) offset
+    normalizeGlobalBits (int64 offset)
+
 /// Get the global object as heap offset (Val, ready for use in IR constants)
 let getGlobalThis () : int64 =
     normalizeGlobalBits (int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)))
+
+let repairGlobalThisForwarding () : unit =
+    let current = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+    if current <> 0 then
+        let normalized = normalizeGlobalBits (int64 current)
+        if normalized <> int64 current
+           && normalized <> Tag.Undefined
+           && normalized <> Tag.Null
+           && normalized <> 0L then
+            Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) (int32 normalized)
 
 let mutable private tryGetManagedGlobalForGlobalThis : string -> int64 option =
     fun _ -> None
@@ -231,6 +331,12 @@ let private setPropertyNativeCore (initialObjPtr: nativeint) (propertyName: stri
             guard <- guard + 1
         cur
     let mutable objPtr = resolveForwardingPtr initialObjPtr
+    let currentGlobalOffAtEntry = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+    let initialWasGlobalThis =
+        currentGlobalOffAtEntry <> 0 && nativeint (Js.Value.Tagged.heapAbsolute currentGlobalOffAtEntry) = initialObjPtr
+    if initialWasGlobalThis && objPtr <> initialObjPtr then
+        let liveGlobalOffset = int32 (int64 objPtr - int64 Js.Value.Tagged.heapBase)
+        Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) liveGlobalOffset
     let objectSlotCapacity (ptr: nativeint) =
         let header = Marshal.ReadInt32(ptr)
         max 0 ((header >>> 16) - 1)
@@ -240,6 +346,9 @@ let private setPropertyNativeCore (initialObjPtr: nativeint) (propertyName: stri
             syncHeapFromContext()
             let newCapacity = max (requiredSlot + 1) (max 8 (capacity * 2))
             let oldPtr = objPtr
+            let currentGlobalOff = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+            let isGlobalThis =
+                initialWasGlobalThis || (currentGlobalOff <> 0 && nativeint (Js.Value.Tagged.heapAbsolute currentGlobalOff) = oldPtr)
             let oldShape = Marshal.ReadInt32(oldPtr + 4n)
             let newPtr = Heap.get().AllocObject(newCapacity)
             Marshal.WriteInt32(newPtr + 4n, oldShape)
@@ -248,6 +357,8 @@ let private setPropertyNativeCore (initialObjPtr: nativeint) (propertyName: stri
             let newOffset = int32 (int64 newPtr - int64 Js.Value.Tagged.heapBase)
             Marshal.WriteInt32(oldPtr, 7)
             Marshal.WriteInt32(oldPtr + 4n, newOffset)
+            if isGlobalThis then
+                Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) newOffset
             objPtr <- newPtr
             syncAllocPtrToContext()
     // Read current shape
@@ -544,32 +655,51 @@ let private allocateHiddenCarrierObject () =
     let jitAllocPtr = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr)
     if jitAllocPtr > 0L then
         Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    // Hidden carriers store only engine-private slot payloads. Keep a little slack
-    // so adding one more reserved slot does not force another layout churn.
-    let ptr = Js.Runtime.Heap.get().AllocObject(24)
+    // Hidden carriers store engine-private slot payloads by hiddenSlotIndex.
+    let ptr = Js.Runtime.Heap.get().AllocObject(hiddenSlotCapacity)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.AllocPtr) (int64 (Js.Runtime.Heap.get().FreePtr()))
     ptr
 
 let private refreshHiddenCarrierKeys () =
-    let rewrites = ResizeArray<int64 * int64 * int64>()
+    let rewrites = ResizeArray<int64 * int64 * int64 * int>()
     for KeyValue(oldKey, carrierBits) in hiddenCarrierByObjectBits do
         let newKey = normalizeForwardedHeapValue oldKey
-        if newKey <> oldKey then
-            rewrites.Add(oldKey, newKey, carrierBits)
-    for oldKey, newKey, carrierBits in rewrites do
+        let rootSlot =
+            match hiddenCarrierRootSlotByObjectBits.TryGetValue oldKey with
+            | true, slot -> slot
+            | _ -> -1
+        let liveCarrierBits =
+            if rootSlot >= 0 then readHiddenCarrierRootSlot rootSlot
+            else normalizeForwardedHeapValue carrierBits
+        if newKey <> oldKey || liveCarrierBits <> carrierBits then
+            rewrites.Add(oldKey, newKey, liveCarrierBits, rootSlot)
+    for oldKey, newKey, carrierBits, rootSlot in rewrites do
         hiddenCarrierByObjectBits.Remove(oldKey) |> ignore
         hiddenCarrierByObjectBits.[newKey] <- carrierBits
+        if rootSlot >= 0 then
+            hiddenCarrierRootSlotByObjectBits.Remove(oldKey) |> ignore
+            hiddenCarrierRootSlotByObjectBits.[newKey] <- rootSlot
 
 let private tryGetObjectHiddenCarrierPtr (objBits: int64) =
     let key = normalizeForwardedHeapValue objBits
     match hiddenCarrierByObjectBits.TryGetValue key with
     | true, carrierBits ->
+        let carrierBits =
+            match hiddenCarrierRootSlotByObjectBits.TryGetValue key with
+            | true, slot when slot >= 0 -> readHiddenCarrierRootSlot slot
+            | _ -> normalizeForwardedHeapValue carrierBits
+        hiddenCarrierByObjectBits.[key] <- carrierBits
         let ptr = resolveForwardedObjectPtr (int32 carrierBits)
         if ptr <> 0n && Marshal.ReadByte(ptr) = byte HeapTag.Object then Some ptr else None
     | _ ->
         refreshHiddenCarrierKeys ()
         match hiddenCarrierByObjectBits.TryGetValue key with
         | true, carrierBits ->
+            let carrierBits =
+                match hiddenCarrierRootSlotByObjectBits.TryGetValue key with
+                | true, slot when slot >= 0 -> readHiddenCarrierRootSlot slot
+                | _ -> normalizeForwardedHeapValue carrierBits
+            hiddenCarrierByObjectBits.[key] <- carrierBits
             let ptr = resolveForwardedObjectPtr (int32 carrierBits)
             if ptr <> 0n && Marshal.ReadByte(ptr) = byte HeapTag.Object then Some ptr else None
         | _ -> None
@@ -582,6 +712,8 @@ let private ensureObjectHiddenCarrierPtr (objBits: int64) =
         let ptr = allocateHiddenCarrierObject ()
         let bits = int64 ptr - int64 Js.Value.Tagged.heapBase
         hiddenCarrierByObjectBits.[key] <- bits
+        let slot = allocHiddenCarrierRootSlot bits
+        if slot >= 0 then hiddenCarrierRootSlotByObjectBits.[key] <- slot
         Some ptr
 
 let tryGetDirectPrototypeBits (objBits: int64) =
@@ -1955,6 +2087,9 @@ let mutable private globalRootTable =
     p
 let mutable private globalRootCount = 0
 let mutable private pinnedRootFloor = 0
+let mutable private persistentRootActiveCount = 0
+let private persistentRootFreeSlots = Collections.Generic.Stack<int>()
+let private persistentRootFreeSet = Collections.Generic.HashSet<int>()
 let private globalRootTableLock = obj()
 
 let private writeGlobalRootContext () =
@@ -2008,6 +2143,9 @@ let setGlobalStore (store: Map<string, int64>) =
         globalStore <- Map.empty
         globalRootCount <- 0
         pinnedRootFloor <- 0
+        persistentRootActiveCount <- 0
+        persistentRootFreeSlots.Clear()
+        persistentRootFreeSet.Clear()
         for KeyValue(name, value) in store do
             ensureGlobalRootCapacity (globalRootCount + 1)
             let slot = globalRootCount
@@ -2047,6 +2185,44 @@ let popTemporaryRoots (start: int) =
     lock globalRootTableLock (fun () ->
         globalRootCount <- max start pinnedRootFloor
         writeGlobalRootContext ())
+
+let allocPersistentRoot (value: int64) =
+    lock globalRootTableLock (fun () ->
+        let value = normalizeForwardedHeapValue value
+        if persistentRootFreeSlots.Count > 0 then
+            let slot = persistentRootFreeSlots.Pop()
+            persistentRootFreeSet.Remove(slot) |> ignore
+            writeGlobalRootValueByIndex slot value
+            persistentRootActiveCount <- persistentRootActiveCount + 1
+            slot
+        else
+            let slot = allocGlobalRootSlot value
+            persistentRootActiveCount <- persistentRootActiveCount + 1
+            slot)
+
+let readPersistentRoot (slot: int) =
+    lock globalRootTableLock (fun () ->
+        if slot < 0 || slot >= globalRootCount then int64 jsUndefined
+        else readGlobalRootValueByIndex slot |> normalizeForwardedHeapValue)
+
+do
+    allocHiddenCarrierRootSlot <- allocPersistentRoot
+    readHiddenCarrierRootSlot <- readPersistentRoot
+
+let writePersistentRoot (slot: int) (value: int64) =
+    lock globalRootTableLock (fun () ->
+        if slot >= 0 && slot < globalRootCount then
+            writeGlobalRootValueByIndex slot (normalizeForwardedHeapValue value))
+
+let releasePersistentRoot (slot: int) =
+    lock globalRootTableLock (fun () ->
+        if slot >= 0 && slot < pinnedRootFloor && persistentRootFreeSet.Add(slot) then
+            writeGlobalRootValueByIndex slot (int64 jsUndefined)
+            persistentRootActiveCount <- max 0 (persistentRootActiveCount - 1)
+            persistentRootFreeSlots.Push(slot))
+
+let getPersistentRootActiveCount () =
+    lock globalRootTableLock (fun () -> persistentRootActiveCount)
 
 let setNamedPropertySafe (objBits: int64) (name: string) (value: int64) : unit =
     if name = protoPropertyName then
