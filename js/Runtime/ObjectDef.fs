@@ -580,12 +580,11 @@ let private setPropertyFlagsNative (objBits: int64) (propertyName: string) (flag
 
 let private defineObjectInternal (spec: ObjectSpec) =
     syncHeapFromContext ()
-    let heapBase = Heap.get().FromSpaceBase()
     let initialSlots =
         spec.SlotCapacity
         |> Option.defaultValue (max 8 (spec.Properties.Length + 2))
     let ptr = Heap.get().AllocObject(initialSlots)
-    let bits = int64 (int32 (int64 ptr - int64 heapBase))
+    let bits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
     let protoRoot = spec.Prototype |> Option.defaultValue (int64 jsUndefined)
     let initialRoots =
         Array.append
@@ -743,11 +742,16 @@ let applyDefinePropertyDirect (targetBits: int64) (keyBits: int64) (descBits: in
             let enumerable = flagValue enumerableBits
             let configurable = flagValue configurableBits
             if hasGetter || hasSetter then
-                let baseValue = if hasGetter then getterBits else int64 jsUndefined
+                let baseValue =
+                    if hasGetter then getterBits
+                    elif hasSetter then setterBits
+                    else int64 jsUndefined
                 let liveTargetBits = currentTargetBits ()
                 Js.Runtime.NetRuntime.setNamedPropertySafe liveTargetBits name baseValue
                 definePropertyResilient baseValue (PropertyFlags.create false enumerable configurable)
                 let liveTargetBits = currentTargetBits ()
+                if hasGetter && hasSetter then
+                    Js.Runtime.NetRuntime.setNamedPropertySafe liveTargetBits ("__set_" + name) setterBits
                 if hasGetter then
                     Js.Runtime.NetRuntime.setHiddenAccessorGetter liveTargetBits name getterBits
                 if hasSetter then
@@ -1208,6 +1212,11 @@ let defineQuotedMethodProperty2
     let builtinAddr = Compile.compileBuiltinNative jit builtin 3
     defineNativeMethodProperty2 jit targetBits name flags builtinAddr
 
+let private sourceMethodCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
+
+let clearSourceMethodCacheForTesting () =
+    sourceMethodCache.Clear()
+
 let defineMethodValueFromSource (jit: Js.Asm.Jit.JitCompiler) (source: string) =
     let traceSourceBootstrap =
         System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") = "1"
@@ -1218,7 +1227,13 @@ let defineMethodValueFromSource (jit: Js.Asm.Jit.JitCompiler) (source: string) =
         else s
     if traceSourceBootstrap then
         eprintfn "[source-bootstrap] compile-start %s" sourceSnippet
-    let func = Compile.compileSharedRuntimeWithFunctions jit source
+    let func =
+        match sourceMethodCache.TryGetValue source with
+        | true, cached -> cached
+        | _ ->
+            let compiled = Compile.compileSharedRuntimeWithFunctions jit source
+            sourceMethodCache.[source] <- compiled
+            compiled
     if traceSourceBootstrap then
         eprintfn "[source-bootstrap] compile-done %s" sourceSnippet
     let bits = Compile.runWithHeap func
@@ -1343,6 +1358,125 @@ let private realizeClassDef (jit: Js.Asm.Jit.JitCompiler) (classDef: Js.Runtime.
     for memberDef in classDef.StaticMembers do
         realizeEntityMember jit ctorBits memberDef
     ctorBits, instanceProtoBits
+
+/// Runtime-owned class/prototype handle.
+///
+/// Runtime classes are not page-visible by default. Many host/runtime objects need
+/// a stable prototype and instance factory without publishing either value on
+/// globalThis/window. Code that wants exposure must call publishRuntimeClassConstructor
+/// explicitly.
+type RuntimeClass = {
+    Name: string
+    PrototypeBits: int64
+    ConstructorBits: int64 option
+}
+
+/// Create a runtime-owned class/prototype. This does not publish anything to JS globals.
+let createRuntimeClass
+    (jit: Js.Asm.Jit.JitCompiler)
+    (name: string)
+    (prototypeOf: unit -> int64)
+    (slotCapacity: int option)
+    (members: Js.Runtime.JsEntityDef.EntityMember list)
+    : RuntimeClass =
+    let protoBits =
+        realizePrototypeDef jit {
+            DebugName = Some (name + ".prototype")
+            PrototypeOf = prototypeOf
+            SlotCapacity = slotCapacity
+            HiddenSlots = []
+            Members = members
+        }
+    {
+        Name = name
+        PrototypeBits = protoBits
+        ConstructorBits = None
+    }
+
+/// Create a runtime-owned class from a declarative class definition. This does not
+/// publish anything to JS globals.
+let createRuntimeClassFromDefinition
+    (jit: Js.Asm.Jit.JitCompiler)
+    (classDef: Js.Runtime.JsEntityDef.ClassDef)
+    : RuntimeClass =
+    let ctorBits, protoBits = realizeClassDef jit classDef
+    {
+        Name = classDef.Name
+        PrototypeBits = protoBits
+        ConstructorBits = Some ctorBits
+    }
+
+/// Allocate an instance of a runtime-owned class/prototype.
+/// The prototype does not need to be reachable from JS globals.
+let createRuntimeInstance
+    (runtimeClass: RuntimeClass)
+    (slotCapacity: int option)
+    (properties: PropertySpec list)
+    : int64 =
+    defineObjectRaw {
+        DebugName = Some (runtimeClass.Name + " instance")
+        Prototype = Some runtimeClass.PrototypeBits
+        SlotCapacity = slotCapacity
+        Properties = properties
+    }
+
+/// Allocate an instance and then initialize hidden slots.
+let createRuntimeInstanceWithHidden
+    (runtimeClass: RuntimeClass)
+    (slotCapacity: int option)
+    (properties: PropertySpec list)
+    (hiddenSlots: Js.Runtime.JsEntityDef.HiddenSlotInit list)
+    : int64 =
+    let objBits = createRuntimeInstance runtimeClass slotCapacity properties
+    initializeHiddenSlots objBits hiddenSlots
+    objBits
+
+type RuntimeConstructorInit = int64 -> int64 array -> PropertySpec list * Js.Runtime.JsEntityDef.HiddenSlotInit list
+
+/// Build a JS-callable factory function for a runtime-owned class.
+/// The function can be stored in a hidden slot or published deliberately by the
+/// caller. It returns the newly-created instance, so callers do not depend on
+/// fragile `new` behavior for native bridge functions.
+let createRuntimeFactoryFunction
+    (jit: Js.Asm.Jit.JitCompiler)
+    (runtimeClass: RuntimeClass)
+    (name: string)
+    (init: RuntimeConstructorInit)
+    : int64 =
+    defineMethodValue jit name (fun thisBits args ->
+        let properties, hiddenSlots = init thisBits args
+        createRuntimeInstanceWithHidden runtimeClass None properties hiddenSlots)
+
+/// Publish a runtime class constructor deliberately. Runtime classes remain hidden
+/// until this is called. The constructor delegates instance creation to the
+/// runtime initializer and returns the created instance, keeping allocation and
+/// prototype identity in runtime-owned code.
+let publishRuntimeClassConstructor
+    (jit: Js.Asm.Jit.JitCompiler)
+    (globalName: string)
+    (runtimeClass: RuntimeClass)
+    (init: RuntimeConstructorInit)
+    : int64 =
+    let ctorBits =
+        defineMethodValue jit (globalName + ".$ctor") (fun thisBits args ->
+            let properties, hiddenSlots = init thisBits args
+            createRuntimeInstanceWithHidden runtimeClass None properties hiddenSlots)
+    defineProperty ctorBits { Name = "prototype"; Value = runtimeClass.PrototypeBits; Flags = PropertyFlags.method_ }
+    defineProperty runtimeClass.PrototypeBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
+    Js.Runtime.NetRuntime.setGlobal globalName ctorBits
+    Js.Runtime.NetRuntime.setGlobalProperty globalName ctorBits
+    ctorBits
+
+/// Publish an already-created constructor deliberately. This is useful for legacy
+/// declarative class definitions whose constructor bits already exist.
+let publishExistingRuntimeClassConstructor (globalName: string) (runtimeClass: RuntimeClass) : int64 =
+    match runtimeClass.ConstructorBits with
+    | Some ctorBits ->
+        Js.Runtime.NetRuntime.setGlobal globalName ctorBits
+        Js.Runtime.NetRuntime.setGlobalProperty globalName ctorBits
+        ctorBits
+    | None ->
+        invalidOp (sprintf "Runtime class '%s' has no constructor to publish" runtimeClass.Name)
 
 let applyObjectSetPrototypeOf (objBits: int64) (protoBits: int64) =
     if objBits <> int64 jsUndefined && objBits <> int64 jsNull && objBits <> 0L then
@@ -1679,7 +1813,7 @@ let private createJsonArrayValue (items: int64 array) =
         for i = 0 to rootedItems.Length - 1 do
             Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems[i])
         Marshal.WriteInt64(contextPtr, int64 (heap.FreePtr()))
-        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
     finally
         NetRuntime.popTemporaryRoots rootStart
 
@@ -2115,7 +2249,6 @@ let arrayValue (items: int64 array) =
     syncHeapFromContext ()
     try
         let heap = Heap.get()
-        let heapBase = heap.FromSpaceBase()
         let len = items.Length
         let ptr = heap.AllocRaw(8 + len * 4)
         let rootedItems = Js.Runtime.NetRuntime.readTemporaryRoots rootStart len
@@ -2126,7 +2259,7 @@ let arrayValue (items: int64 array) =
         while i < len do
             Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
             i <- i + 1
-        let bits = int64 (int32 (int64 ptr - int64 heapBase))
+        let bits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
         syncAllocPtrToContext ()
         bits
     finally
@@ -2261,7 +2394,7 @@ let arrayPushValue (arrBits: int64) (valueBits: int64) =
                 Marshal.WriteInt32(newPtr + nativeint (8 + i * 4), value)
             Marshal.WriteInt32(newPtr + nativeint (8 + oldLen * 4), int32 refreshedValueBits)
             Marshal.WriteInt32(arrPtr, 7)
-            let newOffset = int32 (int64 newPtr - int64 (heap.FromSpaceBase()))
+            let newOffset = int32 (int64 newPtr - int64 Js.Value.Tagged.heapBase)
             Marshal.WriteInt32(arrPtr + 4n, newOffset)
             let newEnd = newPtr + nativeint (8 + newCap * 4)
             let newAlignedEnd = nativeint ((int64 newEnd + 7L) &&& -8L)
@@ -2479,6 +2612,12 @@ let private buildRegexMatchArray (input: string) (m: Match) =
     resultBits
 
 let invokeMethod (jit: Js.Asm.Jit.JitCompiler) (fnBits: int64) (thisBits: int64) (args: int64 array) =
+    let traceManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_TRACE") = "1"
+    let fatalManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_FATAL") = "1"
+    if traceManagedToJit || fatalManagedToJit then
+        eprintfn "[managed-to-jit] invokeMethod fn=0x%X this=0x%X argc=%d" (uint64 fnBits) (uint64 thisBits) args.Length
+    if fatalManagedToJit then
+        failwith "Managed-to-JIT invokeMethod reached"
     let argsArrayBits = arrayValue args
     Compile.invokeFnApplyManaged jit fnBits thisBits argsArrayBits
 
@@ -3340,6 +3479,33 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishContext ContextOffsets.ArrayProtoAddr arrayProto
     publishGlobal "Array" arrayCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-array-ctor"
+
+    let typedArrayCtorSource ctorName =
+        "(function(input) { " +
+        "var a = []; var i = 0; " +
+        "if (typeof input === 'number') { a.length = input; while (i < input) { a[i] = 0; i = i + 1; } } " +
+        "else if (input && typeof input.length === 'number') { a.length = input.length; while (i < input.length) { a[i] = input[i] || 0; i = i + 1; } } " +
+        "else { a.length = 0; } " +
+        "a.byteLength = a.length; a.buffer = a; " +
+        "a.set = function(src, offset) { offset = offset || 0; var j = 0; while (j < src.length) { this[offset + j] = src[j]; j = j + 1; } }; " +
+        "a.subarray = function(start, end) { start = start || 0; if (end === undefined || end > this.length) end = this.length; var out = []; var j = start; while (j < end) { out[out.length] = this[j]; j = j + 1; } return new " + ctorName + "(out); }; " +
+        "return a; })"
+
+    let defineTypedArrayCtor name =
+        let typedArrayClass =
+            Js.Runtime.JsEntityDef.classDefWithHidden
+                name
+                (Js.Runtime.JsEntityDef.ValueDef.SourceMethod(typedArrayCtorSource name))
+                (fun () -> functionProto)
+                []
+                (Js.Runtime.JsEntityDef.prototype (Some (name + ".prototype")) (fun () -> arrayProto) (Some 32) [])
+                []
+        let ctor, _ = realizeClassDef jit typedArrayClass
+        publishGlobal name ctor
+
+    defineTypedArrayCtor "Uint8Array"
+    defineTypedArrayCtor "Uint16Array"
+    defineTypedArrayCtor "Int32Array"
     // Temporary bring-up override:
     // the current shared QuoteLang array mutator builtins are still corrupting
     // dense arrays under baseline runtime-exec (pop/shift/unshift observed
@@ -3393,7 +3559,13 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let numberClass =
         Js.Runtime.JsEntityDef.classDef
             "Number"
-            (Js.Runtime.JsEntityDef.ValueDef.SourceMethod "(function(value) { if (value === undefined) return 0; return +value; })")
+            (Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod(
+                "Number",
+                fun _ args ->
+                    if args.Length = 0 then
+                        Compile.domInt 0
+                    else
+                        Compile.domFloat (valueBitsToNumber args[0])))
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "Number.prototype") (fun () -> objectProto) (Some 24) [])
             [
@@ -3425,29 +3597,11 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "Boolean" booleanCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-boolean-ctor"
 
+    publishGlobal "regexCompileNative" (defineBuiltinFunctionValue2 jit "regex_compile")
     let regexpClass =
         Js.Runtime.JsEntityDef.classDef
             "RegExp"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("RegExp", (fun _thisBits args ->
-                let hasFlags = args.Length > 1 && args.[1] <> int64 jsUndefined
-                let pattern, flags =
-                    let patternArg =
-                        if args.Length > 0 then args.[0]
-                        else stringValue ""
-                    match tryGetRegexState patternArg with
-                    | Some(_, source, regexFlags) ->
-                        let sourceBits = stringValue source
-                        let flagsBits =
-                            if hasFlags then args.[1]
-                            else stringValue (regexFlagsToString regexFlags)
-                        sourceBits, flagsBits
-                    | None ->
-                        let flagsBits =
-                            if args.Length > 1 then args.[1]
-                            else stringValue ""
-                        patternArg, flagsBits
-                let regexCompileBits = defineBuiltinFunctionValue2 jit "regex_compile"
-                invokeMethod jit regexCompileBits (int64 Js.Value.Tagged.jsUndefined) [| pattern; flags |])))
+            (Js.Runtime.JsEntityDef.ValueDef.SourceMethod "(function(pattern, flags) { if (isRegexValue(pattern)) { if (flags === undefined) flags = pattern.flags; pattern = pattern.source; } if (pattern === undefined) pattern = ''; if (flags === undefined) flags = ''; return regexCompileNative(pattern, flags); })")
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "RegExp.prototype") (fun () -> objectProto) (Some 16) [])
             []
@@ -3778,6 +3932,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let queuePromiseJob jobBits =
         enqueueMicrotaskDirect jobBits
     let mutable promiseThenMethodBits = 0L
+    let mutable promiseFinallyMethodBits = 0L
+    let mutable promiseCatchMethodBits = 0L
     let promiseSlotOffset slotIndex = nativeint (8 + slotIndex * 4)
     let promiseStateSlot = 0
     let promiseValueSlot = 1
@@ -3843,12 +3999,12 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 SlotCapacity = Some 8
                 Properties = internalPromiseProps
             }
-        let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| promiseBits; stateBits; valueBits; onFulfilledBits; onRejectedBits; promiseThenMethodBits |]
+        let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| promiseBits; stateBits; valueBits; onFulfilledBits; onRejectedBits; promiseThenMethodBits; promiseFinallyMethodBits; promiseCatchMethodBits |]
         try
-            let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 6
+            let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 8
             let livePromise = rooted[0]
             Js.Runtime.NetRuntime.setHiddenSlot livePromise Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow promiseProto
-            let rootedAfterHidden = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 6
+            let rootedAfterHidden = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 8
             let livePromise = rootedAfterHidden[0]
             let ptr = actualTargetPtr livePromise
             Marshal.WriteInt32(ptr + promiseSlotOffset promiseStateSlot, int32 rootedAfterHidden[1])
@@ -3860,6 +4016,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             Marshal.WriteInt32(ptr + promiseSlotOffset promiseMarkerSlot, Js.Runtime.Promise.PromiseMarkerVal)
             if rootedAfterHidden[5] <> 0L then
                 NetRuntime.setNamedPropertySafe livePromise "then" rootedAfterHidden[5]
+            if rootedAfterHidden[6] <> 0L then
+                NetRuntime.setNamedPropertySafe livePromise "finally" rootedAfterHidden[6]
+            if rootedAfterHidden[7] <> 0L then
+                NetRuntime.setNamedPropertySafe livePromise "catch" rootedAfterHidden[7]
             Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
         finally
             Js.Runtime.NetRuntime.popTemporaryRoots rootStart
@@ -3877,6 +4037,50 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             invokeMethod jit ctorBits (int64 jsUndefined) [| messageBits |]
         else
             messageBits
+    let promiseHandledName = "__promiseHandled"
+    let markPromiseHandled promiseBits =
+        ignore (NetRuntime.setNamedPropertySafe promiseBits promiseHandledName (int64 jsTrue))
+    let isPromiseHandled promiseBits =
+        let handledBits = NetRuntime.getNamedProperty promiseBits promiseHandledName |> NetRuntime.normalizeForwardedHeapValue
+        handledBits <> int64 jsUndefined && handledBits <> int64 jsNull && handledBits <> int64 jsFalse && handledBits <> 0L
+    let scheduleUnhandledRejection promiseBits =
+        let jobBits = defineMethodValue jit "Promise.unhandledRejectionJob" (fun _ _ ->
+            if not (isPromiseHandled promiseBits) then
+                let winBits = NetRuntime.getGlobalProperty "window" |> NetRuntime.normalizeForwardedHeapValue
+                if winBits <> int64 jsUndefined && winBits <> int64 jsNull && winBits <> 0L then
+                    let dispatchBits = NetRuntime.getNamedProperty winBits "dispatchEvent" |> NetRuntime.normalizeForwardedHeapValue
+                    if JsValue.FromBits(int32 dispatchBits).IsFunction then
+                        let evBits =
+                            defineObjectRaw {
+                                DebugName = Some "PromiseRejectionEvent"
+                                Prototype = Some objectProto
+                                SlotCapacity = Some 8
+                                Properties = [
+                                    { Name = "type"; Value = stringValue "unhandledrejection"; Flags = PropertyFlags.data }
+                                    { Name = "reason"; Value = getPromiseField promiseBits "value"; Flags = PropertyFlags.data }
+                                    { Name = "defaultPrevented"; Value = int64 jsFalse; Flags = PropertyFlags.data }
+                                ]
+                            }
+                        let preventBits = defineMethodValueFromSource jit "(function() { this.defaultPrevented = true; })"
+                        defineProperty evBits { Name = "preventDefault"; Value = preventBits; Flags = PropertyFlags.method_ }
+                        NetRuntime.setGlobalProperty "__promiseUnhandledQueue" (arrayValue [| evBits |])
+                        let dispatchJobBits =
+                            defineMethodValueFromSource jit
+                                "(function() { var q = globalThis.__promiseUnhandledQueue; globalThis.__promiseUnhandledQueue = []; if (!q) return; for (var i = 0; i < q.length; i = i + 1) { try { if (typeof window !== 'undefined' && window.dispatchEvent) window.dispatchEvent(q[i]); } catch (_err) {} } })"
+                        enqueueMicrotaskDirect dispatchJobBits
+            int64 jsUndefined)
+        enqueueMicrotaskDirect jobBits
+    let invokePromiseHandler handlerBits args =
+        try
+            let mapped = invokeMethod jit handlerBits (int64 jsUndefined) args
+            let exnVal = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
+            if exnVal <> 0L then
+                Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue) 0L
+                Error exnVal
+            else
+                Ok mapped
+        with _ ->
+            Error (int64 jsUndefined)
     let rec resolvePromise promiseBits valueBits =
         if promiseStateValue promiseBits <> 1 then
             promiseBits
@@ -3916,6 +4120,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 setPromiseField promiseBits "continuation" 0L
                 enqueueMicrotaskDirect contBits
             drainPromiseChildren promiseBits
+            scheduleUnhandledRejection promiseBits
             promiseBits
     and drainPromiseChildren promiseBits =
         let state = promiseStateValue promiseBits
@@ -3926,26 +4131,28 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 if state = 0 then
                     let onFulfilledBits = getPromiseField childBits "onFulfilled"
                     if JsValue.FromBits(int32 onFulfilledBits).IsFunction then
-                        try
-                            let mapped = invokeMethod jit onFulfilledBits (int64 jsUndefined) [| settledBits |]
-                            resolvePromise childBits mapped |> ignore
-                        with _ ->
-                            rejectPromise childBits (int64 jsUndefined) |> ignore
+                        match invokePromiseHandler onFulfilledBits [| settledBits |] with
+                        | Ok mapped -> resolvePromise childBits mapped |> ignore
+                        | Error reason -> rejectPromise childBits reason |> ignore
                     else
                         resolvePromise childBits settledBits |> ignore
                 elif state = 2 then
                     let onRejectedBits = getPromiseField childBits "onRejected"
                     if JsValue.FromBits(int32 onRejectedBits).IsFunction then
-                        try
-                            let mapped = invokeMethod jit onRejectedBits (int64 jsUndefined) [| settledBits |]
-                            resolvePromise childBits mapped |> ignore
-                        with _ ->
-                            rejectPromise childBits (int64 jsUndefined) |> ignore
+                        match invokePromiseHandler onRejectedBits [| settledBits |] with
+                        | Ok mapped -> resolvePromise childBits mapped |> ignore
+                        | Error reason -> rejectPromise childBits reason |> ignore
                     else
                         rejectPromise childBits settledBits |> ignore
+        let enqueueChild childBits =
+            if childBits <> int64 jsUndefined && childBits <> int64 jsNull && childBits <> 0L then
+                let jobBits = defineMethodValue jit "Promise.childJob" (fun _ _ ->
+                    processChild childBits
+                    int64 jsUndefined)
+                enqueueMicrotaskDirect jobBits
         if childrenBits <> int64 jsUndefined && childrenBits <> int64 jsNull && childrenBits <> 0L then
             if tryPromiseStatePtr childrenBits |> Option.isSome then
-                processChild childrenBits
+                enqueueChild childrenBits
             else
                 let lengthBits = NetRuntime.getNamedProperty childrenBits "length" |> NetRuntime.normalizeForwardedHeapValue
                 let lengthRaw = int32 lengthBits
@@ -3955,7 +4162,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     else 0
                 for i in 0 .. max 0 (length - 1) do
                     let childBits = NetRuntime.getNamedProperty childrenBits (string i) |> NetRuntime.normalizeForwardedHeapValue
-                    processChild childBits
+                    enqueueChild childBits
             setPromiseField promiseBits "children" (int64 jsUndefined)
     let promiseCtor =
         defineMethodValue jit "Promise" (fun _thisBits args ->
@@ -3963,19 +4170,29 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 createPromiseInstance "Promise.instance" (int64 (mkSmi 1)) (int64 jsUndefined) (int64 jsUndefined) (int64 jsUndefined)
             match args |> Array.tryHead with
             | Some executorBits when JsValue.FromBits(int32 executorBits).IsFunction ->
-                let resolveBits =
-                    defineMethodValue jit "Promise.resolveCb" (fun _ cbArgs ->
-                        let valueBits = if cbArgs.Length > 0 then cbArgs.[0] else int64 jsUndefined
-                        resolvePromise promiseBits valueBits)
-                let rejectBits =
-                    defineMethodValue jit "Promise.rejectCb" (fun _ cbArgs ->
-                        let reasonBits = if cbArgs.Length > 0 then cbArgs.[0] else int64 jsUndefined
-                        rejectPromise promiseBits reasonBits)
+                let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| promiseBits |]
                 try
-                    invokeMethod jit executorBits (int64 jsUndefined) [| resolveBits; rejectBits |] |> ignore
-                with _ ->
-                    rejectPromise promiseBits (int64 jsUndefined) |> ignore
-                promiseBits
+                    let mutable livePromiseBits = promiseBits
+                    let refreshPromiseRoot () =
+                        livePromiseBits <- (Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1).[0]
+                    let resolveBits =
+                        defineMethodValue jit "Promise.resolveCb" (fun _ cbArgs ->
+                            let valueBits = if cbArgs.Length > 0 then cbArgs.[0] else int64 jsUndefined
+                            resolvePromise livePromiseBits valueBits)
+                    refreshPromiseRoot ()
+                    let rejectBits =
+                        defineMethodValue jit "Promise.rejectCb" (fun _ cbArgs ->
+                            let reasonBits = if cbArgs.Length > 0 then cbArgs.[0] else int64 jsUndefined
+                            rejectPromise livePromiseBits reasonBits)
+                    refreshPromiseRoot ()
+                    try
+                        invokeMethod jit executorBits (int64 jsUndefined) [| resolveBits; rejectBits |] |> ignore
+                    with _ ->
+                        rejectPromise livePromiseBits (int64 jsUndefined) |> ignore
+                    refreshPromiseRoot ()
+                    livePromiseBits
+                finally
+                    Js.Runtime.NetRuntime.popTemporaryRoots rootStart
             | _ -> promiseBits)
     setPrototypeBits promiseCtor functionProto
     linkConstructorAndPrototype promiseCtor promiseProto
@@ -4141,6 +4358,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     promiseThenMethodBits <- defineMethodProperty jit promiseProto "then" PropertyFlags.method_ (fun selfBits args ->
         let onFulfilledBits = if args.Length > 0 then args.[0] else int64 jsUndefined
         let onRejectedBits = if args.Length > 1 then args.[1] else int64 jsUndefined
+        if JsValue.FromBits(int32 onRejectedBits).IsFunction then
+            markPromiseHandled selfBits
         let childBits = createPromiseInstance "Promise.then.child" (int64 (mkSmi 1)) (int64 jsUndefined) onFulfilledBits onRejectedBits
         let state = promiseStateValue selfBits
         if state = 0 then
@@ -4148,11 +4367,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 defineMethodValue jit "Promise.then.fulfilledJob" (fun _ _ ->
                     let valueBits = getPromiseField selfBits "value"
                     if JsValue.FromBits(int32 onFulfilledBits).IsFunction then
-                        try
-                            let mapped = invokeMethod jit onFulfilledBits (int64 jsUndefined) [| valueBits |]
-                            resolvePromise childBits mapped
-                        with _ ->
-                            rejectPromise childBits (int64 jsUndefined)
+                        match invokePromiseHandler onFulfilledBits [| valueBits |] with
+                        | Ok mapped -> resolvePromise childBits mapped
+                        | Error reason -> rejectPromise childBits reason
                     else
                         resolvePromise childBits valueBits)
             queuePromiseJob jobBits
@@ -4161,18 +4378,16 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 defineMethodValue jit "Promise.then.rejectedJob" (fun _ _ ->
                     let reasonBits = getPromiseField selfBits "value"
                     if JsValue.FromBits(int32 onRejectedBits).IsFunction then
-                        try
-                            let mapped = invokeMethod jit onRejectedBits (int64 jsUndefined) [| reasonBits |]
-                            resolvePromise childBits mapped
-                        with _ ->
-                            rejectPromise childBits (int64 jsUndefined)
+                        match invokePromiseHandler onRejectedBits [| reasonBits |] with
+                        | Ok mapped -> resolvePromise childBits mapped
+                        | Error reason -> rejectPromise childBits reason
                     else
                         rejectPromise childBits reasonBits)
             queuePromiseJob jobBits
         else
             appendPromiseChild selfBits childBits
         childBits)
-    ignore (defineMethodProperty jit promiseProto "finally" PropertyFlags.method_ (fun selfBits args ->
+    promiseFinallyMethodBits <- defineMethodProperty jit promiseProto "finally" PropertyFlags.method_ (fun selfBits args ->
         let onFinallyBits = if args.Length > 0 then args.[0] else int64 jsUndefined
         let fulfilledBits =
             defineMethodValue jit "Promise.finally.fulfilled" (fun _ cbArgs ->
@@ -4186,11 +4401,11 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 let reasonBits = if cbArgs.Length > 0 then cbArgs.[0] else int64 jsUndefined
                 invokeMethod jit promiseRejectBits promiseCtor [| reasonBits |])
         let thenBits = NetRuntime.getNamedProperty selfBits "then"
-        invokeMethod jit thenBits selfBits [| fulfilledBits; rejectedBits |]))
-    ignore (defineMethodProperty jit promiseProto "catch" PropertyFlags.method_ (fun selfBits args ->
+        invokeMethod jit thenBits selfBits [| fulfilledBits; rejectedBits |])
+    promiseCatchMethodBits <- defineMethodProperty jit promiseProto "catch" PropertyFlags.method_ (fun selfBits args ->
         let onRejectedBits = if args.Length > 0 then args.[0] else int64 jsUndefined
         let thenBits = NetRuntime.getNamedProperty selfBits "then"
-        invokeMethod jit thenBits selfBits [| int64 jsUndefined; onRejectedBits |]))
+        invokeMethod jit thenBits selfBits [| int64 jsUndefined; onRejectedBits |])
     defineProperty promiseCtor { Name = "resolve"; Value = promiseResolveBits; Flags = PropertyFlags.method_ }
     defineProperty promiseCtor { Name = "reject"; Value = promiseRejectBits; Flags = PropertyFlags.method_ }
     defineProperty promiseCtor { Name = "all"; Value = promiseAllBits; Flags = PropertyFlags.method_ }
@@ -4658,15 +4873,44 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             if args.Length > 0 then
                 let initBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[0]
                 let initVal = JsValue.FromBits(int32 initBits)
+                let addEntry entryBits =
+                    let entryBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue entryBits
+                    if JsValue.FromBits(int32 entryBits).IsArray then
+                        let keyBits = arrayIndexBits entryBits 0 |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let valueBits = arrayIndexBits entryBits 1 |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        ignore (arrayPushValue keysBits keyBits)
+                        ignore (arrayPushValue valsBits valueBits)
                 if initVal.IsArray then
                     let len = arrayLengthBits initBits
                     for i = 0 to len - 1 do
-                        let entryBits = arrayIndexBits initBits i |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        if JsValue.FromBits(int32 entryBits).IsArray then
-                            let keyBits = arrayIndexBits entryBits 0 |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            let valueBits = arrayIndexBits entryBits 1 |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            ignore (arrayPushValue keysBits keyBits)
-                            ignore (arrayPushValue valsBits valueBits)
+                        addEntry (arrayIndexBits initBits i)
+                    defineProperty target { Name = "size"; Value = int64 (mkSmi (arrayLengthBits keysBits)); Flags = PropertyFlags.data }
+                elif initVal.IsObject || initVal.IsFunction then
+                    let iteratorSourceBits =
+                        Js.Runtime.NetRuntime.tryGetHiddenSlot initBits Js.Runtime.NetRuntime.HiddenSlot.IteratorSource
+                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    if iteratorSourceBits <> int64 jsUndefined && iteratorSourceBits <> int64 jsNull && iteratorSourceBits <> 0L then
+                        let idxBits =
+                            Js.Runtime.NetRuntime.tryGetHiddenSlot initBits Js.Runtime.NetRuntime.HiddenSlot.IteratorIndex
+                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let idxRaw = int32 idxBits
+                        let startIdx = if Js.Value.Tagged.isSmi idxRaw then idxRaw >>> 3 else 0
+                        let len = arrayLengthBits iteratorSourceBits
+                        for i = startIdx to len - 1 do
+                            addEntry (arrayIndexBits iteratorSourceBits i)
+                        Js.Runtime.NetRuntime.setHiddenSlot initBits Js.Runtime.NetRuntime.HiddenSlot.IteratorIndex (int64 (mkSmi len))
+                    else
+                        let nextFnBits = Js.Runtime.NetRuntime.getNamedProperty initBits "next" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        if JsValue.FromBits(int32 nextFnBits).IsFunction then
+                            let noArgs = arrayValue [||]
+                            let mutable doneIter = false
+                            while not doneIter do
+                                let stepBits = Js.Compile.Compile.invokeFnApplyManaged jit nextFnBits initBits noArgs |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                let doneBits = Js.Runtime.NetRuntime.getNamedProperty stepBits "done" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                if doneBits <> int64 jsFalse && doneBits <> int64 jsUndefined && doneBits <> 0L then
+                                    doneIter <- true
+                                else
+                                    addEntry (Js.Runtime.NetRuntime.getNamedProperty stepBits "value")
                     defineProperty target { Name = "size"; Value = int64 (mkSmi (arrayLengthBits keysBits)); Flags = PropertyFlags.data }
             target)
     mapCtorBits <- mapCtor
@@ -5316,9 +5560,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineConsoleMethod "error"
     publishGlobal "console" consoleObj
 
-    let jsInstanceOfHandler (frame: nativeint) =
-        let objBits = Compile.MethodFrame.arg frame 0
-        let ctorBits = Compile.MethodFrame.arg frame 1
+    let jsInstanceOfHandler objBits ctorBits =
         let normalizeBits (bits: int64) =
             Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
         let traceTargetBits =
@@ -5418,7 +5660,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                         cur <- getProtoBits cur
                         guard <- guard + 1
                 if found then int64 jsTrue else int64 jsFalse
-    publishGlobal "jsInstanceOfOp" (defineBuiltinFunctionValue2 jit "js_instanceof")
+    publishGlobal "jsInstanceOfOp" (defineMethodValue jit "jsInstanceOfOp" (fun _ args ->
+        let objBits = if args.Length > 0 then args.[0] else int64 jsUndefined
+        let ctorBits = if args.Length > 1 then args.[1] else int64 jsUndefined
+        jsInstanceOfHandler objBits ctorBits))
     let jsInHandler (frame: nativeint) =
         let propBits = Compile.MethodFrame.arg frame 0
         let objBits = Compile.MethodFrame.arg frame 1
@@ -5522,6 +5767,26 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "typeErrorUndefinedObj" typeErrorUndefinedObj
     publishContext ContextOffsets.TypeErrorUndefinedValue typeErrorUndefinedObj
 
+    let referenceErrorCtorBits = NetRuntime.getGlobalProperty "ReferenceError"
+    let referenceErrorProtoBits =
+        if referenceErrorCtorBits <> 0L && referenceErrorCtorBits <> int64 jsUndefined then
+            let protoBits = NetRuntime.getNamedProperty referenceErrorCtorBits "prototype"
+            if protoBits <> 0L && protoBits <> int64 jsUndefined then protoBits else objectProto
+        else
+            objectProto
+
+    let referenceErrorObj =
+        defineObjectRaw {
+            DebugName = Some "ReferenceErrorObject"
+            Prototype = Some referenceErrorProtoBits
+            SlotCapacity = Some 4
+            Properties = [
+                { Name = "name"; Value = stringValue "ReferenceError"; Flags = PropertyFlags.data }
+                { Name = "message"; Value = stringValue "Unresolved binding"; Flags = PropertyFlags.data }
+            ]
+        }
+    publishGlobal "referenceErrorObj" referenceErrorObj
+
     let mathObj =
         defineObjectRaw {
             DebugName = Some "Math"
@@ -5538,14 +5803,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineProperty mathObj { Name = "SQRT2"; Value = Compile.domFloat (Math.Sqrt(2.0)); Flags = PropertyFlags.data }
     defineProperty mathObj { Name = "SQRT1_2"; Value = Compile.domFloat (Math.Sqrt 0.5); Flags = PropertyFlags.data }
     let defineMath1 name fn =
-        ignore (defineMethodProperty jit mathObj name PropertyFlags.method_ (fun _ args ->
-            let x = if args.Length > 0 then args[0] else int64 jsUndefined
-            invokeMethod jit fn (int64 jsUndefined) [| x |]))
+        defineProperty mathObj { Name = name; Value = fn; Flags = PropertyFlags.method_ }
     let defineMath2 name fn =
-        ignore (defineMethodProperty jit mathObj name PropertyFlags.method_ (fun _ args ->
-            let x = if args.Length > 0 then args[0] else int64 jsUndefined
-            let y = if args.Length > 1 then args[1] else int64 jsUndefined
-            invokeMethod jit fn (int64 jsUndefined) [| x; y |]))
+        defineProperty mathObj { Name = name; Value = fn; Flags = PropertyFlags.method_ }
     defineMath1 "abs" mathAbsFn
     defineMath1 "floor" mathFloorFn
     defineMath1 "ceil" mathCeilFn
@@ -5575,7 +5835,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineMath1 "atanh" mathAtanhFn
     defineMath1 "clz32" mathClz32Fn
     defineMath2 "imul" mathImulFn
-    ignore (defineMethodProperty jit mathObj "random" PropertyFlags.method_ (fun _ _ -> invokeMethod jit mathRandomFn (int64 jsUndefined) [||]))
+    defineProperty mathObj { Name = "random"; Value = mathRandomFn; Flags = PropertyFlags.method_ }
     ignore (defineMethodProperty jit mathObj "max" PropertyFlags.method_ (fun _ args ->
         if args.Length = 0 then Compile.domFloat Double.NegativeInfinity
         else
@@ -5679,7 +5939,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 DebugName = Some "performance.timing"
                 Prototype = Some objectProto
                 SlotCapacity = Some 4
-                Properties = [ { Name = "navigationStart"; Value = invokeMethod jit (defineBuiltinFunctionValue0 jit "date_now") (int64 jsUndefined) [||]; Flags = PropertyFlags.data } ]
+                Properties = [ { Name = "navigationStart"; Value = int64 (mkSmi 1000); Flags = PropertyFlags.data } ]
             }
         let pBits =
             defineObjectRaw {
@@ -5765,6 +6025,77 @@ let installArrayPushOverride (jit: Js.Asm.Jit.JitCompiler) =
                 resultBits <- arrayPushValue selfBits value
             resultBits)
     |> ignore
+
+let installArrayJoinOverride (jit: Js.Asm.Jit.JitCompiler) =
+    let arrayProtoBits = readCtx64 (int ContextOffsets.ArrayProtoAddr)
+    defineMethodProperty
+        jit
+        arrayProtoBits
+        "join"
+        PropertyFlags.method_
+        (fun selfBits args ->
+            let arrBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue selfBits
+            let arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
+            let isRawArray = ((int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL) = int64 HeapTag.Array)
+            let len =
+                if isRawArray then
+                    (Marshal.ReadInt32(arrPtr) >>> 16) &&& 0xFFFF
+                else
+                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length"
+                    if JsValue.FromBits(int32 lenBits).IsSmi then JsValue.FromBits(int32 lenBits).ToSmi() else 0
+            let sep =
+                if args.Length > 0 then
+                    let sepBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue args.[0]
+                    if sepBits <> int64 jsUndefined then Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 sepBits))
+                    else ","
+                else ","
+            let parts =
+                Array.init len (fun i ->
+                    let valueBits =
+                        if isRawArray then
+                            int64 (Marshal.ReadInt32(arrPtr + nativeint (8 + i * 4)))
+                        else
+                            Js.Runtime.NetRuntime.getNamedProperty arrBits (string i)
+                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    if valueBits = int64 jsUndefined || valueBits = int64 jsNull then ""
+                    else Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 valueBits)))
+            stringValue (String.Join(sep, parts)))
+    |> ignore
+
+let repairArrayPrototypeAfterReset (jit: Js.Asm.Jit.JitCompiler) =
+    installArrayPushOverride jit
+    installArrayJoinOverride jit
+
+let repairFunctionPrototypeAfterReset (jit: Js.Asm.Jit.JitCompiler) =
+    let functionProtoBits = readCtx64 (int ContextOffsets.FunctionProtoAddr)
+    defineMethodPropertyFromSource
+        jit
+        functionProtoBits
+        "call"
+        PropertyFlags.method_
+        "(function(thisArg) { var args = []; for (var i = 1; i < arguments.length; i = i + 1) args[i - 1] = arguments[i]; return this.apply(thisArg, args); })"
+    |> ignore
+    defineNativeBuiltinMethodProperty3
+        jit
+        functionProtoBits
+        "apply"
+        PropertyFlags.method_
+        "fn_apply"
+    |> ignore
+    defineMethodProperty
+        jit
+        functionProtoBits
+        "bind"
+        PropertyFlags.method_
+        (fun fnBits args ->
+            let thisArg = if args.Length > 0 then args.[0] else int64 jsUndefined
+            let boundArgs = if args.Length <= 1 then [||] else args.[1..]
+            Compile.createManagedBoundFunctionValue jit fnBits thisArg boundArgs)
+    |> ignore
+
+let repairCorePrototypesAfterReset (jit: Js.Asm.Jit.JitCompiler) =
+    repairArrayPrototypeAfterReset jit
+    repairFunctionPrototypeAfterReset jit
 
 let installArrayCallbackOverrides (jit: Js.Asm.Jit.JitCompiler) =
     let arrayProtoBits = readCtx64 (int ContextOffsets.ArrayProtoAddr)
@@ -5915,10 +6246,9 @@ let installArrayCallbackOverrides (jit: Js.Asm.Jit.JitCompiler) =
             let callbackBits = callbackBitsOf args
             let thisArgBits = callbackThisOf args
             let selfBits = arr.Bits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            let callArgsBits =
-                allocReusableArgsArray [| int64 jsUndefined; int64 jsUndefined; int64 jsUndefined |]
             for i = 0 to arr.Length - 1 do
-                invokeManagedCallback3 callbackBits thisArgBits callArgsBits (arr.Item(i).Bits) (int64 (mkSmi i)) selfBits |> ignore
+                let callArgsBits = arrayValue [| arr.Item(i).Bits; int64 (mkSmi i); selfBits |]
+                invokeManagedCallbackWithArgsArray callbackBits thisArgBits callArgsBits |> ignore
             JsVal.Undefined)
         p.ArrayMethod("map", fun arr args ->
             let callbackBits = callbackBitsOf args
@@ -6423,17 +6753,8 @@ let registerCorePrototypeOverrides () =
 
         definePrototype FunctionPrototype <|
             fun p ->
-                p.CallMethod("call")
-                p.Method(
-                    "apply",
-                    (fun self args ->
-                        let thisArg =
-                            if args.Length > 0 then args.[0]
-                            else int64 Js.Value.Tagged.jsUndefined
-                        let argsArrayBits =
-                            if args.Length > 1 then args.[1]
-                            else int64 Js.Value.Tagged.jsUndefined
-                        self.Apply(thisArg, argsArrayBits)))
+                p.SourceMethod("call", "(function(thisArg) { var args = []; for (var i = 1; i < arguments.length; i = i + 1) args[i - 1] = arguments[i]; return this.apply(thisArg, args); })")
+                p.NativeBuiltinMethod3("apply", "fn_apply")
                 p.Method(
                     "bind",
                     (fun self args ->
@@ -6793,6 +7114,9 @@ let registerCorePrototypeOverrides () =
                     let nonExtensibleBits = getHiddenObjectFlag objBits Js.Runtime.NetRuntime.HiddenSlot.ObjectNonExtensible
                     JsVal.FromBits(if nonExtensibleBits <> 0L && nonExtensibleBits <> int64 jsUndefined && nonExtensibleBits <> int64 jsFalse then int64 jsFalse else int64 jsTrue))
                 p.JsMethodCode("hasOwn", Compile.compileJsObjectHasOwnMethodAdapter)
+
+let reinstallRegisteredPrototypesAfterReset (jit: Js.Asm.Jit.JitCompiler) =
+    installRegisteredPrototypes jit
 
 let installSmokeObjects (methodBits: int64 option) =
     let extraProps =
