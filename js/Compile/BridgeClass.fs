@@ -101,11 +101,39 @@ let setProperty (objBits: int32) (name: string) (valueBits: int32) : unit =
 /// Set __proto__ on an object.
 /// Creates a native shape with HAS_PROTO flag and writes proto to slot 0.
 let setProto (objBits: int32) (protoBits: int32) : unit =
-    let objPtr = nativeint (int64 objBits + int64 heapBase)
+    NetRuntime.setHiddenSlot (int64 objBits) NetRuntime.HiddenSlot.ProtoShadow (int64 protoBits)
+    let mutable objPtr = nativeint (int64 objBits + int64 heapBase)
+    let mutable tag = Marshal.ReadInt32(objPtr) &&& 0xFF
+    let mutable guard = 0
+    while tag = 7 && guard < 32 do
+        let forwarded = Marshal.ReadInt32(objPtr + 4n)
+        objPtr <- nativeint (int64 forwarded + int64 heapBase)
+        tag <- Marshal.ReadInt32(objPtr) &&& 0xFF
+        guard <- guard + 1
     let ctx = Context.contextPtr
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeTableBase))
     let shapeTable = Context.ShapeTable(shapeTableBase)
     let maxPB = Context.MaxPropsPerBlock
+
+    let objectSlotCapacity (ptr: nativeint) =
+        let header = Marshal.ReadInt32(ptr)
+        max 0 ((header >>> 16) - 1)
+
+    let ensureCapacity requiredSlot =
+        let capacity = objectSlotCapacity objPtr
+        if requiredSlot >= capacity then
+            let newCapacity = max (requiredSlot + 1) (max 8 (capacity * 2))
+            let oldPtr = objPtr
+            let oldShape = Marshal.ReadInt32(oldPtr + 4n)
+            let newPtr = Heap.get().AllocObject(newCapacity)
+            Marshal.WriteInt32(newPtr + 4n, oldShape)
+            for slot = 0 to capacity - 1 do
+                Marshal.WriteInt32(newPtr + nativeint (8 + slot * 4), Marshal.ReadInt32(oldPtr + nativeint (8 + slot * 4)))
+            let newOffset = int32 (int64 newPtr - int64 heapBase)
+            Marshal.WriteInt32(oldPtr, 7)
+            Marshal.WriteInt32(oldPtr + 4n, newOffset)
+            objPtr <- newPtr
+            syncAllocPtr()
 
     // Read current shape
     let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
@@ -116,6 +144,7 @@ let setProto (objBits: int32) (protoBits: int32) : unit =
 
     if curFlags &&& 1 = 1 then
         // Already has proto slot — just write to slot 0
+        ensureCapacity curPropCount
         Marshal.WriteInt32(objPtr + 8n, protoBits)
     else
         // Need to create new shape with HAS_PROTO flag
@@ -160,6 +189,7 @@ let setProto (objBits: int32) (protoBits: int32) : unit =
             ci <- ci + 1
 
         // Update object's shape and write proto to slot 0
+        ensureCapacity curPropCount
         Marshal.WriteInt32(objPtr + 4n, int32 newShapeId)
         // Shift existing slot data right by 4 bytes to make room for proto at slot 0
         // Move from end to start to avoid overwriting
