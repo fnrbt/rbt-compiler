@@ -47,6 +47,7 @@ let mutable private wordSemanticReadAddr = 0L
 let mutable private wordSemanticWriteAddr = 0L
 let mutable private wordSemanticNamedReadAddr = 0L
 let mutable private wordSemanticNamedWriteAddr = 0L
+let mutable private wordSemanticGlobalNamedWriteAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
 let mutable private wordSemanticObjectAddr = 0L
 let mutable private wordSemanticArrayAddr = 0L
@@ -336,6 +337,30 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileGlobalNamedWriteWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(movsxdRegMem Reg.RSI Reg.R10)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "blv3_named_set")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -651,6 +676,10 @@ let private getSemanticNamedWriteWord jit =
     if wordSemanticNamedWriteAddr = 0L then wordSemanticNamedWriteAddr <- compileNamedWriteWord jit
     wordSemanticNamedWriteAddr
 
+let private getSemanticGlobalNamedWriteWord jit =
+    if wordSemanticGlobalNamedWriteAddr = 0L then wordSemanticGlobalNamedWriteAddr <- compileGlobalNamedWriteWord jit
+    wordSemanticGlobalNamedWriteAddr
+
 let private getSemanticCallWord jit =
     if wordSemanticCallAddr = 0L then wordSemanticCallAddr <- compileCallWord jit
     wordSemanticCallAddr
@@ -709,6 +738,10 @@ let private emitStoreLocalInline emitter name =
     let disp = localDisp emitter name
     emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
     emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP disp Reg.RAX)
+
+let private emitGlobalNamedStore jit emitter name =
+    emitThreadedCall emitter (getSemanticGlobalNamedWriteWord jit)
+    emitI32 emitter (int32 (getPropertyNameOffset name))
 
 let private emitJumpInline emitter =
     let pos = emitter.Buffer.Position
@@ -849,6 +882,7 @@ let rec private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EAssign(EVar name, value) ->
         emitExpr jit emitter value
         emitStoreLocalInline emitter name
+        emitGlobalNamedStore jit emitter name
     | EAssign(lhs, value) ->
         emitExpr jit emitter lhs
         emitExpr jit emitter value
@@ -885,11 +919,16 @@ let rec private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             | Some value ->
                 emitExpr jit emitter value
                 emitStoreLocalInline emitter decl.Name
+                emitGlobalNamedStore jit emitter decl.Name
                 emitDropInline emitter
-            | None -> ()
+            | None ->
+                emitPushBits jit emitter (int64 Js.Value.Tagged.jsUndefined)
+                emitStoreLocalInline emitter decl.Name
+                emitDropInline emitter
     | SFunctionDecl(name, fn) ->
         emitExpr jit emitter (EFunction fn)
         emitStoreLocalInline emitter name
+        emitGlobalNamedStore jit emitter name
         emitDropInline emitter
     | SReturn value ->
         match value with
