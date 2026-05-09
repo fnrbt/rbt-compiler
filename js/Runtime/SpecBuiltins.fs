@@ -263,6 +263,8 @@ let register () =
                     let objTagB = int64 (JsString.tag hdrB)
                     if objTagA <> objTagB then
                         int32 Tag.False  // Different heap types
+                    elif absA = absB && objTagA <> HeapTagI64.Number then
+                        int32 Tag.True
                     elif objTagA = HeapTagI64.String then
                         // String: content comparison (pass absolute ptrs)
                         let lenA = int64 (JsString.length hdrA)
