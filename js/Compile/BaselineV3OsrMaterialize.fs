@@ -10,8 +10,8 @@ let private syncHeapWithJitAllocPtr () =
         heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
     heap
 
-let private heapOffset (heap: Js.Runtime.Heap.Heap) (ptr: nativeint) =
-    int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+let private heapOffset (_heap: Js.Runtime.Heap.Heap) (ptr: nativeint) =
+    int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
 
 let createFunctionValueFromIndex (funcTableIdx: int) : int64 =
     let heap = syncHeapWithJitAllocPtr ()
@@ -32,7 +32,7 @@ let createFunctionValueWithCompanion (funcTableIdx: int) (companionBits: int64) 
         let rootedCompanion = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1 |> fun xs -> xs.[0]
         let rawCompanion = int32 rootedCompanion
         if rawCompanion <> 0 && Js.Value.Tagged.isHeap rawCompanion then
-            let objPtr = nativeint (int64 (heap.FromSpaceBase()) + int64 rawCompanion)
+            let objPtr = nativeint (int64 Js.Value.Tagged.heapBase + int64 rawCompanion)
             let header = Marshal.ReadInt32(objPtr)
             let tag = header &&& 0xFF
             let slots = header >>> 16
