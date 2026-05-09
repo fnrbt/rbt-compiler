@@ -25,6 +25,7 @@ type private ThreadedEmitter = {
 let private propertyNameOffsetCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private builtinAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryWordAddrCache = System.Collections.Generic.Dictionary<string * bool, int64>()
+let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 
 let private contextSize = Js.Runtime.Context.ContextSize
 let private globalThisDisp = int32 (Js.Runtime.Context.ContextOffsets.GlobalThis - int64 contextSize)
@@ -459,6 +460,47 @@ let private compileArrayPushWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
+let private compileCallWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.subImm32 Reg.R13 24)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "fn_apply")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr builtinName)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
 let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (invertBool: bool) =
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 16)
@@ -492,6 +534,20 @@ let private getBinaryBuiltinWord jit builtinName invertBool =
         binaryWordAddrCache.[key] <- addr
         addr
 
+let private getUnaryBuiltinWord jit builtinName =
+    match unaryWordAddrCache.TryGetValue builtinName with
+    | true, addr -> addr
+    | _ ->
+        let addr = compileUnaryBuiltinWord jit builtinName
+        unaryWordAddrCache.[builtinName] <- addr
+        addr
+
+let private tryGetUnaryWordForOp jit = function
+    | Js.Lang.Ast.Not -> Some(getUnaryBuiltinWord jit "js_not")
+    | Js.Lang.Ast.BitNot -> Some(getUnaryBuiltinWord jit "js_bitnot")
+    | Js.Lang.Ast.TypeOf -> Some(getUnaryBuiltinWord jit "typeof_to_str")
+    | _ -> None
+
 let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.Add -> Some(getBinaryBuiltinWord jit "js_add_slow" false)
     | Js.Lang.Ast.Sub -> Some(getBinaryBuiltinWord jit "js_sub_slow" false)
@@ -509,6 +565,8 @@ let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.Shl -> Some(getBinaryBuiltinWord jit "js_shl" false)
     | Js.Lang.Ast.Shr -> Some(getBinaryBuiltinWord jit "js_shr" false)
     | Js.Lang.Ast.UShr -> Some(getBinaryBuiltinWord jit "js_ushr" false)
+    | Js.Lang.Ast.In -> Some(getBinaryBuiltinWord jit "js_in" false)
+    | Js.Lang.Ast.InstanceOf -> Some(getBinaryBuiltinWord jit "js_instanceof" false)
     | _ -> None
 
 let private compileSemanticCountedWord (jit: JitCompiler) (extraPop: int) (pushUndefined: bool) =
@@ -594,7 +652,7 @@ let private getSemanticNamedWriteWord jit =
     wordSemanticNamedWriteAddr
 
 let private getSemanticCallWord jit =
-    if wordSemanticCallAddr = 0L then wordSemanticCallAddr <- compileSemanticCountedWord jit 2 true
+    if wordSemanticCallAddr = 0L then wordSemanticCallAddr <- compileCallWord jit
     wordSemanticCallAddr
 
 let private getSemanticObjectWord jit =
@@ -758,13 +816,19 @@ let rec private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         match thisArg with
         | Some thisExpr -> emitExpr jit emitter thisExpr
         | None -> emitPushBits jit emitter (int64 Js.Value.Tagged.jsUndefined)
-        for arg in args do emitExpr jit emitter arg
+        emitThreadedCall emitter (getSemanticArrayWord jit)
+        for arg in args do
+            emitExpr jit emitter arg
+            emitThreadedCall emitter (getSemanticArrayPushWord jit)
         emitThreadedCall emitter (getSemanticCallWord jit)
         emitI32 emitter (args.Length ||| ((callKindOpcode kind) <<< 16))
     | EUnary(op, inner) ->
         emitExpr jit emitter inner
-        emitThreadedCall emitter (getSemanticUnaryWord jit)
-        emitI32 emitter (unaryOpcode op)
+        match tryGetUnaryWordForOp jit op with
+        | Some word -> emitThreadedCall emitter word
+        | None ->
+            emitThreadedCall emitter (getSemanticUnaryWord jit)
+            emitI32 emitter (unaryOpcode op)
     | EBinary(op, a, b) ->
         emitExpr jit emitter a
         emitExpr jit emitter b
@@ -794,20 +858,17 @@ let rec private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EYield(Some inner)
     | ETypeOf inner ->
         emitExpr jit emitter inner
-        emitThreadedCall emitter (getSemanticUnaryWord jit)
-        emitI32 emitter 0
+        emitThreadedCall emitter (getUnaryBuiltinWord jit "typeof_to_str")
     | EYield None ->
         emitPushBits jit emitter (int64 Js.Value.Tagged.jsUndefined)
     | EInstanceOf(a, b) ->
         emitExpr jit emitter a
         emitExpr jit emitter b
-        emitThreadedCall emitter (getSemanticBinaryFallbackWord jit)
-        emitI32 emitter 24
+        emitThreadedCall emitter (getBinaryBuiltinWord jit "js_instanceof" false)
     | EIn(a, b) ->
         emitExpr jit emitter a
         emitExpr jit emitter b
-        emitThreadedCall emitter (getSemanticBinaryFallbackWord jit)
-        emitI32 emitter 23
+        emitThreadedCall emitter (getBinaryBuiltinWord jit "js_in" false)
     | _ ->
         emitUnsupported jit emitter
 
