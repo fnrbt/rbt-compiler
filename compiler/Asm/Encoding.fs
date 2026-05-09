@@ -25,6 +25,13 @@ let inline modrm md reg rm =
 
 /// x64 instruction encodings
 module X64 =
+    let inline private writeInt32LE (arr: byte[]) offset (value: int32) =
+        let u = uint32 value
+        arr.[offset] <- byte u
+        arr.[offset + 1] <- byte (u >>> 8)
+        arr.[offset + 2] <- byte (u >>> 16)
+        arr.[offset + 3] <- byte (u >>> 24)
+
     /// MOV r64, imm64 (movabs)
     let movImm64 (dst: Reg) (imm: uint64) =
         let arr = Array.zeroCreate 10
@@ -50,18 +57,22 @@ module X64 =
 
     /// MOV r32, imm32 (zero-extends to r64)
     let movImm32 (dst: Reg) (imm: uint32) =
-        bytes (fun b ->
-            if Reg.rexBit dst = 1 then
-                b.WriteByte(rex 0 0 0 1)
-            b.WriteByte(byte (0xB8 + Reg.low3 dst))
-            b.WriteUInt32LE(imm))
+        let rexBit = Reg.rexBit dst
+        let len = if rexBit = 1 then 6 else 5
+        let arr = Array.zeroCreate<byte> len
+        let offset = if rexBit = 1 then arr.[0] <- rex 0 0 0 1; 1 else 0
+        arr.[offset] <- byte (0xB8 + Reg.low3 dst)
+        arr.[offset + 1] <- byte imm
+        arr.[offset + 2] <- byte (imm >>> 8)
+        arr.[offset + 3] <- byte (imm >>> 16)
+        arr.[offset + 4] <- byte (imm >>> 24)
+        arr
 
     /// ADD r64, r64
     let addRegReg (dst: Reg) (src: Reg) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst))
-            b.WriteByte(0x01uy)
-            b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
+        [| rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
+           0x01uy
+           modrm 0b11 (Reg.low3 src) (Reg.low3 dst) |]
 
     /// ADD r32, r32 (32-bit, no REX.W)
     let addRegReg32 (dst: Reg) (src: Reg) =
@@ -71,6 +82,12 @@ module X64 =
                 b.WriteByte(rex 0 (Reg.rexBit src) 0 (Reg.rexBit dst))
             b.WriteByte(0x01uy)
             b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
+
+    /// SUB r64, r64
+    let subRegReg (dst: Reg) (src: Reg) =
+        [| rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
+           0x29uy
+           modrm 0b11 (Reg.low3 src) (Reg.low3 dst) |]
 
     /// ADD r32, imm32 (32-bit, no REX.W)
     let addImm32_32 (dst: Reg) (imm: int32) =
@@ -83,26 +100,27 @@ module X64 =
 
     /// SUB r64, imm32
     let subImm32 (dst: Reg) (imm: int32) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
-            b.WriteByte(0x81uy)
-            b.WriteByte(modrm 0b11 5 (Reg.low3 dst))
-            b.WriteInt32LE(imm))
+        let arr = Array.zeroCreate<byte> 7
+        arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
+        arr.[1] <- 0x81uy
+        arr.[2] <- modrm 0b11 5 (Reg.low3 dst)
+        writeInt32LE arr 3 imm
+        arr
 
     /// ADD r64, imm32
     let addImm32 (dst: Reg) (imm: int32) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
-            b.WriteByte(0x81uy)
-            b.WriteByte(modrm 0b11 0 (Reg.low3 dst))
-            b.WriteInt32LE(imm))
+        let arr = Array.zeroCreate<byte> 7
+        arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
+        arr.[1] <- 0x81uy
+        arr.[2] <- modrm 0b11 0 (Reg.low3 dst)
+        writeInt32LE arr 3 imm
+        arr
 
     /// XOR r64, r64 (useful for zeroing)
     let xorRegReg (dst: Reg) (src: Reg) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst))
-            b.WriteByte(0x31uy)
-            b.WriteByte(modrm 0b11 (Reg.low3 src) (Reg.low3 dst)))
+        [| rex 1 (Reg.rexBit src) 0 (Reg.rexBit dst)
+           0x31uy
+           modrm 0b11 (Reg.low3 src) (Reg.low3 dst) |]
 
     /// RET
     let ret () = [| 0xC3uy |]
@@ -131,15 +149,17 @@ module X64 =
 
     /// CALL rel32
     let callRel32 (offset: int32) =
-        bytes (fun b ->
-            b.WriteByte(0xE8uy)
-            b.WriteInt32LE(offset))
+        let arr = Array.zeroCreate<byte> 5
+        arr.[0] <- 0xE8uy
+        writeInt32LE arr 1 offset
+        arr
 
     /// JMP rel32
     let jmpRel32 (offset: int32) =
-        bytes (fun b ->
-            b.WriteByte(0xE9uy)
-            b.WriteInt32LE(offset))
+        let arr = Array.zeroCreate<byte> 5
+        arr.[0] <- 0xE9uy
+        writeInt32LE arr 1 offset
+        arr
 
     /// JMP rel8 (short)
     let jmpRel8 (offset: int8) =
@@ -147,10 +167,9 @@ module X64 =
 
     /// CMP r64, r64
     let cmpRegReg (a: Reg) (b: Reg) =
-        bytes (fun bb ->
-            bb.WriteByte(rex 1 (Reg.rexBit b) 0 (Reg.rexBit a))
-            bb.WriteByte(0x39uy)
-            bb.WriteByte(modrm 0b11 (Reg.low3 b) (Reg.low3 a)))
+        [| rex 1 (Reg.rexBit b) 0 (Reg.rexBit a)
+           0x39uy
+           modrm 0b11 (Reg.low3 b) (Reg.low3 a) |]
 
     /// CMP r32, r32 (32-bit compare, uses bit 31 as sign bit)
     let cmpRegReg32 (a: Reg) (b: Reg) =
@@ -163,31 +182,33 @@ module X64 =
 
     /// TEST r64, r64
     let testRegReg (a: Reg) (b: Reg) =
-        bytes (fun bb ->
-            bb.WriteByte(rex 1 (Reg.rexBit b) 0 (Reg.rexBit a))
-            bb.WriteByte(0x85uy)
-            bb.WriteByte(modrm 0b11 (Reg.low3 b) (Reg.low3 a)))
+        [| rex 1 (Reg.rexBit b) 0 (Reg.rexBit a)
+           0x85uy
+           modrm 0b11 (Reg.low3 b) (Reg.low3 a) |]
 
     /// JE rel32 (jump if equal)
     let jeRel32 (offset: int32) =
-        bytes (fun b ->
-            b.WriteByte(0x0Fuy)
-            b.WriteByte(0x84uy)
-            b.WriteInt32LE(offset))
+        let arr = Array.zeroCreate<byte> 6
+        arr.[0] <- 0x0Fuy
+        arr.[1] <- 0x84uy
+        writeInt32LE arr 2 offset
+        arr
 
     /// JNE rel32 (jump if not equal)
     let jneRel32 (offset: int32) =
-        bytes (fun b ->
-            b.WriteByte(0x0Fuy)
-            b.WriteByte(0x85uy)
-            b.WriteInt32LE(offset))
+        let arr = Array.zeroCreate<byte> 6
+        arr.[0] <- 0x0Fuy
+        arr.[1] <- 0x85uy
+        writeInt32LE arr 2 offset
+        arr
 
     /// JLE rel32 (jump if less or equal, signed)
     let jleRel32 (offset: int32) =
-        bytes (fun b ->
-            b.WriteByte(0x0Fuy)
-            b.WriteByte(0x8Euy)
-            b.WriteInt32LE(offset))
+        let arr = Array.zeroCreate<byte> 6
+        arr.[0] <- 0x0Fuy
+        arr.[1] <- 0x8Euy
+        writeInt32LE arr 2 offset
+        arr
 
     /// IMUL r64, r64
     let imulRegReg (dst: Reg) (src: Reg) =
@@ -237,11 +258,12 @@ module X64 =
 
     /// CMP r64, imm32
     let cmpImm32 (dst: Reg) (imm: int32) =
-        bytes (fun b ->
-            b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
-            b.WriteByte(0x81uy)
-            b.WriteByte(modrm 0b11 7 (Reg.low3 dst))  // /7 = CMP
-            b.WriteInt32LE(imm))
+        let arr = Array.zeroCreate<byte> 7
+        arr.[0] <- rex 1 0 0 (Reg.rexBit dst)
+        arr.[1] <- 0x81uy
+        arr.[2] <- modrm 0b11 7 (Reg.low3 dst)  // /7 = CMP
+        writeInt32LE arr 3 imm
+        arr
 
     /// CMOVE r64, r64 (conditional move if equal/zero)
     let cmove (dst: Reg) (src: Reg) =
@@ -291,12 +313,31 @@ module X64 =
             b.WriteByte(modrm 0b11 (Reg.low3 r) (Reg.low3 r)))
 
 /// Code buffer for building functions
-type CodeBuffer() =
-    let buffer = ResizeArray<byte>()
+type CodeBuffer(?capacity: int) =
+    let mutable buffer =
+        let initialCapacity = defaultArg capacity 256
+        Array.zeroCreate<byte> (max 256 initialCapacity)
+    let mutable position = 0
 
-    member _.Emit(bytes: byte[]) = buffer.AddRange(bytes)
-    member _.Position = buffer.Count
-    member _.ToArray() = buffer.ToArray()
+    let ensureCapacity additionalBytes =
+        let needed = position + additionalBytes
+        if needed > buffer.Length then
+            let mutable newCapacity = buffer.Length * 2
+            while newCapacity < needed do
+                newCapacity <- newCapacity * 2
+            let next = Array.zeroCreate<byte> newCapacity
+            System.Array.Copy(buffer, 0, next, 0, position)
+            buffer <- next
+
+    member _.Emit(bytes: byte[]) =
+        ensureCapacity bytes.Length
+        System.Array.Copy(bytes, 0, buffer, position, bytes.Length)
+        position <- position + bytes.Length
+    member _.Position = position
+    member _.ToArray() =
+        let result = Array.zeroCreate<byte> position
+        System.Array.Copy(buffer, 0, result, 0, position)
+        result
 
     /// Patch bytes at a specific offset
     member _.PatchInt32(offset: int, value: int32) =

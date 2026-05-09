@@ -29,6 +29,7 @@ type BindingRef =
 
 type ThisBinding =
     | IncomingThisArg
+    | ScriptGlobalThis
     | NoThisBinding
 
 type CaptureCellKind =
@@ -64,6 +65,8 @@ type ICSite = {
 type FunctionCompilePlan = {
     Parameters: string list
     LocalNames: string list
+    MutableLocals: Set<string>
+    NeedsBoxing: Set<string>
     EnvLayout: FlatEnvLayout
     ThisBinding: ThisBinding
 }
@@ -72,16 +75,27 @@ type ScopeLayout = {
     Locals: Map<string, LocalSlot>
     Captures: Map<string, CaptureSlot>
     CaptureKinds: Map<string, CaptureCellKind>
+    LocalRootDisps: int list
+}
+
+type JumpTarget = {
+    Patches: ResizeArray<int>
+    UnwindDepth: int
 }
 
 type LoopControl = {
-    BreakPatches: ResizeArray<int>
-    ContinuePatches: ResizeArray<int>
+    BreakTarget: JumpTarget
+    ContinueTarget: JumpTarget
 }
 
 type LabelTarget = {
-    BreakPatches: ResizeArray<int>
-    ContinuePatches: ResizeArray<int> option
+    BreakTarget: JumpTarget
+    ContinueTarget: JumpTarget option
+}
+
+type ActiveUnwindRegion = {
+    HasExceptionHandler: bool
+    FinallyCleanup: Stmt list option
 }
 
 type CompilerState = {
@@ -106,23 +120,109 @@ type CompilerState = {
     ICSites: ResizeArray<ICSite>
     Labels: Map<string, LabelTarget>
     PendingLabel: string option
-    BreakStack: ResizeArray<int> list
+    BreakStack: JumpTarget list
     ThrowStack: ResizeArray<int> list
+    ActiveExceptionHandlers: int
+    ActiveFinallyCleanups: Stmt list list
+    ActiveUnwindRegions: ActiveUnwindRegion list
     LoopStack: LoopControl list
+    AddrPatches: ResizeArray<Js.Asm.StructuredAsm.AddrPatch>
 }
 
 type CompileResult = {
     Code: byte[]
     LabelOffsets: Map<string, int>
+    AddrPatches: Js.Asm.StructuredAsm.AddrPatch list
 }
 
 type private CompiledFunctionInfo = {
     FuncIdxSmiBits: int64
     NameBits: int64
+    Plan: FunctionCompilePlan
+}
+
+type private DeferredFunctionCompileInfo = {
+    Parent: CompilerState
+    Plan: FunctionCompilePlan
+    NameOpt: string option
+    Parameters: string list
+    IsAsync: bool
+    Body: Stmt list
 }
 
 let private baselineV3ActivationStubsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LAZY_THRESHOLD") = "0"
+
+let mutable private safepointRootCopyStubAddr = 0L
+let mutable private safepointRootRestoreStubAddr = 0L
+let mutable private threadedSelfTestHasRun = false
+let mutable private threadedLoadNameToRsiWordAddr = 0L
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private ThreadedSelfTestDelegate = delegate of unit -> int64
+
+type private ThreadedEmitter = {
+    Buffer: CodeBuffer
+    AddrPatches: ResizeArray<Js.Asm.StructuredAsm.AddrPatch>
+}
+
+let private createThreadedEmitter (capacity: int) =
+    { Buffer = CodeBuffer(capacity)
+      AddrPatches = ResizeArray() }
+
+let private emitThreadedCallAddr (emitter: ThreadedEmitter) (target: int64) =
+    let patchOffset = emitter.Buffer.Position + 1
+    emitter.Buffer.Emit(X64.callRel32 0)
+    emitter.AddrPatches.Add({ Offset = patchOffset; Target = target })
+
+let private emitThreadedCallAddrWithPatches (patches: ResizeArray<Js.Asm.StructuredAsm.AddrPatch>) (buf: CodeBuffer) (target: int64) =
+    let patchOffset = buf.Position + 1
+    buf.Emit(X64.callRel32 0)
+    patches.Add({ Offset = patchOffset; Target = target })
+
+let private emitThreadedU8 (emitter: ThreadedEmitter) (value: byte) =
+    emitter.Buffer.Emit([| value |])
+
+let private emitThreadedU16 (emitter: ThreadedEmitter) (value: uint16) =
+    emitter.Buffer.Emit(BitConverter.GetBytes(value))
+
+let private emitThreadedI32 (emitter: ThreadedEmitter) (value: int32) =
+    emitter.Buffer.Emit(BitConverter.GetBytes(value))
+
+let private emitThreadedI64 (emitter: ThreadedEmitter) (value: int64) =
+    emitter.Buffer.Emit(BitConverter.GetBytes(value))
+
+let private emitThreadedCallIndirectAddr (buf: CodeBuffer) (target: int64) =
+    buf.Emit(X64.movImm64 Reg.R11 (uint64 target))
+    buf.Emit(X64.callReg Reg.R11)
+
+let private compileThreadedAddI32ToRaxWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    // Subroutine-threaded word convention: pop native return address, read
+    // inline operands, push advanced return address, then ret to next word.
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R10 0)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R11)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private runThreadedEmitterSelfTest (jit: JitCompiler) =
+    if not threadedSelfTestHasRun && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_THREADED_SELFTEST") = "1" then
+        threadedSelfTestHasRun <- true
+        let wordAddr = compileThreadedAddI32ToRaxWord jit
+        let emitter = createThreadedEmitter 32
+        emitter.Buffer.Emit(X64.movImm64 Reg.RAX 10UL)
+        emitThreadedCallAddr emitter wordAddr
+        emitThreadedI32 emitter 32
+        emitter.Buffer.Emit(X64.ret())
+        let addr = jit.WriteCodeWithPatches(emitter.Buffer.ToArray(), List.ofSeq emitter.AddrPatches)
+        let del = Marshal.GetDelegateForFunctionPointer<ThreadedSelfTestDelegate>(addr)
+        let result = del.Invoke()
+        if result <> 42L then
+            failwithf "B3 threaded emitter self-test failed: expected 42, got %d" result
+        eprintfn "[blv3-threaded] self-test passed word=0x%X code=0x%X" wordAddr addr
 
 let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: int64) =
     let buf = CodeBuffer()
@@ -138,6 +238,151 @@ let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: i
     buf.Emit(X64.movImm64 Reg.RAX (uint64 actualAddr))
     buf.Emit(jmpReg Reg.RAX)
     int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileSafepointRootLoopStub (jit: JitCompiler) (restore: bool) =
+    let buf = CodeBuffer()
+    // Args: RDI=root-displacement table, RSI=root count, RDX=root frame base.
+    // RBP is the active JS frame pointer. The helper does not allocate or call out.
+    buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RSI)
+    let loopPos = buf.Position
+    buf.Emit(X64.cmpImm32 Reg.R10 0)
+    buf.Emit(X64.jeRel32 0)
+    let donePatch = buf.Position - 4
+    if restore then
+        buf.Emit(movReg32MemSibDisp8 Reg.R8 Reg.RDX Reg.R9 2 16y)
+        buf.Emit(movsxdRegMemSibDisp8 Reg.R11 Reg.RDI Reg.R9 1 0y)
+        buf.Emit(movMemSibDisp8Reg32 Reg.RBP Reg.R11 1 0y Reg.R8)
+    else
+        buf.Emit(movsxdRegMemSibDisp8 Reg.R11 Reg.RDI Reg.R9 1 0y)
+        buf.Emit(movReg32MemSibDisp8 Reg.R8 Reg.RBP Reg.R11 1 0y)
+        buf.Emit(movMemSibDisp8Reg Reg.RDX Reg.R9 2 16y Reg.R8)
+    buf.Emit(X64.addImm32 Reg.R9 4)
+    buf.Emit(X64.subImm32 Reg.R10 1)
+    buf.Emit(X64.jmpRel32 0)
+    let loopPatch = buf.Position - 4
+    let donePos = buf.Position
+    buf.PatchInt32(donePatch, donePos - (donePatch + 4))
+    buf.PatchInt32(loopPatch, loopPos - (loopPatch + 4))
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private getSafepointRootCopyStub (jit: JitCompiler) =
+    if safepointRootCopyStubAddr = 0L then
+        safepointRootCopyStubAddr <- compileSafepointRootLoopStub jit false
+    safepointRootCopyStubAddr
+
+let private getSafepointRootRestoreStub (jit: JitCompiler) =
+    if safepointRootRestoreStubAddr = 0L then
+        safepointRootRestoreStubAddr <- compileSafepointRootLoopStub jit true
+    safepointRootRestoreStubAddr
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private BaselineV3DeferredCompileDelegate = delegate of int32 -> int64
+
+let private deferredFunctionCompileInfos = Dictionary<int, DeferredFunctionCompileInfo>()
+let mutable private deferredCompileDelegate: BaselineV3DeferredCompileDelegate = null
+
+let private shouldDeferFunctionBody () =
+    not (baselineV3ActivationStubsEnabled())
+    && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_DISABLE_DEFER") <> "1"
+
+let private traceDeferredCompilation () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_DEFER") = "1"
+
+let private useSafepointRootLoopStubs () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_INLINE_SAFEPOINT_ROOT_LOOPS") <> "1"
+    && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OUTLINE_SAFEPOINT_ROOT_LOOPS") <> "0"
+
+type private DeferredEmitTiming = {
+    mutable FunctionObjects: int64
+    mutable FunctionInfoTicks: int64
+    mutable ClosurePlanTicks: int64
+    mutable DeferredStubTicks: int64
+}
+
+let private deferredEmitTiming = {
+    FunctionObjects = 0L
+    FunctionInfoTicks = 0L
+    ClosurePlanTicks = 0L
+    DeferredStubTicks = 0L
+}
+
+let private resetDeferredEmitTiming () =
+    deferredEmitTiming.FunctionObjects <- 0L
+    deferredEmitTiming.FunctionInfoTicks <- 0L
+    deferredEmitTiming.ClosurePlanTicks <- 0L
+    deferredEmitTiming.DeferredStubTicks <- 0L
+
+let private ticksToMs ticks =
+    ticks * 1000L / System.Diagnostics.Stopwatch.Frequency
+
+let mutable private currentDeferredEmitStartTicks = 0L
+
+let private currentDeferredEmitElapsedMs () =
+    if currentDeferredEmitStartTicks = 0L then 0L
+    else ticksToMs (System.Diagnostics.Stopwatch.GetTimestamp() - currentDeferredEmitStartTicks)
+
+let private exprShape = function
+    | ECall(target, args) -> sprintf "ECall(%s,args=%d)" (match target with EFunction _ -> "EFunction" | EVar _ -> "EVar" | EProperty _ -> "EProperty" | EIndex _ -> "EIndex" | _ -> "other") args.Length
+    | EAssign(lhs, rhs) -> sprintf "EAssign(%s,%s)" (match lhs with EVar _ -> "EVar" | EProperty _ -> "EProperty" | EIndex _ -> "EIndex" | _ -> "other") (match rhs with EFunction _ -> "EFunction" | EObject _ -> "EObject" | ECall _ -> "ECall" | _ -> "other")
+    | EFunction(_, parameters, body) -> sprintf "EFunction(params=%d,stmts=%d)" parameters.Length body.Length
+    | EArrowFunction(parameters, body) -> sprintf "EArrow(params=%d,stmts=%d)" parameters.Length body.Length
+    | EAsyncFunction(_, parameters, body) -> sprintf "EAsyncFunction(params=%d,stmts=%d)" parameters.Length body.Length
+    | EGeneratorFunction(_, parameters, body) -> sprintf "EGeneratorFunction(params=%d,stmts=%d)" parameters.Length body.Length
+    | EObject props -> sprintf "EObject(props=%d)" props.Length
+    | EArray items -> sprintf "EArray(items=%d)" items.Length
+    | EComma items -> sprintf "EComma(items=%d)" items.Length
+    | EVar _ -> "EVar"
+    | EProperty _ -> "EProperty"
+    | EIndex _ -> "EIndex"
+    | _ -> "other"
+
+let private stmtShape = function
+    | SExpr expr -> sprintf "SExpr(%s)" (exprShape expr)
+    | SVar(_, Some expr) -> sprintf "SVar(init=%s)" (exprShape expr)
+    | SLet(_, Some expr) -> sprintf "SLet(init=%s)" (exprShape expr)
+    | SConst(_, expr) -> sprintf "SConst(init=%s)" (exprShape expr)
+    | SFunction(_, parameters, body) -> sprintf "SFunction(params=%d,stmts=%d)" parameters.Length body.Length
+    | SAsyncFunction(_, parameters, body) -> sprintf "SAsyncFunction(params=%d,stmts=%d)" parameters.Length body.Length
+    | SBlock body -> sprintf "SBlock(stmts=%d)" body.Length
+    | SSeq body -> sprintf "SSeq(stmts=%d)" body.Length
+    | SIf _ -> "SIf"
+    | SFor _ -> "SFor"
+    | SWhile _ -> "SWhile"
+    | STry _ -> "STry"
+    | _ -> "other"
+
+let private traceDeferredStmt (state: CompilerState) (label: string) (i: int) (total: int) (stmt: Stmt) =
+    if traceDeferredCompilation() && total >= 50 && (i = 0 || i = total - 1 || (i + 1) % 1000 = 0) then
+        eprintfn
+            "[blv3-defer] emit-%s function=%s %d/%d %s elapsed=%dms fnObjs=%d fnInfo=%dms closurePlan=%dms stubs=%dms"
+            label
+            (defaultArg state.CurrentFunctionName "<anon>")
+            (i + 1)
+            total
+            (stmtShape stmt)
+            (currentDeferredEmitElapsedMs())
+            deferredEmitTiming.FunctionObjects
+            (ticksToMs deferredEmitTiming.FunctionInfoTicks)
+            (ticksToMs deferredEmitTiming.ClosurePlanTicks)
+            (ticksToMs deferredEmitTiming.DeferredStubTicks)
+
+let private traceDeferredSizes () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_DEFER_SIZES") = "1"
+
+let private traceDeferredStmtSize (state: CompilerState) (label: string) (i: int) (total: int) (stmt: Stmt) (startPos: int) (endPos: int) =
+    if traceDeferredSizes() && total >= 50 && (i = 0 || i = total - 1 || (i + 1) % 1000 = 0) then
+        eprintfn
+            "[blv3-defer-size] emit-%s function=%s %d/%d %s bytes=%d totalBytes=%d elapsed=%dms"
+            label
+            (defaultArg state.CurrentFunctionName "<anon>")
+            (i + 1)
+            total
+            (stmtShape stmt)
+            (endPos - startPos)
+            endPos
+            (currentDeferredEmitElapsedMs())
 
 type TierUpFunctionKind =
     | OrdinaryFunction
@@ -335,9 +580,35 @@ let private tryMakeImmediateNumberBits (n: float) : int64 option =
 let private stringLiteralBitsCache = Dictionary<string, int64>(StringComparer.Ordinal)
 let private propertyNameOffsetCache = Dictionary<string, int64>(StringComparer.Ordinal)
 let private builtinAddrCache = Dictionary<string, int64>(StringComparer.Ordinal)
+let private rootDispTableCache = Dictionary<int64, ResizeArray<int list * nativeint>>()
 
 let clearBuiltinAddrCache () =
     builtinAddrCache.Clear()
+
+let clearHeapLiteralCaches () =
+    stringLiteralBitsCache.Clear()
+    propertyNameOffsetCache.Clear()
+
+let private rootDispTableFor (rootDisps: int list) =
+    let mutable hash = 1469598103934665603L
+    for disp in rootDisps do
+        hash <- (hash ^^^ int64 disp) * 1099511628211L
+    match rootDispTableCache.TryGetValue hash with
+    | true, bucket ->
+        match bucket |> Seq.tryFind (fun (known, _) -> known = rootDisps) with
+        | Some(_, ptr) -> ptr
+        | None ->
+            let ptr = Marshal.AllocHGlobal(rootDisps.Length * 4)
+            rootDisps |> List.iteri (fun i disp -> Marshal.WriteInt32(ptr + nativeint (i * 4), disp))
+            bucket.Add(rootDisps, ptr)
+            ptr
+    | _ ->
+        let ptr = Marshal.AllocHGlobal(rootDisps.Length * 4)
+        rootDisps |> List.iteri (fun i disp -> Marshal.WriteInt32(ptr + nativeint (i * 4), disp))
+        let bucket = ResizeArray<int list * nativeint>()
+        bucket.Add(rootDisps, ptr)
+        rootDispTableCache.[hash] <- bucket
+        ptr
 
 let private getStringLiteralBits (value: string) =
     match stringLiteralBitsCache.TryGetValue value with
@@ -390,6 +661,7 @@ let private emptyScope = {
     Locals = Map.empty
     Captures = Map.empty
     CaptureKinds = Map.empty
+    LocalRootDisps = []
 }
 
 type private BaselineFrameLayout = {
@@ -580,7 +852,7 @@ let private createState (jit: JitCompiler) (builtins: BuiltinRegistry) (entryKin
     CanonicalPhysicalEvalSlots = Set.empty
     ThisBindings =
         match entryKind with
-        | Script
+        | Script -> [ScriptGlobalThis]
         | FunctionBody -> [IncomingThisArg]
         | Module -> [NoThisBinding]
     MutableLocals = Set.empty
@@ -591,7 +863,11 @@ let private createState (jit: JitCompiler) (builtins: BuiltinRegistry) (entryKin
     PendingLabel = None
     BreakStack = []
     ThrowStack = []
+    ActiveExceptionHandlers = 0
+    ActiveFinallyCleanups = []
+    ActiveUnwindRegions = []
     LoopStack = []
+    AddrPatches = ResizeArray()
 }
 
 let private currentThisBinding (state: CompilerState) =
@@ -599,11 +875,14 @@ let private currentThisBinding (state: CompilerState) =
     | binding :: _ -> binding
     | [] -> NoThisBinding
 
-let private bindPendingLabel (state: CompilerState) (breakPatches: ResizeArray<int>) (continuePatches: ResizeArray<int> option) =
+let private makeJumpTarget (state: CompilerState) =
+    { Patches = ResizeArray<int>(); UnwindDepth = List.length state.ActiveUnwindRegions }
+
+let private bindPendingLabel (state: CompilerState) (breakTarget: JumpTarget) (continueTarget: JumpTarget option) =
     match state.PendingLabel with
     | Some label ->
         { state with
-            Labels = Map.add label { BreakPatches = breakPatches; ContinuePatches = continuePatches } state.Labels
+            Labels = Map.add label { BreakTarget = breakTarget; ContinueTarget = continueTarget } state.Labels
             PendingLabel = None }
     | None ->
         { state with PendingLabel = None }
@@ -1246,10 +1525,12 @@ let private normalizeWithProgram (program: Program) : Program =
             stmt, env
 
     and renameBody (varScope: Set<string>) (env: Map<string, string>) (body: Stmt list) =
-        (([], env), body)
-        ||> List.fold (fun (acc, env) stmt ->
-            let stmt', env' = renameStmt varScope env stmt
-            acc @ [stmt'], env')
+        let revBody, env =
+            (([], env), body)
+            ||> List.fold (fun (acc, env) stmt ->
+                let stmt', env' = renameStmt varScope env stmt
+                stmt' :: acc, env')
+        List.rev revBody, env
 
     let topScope = collectDeclaredNamesInBody program
     let topVarScope = collectVarScopedNamesInBody program
@@ -1296,13 +1577,14 @@ let private resolveScript (program: Program) : CompilerState -> CompilerState =
             allLocalNames
             |> List.mapi (fun i name -> name, firstLocalDisp - (i * 8))
             |> Map.ofList
+        let localRootDisps = hiddenLocals |> Map.toList |> List.map snd
         if scriptGlobals |> Seq.exists (fun name -> name.StartsWith("blv3_tmp_", StringComparison.Ordinal)) then
             eprintfn "[blv3-resolve] scriptGlobals=%A locals=%A"
                 (scriptGlobals |> Seq.filter (fun name -> name.StartsWith("blv3_tmp_", StringComparison.Ordinal)) |> Seq.toList)
                 (topLevelLocalNames |> List.filter (fun name -> name.StartsWith("blv3_tmp_", StringComparison.Ordinal)))
         { state with
             ScriptGlobals = scriptGlobals
-            Scope = { state.Scope with Locals = hiddenLocals } }
+            Scope = { state.Scope with Locals = hiddenLocals; LocalRootDisps = localRootDisps } }
 
 let private tryResolveLocal (state: CompilerState) (name: string) =
     state.Scope.Locals |> Map.tryFind name
@@ -1365,11 +1647,16 @@ let private loadRootedValueSlotToReg (state: CompilerState) (buf: CodeBuffer) (s
     loadLocalSlotToReg buf (rootedValueSlotDisp state slot) reg
 
 let rec private collectFunctionLocalNames (stmts: Stmt list) : string list =
+    let seen = HashSet<string>(StringComparer.Ordinal)
+    let addName name acc =
+        if String.IsNullOrEmpty name then acc
+        elif seen.Add(name) then name :: acc
+        else acc
     let rec walkStmt acc = function
         | SVar(name, _)
         | SLet(name, _)
         | SConst(name, _) ->
-            if List.contains name acc then acc else acc @ [name]
+            addName name acc
         | SBlock body
         | SSeq body ->
             List.fold walkStmt acc body
@@ -1394,13 +1681,13 @@ let rec private collectFunctionLocalNames (stmts: Stmt list) : string list =
                 | ForVar name
                 | ForLet name
                 | ForConst name ->
-                    if List.contains name acc then acc else acc @ [name]
+                    addName name acc
                 | ForExisting _ ->
                     acc
             walkStmt acc body
         | STry(tryBody, exnVar, catchBody, finallyBody) ->
             let acc = List.fold walkStmt acc tryBody
-            let acc = if List.contains exnVar acc then acc else acc @ [exnVar]
+            let acc = addName exnVar acc
             let acc = List.fold walkStmt acc catchBody
             match finallyBody with
             | Some body -> List.fold walkStmt acc body
@@ -1414,23 +1701,132 @@ let rec private collectFunctionLocalNames (stmts: Stmt list) : string list =
             List.fold walkStmt acc body
         | SExport(ExportDecl stmt) ->
             walkStmt acc stmt
-        | SFunction _
-        | SAsyncFunction _
-        | SGeneratorFunction _ ->
-            acc
         | _ ->
             acc
-    List.fold walkStmt [] stmts
+    List.fold walkStmt [] stmts |> List.rev
+
+let private bodyFreeVarsCache = Dictionary<obj, Set<string>>(ReferenceEqualityComparer.Instance)
+
+let rec private exprFreeVarsCached (expr: Expr) : Set<string> =
+    match expr with
+    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | ERegex _ | EPrivateSymbol _ -> Set.empty
+    | EVar name -> Set.singleton name
+    | EBinary(_, a, b)
+    | EAssign(a, b)
+    | ECompoundAssign(_, a, b) -> Set.union (exprFreeVarsCached a) (exprFreeVarsCached b)
+    | EUnary(_, e)
+    | EAwait e
+    | EYield e
+    | EYieldStar e
+    | ESpread e -> exprFreeVarsCached e
+    | EProperty(obj, _) -> exprFreeVarsCached obj
+    | EIndex(obj, idx) -> Set.union (exprFreeVarsCached obj) (exprFreeVarsCached idx)
+    | ECall(fn, args)
+    | ENew(fn, args) ->
+        args |> List.fold (fun acc arg -> Set.union acc (exprFreeVarsCached arg)) (exprFreeVarsCached fn)
+    | EBuiltinCall(_, args) ->
+        args |> List.fold (fun acc arg -> Set.union acc (exprFreeVarsCached arg)) Set.empty
+    | EObject props ->
+        props
+        |> List.fold (fun acc (key, valueExpr) ->
+            let keyVars =
+                match key with
+                | PropExpr keyExpr -> exprFreeVarsCached keyExpr
+                | PropName _ | PropSpread | PropGetter _ | PropSetter _ -> Set.empty
+            Set.unionMany [acc; keyVars; exprFreeVarsCached valueExpr]) Set.empty
+    | EArray items
+    | EComma items
+    | ETemplateLiteral(_, items) ->
+        items |> List.fold (fun acc item -> Set.union acc (exprFreeVarsCached item)) Set.empty
+    | ETernary(cond, t, f) ->
+        Set.unionMany [exprFreeVarsCached cond; exprFreeVarsCached t; exprFreeVarsCached f]
+    | EFunction(_, parameters, body)
+    | EAsyncFunction(_, parameters, body)
+    | EGeneratorFunction(_, parameters, body) ->
+        let cleanParams = parameters |> cleanParameterNames |> Set.ofList
+        Set.difference (bodyFreeVarsCached body) (Set.add "arguments" cleanParams)
+    | EArrowFunction(parameters, body) ->
+        let cleanParams = parameters |> cleanParameterNames |> Set.ofList
+        Set.difference (bodyFreeVarsCached body) cleanParams
+
+and private stmtFreeVarsCached (stmt: Stmt) : Set<string> =
+    match stmt with
+    | SVar(name, Some expr)
+    | SLet(name, Some expr) -> Set.remove name (exprFreeVarsCached expr)
+    | SVar(_, None)
+    | SLet(_, None)
+    | SReturn None
+    | SBreak _
+    | SContinue _
+    | SEmpty
+    | SImport _
+    | SExport(ExportNames _)
+    | SExport(ExportFrom _)
+    | SExport(ExportAllFrom _)
+    | SPrivateSymbolDecl _ -> Set.empty
+    | SConst(name, expr) -> Set.remove name (exprFreeVarsCached expr)
+    | SExpr expr
+    | SReturn(Some expr)
+    | SThrow expr
+    | SExportDefault expr -> exprFreeVarsCached expr
+    | SBlock body
+    | SSeq body
+    | SWith(_, body) -> bodyFreeVarsCached body
+    | SIf(cond, thenStmt, elseStmt) ->
+        Set.unionMany [
+            exprFreeVarsCached cond
+            stmtFreeVarsCached thenStmt
+            elseStmt |> Option.map stmtFreeVarsCached |> Option.defaultValue Set.empty
+        ]
+    | SWhile(cond, body) -> Set.union (exprFreeVarsCached cond) (stmtFreeVarsCached body)
+    | SDoWhile(body, cond) -> Set.union (exprFreeVarsCached cond) (stmtFreeVarsCached body)
+    | SFor(init, cond, step, body) ->
+        Set.unionMany [
+            init |> Option.map stmtFreeVarsCached |> Option.defaultValue Set.empty
+            cond |> Option.map exprFreeVarsCached |> Option.defaultValue Set.empty
+            step |> Option.map exprFreeVarsCached |> Option.defaultValue Set.empty
+            stmtFreeVarsCached body
+        ]
+    | SForIn(varDecl, obj, body)
+    | SForOf(varDecl, obj, body) ->
+        let varName = forDeclName varDecl
+        Set.union (exprFreeVarsCached obj) (Set.remove varName (stmtFreeVarsCached body))
+    | SFunction(name, parameters, body)
+    | SAsyncFunction(name, parameters, body)
+    | SGeneratorFunction(name, parameters, body) ->
+        let cleanParams = parameters |> cleanParameterNames |> Set.ofList
+        Set.difference (bodyFreeVarsCached body) (Set.add "arguments" (Set.add name cleanParams))
+    | SLabel(_, inner) -> stmtFreeVarsCached inner
+    | STry(tryBody, exnVar, catchBody, finallyBody) ->
+        let tryVars = bodyFreeVarsCached tryBody
+        let catchVars = bodyFreeVarsCached catchBody |> Set.remove exnVar
+        let finallyVars = finallyBody |> Option.map bodyFreeVarsCached |> Option.defaultValue Set.empty
+        Set.unionMany [tryVars; catchVars; finallyVars]
+    | SSwitch(expr, cases) ->
+        cases
+        |> List.fold (fun acc case ->
+            let testVars = case.Test |> Option.map exprFreeVarsCached |> Option.defaultValue Set.empty
+            Set.unionMany [acc; testVars; bodyFreeVarsCached case.Body]) (exprFreeVarsCached expr)
+    | SExport(ExportDecl stmt) -> stmtFreeVarsCached stmt
+
+and private bodyFreeVarsCached (body: Stmt list) : Set<string> =
+    let key = body :> obj
+    match bodyFreeVarsCache.TryGetValue key with
+    | true, free -> free
+    | _ ->
+        let free = body |> List.fold (fun acc stmt -> Set.union acc (stmtFreeVarsCached stmt)) Set.empty
+        bodyFreeVarsCache.[key] <- free
+        free
+
 
 let rec private collectNestedCapturedByFunctionsExpr (boundHere: Set<string>) (acc: Set<string>) = function
     | EFunction(_, parameters, body)
     | EAsyncFunction(_, parameters, body)
     | EGeneratorFunction(_, parameters, body) ->
-        let free = body |> List.collect stmtFreeVars |> Set.ofList
+        let free = bodyFreeVarsCached body
         let cleanParams = parameters |> cleanParameterNames |> Set.ofList
         let captured = Set.difference free cleanParams |> Set.intersect boundHere
-        let nested = List.fold (collectNestedCapturedByFunctionsStmt boundHere) acc body
-        Set.union nested captured
+        Set.union acc captured
     | ECall(target, args) ->
         let acc = collectNestedCapturedByFunctionsExpr boundHere acc target
         List.fold (collectNestedCapturedByFunctionsExpr boundHere) acc args
@@ -1476,19 +1872,17 @@ and private collectNestedCapturedByFunctionsStmt (boundHere: Set<string>) (acc: 
     | SFunction(_, parameters, body)
     | SAsyncFunction(_, parameters, body)
     | SGeneratorFunction(_, parameters, body) ->
-        let free = body |> List.collect stmtFreeVars |> Set.ofList
+        let free = bodyFreeVarsCached body
         let cleanParams = parameters |> cleanParameterNames |> Set.ofList
         let captured = Set.difference free cleanParams |> Set.intersect boundHere
-        let nested = List.fold (collectNestedCapturedByFunctionsStmt boundHere) acc body
-        Set.union nested captured
+        Set.union acc captured
     | SExpr(EFunction(_, parameters, body))
     | SExpr(EAsyncFunction(_, parameters, body))
     | SExpr(EGeneratorFunction(_, parameters, body)) ->
-        let free = body |> List.collect stmtFreeVars |> Set.ofList
+        let free = bodyFreeVarsCached body
         let cleanParams = parameters |> cleanParameterNames |> Set.ofList
         let captured = Set.difference free cleanParams |> Set.intersect boundHere
-        let nested = List.fold (collectNestedCapturedByFunctionsStmt boundHere) acc body
-        Set.union nested captured
+        Set.union acc captured
     | SExpr expr
     | SReturn(Some expr)
     | SThrow expr
@@ -1661,7 +2055,7 @@ let rec private collectAssignedCapturedByNestedFunctionsExpr (boundHere: Set<str
     | EFunction(_, _, body)
     | EAsyncFunction(_, _, body)
     | EGeneratorFunction(_, _, body) ->
-        let free = body |> List.collect stmtFreeVars |> Set.ofList
+        let free = bodyFreeVarsCached body
         let assigned = List.fold collectAssignedNamesInStmt Set.empty body
         let capturedAssigned = Set.intersect assigned free |> Set.intersect boundHere
         let nested = List.fold (collectAssignedCapturedByNestedFunctionsStmt boundHere) acc body
@@ -1711,7 +2105,7 @@ and private collectAssignedCapturedByNestedFunctionsStmt (boundHere: Set<string>
     | SFunction(_, _, body)
     | SAsyncFunction(_, _, body)
     | SGeneratorFunction(_, _, body) ->
-        let free = body |> List.collect stmtFreeVars |> Set.ofList
+        let free = bodyFreeVarsCached body
         let assigned = List.fold collectAssignedNamesInStmt Set.empty body
         let capturedAssigned = Set.intersect assigned free |> Set.intersect boundHere
         let nested = List.fold (collectAssignedCapturedByNestedFunctionsStmt boundHere) acc body
@@ -1719,7 +2113,7 @@ and private collectAssignedCapturedByNestedFunctionsStmt (boundHere: Set<string>
     | SExpr(EFunction(_, _, body))
     | SExpr(EAsyncFunction(_, _, body))
     | SExpr(EGeneratorFunction(_, _, body)) ->
-        let free = body |> List.collect stmtFreeVars |> Set.ofList
+        let free = bodyFreeVarsCached body
         let assigned = List.fold collectAssignedNamesInStmt Set.empty body
         let capturedAssigned = Set.intersect assigned free |> Set.intersect boundHere
         let nested = List.fold (collectAssignedCapturedByNestedFunctionsStmt boundHere) acc body
@@ -1814,15 +2208,10 @@ let rec private collectSelfCapturedInitializersStmt (boundHere: Set<string>) (ac
 let private collectNeedsBoxing (parameters: string list) (body: Stmt list) =
     let localNames = collectFunctionLocalNames body |> Set.ofList
     let boundHere = Set.union localNames (parameters |> cleanParameterNames |> Set.ofList)
-    let mutableNames = collectMutableLocals parameters body
-    let capturedByNested = List.fold (collectNestedCapturedByFunctionsStmt boundHere) Set.empty body
-    let assignedByNested = List.fold (collectAssignedCapturedByNestedFunctionsStmt boundHere) Set.empty body
-    let selfCapturedInitializers = List.fold (collectSelfCapturedInitializersStmt boundHere) Set.empty body
-    Set.unionMany [
-        Set.intersect mutableNames capturedByNested
-        assignedByNested
-        selfCapturedInitializers
-    ]
+    // Any local captured by a nested function needs a cell. This already covers
+    // nested assignments and self-capturing initializers, so avoid extra full
+    // tree walks on large bundled scripts.
+    List.fold (collectNestedCapturedByFunctionsStmt boundHere) Set.empty body
 
 let rec private collectDirectExprRefs (acc: Set<string>) = function
     | EVar name -> Set.add name acc
@@ -1956,17 +2345,133 @@ let rec private collectDirectStmtRefs (acc: Set<string>) = function
     | SEmpty ->
         acc
 
+let private collectDirectlyReferencedFunctionDeclarationNames (stmts: Stmt list) : string list =
+    let rec collectPropertyBaseRefs acc = function
+        | EProperty(EVar name, _)
+        | EIndex(EVar name, _) ->
+            Set.add name acc
+        | ECall(target, args) ->
+            let acc = collectPropertyBaseRefs acc target
+            List.fold collectPropertyBaseRefs acc args
+        | ENew(target, args) ->
+            let acc = collectPropertyBaseRefs acc target
+            List.fold collectPropertyBaseRefs acc args
+        | EProperty(obj, _)
+        | EIndex(obj, _) ->
+            collectPropertyBaseRefs acc obj
+        | EAssign(lhs, rhs)
+        | ECompoundAssign(_, lhs, rhs)
+        | EBinary(_, lhs, rhs) ->
+            let acc = collectPropertyBaseRefs acc lhs
+            collectPropertyBaseRefs acc rhs
+        | EUnary(_, inner)
+        | EAwait inner
+        | EYield inner
+        | EYieldStar inner
+        | ESpread inner ->
+            collectPropertyBaseRefs acc inner
+        | ETernary(test, thenExpr, elseExpr) ->
+            let acc = collectPropertyBaseRefs acc test
+            let acc = collectPropertyBaseRefs acc thenExpr
+            collectPropertyBaseRefs acc elseExpr
+        | EArray elements
+        | EComma elements ->
+            List.fold collectPropertyBaseRefs acc elements
+        | EObject props ->
+            (acc, props)
+            ||> List.fold (fun acc (key, valueExpr) ->
+                let acc =
+                    match key with
+                    | PropExpr keyExpr -> collectPropertyBaseRefs acc keyExpr
+                    | _ -> acc
+                collectPropertyBaseRefs acc valueExpr)
+        | ETemplateLiteral(_, exprs) ->
+            List.fold collectPropertyBaseRefs acc exprs
+        | EFunction _
+        | EArrowFunction _
+        | EAsyncFunction _
+        | EGeneratorFunction _
+        | EVar _
+        | EThis
+        | EBuiltinCall _
+        | _ ->
+            acc
+    and collectPropertyBaseRefsStmt acc = function
+        | SExpr expr
+        | SReturn(Some expr)
+        | SThrow expr
+        | SExportDefault expr -> collectPropertyBaseRefs acc expr
+        | SVar(_, Some expr)
+        | SLet(_, Some expr) -> collectPropertyBaseRefs acc expr
+        | SConst(_, expr) -> collectPropertyBaseRefs acc expr
+        | SBlock body
+        | SSeq body -> List.fold collectPropertyBaseRefsStmt acc body
+        | SIf(test, thenStmt, elseStmt) ->
+            let acc = collectPropertyBaseRefs acc test
+            let acc = collectPropertyBaseRefsStmt acc thenStmt
+            match elseStmt with
+            | Some stmt -> collectPropertyBaseRefsStmt acc stmt
+            | None -> acc
+        | SWhile(test, body) ->
+            collectPropertyBaseRefsStmt (collectPropertyBaseRefs acc test) body
+        | SDoWhile(body, test) ->
+            collectPropertyBaseRefs (collectPropertyBaseRefsStmt acc body) test
+        | SFor(init, test, update, body) ->
+            let acc = match init with Some stmt -> collectPropertyBaseRefsStmt acc stmt | None -> acc
+            let acc = match test with Some expr -> collectPropertyBaseRefs acc expr | None -> acc
+            let acc = match update with Some expr -> collectPropertyBaseRefs acc expr | None -> acc
+            collectPropertyBaseRefsStmt acc body
+        | SForIn(_, expr, body)
+        | SForOf(_, expr, body) ->
+            collectPropertyBaseRefsStmt (collectPropertyBaseRefs acc expr) body
+        | STry(tryBody, _, catchBody, finallyBody) ->
+            let acc = List.fold collectPropertyBaseRefsStmt acc tryBody
+            let acc = List.fold collectPropertyBaseRefsStmt acc catchBody
+            match finallyBody with
+            | Some body -> List.fold collectPropertyBaseRefsStmt acc body
+            | None -> acc
+        | SLabel(_, inner) -> collectPropertyBaseRefsStmt acc inner
+        | SSwitch(expr, cases) ->
+            let acc = collectPropertyBaseRefs acc expr
+            (acc, cases) ||> List.fold (fun acc case -> List.fold collectPropertyBaseRefsStmt acc case.Body)
+        | SWith(expr, body) ->
+            List.fold collectPropertyBaseRefsStmt (collectPropertyBaseRefs acc expr) body
+        | SExport(ExportDecl stmt) -> collectPropertyBaseRefsStmt acc stmt
+        | SImport _
+        | SExport _
+        | SPrivateSymbolDecl _
+        | SFunction _
+        | SAsyncFunction _
+        | SGeneratorFunction _
+        | SVar(_, None)
+        | SLet(_, None)
+        | SReturn None
+        | SBreak _
+        | SContinue _
+        | SEmpty -> acc
+    let refs = List.fold collectPropertyBaseRefsStmt Set.empty stmts
+    let walkStmt acc = function
+        | SFunction(name, _, _)
+        | SAsyncFunction(name, _, _)
+        | SGeneratorFunction(name, _, _) when Set.contains name refs ->
+            if List.contains name acc then acc else acc @ [name]
+        | _ ->
+            acc
+    List.fold walkStmt [] stmts
+
 let private collectDirectFreeVars
     (parent: CompilerState)
     (parameters: string list)
     (body: Stmt list)
     =
-    let locals = collectFunctionLocalNames body |> Set.ofList
+    let locals =
+        collectFunctionLocalNames body @ collectDirectlyReferencedFunctionDeclarationNames body
+        |> Set.ofList
     let bound =
         cleanParameterNames parameters
         |> Set.ofList
         |> Set.union locals
-    let refs = body |> List.collect stmtFreeVars |> Set.ofList
+    let refs = bodyFreeVarsCached body
     refs
     |> Set.filter (fun name -> not (Set.contains name bound))
     |> Set.filter (fun name ->
@@ -1991,6 +2496,9 @@ let private planFunctionLayout
             CellKind =
                 if Set.contains name parent.MutableLocals || Set.contains name parent.NeedsBoxing then ByBox else ByValue
         })
+    let cleanParams = cleanParameterNames parameters
+    let mutableLocals = collectMutableLocals cleanParams body
+    let needsBoxing = collectNeedsBoxing cleanParams body
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_CAPTURES") = "1" then
         eprintfn "[blv3-captures] params=%A locals=%A parentMutable=%A parentBoxed=%A captures=%A needsBoxing=%A"
             parameters
@@ -1998,14 +2506,14 @@ let private planFunctionLayout
             (parent.MutableLocals |> Set.toList)
             (parent.NeedsBoxing |> Set.toList)
             (directCaptures |> List.map (fun cap -> cap.Name, cap.CellKind))
-            (collectNeedsBoxing (cleanParameterNames parameters) body |> Set.toList)
+            (needsBoxing |> Set.toList)
     if directCaptures |> List.exists (fun cap -> cap.Name.StartsWith("blv3_tmp_", StringComparison.Ordinal)) then
         eprintfn "[blv3-captures] mutableParent=%A captures=%A"
             (parent.MutableLocals |> Seq.filter (fun name -> name.StartsWith("blv3_tmp_", StringComparison.Ordinal)) |> Seq.toList)
             (directCaptures
              |> List.filter (fun cap -> cap.Name.StartsWith("blv3_tmp_", StringComparison.Ordinal))
              |> List.map (fun cap -> cap.Name, cap.CellKind))
-    let cleanParams = cleanParameterNames parameters
+    let cleanParamSet = cleanParams |> Set.ofList
     let fixedParamNames =
         parameters
         |> List.choose (fun p -> if isRestParameter p then None else Some (cleanParameterName p))
@@ -2017,7 +2525,8 @@ let private planFunctionLayout
         LocalNames =
             let bodyLocals =
                 collectFunctionLocalNames body
-                |> List.filter (fun name -> not (List.contains name cleanParams))
+                |> List.filter (fun name -> not (Set.contains name cleanParamSet))
+            let seen = HashSet<string>(StringComparer.Ordinal)
             fixedParamNames @ bodyLocals @ restParamNames @ [
                     hiddenTempReceiverName
                     hiddenTempValueName
@@ -2032,7 +2541,33 @@ let private planFunctionLayout
                     hiddenTempBinaryLeftName
                     hiddenTempOuterObjectTargetName
                 ]
-            |> List.distinct
+            |> List.filter (fun name -> seen.Add name)
+        MutableLocals = mutableLocals
+        NeedsBoxing = needsBoxing
+        EnvLayout = { Captures = directCaptures }
+        ThisBinding = thisBinding
+    }
+
+let private planDeferredFunctionClosure
+    (parent: CompilerState)
+    (thisBinding: ThisBinding)
+    (parameters: string list)
+    (body: Stmt list)
+    : FunctionCompilePlan
+    =
+    let directCaptures =
+        collectDirectFreeVars parent parameters body
+        |> List.mapi (fun i name -> {
+            Name = name
+            Slot = i
+            CellKind =
+                if Set.contains name parent.MutableLocals || Set.contains name parent.NeedsBoxing then ByBox else ByValue
+        })
+    {
+        Parameters = parameters
+        LocalNames = []
+        MutableLocals = Set.empty
+        NeedsBoxing = Set.empty
         EnvLayout = { Captures = directCaptures }
         ThisBinding = thisBinding
     }
@@ -2051,6 +2586,7 @@ let private createFunctionState
     let locals =
         localBindings
         |> Map.ofList
+    let localRootDisps = localBindings |> List.map snd
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_LOCALS") = "1" then
         eprintfn "[blv3-locals] params=%A locals=%A" plan.Parameters localBindings
     let captures =
@@ -2067,7 +2603,7 @@ let private createFunctionState
         CurrentFunctionName = nameOpt
         CurrentFunctionIndex = functionIndex
         CurrentParameters = plan.Parameters |> cleanParameterNames |> List.filter (fun p -> not (String.IsNullOrWhiteSpace p))
-        Scope = { Locals = locals; Captures = captures; CaptureKinds = captureKinds }
+        Scope = { Locals = locals; Captures = captures; CaptureKinds = captureKinds; LocalRootDisps = localRootDisps }
         ScriptGlobals = parent.ScriptGlobals
         JsEvalStackCapacity = jsEvalStackCapacity
         JsEvalStackDepth = 0
@@ -2075,12 +2611,15 @@ let private createFunctionState
         HasNext = false
         CanonicalPhysicalEvalSlots = Set.empty
         ThisBindings = [plan.ThisBinding]
-        MutableLocals = collectMutableLocals (cleanParameterNames plan.Parameters) body
-        NeedsBoxing = collectNeedsBoxing (cleanParameterNames plan.Parameters) body
+        MutableLocals = plan.MutableLocals
+        NeedsBoxing = plan.NeedsBoxing
         Labels = Map.empty
         PendingLabel = None
         BreakStack = []
         ThrowStack = []
+        ActiveExceptionHandlers = 0
+        ActiveFinallyCleanups = []
+        ActiveUnwindRegions = []
         LoopStack = []
     }
 
@@ -2115,13 +2654,15 @@ let private emitReturnUndefined () =
     let buf = CodeBuffer()
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.ret ())
-    { Code = buf.ToArray(); LabelOffsets = Map.empty }
+    { Code = buf.ToArray(); LabelOffsets = Map.empty; AddrPatches = [] }
 
 let private contextSize = Js.Runtime.Context.ContextSize
 let private globalThisDisp = int (Js.Runtime.Context.ContextOffsets.GlobalThis - int64 contextSize)
 let private allocPtrDisp = int (Js.Runtime.Context.ContextOffsets.AllocPtr - int64 contextSize)
+let private allocEndDisp = int (Js.Runtime.Context.ContextOffsets.AllocEnd - int64 contextSize)
 let private entryRBPDisp = int (Js.Runtime.Context.ContextOffsets.EntryRBP - int64 contextSize)
 let private exceptionValueDisp = int (Js.Runtime.Context.ContextOffsets.ExceptionValue - int64 contextSize)
+let private exceptionHandlerChainDisp = int (Js.Runtime.Context.ContextOffsets.ExceptionHandlerChain - int64 contextSize)
 let private typeErrorNullDisp = int (Js.Runtime.Context.ContextOffsets.TypeErrorNullValue - int64 contextSize)
 let private typeErrorUndefinedDisp = int (Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue - int64 contextSize)
 let private gcRootSpillBaseDisp = int (Js.Runtime.Context.ContextOffsets.GcRootSpillBase - int64 contextSize)
@@ -2140,6 +2681,12 @@ let private updateCurrentEmitterState (f: CompilerState -> CompilerState) =
     | Some state -> currentEmitterState <- Some (f state)
     | None -> ()
 
+let private emitLeaRipRel32Placeholder (buf: CodeBuffer) (dst: Reg) =
+    let rex = 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy)
+    let modrm = byte (0x05 ||| (((int dst) &&& 7) <<< 3))
+    buf.Emit([| rex; 0x8Duy; modrm; 0uy; 0uy; 0uy; 0uy |])
+    buf.Position - 4
+
 let private setOperandHomeState (depth: int) (hasTos: bool) (hasNext: bool) =
     updateCurrentEmitterState (fun state ->
         { state with
@@ -2153,6 +2700,20 @@ let private clearOperandHomeState () =
 let private emitRawCall (buf: CodeBuffer) (addr: int64) =
     buf.Emit(X64.movImm64 Reg.R11 (uint64 addr))
     buf.Emit(X64.callReg Reg.R11)
+
+let private compileThreadedLoadNameToRsiWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private getThreadedLoadNameToRsiWordAddr (jit: JitCompiler) =
+    if threadedLoadNameToRsiWordAddr = 0L then
+        threadedLoadNameToRsiWordAddr <- compileThreadedLoadNameToRsiWord jit
+    threadedLoadNameToRsiWordAddr
 
 let private emitRefreshAllocPtr (buf: CodeBuffer) =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -2482,8 +3043,7 @@ let private getJsRootDisps (state: CompilerState) =
         let spillDepth = max 0 (state.JsEvalStackDepth - 2)
         for i = 0 to spillDepth - 1 do
             yield jsEvalStackBaseDisp - (i * 8)
-        for KeyValue(_, disp) in state.Scope.Locals do
-            yield disp
+        yield! state.Scope.LocalRootDisps
     ]
 
 let private emitNormalizeOperandHomesForSafepoint (buf: CodeBuffer) (state: CompilerState) =
@@ -2491,6 +3051,80 @@ let private emitNormalizeOperandHomesForSafepoint (buf: CodeBuffer) (state: Comp
         emitStoreUndefinedToDisp buf tosHomeDisp
     if not state.HasNext then
         emitStoreUndefinedToDisp buf nextHomeDisp
+
+let private emitSafepointRootCopyLoop (jit: JitCompiler) (buf: CodeBuffer) (rootFrameBase: Reg) (rootDisps: int list) =
+    let rootCount = rootDisps.Length
+    if rootCount > 0 then
+        let tablePtr = rootDispTableFor rootDisps
+        if useSafepointRootLoopStubs() then
+            let savedRegs = [ Reg.RAX; Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+            for reg in savedRegs do
+                buf.Emit(X64.push reg)
+            buf.Emit(X64.movImm64 Reg.RDI (uint64 tablePtr))
+            buf.Emit(X64.movImm64 Reg.RSI (uint64 rootCount))
+            if rootFrameBase = Reg.RSP then
+                buf.Emit(X64.movRegReg Reg.RDX Reg.RSP)
+                buf.Emit(X64.addImm32 Reg.RDX (savedRegs.Length * 8))
+            else
+                buf.Emit(X64.movRegReg Reg.RDX rootFrameBase)
+            emitRawCall buf (getSafepointRootCopyStub jit)
+            for reg in List.rev savedRegs do
+                buf.Emit(X64.pop reg)
+        else
+            buf.Emit(X64.movImm64 Reg.R8 (uint64 tablePtr))
+            buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+            buf.Emit(X64.movImm64 Reg.R10 (uint64 rootCount))
+            let loopPos = buf.Position
+            buf.Emit(X64.cmpImm32 Reg.R10 0)
+            buf.Emit(X64.jeRel32 0)
+            let donePatch = buf.Position - 4
+            buf.Emit(movsxdRegMemSibDisp8 Reg.R11 Reg.R8 Reg.R9 1 0y)
+            buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RBP Reg.R11 1 0y)
+            buf.Emit(movMemSibDisp8Reg Reg.RSP Reg.R9 2 16y Reg.R11)
+            buf.Emit(X64.addImm32 Reg.R9 4)
+            buf.Emit(X64.subImm32 Reg.R10 1)
+            buf.Emit(X64.jmpRel32 0)
+            let loopPatch = buf.Position - 4
+            let donePos = buf.Position
+            buf.PatchInt32(donePatch, donePos - (donePatch + 4))
+            buf.PatchInt32(loopPatch, loopPos - (loopPatch + 4))
+
+let private emitSafepointRootRestoreLoop (jit: JitCompiler) (buf: CodeBuffer) (rootFrameBase: Reg) (rootDisps: int list) =
+    let rootCount = rootDisps.Length
+    if rootCount > 0 then
+        let tablePtr = rootDispTableFor rootDisps
+        if useSafepointRootLoopStubs() then
+            let savedRegs = [ Reg.RAX; Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+            for reg in savedRegs do
+                buf.Emit(X64.push reg)
+            buf.Emit(X64.movImm64 Reg.RDI (uint64 tablePtr))
+            buf.Emit(X64.movImm64 Reg.RSI (uint64 rootCount))
+            if rootFrameBase = Reg.RSP then
+                buf.Emit(X64.movRegReg Reg.RDX Reg.RSP)
+                buf.Emit(X64.addImm32 Reg.RDX (savedRegs.Length * 8))
+            else
+                buf.Emit(X64.movRegReg Reg.RDX rootFrameBase)
+            emitRawCall buf (getSafepointRootRestoreStub jit)
+            for reg in List.rev savedRegs do
+                buf.Emit(X64.pop reg)
+        else
+            buf.Emit(X64.movImm64 Reg.R8 (uint64 tablePtr))
+            buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+            buf.Emit(X64.movImm64 Reg.R10 (uint64 rootCount))
+            let loopPos = buf.Position
+            buf.Emit(X64.cmpImm32 Reg.R10 0)
+            buf.Emit(X64.jeRel32 0)
+            let donePatch = buf.Position - 4
+            buf.Emit(movReg32MemSibDisp8 Reg.R11 rootFrameBase Reg.R9 2 16y)
+            buf.Emit(movsxdRegMemSibDisp8 Reg.RDX Reg.R8 Reg.R9 1 0y)
+            buf.Emit(movMemSibDisp8Reg32 Reg.RBP Reg.RDX 1 0y Reg.R11)
+            buf.Emit(X64.addImm32 Reg.R9 4)
+            buf.Emit(X64.subImm32 Reg.R10 1)
+            buf.Emit(X64.jmpRel32 0)
+            let loopPatch = buf.Position - 4
+            let donePos = buf.Position
+            buf.PatchInt32(donePatch, donePos - (donePatch + 4))
+            buf.PatchInt32(loopPatch, loopPos - (loopPatch + 4))
 
 let private emitGcSafeRawCallWithAllocPtrPost
     (emitAllocPtrPostCall: CodeBuffer -> unit)
@@ -2509,7 +3143,7 @@ let private emitGcSafeRawCallWithAllocPtrPost
         emitAllocPtrPostCall buf
     | Some state ->
         emitNormalizeOperandHomesForSafepoint buf state
-        let rootDisps = getJsRootDisps state |> List.distinct
+        let rootDisps = getJsRootDisps state
         let rootCount = rootDisps.Length
         let rootFrameBytes = 16 + rootCount * 8
         let totalQwords = (rootFrameBytes / 8) + argQwordCount
@@ -2521,14 +3155,7 @@ let private emitGcSafeRawCallWithAllocPtrPost
         buf.Emit(X64.movImm64 Reg.RDX (uint64 rootCount))
         buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
 
-        for i = 0 to rootCount - 1 do
-            let off = 16 + i * 8
-            let disp = rootDisps.[i]
-            buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RBP disp)
-            if off >= -128 && off <= 127 then
-                buf.Emit(movMemDisp8Reg Reg.RSP (int8 off) Reg.RDX)
-            else
-                buf.Emit(movMemDisp32Reg Reg.RSP off Reg.RDX)
+        emitSafepointRootCopyLoop state.Jit buf Reg.RSP rootDisps
 
         buf.Emit(X64.movRegReg Reg.RDX Reg.RSP)
         buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RDX)
@@ -2543,14 +3170,7 @@ let private emitGcSafeRawCallWithAllocPtrPost
         if argQwordCount * 8 + alignPad > 0 then
             buf.Emit(X64.addImm32 Reg.RSP (argQwordCount * 8 + alignPad))
 
-        for i = 0 to rootCount - 1 do
-            let off = 16 + i * 8
-            let disp = rootDisps.[i]
-            if off >= -128 && off <= 127 then
-                buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP (int8 off))
-            else
-                buf.Emit(movRegMemDisp32 Reg.RDX Reg.RSP off)
-            buf.Emit(movMemDisp32Reg32 Reg.RBP disp Reg.RDX)
+        emitSafepointRootRestoreLoop state.Jit buf Reg.RSP rootDisps
 
         buf.Emit(movRegMem Reg.RDX Reg.RSP)
         buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RDX)
@@ -2661,6 +3281,7 @@ let private emitBuiltinCall4RdiRsiRdxRcx (buf: CodeBuffer) (addr: int64) =
     let emitCall =
         if
             addr = getBuiltinAddr "closure_create1_val"
+            || addr = getBuiltinAddr "closure_create_empty_env"
             || addr = getBuiltinAddr "closure_create_env"
             || addr = getBuiltinAddr "js_array_from"
             || addr = getBuiltinAddr "js_object_define_property"
@@ -2805,11 +3426,15 @@ let private emitLoadCurrentThis (state: CompilerState) (buf: CodeBuffer) =
     match currentThisBinding state with
     | IncomingThisArg ->
         buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameThisDisp)
+    | ScriptGlobalThis ->
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
     | NoThisBinding ->
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
 
 let private emitLoadGlobalThis (buf: CodeBuffer) =
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
+    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
 
 let private emitLoadGlobalNamed (buf: CodeBuffer) (name: string) =
     if System.Environment.GetEnvironmentVariable("JS_BLV3_TRACE_IT_FLOW") = "1" && name = "Symbol" then
@@ -3075,103 +3700,40 @@ let private emitReturnFromFunction (buf: CodeBuffer) =
         buf.Emit(X64.pop Reg.RBP)
         buf.Emit(X64.ret ())
 
-let private emitNamedGetGeneric (buf: CodeBuffer) (name: string) =
-    let proxyShapeId = int Js.Object.Shape.registry.ProxyShape.Id
-    buf.Emit(X64.movImm64 Reg.RDX 0UL)
-    buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.RDX)
-    buf.Emit(movMemDisp32Reg Reg.R14 accessorThisObjDisp Reg.RDX)
-    buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RDX)
-    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits name)))
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-    emitStoreContextJsValueFromReg buf proxyReceiverDisp Reg.RDI
-    emitBuiltinCall2RdiRsi buf (getBuiltinAddr "proxy_check_get")
-    buf.Emit(X64.cmpImm32 Reg.RAX 7)
-    buf.Emit(X64.jeRel32 0)
-    let jeProxyGetPatch = buf.Position - 4
-    buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 proxyReceiverDisp)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset name)))
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-    emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
-    let afterGetPos = buf.Position
-    patchRel32 buf jeProxyGetPatch afterGetPos
-    buf.Emit(X64.cmpImm32 Reg.RAX 7)
-    buf.Emit(X64.jneRel32 0)
-    let jneNoAccessorPatch = buf.Position - 4
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 accessorGetterFnDisp)
-    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
-    buf.Emit(X64.jneRel32 0)
-    let jneInvokeGetterPatch = buf.Position - 4
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 proxyTargetDisp)
-    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
-    buf.Emit(X64.jneRel32 0)
-    let jneInvokeProxyPatch = buf.Position - 4
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-    buf.Emit(X64.jmpRel32 0)
-    let jmpNoAccessorFromDeletedPatch = buf.Position - 4
-    let invokeAccessorPos = buf.Position
-    patchRel32 buf jneInvokeGetterPatch invokeAccessorPos
-    patchRel32 buf jneInvokeProxyPatch invokeAccessorPos
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 proxyReceiverDisp)
-    buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
-    buf.Emit(andImm32 Reg.RDX 7)
-    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneNotProxyTagPatch = buf.Position - 4
-    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
-    buf.Emit(X64.jeRel32 0)
-    let jeNotProxyNullPatch = buf.Position - 4
-    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
-    buf.Emit([| 0x80uy; 0x39uy; 0x02uy |])
-    buf.Emit(X64.jneRel32 0)
-    let jneNotProxyHeapTagPatch = buf.Position - 4
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.RCX 4)
-    buf.Emit(X64.cmpImm32 Reg.RDX proxyShapeId)
-    buf.Emit(X64.jneRel32 0)
-    let jneNotProxyShapePatch = buf.Position - 4
-    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
-    let proxyArgsHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
-    buf.Emit(X64.movImm32 Reg.RDX (uint32 proxyArgsHeader))
-    buf.Emit(movMemReg32 Reg.RAX Reg.RDX)
-    buf.Emit(X64.movImm32 Reg.RDX 0u)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RDX)
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.RCX 12)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.RDX)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (getStringLiteralBits name)))
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 12y Reg.RDX)
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 proxyReceiverDisp)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 16y Reg.RDX)
-    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-    buf.Emit(subRegReg Reg.RDX Reg.R14)
-    buf.Emit(X64.addImm32 Reg.R12 24)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(movRegMemDisp32 Reg.RDI Reg.RCX 20)
-    buf.Emit(movRegMemDisp32 Reg.RSI Reg.RCX 16)
-    emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-    buf.Emit(X64.jmpRel32 0)
-    let jmpProxyDonePatch = buf.Position - 4
-    let normalAccessorInvokePos = buf.Position
-    patchRel32 buf jneNotProxyTagPatch normalAccessorInvokePos
-    patchRel32 buf jeNotProxyNullPatch normalAccessorInvokePos
-    patchRel32 buf jneNotProxyHeapTagPatch normalAccessorInvokePos
-    patchRel32 buf jneNotProxyShapePatch normalAccessorInvokePos
-    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "invoke_accessor_getter")
-    let afterInvokePos = buf.Position
-    patchRel32 buf jmpProxyDonePatch afterInvokePos
-    buf.Emit(X64.cmpImm32 Reg.RAX 7)
-    buf.Emit(X64.jneRel32 0)
-    let jneAccessorHandledPatch = buf.Position - 4
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-    let noAccessorPos = buf.Position
-    patchRel32 buf jneNoAccessorPatch noAccessorPos
-    patchRel32 buf jneAccessorHandledPatch noAccessorPos
-    patchRel32 buf jmpNoAccessorFromDeletedPatch noAccessorPos
+let private useThreadedNamedAccess () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_THREADED_NAMED_ACCESS") = "1"
+
+let private emitNamedGetGeneric (state: CompilerState) (buf: CodeBuffer) (name: string) =
+    if useThreadedNamedAccess () then
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+        emitThreadedCallAddrWithPatches state.AddrPatches buf (getThreadedLoadNameToRsiWordAddr state.Jit)
+        buf.Emit(BitConverter.GetBytes(int32 (getPropertyNameOffset name)))
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+        emitBuiltinCall2RdiRsi buf (getBuiltinAddr "blv3_named_get")
+    else
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset name)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        emitBuiltinCall2RdiRsi buf (getBuiltinAddr "blv3_named_get")
     if traceItFlow && name = "iterator" then
         eprintfn "[blv3-iterator-value]"
 
 let private actualGetByValBuiltinName = "obj_get_by_val"
 
-let private emitNamedSetGeneric (buf: CodeBuffer) (receiverDisp: int) (valueDisp: int) (name: string) =
+let private emitNamedSetGeneric (state: CompilerState) (buf: CodeBuffer) (receiverDisp: int) (valueDisp: int) (name: string) =
+    loadLocalSlotToReg buf valueDisp Reg.RDX
+    loadLocalSlotToReg buf receiverDisp Reg.RDI
+    if useThreadedNamedAccess () then
+        emitThreadedCallAddrWithPatches state.AddrPatches buf (getThreadedLoadNameToRsiWordAddr state.Jit)
+        buf.Emit(BitConverter.GetBytes(int32 (getPropertyNameOffset name)))
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "blv3_named_set")
+    else
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset name)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "blv3_named_set")
+
+let private emitNamedSetGenericOld (buf: CodeBuffer) (receiverDisp: int) (valueDisp: int) (name: string) =
     loadLocalSlotToReg buf valueDisp Reg.RDX
     buf.Emit(X64.movImm64 Reg.RSI (uint64 (getStringLiteralBits name)))
     loadLocalSlotToReg buf receiverDisp Reg.RDI
@@ -3216,14 +3778,14 @@ let private emitGlobalNamedSetGeneric (buf: CodeBuffer) (receiverDisp: int) (val
 let private emitNamedGetViaIC (state: CompilerState) (buf: CodeBuffer) (site: ICSite) =
     match site.NameHint with
     | Some name ->
-        emitNamedGetGeneric buf name
+        emitNamedGetGeneric state buf name
     | _ ->
         notYet (sprintf "BaselineJIT3.emitNamedGetViaIC site=%d" site.Id)
 
 let private emitNamedSetViaIC (state: CompilerState) (buf: CodeBuffer) (site: ICSite) (receiverDisp: int) (valueDisp: int) =
     match site.NameHint with
     | Some name ->
-        emitNamedSetGeneric buf receiverDisp valueDisp name
+        emitNamedSetGeneric state buf receiverDisp valueDisp name
     | _ ->
         notYet (sprintf "BaselineJIT3.emitNamedSetViaIC site=%d" site.Id)
 
@@ -3272,6 +3834,41 @@ let private emitLoadCaptureValue (state: CompilerState) (buf: CodeBuffer) (slot:
 
 let private emitCreateBoxFromLoadedRax (buf: CodeBuffer) =
     emitBuiltinCall1WithRawRax buf (getBuiltinAddr "box_create")
+
+let private emitBuiltinCall1WithRawRaxSyncAndRefreshAllocPtr (buf: CodeBuffer) (addr: int64) =
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+    emitSyncAllocPtrToContext buf
+    emitGcSafeRawCallWithAllocPtrPost emitRefreshAllocPtr buf addr 1 (fun () ->
+        buf.Emit(X64.push Reg.RCX)
+    )
+
+let private emitInlineCreateBoxFromLoadedRax (buf: CodeBuffer) =
+    let boxHeader = 2L ||| (0x42L <<< 8) ||| (2L <<< 16)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(X64.movImm32 Reg.RCX (uint32 boxHeader))
+    buf.Emit(movMemReg32 Reg.RAX Reg.RCX)
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.RDX)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+    buf.Emit(X64.addImm32 Reg.R12 16)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.subRegReg Reg.RAX Reg.R14)
+
+let private emitEnsureInlineBoxCapacity (buf: CodeBuffer) (boxCount: int) =
+    if boxCount > 0 then
+        let bytes = boxCount * 16
+        buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+        buf.Emit(X64.addImm32 Reg.RAX bytes)
+        buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
+        buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+        buf.Emit(X64.jleRel32 0)
+        let enoughPatch = buf.Position - 4
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        emitBuiltinCall1WithRawRaxSyncAndRefreshAllocPtr buf (getBuiltinAddr "box_create")
+        let enoughPos = buf.Position
+        patchRel32 buf enoughPatch enoughPos
 
 let private emitCreateBoxFromRax (buf: CodeBuffer) =
     loadCurrentExprResultToRax buf
@@ -3332,10 +3929,16 @@ let private emitStoreLocalBoxValue (buf: CodeBuffer) (disp: int) =
     loadCurrentExprResultToRax buf
     emitStoreLocalBoxValueFromRax buf disp
 
+let private emitLoadLocalBoxValue (buf: CodeBuffer) (disp: int) =
+    loadLocalSlot buf disp
+    emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
+    storeLocalSlotFromRax buf disp
+    emitDerefBoxInRax buf
+
 let private emitBoxSlotIfNeeded (state: CompilerState) (buf: CodeBuffer) (name: string) (disp: int) =
     if Set.contains name state.NeedsBoxing then
         loadLocalSlot buf disp
-        emitCreateBoxFromLoadedRax buf
+        emitInlineCreateBoxFromLoadedRax buf
         storeLocalSlotFromRax buf disp
 
 let private tryEmitLoadResolvedBinding (state: CompilerState) (buf: CodeBuffer) (name: string) =
@@ -3348,6 +3951,10 @@ let private tryEmitLoadResolvedBinding (state: CompilerState) (buf: CodeBuffer) 
             emitDerefBoxInRax buf
         true
     | None ->
+        if isScriptGlobalName state name then
+            emitLoadGlobalNamed buf name
+            true
+        else
         match state.CurrentFunctionName with
         | Some selfName when selfName = name ->
             buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
@@ -3420,8 +4027,6 @@ let private emitLoadBindingForClosureEnv (state: CompilerState) (buf: CodeBuffer
         match tryResolveLocal state name with
         | Some disp ->
             loadLocalSlot buf disp
-            emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
-            storeLocalSlotFromRax buf disp
         | None ->
             match tryResolveCapture state name, tryResolveCaptureKind state name with
             | Some captSlot, Some ByBox ->
@@ -3770,10 +4375,6 @@ let private emitStorePendingThrow (buf: CodeBuffer) =
     loadCurrentExprResultToRax buf
     storeControlStateFromRax buf PendingThrow
 
-let private emitClearContextException (buf: CodeBuffer) =
-    buf.Emit(X64.movImm64 Reg.RAX 0UL)
-    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
-
 let private emitPushTemporaryRootFromRax (buf: CodeBuffer) =
     // Layout: [prevRootFrame:8][rootCount:8][root0:8][pad:8].
     // The pad keeps RSP alignment unchanged while nested evaluation may call out.
@@ -3867,8 +4468,7 @@ let private emitFrameEpilogue (buf: CodeBuffer) (frameSize: int) =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-let private emitUncaughtThrowAbort (buf: CodeBuffer) =
-    loadControlStateToReg buf PendingThrow Reg.RAX
+let private emitUncaughtThrowAbortWithRax (buf: CodeBuffer) =
     buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
     buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 entryRBPDisp)
     buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
@@ -3884,35 +4484,93 @@ let private emitUncaughtThrowAbort (buf: CodeBuffer) =
     buf.Emit(X64.ret ())
     let fallbackPos = buf.Position
     patchRel32 buf jeFallbackPatch fallbackPos
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
+    emitReturnFromFunction buf
+
+let private emitUncaughtThrowAbort (buf: CodeBuffer) =
+    loadControlStateToReg buf PendingThrow Reg.RAX
+    emitUncaughtThrowAbortWithRax buf
+
+let private emitThrowValueInRax (state: CompilerState) (buf: CodeBuffer) =
+    if state.IsAsyncFunction then
+        emitWrapCurrentResultInPromiseStaticMethod state buf "reject"
+        emitReturnFromFunction buf
+    else
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionHandlerChainDisp)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        let jeUncaughtPatch = buf.Position - 4
+        buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)     // handler target
+        buf.Emit(movRegMem Reg.R9 Reg.RDX)             // previous handler
+        buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.R9)
+        buf.Emit(movRegMemDisp8 Reg.R9 Reg.RDX 24y)    // saved GC root frame
+        buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.R9)
+        buf.Emit(X64.testRegReg Reg.R9 Reg.R9)
+        let jeNoRootFramePatch = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(movRegMemDisp8 Reg.R9 Reg.R9 8y)      // saved root count
+        let jmpRootCountDonePatch = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let noRootFramePos = buf.Position
+        buf.PatchInt32(jeNoRootFramePatch + 2, noRootFramePos - (jeNoRootFramePatch + 6))
+        buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+        let rootCountDonePos = buf.Position
+        patchRel32 buf (jmpRootCountDonePatch + 1) rootCountDonePos
+        buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.R9)
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)
+        buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDX 32y)
+        buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDX 40y)
+        buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 48y)
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)
+        buf.Emit(jmpReg Reg.R8)
+        let uncaughtPos = buf.Position
+        patchRel32 buf jeUncaughtPatch uncaughtPos
+        emitUncaughtThrowAbortWithRax buf
+
+let private emitPopActiveExceptionHandlers (state: CompilerState) (buf: CodeBuffer) =
+    for _ = 1 to state.ActiveExceptionHandlers do
+        buf.Emit(movRegMem Reg.RDX Reg.RSP)
+        buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RDX)
+        buf.Emit(X64.addImm32 Reg.RSP 56)
+
+let private activeUnwindDepth (state: CompilerState) =
+    List.length state.ActiveUnwindRegions
+
+let private emitPopOneExceptionHandler (buf: CodeBuffer) =
+    buf.Emit(movRegMem Reg.RDX Reg.RSP)
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.RSP 56)
 
 let private emitPropagateThrow (state: CompilerState) (buf: CodeBuffer) =
-    match state.ThrowStack with
-    | throwPatches :: _ ->
-        buf.Emit(X64.jmpRel32 0)
-        throwPatches.Add(buf.Position - 4)
-    | [] ->
-        if state.IsAsyncFunction then
-            loadControlStateToReg buf PendingThrow Reg.RAX
-            emitWrapCurrentResultInPromiseStaticMethod state buf "reject"
-            emitReturnFromFunction buf
-        else
-            emitUncaughtThrowAbort buf
+    loadControlStateToReg buf PendingThrow Reg.RAX
+    emitThrowValueInRax state buf
 
-let private emitPropagateContextExceptionIfAny (state: CompilerState) (buf: CodeBuffer) =
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionValueDisp)
-    buf.Emit(X64.truncate32 Reg.RDX)
-    buf.Emit(X64.cmpImm32 Reg.RDX 0)
-    buf.Emit(X64.jeRel32 0)
-    let jeOkPatch = buf.Position - 4
-    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-    storeControlStateFromRax buf PendingThrow
-    emitClearContextException buf
-    emitPropagateThrow state buf
-    let okPos = buf.Position
-    patchRel32 buf jeOkPatch okPos
+let private emitLoadGlobalBindingNamed (state: CompilerState) (buf: CodeBuffer) (name: string) =
+    emitLoadGlobalNamed buf name
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jneRel32 0)
+    let jneValueFoundPatch = buf.Position - 4
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (getStringLiteralBits name)))
+    emitLoadGlobalThis buf
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+    emitBuiltinCall2RdiRsi buf (getBuiltinAddr "js_in")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsFalse))
+    buf.Emit(X64.jneRel32 0)
+    let jneFoundPatch = buf.Position - 4
+    emitLoadGlobalNamed buf "referenceErrorObj"
+    emitThrowValueInRax state buf
+    let foundPos = buf.Position
+    patchRel32 buf jneFoundPatch foundPos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    patchRel32 buf jneValueFoundPatch buf.Position
+
+let private emitLoadBindingForTypeOf (state: CompilerState) (buf: CodeBuffer) (name: string) =
+    if not (tryEmitLoadResolvedBinding state buf name) then
+        emitLoadGlobalNamed buf name
 
 let private emitNullishPropertyReceiverGuard (state: CompilerState) (buf: CodeBuffer) =
     buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
@@ -3927,14 +4585,40 @@ let private emitNullishPropertyReceiverGuard (state: CompilerState) (buf: CodeBu
     let undefinedThrowPos = buf.Position
     patchRel32 buf jeUndefinedPatch undefinedThrowPos
     buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 typeErrorUndefinedDisp)
-    storeControlStateFromRax buf PendingThrow
-    emitPropagateThrow state buf
+    emitThrowValueInRax state buf
 
     let nullThrowPos = buf.Position
     patchRel32 buf jeNullPatch nullThrowPos
     buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 typeErrorNullDisp)
-    storeControlStateFromRax buf PendingThrow
-    emitPropagateThrow state buf
+    emitThrowValueInRax state buf
+
+    let okPos = buf.Position
+    patchRel32 buf jmpOkPatch okPos
+
+let private emitCallableConstructorGuard (state: CompilerState) (buf: CodeBuffer) =
+    // `new` must reject non-callables before looking up `.prototype` or invoking fn_apply.
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(andImm32 Reg.RDX 7)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jneRel32 0)
+    let jneThrowPatch = buf.Position - 4
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.jeRel32 0)
+    let jeThrowPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    buf.Emit([| 0x80uy; 0x3Auy; 0x03uy |])
+    buf.Emit(X64.jneRel32 0)
+    let jneHeapTagThrowPatch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    let jmpOkPatch = buf.Position - 4
+
+    let throwPos = buf.Position
+    patchRel32 buf jneThrowPatch throwPos
+    patchRel32 buf jeThrowPatch throwPos
+    patchRel32 buf jneHeapTagThrowPatch throwPos
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 typeErrorUndefinedDisp)
+    emitThrowValueInRax state buf
 
     let okPos = buf.Position
     patchRel32 buf jmpOkPatch okPos
@@ -4111,13 +4795,8 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitLiteral buf literal
         setSingleJsResultFromRax buf
     | EThis ->
-        match currentThisBinding state with
-        | IncomingThisArg ->
-            buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameThisDisp)
-            setSingleJsResultFromRax buf
-        | NoThisBinding ->
-            emitLoadCurrentThis state buf
-            setSingleJsResultFromRax buf
+        emitLoadCurrentThis state buf
+        setSingleJsResultFromRax buf
     | EVar name ->
         let traceGlobalVars =
             System.Environment.GetEnvironmentVariable("JS_TRACE_BLV3_GLOBAL_VARS") = "1"
@@ -4155,8 +4834,8 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                 setSingleJsResultFromRax buf
             | _ ->
                 if traceGlobalVars then
-                    eprintfn "[blv3-evar-global] %s -> emitLoadGlobalNamed" name
-                emitLoadGlobalNamed buf name
+                    eprintfn "[blv3-evar-global] %s -> emitLoadGlobalBindingNamed" name
+                emitLoadGlobalBindingNamed state buf name
                 setSingleJsResultFromRax buf
         if traceItFlow && name = "Symbol" then
             eprintfn "[blv3-symbol-load]"
@@ -4165,16 +4844,16 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         if name <> "globalThis" && name <> "window" then
             setSingleJsResultFromRax buf
     | EFunction(nameOpt, parameters, body) ->
-        emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters false false true true body
+        emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters false false true false body
         setSingleJsResultFromRax buf
     | EArrowFunction(parameters, body) ->
-        emitCreateFunctionObject state buf (currentThisBinding state) None parameters false false true true body
+        emitCreateFunctionObject state buf (currentThisBinding state) None parameters false false true false body
         setSingleJsResultFromRax buf
     | EAsyncFunction(nameOpt, parameters, body) ->
-        emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters true false true true body
+        emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters true false true false body
         setSingleJsResultFromRax buf
     | EGeneratorFunction(nameOpt, parameters, body) ->
-        emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters false true true true body
+        emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters false true true false body
         setSingleJsResultFromRax buf
     | EBuiltinCall(name, args) ->
         let addr = getBuiltinAddr name
@@ -4210,7 +4889,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         | EFunction(nameOpt, parameters, body) ->
             emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters false false false true body
             storeRootedValueSlotFromRax state buf RootedOuterCallValue
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+            emitLoadGlobalThis buf
             storeRootedValueSlotFromRax state buf RootedOuterCallReceiver
             if argsContainAwait args then
                 emitBuildArgsArray state buf args
@@ -4226,9 +4905,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
-            emitClearContextException buf
             emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-            emitPropagateContextExceptionIfAny state buf
             setSingleJsResultFromRax buf
         | EArrowFunction(parameters, body) ->
             emitCreateFunctionObject state buf (currentThisBinding state) None parameters false false false true body
@@ -4249,9 +4926,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
-            emitClearContextException buf
             emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-            emitPropagateContextExceptionIfAny state buf
             setSingleJsResultFromRax buf
         | EProperty(obj, "push") when false && args.Length = 1 ->
             let receiverDisp = rootedValueSlotDisp state RootedAssignReceiver
@@ -4628,9 +5303,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
-            emitClearContextException buf
             emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-            emitPropagateContextExceptionIfAny state buf
             setSingleJsResultFromRax buf
         | EIndex(obj, key) ->
             match tryConstantComputedPropertyName key with
@@ -4669,9 +5342,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                 loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
                 loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
                 loadArgsArrayTargetToReg buf Reg.RDX
-                emitClearContextException buf
                 emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-                emitPropagateContextExceptionIfAny state buf
                 setSingleJsResultFromRax buf
         | _ ->
             emitExpr state buf target
@@ -4695,9 +5366,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RDI
             loadRootedValueSlotToReg state buf RootedOuterCallReceiver Reg.RSI
             loadArgsArrayTargetToReg buf Reg.RDX
-            emitClearContextException buf
             emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-            emitPropagateContextExceptionIfAny state buf
             setSingleJsResultFromRax buf
     | ERegex(pattern, flags) ->
         emitExpr state buf (ENew(EVar "RegExp", [EString pattern; EString flags]))
@@ -4711,13 +5380,13 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitExpr state buf handlerExpr
         storeRootedValueSlotFromCurrentExpr state buf RootedValue
         loadRootedValueSlotToRax state buf RootedValue
-        emitNamedGetGeneric buf "get"
+        emitNamedGetGeneric state buf "get"
         storeRootedValueSlotFromRax state buf RootedComputedKey
         loadRootedValueSlotToRax state buf RootedValue
-        emitNamedGetGeneric buf "set"
+        emitNamedGetGeneric state buf "set"
         storeRootedValueSlotFromRax state buf RootedAssignKey
         loadRootedValueSlotToRax state buf RootedValue
-        emitNamedGetGeneric buf "has"
+        emitNamedGetGeneric state buf "has"
         storeRootedValueSlotFromRax state buf RootedOuterCallValue
         loadRootedValueSlotToReg state buf RootedAssignReceiver Reg.RAX
         emitStoreContextJsValueFromReg buf accessorGetterFnDisp Reg.RAX
@@ -4740,6 +5409,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             ctorDisp
         emitExpr state buf target
         loadCurrentExprResultToRax buf
+        emitCallableConstructorGuard state buf
         storeLocalSlotFromRax buf ctorDisp
         emitLoadPropertyNameOffset buf "prototype"
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
@@ -4765,9 +5435,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         loadLocalSlotToReg buf ctorDisp Reg.RDI
         loadLocalSlotToReg buf thisObjDisp Reg.RSI
         loadArgsArrayTargetToReg buf Reg.RDX
-        emitClearContextException buf
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-        emitPropagateContextExceptionIfAny state buf
         storeLocalSlotFromRax buf ctorResultDisp
         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "is_ctor_result")
         buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsTrue))
@@ -4843,6 +5511,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitBinaryBuiltinViaSpill state buf left right "math_pow"
     | EBinary(And, left, right) ->
         emitExpr state buf left
+        loadCurrentExprResultToRax buf
         storeControlStateFromRax buf LogicalLeft
         emitToBooleanIntoRax buf
         buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsTrue))
@@ -4859,6 +5528,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         normalizeJoinResultToTos buf
     | EBinary(Or, left, right) ->
         emitExpr state buf left
+        loadCurrentExprResultToRax buf
         storeControlStateFromRax buf LogicalLeft
         emitToBooleanIntoRax buf
         buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsTrue))
@@ -4875,6 +5545,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         normalizeJoinResultToTos buf
     | EBinary(NullCoalesce, left, right) ->
         emitExpr state buf left
+        loadCurrentExprResultToRax buf
         storeControlStateFromRax buf LogicalLeft
         buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
         buf.Emit(X64.jeRel32 0)
@@ -4980,73 +5651,60 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitStoreGlobalNamedFromCurrentExpr state buf name
         setSingleJsResultFromRax buf
     | EProperty(obj, name) ->
-        match obj with
-        | EVar "globalThis"
-        | EVar "window" when isScriptGlobalName state name ->
-            if not (tryEmitLoadResolvedBinding state buf name) then
-                let site = reserveICSite state NamedGet (Some name)
-                emitExpr state buf obj
-                loadCurrentExprResultToRax buf
-                emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
-                emitNullishPropertyReceiverGuard state buf
-                emitNamedGetViaIC state buf site
-        | _ ->
-            let site = reserveICSite state NamedGet (Some name)
-            emitExpr state buf obj
-            loadCurrentExprResultToRax buf
-            emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
-            emitNullishPropertyReceiverGuard state buf
-            storeRootedValueSlotFromRax state buf RootedReceiver
-            loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits name)))
-            buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-            emitBuiltinCall2RdiRsi buf (getBuiltinAddr "proxy_prepare_get_call")
-            buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-            buf.Emit(X64.cmpImm32 Reg.RAX 3)
-            buf.Emit(X64.jeRel32 0)
-            let jeNotProxyPatch = buf.Position - 4
-            buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
-            buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
-            buf.Emit(mov32RegMemDisp32 Reg.RBX Reg.R11 8)
-            buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 12)
-            buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R11 16)
-            buf.Emit(X64.movImm64 Reg.RAX 0UL)
-            buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.RAX)
-            buf.Emit(movMemDisp32Reg Reg.R14 accessorThisObjDisp Reg.RAX)
-            buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
-            buf.Emit(movMemDisp32Reg Reg.R14 proxyPropKeyDisp Reg.RAX)
-            buf.Emit(movMemDisp32Reg Reg.R14 proxyReceiverDisp Reg.RAX)
-            buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
-            buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
-            emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-            buf.Emit(X64.jmpRel32 0)
-            let jmpDonePatch = buf.Position - 4
-            let normalGetPos = buf.Position
-            patchRel32 buf jeNotProxyPatch normalGetPos
-            loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
-            emitLoadPropertyNameOffset buf name
-            buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-            emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
-            let donePos = buf.Position
-            patchRel32 buf jmpDonePatch donePos
-            buf.Emit(X64.cmpImm32 Reg.RAX 7)
-            buf.Emit(X64.jneRel32 0)
-            let jneNoAccessorPatch = buf.Position - 4
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
-            emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
-            buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 accessorGetterFnDisp)
-            buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 accessorThisObjDisp)
-            emitClearContextException buf
-            emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-            emitPropagateContextExceptionIfAny state buf
-            buf.Emit(X64.cmpImm32 Reg.RAX 7)
-            buf.Emit(X64.jneRel32 0)
-            let jneAccessorHandledPatch = buf.Position - 4
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-            let noAccessorPos = buf.Position
-            patchRel32 buf jneNoAccessorPatch noAccessorPos
-            patchRel32 buf jneAccessorHandledPatch noAccessorPos
+        let site = reserveICSite state NamedGet (Some name)
+        emitExpr state buf obj
+        loadCurrentExprResultToRax buf
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
+        emitNullishPropertyReceiverGuard state buf
+        storeRootedValueSlotFromRax state buf RootedReceiver
+        loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits name)))
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        emitBuiltinCall2RdiRsi buf (getBuiltinAddr "proxy_prepare_get_call")
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(X64.cmpImm32 Reg.RAX 3)
+        buf.Emit(X64.jeRel32 0)
+        let jeNotProxyPatch = buf.Position - 4
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
+        buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.RBX Reg.R11 8)
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 12)
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R11 16)
+        buf.Emit(X64.movImm64 Reg.RAX 0UL)
+        buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.RAX)
+        buf.Emit(movMemDisp32Reg Reg.R14 accessorThisObjDisp Reg.RAX)
+        buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
+        buf.Emit(movMemDisp32Reg Reg.R14 proxyPropKeyDisp Reg.RAX)
+        buf.Emit(movMemDisp32Reg Reg.R14 proxyReceiverDisp Reg.RAX)
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
+        buf.Emit(X64.jmpRel32 0)
+        let jmpDonePatch = buf.Position - 4
+        let normalGetPos = buf.Position
+        patchRel32 buf jeNotProxyPatch normalGetPos
+        loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
+        emitLoadPropertyNameOffset buf name
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
+        emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
+        let donePos = buf.Position
+        patchRel32 buf jmpDonePatch donePos
+        buf.Emit(X64.cmpImm32 Reg.RAX 7)
+        buf.Emit(X64.jneRel32 0)
+        let jneNoAccessorPatch = buf.Position - 4
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
+        buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+        buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 accessorGetterFnDisp)
+        buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 accessorThisObjDisp)
+        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
+        buf.Emit(X64.cmpImm32 Reg.RAX 7)
+        buf.Emit(X64.jneRel32 0)
+        let jneAccessorHandledPatch = buf.Position - 4
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        let noAccessorPos = buf.Position
+        patchRel32 buf jneNoAccessorPatch noAccessorPos
+        patchRel32 buf jneAccessorHandledPatch noAccessorPos
         setSingleJsResultFromRax buf
     | EIndex(obj, key) ->
         match tryConstantComputedPropertyName key with
@@ -5107,8 +5765,8 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
 
         loadRootedValueSlotToRax state buf RootedValue
         emitBuiltinCall1FromRax buf (getBuiltinAddr "promise_get_value")
-        emitStorePendingThrow buf
-        emitPropagateThrow state buf
+        loadCurrentExprResultToRax buf
+        emitThrowValueInRax state buf
 
         let resolvedPos = buf.Position
         patchRel32 buf jeResolvedPatch resolvedPos
@@ -5685,6 +6343,10 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         emitExpr state buf expr
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
         setSingleJsResultFromRax buf
+    | EUnary(TypeOf, EVar name) ->
+        emitLoadBindingForTypeOf state buf name
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "typeofOp")
+        setSingleJsResultFromRax buf
     | EUnary(TypeOf, expr) ->
         emitExpr state buf expr
         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "typeofOp")
@@ -5883,9 +6545,7 @@ and private emitToPrimitiveStringForRootedSlot
     loadRootedValueSlotToReg state buf RootedAssignKey Reg.RDI
     loadRootedValueSlotToReg state buf slot Reg.RSI
     loadArgsArrayTargetToReg buf Reg.RDX
-    emitClearContextException buf
     emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-    emitPropagateContextExceptionIfAny state buf
     storeRootedValueSlotFromRax state buf slot
     let donePos = buf.Position
     patchRel32 buf jeDonePatch donePos
@@ -6027,6 +6687,60 @@ and private emitPrePostIncDec
     | _ ->
         notYet (sprintf "BaselineJIT3.emitPrePostIncDec %A" target)
 
+and private stmtListContainsReturn = function
+    | [] -> false
+    | SReturn _ :: _ -> true
+    | SBlock body :: rest
+    | SSeq body :: rest -> stmtListContainsReturn body || stmtListContainsReturn rest
+    | STry(tryBody, _, catchBody, finallyBody) :: rest ->
+        stmtListContainsReturn tryBody
+        || stmtListContainsReturn catchBody
+        || (finallyBody |> Option.exists stmtListContainsReturn)
+        || stmtListContainsReturn rest
+    | _ :: rest -> stmtListContainsReturn rest
+
+and private emitExitUnwindRegions (state: CompilerState) (buf: CodeBuffer) (targetDepth: int) =
+    let exitCount = max 0 ((activeUnwindDepth state) - targetDepth)
+    let cleanupState =
+        { state with
+            ActiveExceptionHandlers = 0
+            ActiveFinallyCleanups = []
+            ActiveUnwindRegions = [] }
+    state.ActiveUnwindRegions
+    |> List.truncate exitCount
+    |> List.iter (fun region ->
+        if region.HasExceptionHandler then
+            emitPopOneExceptionHandler buf
+        match region.FinallyCleanup with
+        | Some cleanup ->
+            for item in cleanup do
+                emitStmt cleanupState buf item
+        | None -> ())
+
+and private emitJumpToTargetWithUnwind (state: CompilerState) (buf: CodeBuffer) (target: JumpTarget) =
+    emitExitUnwindRegions state buf target.UnwindDepth
+    buf.Emit(X64.jmpRel32 0)
+    target.Patches.Add(buf.Position - 4)
+
+and private emitActiveFinallyCleanups (state: CompilerState) (buf: CodeBuffer) =
+    let cleanupState =
+        { state with
+            ActiveExceptionHandlers = 0
+            ActiveFinallyCleanups = []
+            ActiveUnwindRegions = [] }
+    for cleanup in state.ActiveFinallyCleanups do
+        for item in cleanup do
+            emitStmt cleanupState buf item
+
+and private emitReturnWithActiveFinallyCleanups (state: CompilerState) (buf: CodeBuffer) =
+    if List.isEmpty state.ActiveUnwindRegions then
+        emitReturnFromFunction buf
+    else
+        storeControlStateFromRax buf PendingThrow
+        emitExitUnwindRegions state buf 0
+        loadControlStateToReg buf PendingThrow Reg.RAX
+        emitReturnFromFunction buf
+
 and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
     clearOperandHomeState ()
     match stmt with
@@ -6072,6 +6786,12 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
                 emitStoreLocalBoxValue buf disp
             else
                 storeLocalSlotFromCurrentExpr buf disp
+            if isScriptGlobalName state name then
+                if Set.contains name state.NeedsBoxing then
+                    emitLoadLocalBoxValue buf disp
+                else
+                    loadLocalSlot buf disp
+                emitStoreGlobalNamedFromRax state buf name
         | None ->
             emitStoreGlobalNamedFromCurrentExpr state buf name
         normalizeJoinNoResult ()
@@ -6093,6 +6813,12 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
                 emitStoreLocalBoxValue buf disp
             else
                 storeLocalSlotFromCurrentExpr buf disp
+            if isScriptGlobalName state name then
+                if Set.contains name state.NeedsBoxing then
+                    emitLoadLocalBoxValue buf disp
+                else
+                    loadLocalSlot buf disp
+                emitStoreGlobalNamedFromRax state buf name
         | None ->
             emitStoreGlobalNamedFromCurrentExpr state buf name
         normalizeJoinNoResult ()
@@ -6104,6 +6830,12 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
                 emitStoreLocalBoxValue buf disp
             else
                 storeLocalSlotFromCurrentExpr buf disp
+            if isScriptGlobalName state name then
+                if Set.contains name state.NeedsBoxing then
+                    emitLoadLocalBoxValue buf disp
+                else
+                    loadLocalSlot buf disp
+                emitStoreGlobalNamedFromRax state buf name
         | None ->
             emitStoreGlobalNamedFromCurrentExpr state buf name
         normalizeJoinNoResult ()
@@ -6112,21 +6844,27 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             if isScriptGlobalName state name then
                 None
             else
-            match tryResolveLocal state name with
-            | Some disp ->
-                loadLocalSlot buf disp
-                buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-                buf.Emit(X64.jneRel32 0)
-                Some (buf.Position - 4)
-            | None ->
-                emitLoadGlobalNamed buf name
-                buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-                buf.Emit(X64.jneRel32 0)
-                Some (buf.Position - 4)
+                match tryResolveLocal state name with
+                | Some disp ->
+                    if Set.contains name state.NeedsBoxing then
+                        emitLoadLocalBoxValue buf disp
+                    else
+                        loadLocalSlot buf disp
+                    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+                    buf.Emit(X64.jneRel32 0)
+                    Some (buf.Position - 4)
+                | None ->
+                    emitLoadGlobalNamed buf name
+                    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+                    buf.Emit(X64.jneRel32 0)
+                    Some (buf.Position - 4)
         emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters false false (not (baselineV3ActivationStubsEnabled())) false body
         match tryResolveLocal state name with
         | Some disp ->
-            storeLocalSlotFromRax buf disp
+            if Set.contains name state.NeedsBoxing then
+                emitStoreLocalBoxValueFromRax buf disp
+            else
+                storeLocalSlotFromRax buf disp
             if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
         | None -> emitStoreGlobalNamedFromRax state buf name
         match skipPatch with
@@ -6138,21 +6876,27 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             if isScriptGlobalName state name then
                 None
             else
-            match tryResolveLocal state name with
-            | Some disp ->
-                loadLocalSlot buf disp
-                buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-                buf.Emit(X64.jneRel32 0)
-                Some (buf.Position - 4)
-            | None ->
-                emitLoadGlobalNamed buf name
-                buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-                buf.Emit(X64.jneRel32 0)
-                Some (buf.Position - 4)
+                match tryResolveLocal state name with
+                | Some disp ->
+                    if Set.contains name state.NeedsBoxing then
+                        emitLoadLocalBoxValue buf disp
+                    else
+                        loadLocalSlot buf disp
+                    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+                    buf.Emit(X64.jneRel32 0)
+                    Some (buf.Position - 4)
+                | None ->
+                    emitLoadGlobalNamed buf name
+                    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+                    buf.Emit(X64.jneRel32 0)
+                    Some (buf.Position - 4)
         emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters true false (not (baselineV3ActivationStubsEnabled())) false body
         match tryResolveLocal state name with
         | Some disp ->
-            storeLocalSlotFromRax buf disp
+            if Set.contains name state.NeedsBoxing then
+                emitStoreLocalBoxValueFromRax buf disp
+            else
+                storeLocalSlotFromRax buf disp
             if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
         | None -> emitStoreGlobalNamedFromRax state buf name
         match skipPatch with
@@ -6164,21 +6908,27 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             if isScriptGlobalName state name then
                 None
             else
-            match tryResolveLocal state name with
-            | Some disp ->
-                loadLocalSlot buf disp
-                buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-                buf.Emit(X64.jneRel32 0)
-                Some (buf.Position - 4)
-            | None ->
-                emitLoadGlobalNamed buf name
-                buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-                buf.Emit(X64.jneRel32 0)
-                Some (buf.Position - 4)
+                match tryResolveLocal state name with
+                | Some disp ->
+                    if Set.contains name state.NeedsBoxing then
+                        emitLoadLocalBoxValue buf disp
+                    else
+                        loadLocalSlot buf disp
+                    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+                    buf.Emit(X64.jneRel32 0)
+                    Some (buf.Position - 4)
+                | None ->
+                    emitLoadGlobalNamed buf name
+                    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+                    buf.Emit(X64.jneRel32 0)
+                    Some (buf.Position - 4)
         emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters false true (not (baselineV3ActivationStubsEnabled())) false body
         match tryResolveLocal state name with
         | Some disp ->
-            storeLocalSlotFromRax buf disp
+            if Set.contains name state.NeedsBoxing then
+                emitStoreLocalBoxValueFromRax buf disp
+            else
+                storeLocalSlotFromRax buf disp
             if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
         | None -> emitStoreGlobalNamedFromRax state buf name
         match skipPatch with
@@ -6187,10 +6937,30 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         normalizeJoinNoResult ()
     | SPrivateSymbolDecl _ ->
         ()
+    | SIf(EBinary(Or, left, right), thenStmt, None) ->
+        emitExpr state buf left
+        emitToBooleanIntoRax buf
+        buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsTrue))
+        clearOperandHomeState ()
+        buf.Emit(X64.jeRel32 0)
+        let jeThenFromLeftPatch = buf.Position - 4
+        emitExpr state buf right
+        emitToBooleanIntoRax buf
+        buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsTrue))
+        clearOperandHomeState ()
+        buf.Emit(X64.jneRel32 0)
+        let jneDonePatch = buf.Position - 4
+        let thenPos = buf.Position
+        patchRel32 buf jeThenFromLeftPatch thenPos
+        emitStmt state buf thenStmt
+        let donePos = buf.Position
+        patchRel32 buf jneDonePatch donePos
+        normalizeJoinNoResult ()
     | SIf(cond, thenStmt, elseStmt) ->
         emitExpr state buf cond
         emitToBooleanIntoRax buf
         buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsTrue))
+        clearOperandHomeState ()
         match elseStmt with
         | Some elseBranch ->
             buf.Emit(X64.jneRel32 0)
@@ -6211,9 +6981,9 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             patchRel32 buf jneDonePatch donePos
         normalizeJoinNoResult ()
     | SWhile(cond, body) ->
-        let loopCtrl : LoopControl = { BreakPatches = ResizeArray(); ContinuePatches = ResizeArray() }
-        let state' = bindPendingLabel state loopCtrl.BreakPatches (Some loopCtrl.ContinuePatches)
-        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakPatches :: state'.BreakStack }
+        let loopCtrl : LoopControl = { BreakTarget = makeJumpTarget state; ContinueTarget = makeJumpTarget state }
+        let state' = bindPendingLabel state loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
+        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakTarget :: state'.BreakStack }
         let loopPos = buf.Position
         emitExpr state' buf cond
         emitToBooleanIntoRax buf
@@ -6221,7 +6991,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         buf.Emit(X64.jneRel32 0)
         let jneDonePatch = buf.Position - 4
         emitStmt bodyState buf body
-        for patch in loopCtrl.ContinuePatches do
+        for patch in loopCtrl.ContinueTarget.Patches do
             patchRel32 buf patch loopPos
         buf.Emit(X64.jmpRel32 0)
         let jmpLoopPatch = buf.Position - 4
@@ -6231,17 +7001,17 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
                 loopPos jmpLoopPatch (loopPos - (jmpLoopPatch + 4))
         let donePos = buf.Position
         patchRel32 buf jneDonePatch donePos
-        for patch in loopCtrl.BreakPatches do
+        for patch in loopCtrl.BreakTarget.Patches do
             patchRel32 buf patch donePos
         normalizeJoinNoResult ()
     | SDoWhile(body, cond) ->
-        let loopCtrl : LoopControl = { BreakPatches = ResizeArray(); ContinuePatches = ResizeArray() }
-        let state' = bindPendingLabel state loopCtrl.BreakPatches (Some loopCtrl.ContinuePatches)
-        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakPatches :: state'.BreakStack }
+        let loopCtrl : LoopControl = { BreakTarget = makeJumpTarget state; ContinueTarget = makeJumpTarget state }
+        let state' = bindPendingLabel state loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
+        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakTarget :: state'.BreakStack }
         let loopPos = buf.Position
         emitStmt bodyState buf body
         let continuePos = buf.Position
-        for patch in loopCtrl.ContinuePatches do
+        for patch in loopCtrl.ContinueTarget.Patches do
             patchRel32 buf patch continuePos
         emitExpr state' buf cond
         emitToBooleanIntoRax buf
@@ -6253,19 +7023,19 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
                 loopPos jeLoopPatch (loopPos - (jeLoopPatch + 4))
         let donePos = buf.Position
         patchRel32 buf jeLoopPatch loopPos
-        for patch in loopCtrl.BreakPatches do
+        for patch in loopCtrl.BreakTarget.Patches do
             patchRel32 buf patch donePos
         normalizeJoinNoResult ()
     | SFor(init, cond, incr, body) ->
-        let loopCtrl : LoopControl = { BreakPatches = ResizeArray(); ContinuePatches = ResizeArray() }
+        let loopCtrl : LoopControl = { BreakTarget = makeJumpTarget state; ContinueTarget = makeJumpTarget state }
         let state' =
             match state.PendingLabel with
-            | Some _ -> bindPendingLabel state loopCtrl.BreakPatches (Some loopCtrl.ContinuePatches)
+            | Some _ -> bindPendingLabel state loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
             | None -> { state with PendingLabel = None }
         match init with
         | Some stmt -> emitStmt state' buf stmt
         | None -> ()
-        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakPatches :: state'.BreakStack }
+        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakTarget :: state'.BreakStack }
         let loopPos = buf.Position
         match cond with
         | Some condExpr ->
@@ -6276,7 +7046,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             let jneDonePatch = buf.Position - 4
             emitStmt bodyState buf body
             let continuePos = buf.Position
-            for patch in loopCtrl.ContinuePatches do
+            for patch in loopCtrl.ContinueTarget.Patches do
                 patchRel32 buf patch continuePos
             match incr with
             | Some incrExpr -> emitExpr state' buf incrExpr
@@ -6289,13 +7059,13 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
                     loopPos jmpLoopPatch (loopPos - (jmpLoopPatch + 4))
             let donePos = buf.Position
             patchRel32 buf jneDonePatch donePos
-            for patch in loopCtrl.BreakPatches do
+            for patch in loopCtrl.BreakTarget.Patches do
                 patchRel32 buf patch donePos
             normalizeJoinNoResult ()
         | None ->
             emitStmt bodyState buf body
             let continuePos = buf.Position
-            for patch in loopCtrl.ContinuePatches do
+            for patch in loopCtrl.ContinueTarget.Patches do
                 patchRel32 buf patch continuePos
             match incr with
             | Some incrExpr -> emitExpr state' buf incrExpr
@@ -6304,14 +7074,14 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             let jmpLoopPatch = buf.Position - 4
             patchRel32 buf jmpLoopPatch loopPos
             let donePos = buf.Position
-            for patch in loopCtrl.BreakPatches do
+            for patch in loopCtrl.BreakTarget.Patches do
                 patchRel32 buf patch donePos
             normalizeJoinNoResult ()
     | SForIn(varDecl, obj, body) ->
-        let loopCtrl : LoopControl = { BreakPatches = ResizeArray(); ContinuePatches = ResizeArray() }
+        let loopCtrl : LoopControl = { BreakTarget = makeJumpTarget state; ContinueTarget = makeJumpTarget state }
         let state' =
             match state.PendingLabel with
-            | Some _ -> bindPendingLabel state loopCtrl.BreakPatches (Some loopCtrl.ContinuePatches)
+            | Some _ -> bindPendingLabel state loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
             | None -> { state with PendingLabel = None }
         emitExpr state' buf (ECall(EVar "forInKeysIter", [ obj ]))
         storeLoopStateFromRax buf LoopIter
@@ -6319,7 +7089,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         storeLoopStateWithRawRax buf LoopLen
         buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
         storeLoopStateWithRawRax buf LoopIdx
-        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakPatches :: state'.BreakStack }
+        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakTarget :: state'.BreakStack }
         let loopPos = buf.Position
         loadLoopStateToReg buf LoopIdx Reg.RAX
         loadLoopStateToReg buf LoopLen Reg.RCX
@@ -6332,7 +7102,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         emitStoreVarFromRax bodyState buf (forDeclName varDecl)
         emitStmt bodyState buf body
         let continuePos = buf.Position
-        for patch in loopCtrl.ContinuePatches do
+        for patch in loopCtrl.ContinueTarget.Patches do
             patchRel32 buf patch continuePos
         loadLoopStateToReg buf LoopIdx Reg.RAX
         buf.Emit(X64.addImm32 Reg.RAX 8)
@@ -6342,15 +7112,15 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         patchRel32 buf jmpLoopPatch loopPos
         let donePos = buf.Position
         patchRel32 buf jgeDonePatch donePos
-        for patch in loopCtrl.BreakPatches do
+        for patch in loopCtrl.BreakTarget.Patches do
             patchRel32 buf patch donePos
         normalizeJoinNoResult ()
     | SForOf(varDecl, iterable, body) ->
         let iterHelperDisp = rootedValueSlotDisp state RootedValue
-        let loopCtrl : LoopControl = { BreakPatches = ResizeArray(); ContinuePatches = ResizeArray() }
+        let loopCtrl : LoopControl = { BreakTarget = makeJumpTarget state; ContinueTarget = makeJumpTarget state }
         let state' =
             match state.PendingLabel with
-            | Some _ -> bindPendingLabel state loopCtrl.BreakPatches (Some loopCtrl.ContinuePatches)
+            | Some _ -> bindPendingLabel state loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
             | None -> { state with PendingLabel = None }
         emitExpr state' buf iterable
         storeLoopStateFromRax buf LoopSource
@@ -6369,15 +7139,13 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
         buf.Emit(X64.movImm64 Reg.RSI (uint64 Js.Value.Tagged.jsUndefined))
         loadArgsArrayTargetToReg buf Reg.RDX
-        emitClearContextException buf
         emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-        emitPropagateContextExceptionIfAny state' buf
         storeLoopStateFromRax buf LoopIter
         emitBuiltinCall1FromRax buf (getBuiltinAddr "arr_len_smi")
         storeLoopStateFromRax buf LoopLen
         buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
         storeLoopStateWithRawRax buf LoopIdx
-        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakPatches :: state'.BreakStack }
+        let bodyState = { state' with LoopStack = loopCtrl :: state'.LoopStack; BreakStack = loopCtrl.BreakTarget :: state'.BreakStack }
         let loopPos = buf.Position
         loadLoopStateToReg buf LoopIdx Reg.RAX
         loadLoopStateToReg buf LoopLen Reg.RCX
@@ -6390,7 +7158,7 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         emitStoreVarFromRax bodyState buf (forDeclName varDecl)
         emitStmt bodyState buf body
         let continuePos = buf.Position
-        for patch in loopCtrl.ContinuePatches do
+        for patch in loopCtrl.ContinueTarget.Patches do
             patchRel32 buf patch continuePos
         loadLoopStateToReg buf LoopIdx Reg.RAX
         buf.Emit(X64.addImm32 Reg.RAX 8)
@@ -6400,19 +7168,19 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         patchRel32 buf jmpLoopPatch loopPos
         let donePos = buf.Position
         patchRel32 buf jgeDonePatch donePos
-        for patch in loopCtrl.BreakPatches do
+        for patch in loopCtrl.BreakTarget.Patches do
             patchRel32 buf patch donePos
         normalizeJoinNoResult ()
     | SSwitch(expr, cases) ->
         let scrutineeDisp = rootedValueSlotDisp state RootedReceiver
-        let switchBreaks = ResizeArray<int>()
+        let switchBreakTarget = makeJumpTarget state
         let state' =
             match state.PendingLabel with
-            | Some _ -> bindPendingLabel state switchBreaks None
+            | Some _ -> bindPendingLabel state switchBreakTarget None
             | None -> { state with PendingLabel = None }
         emitExpr state' buf expr
         storeRootedValueSlotFromCurrentExpr state buf RootedReceiver
-        let bodyState = { state' with BreakStack = switchBreaks :: state'.BreakStack }
+        let bodyState = { state' with BreakStack = switchBreakTarget :: state'.BreakStack }
         let caseEntries = ResizeArray<SwitchCase * int option>()
         let mutable defaultPatch : int option = None
         for case in cases do
@@ -6452,35 +7220,31 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
             patchRel32 buf noMatchPatch defaultCasePos
         | None ->
             patchRel32 buf noMatchPatch donePos
-        for patch in switchBreaks do
+        for patch in switchBreakTarget.Patches do
             patchRel32 buf patch donePos
         normalizeJoinNoResult ()
     | SBreak None ->
         match state.BreakStack with
-        | breakPatches :: _ ->
-            buf.Emit(X64.jmpRel32 0)
-            breakPatches.Add(buf.Position - 4)
+        | breakTarget :: _ ->
+            emitJumpToTargetWithUnwind state buf breakTarget
         | [] ->
             notYet "BaselineJIT3.emitStmt SBreak None outside breakable construct"
     | SContinue None ->
         match state.LoopStack with
         | loopCtrl :: _ ->
-            buf.Emit(X64.jmpRel32 0)
-            loopCtrl.ContinuePatches.Add(buf.Position - 4)
+            emitJumpToTargetWithUnwind state buf loopCtrl.ContinueTarget
         | [] ->
             notYet "BaselineJIT3.emitStmt SContinue None outside loop"
     | SBreak (Some label) ->
         match Map.tryFind label state.Labels with
         | Some target ->
-            buf.Emit(X64.jmpRel32 0)
-            target.BreakPatches.Add(buf.Position - 4)
+            emitJumpToTargetWithUnwind state buf target.BreakTarget
         | None ->
             notYet (sprintf "BaselineJIT3.emitStmt unknown break label %s" label)
     | SContinue (Some label) ->
         match Map.tryFind label state.Labels with
-        | Some { ContinuePatches = Some continuePatches } ->
-            buf.Emit(X64.jmpRel32 0)
-            continuePatches.Add(buf.Position - 4)
+        | Some { ContinueTarget = Some continueTarget } ->
+            emitJumpToTargetWithUnwind state buf continueTarget
         | Some _ ->
             notYet (sprintf "BaselineJIT3.emitStmt continue to non-loop label %s" label)
         | None ->
@@ -6495,110 +7259,132 @@ and private emitStmt (state: CompilerState) (buf: CodeBuffer) stmt =
         | SSwitch _ ->
             emitStmt { state with PendingLabel = Some label } buf inner
         | _ ->
-            let breakPatches = ResizeArray<int>()
+            let breakTarget = makeJumpTarget state
             let innerState =
                 { state with
-                    Labels = Map.add label { BreakPatches = breakPatches; ContinuePatches = None } state.Labels
+                    Labels = Map.add label { BreakTarget = breakTarget; ContinueTarget = None } state.Labels
                     PendingLabel = None }
             emitStmt innerState buf inner
             let donePos = buf.Position
-            for patch in breakPatches do
+            for patch in breakTarget.Patches do
                 patchRel32 buf patch donePos
         normalizeJoinNoResult ()
     | SThrow expr ->
         emitExpr state buf expr
-        emitStorePendingThrow buf
-        emitPropagateThrow state buf
+        loadCurrentExprResultToRax buf
+        emitThrowValueInRax state buf
     | SReturn None ->
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
         if state.IsAsyncFunction then
             emitWrapCurrentResultInPromiseStaticMethod state buf "resolve"
-        emitReturnFromFunction buf
+        emitReturnWithActiveFinallyCleanups state buf
     | SReturn (Some expr) ->
         emitExpr state buf expr
         loadCurrentExprResultToRax buf
         if state.IsAsyncFunction then
             emitWrapCurrentResultInPromiseStaticMethod state buf "resolve"
-        emitReturnFromFunction buf
+        emitReturnWithActiveFinallyCleanups state buf
     | STry(tryBody, exnVar, catchBody, finallyBody) ->
         match finallyBody with
         | None ->
-            let tryThrows = ResizeArray<int>()
-            let tryState = { state with ThrowStack = tryThrows :: state.ThrowStack }
-            for item in tryBody do
+            buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionHandlerChainDisp)
+            buf.Emit(X64.subImm32 Reg.RSP 56)
+            buf.Emit(movMemReg Reg.RSP Reg.RDX)
+            let catchTargetPatch = emitLeaRipRel32Placeholder buf Reg.RDX
+            buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
+            buf.Emit(movMemDisp8Reg Reg.RSP 16y Reg.RBP)
+            buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 gcRootSpillBaseDisp)
+            buf.Emit(movMemDisp8Reg Reg.RSP 24y Reg.RDX)
+            buf.Emit(movMemDisp8Reg Reg.RSP 32y Reg.R13)
+            buf.Emit(movMemDisp8Reg Reg.RSP 40y Reg.R14)
+            buf.Emit(movMemDisp8Reg Reg.RSP 48y Reg.R15)
+            buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RSP)
+            let tryState =
+                { state with
+                    ActiveExceptionHandlers = state.ActiveExceptionHandlers + 1
+                    ActiveUnwindRegions = { HasExceptionHandler = true; FinallyCleanup = None } :: state.ActiveUnwindRegions }
+            for i, item in tryBody |> List.indexed do
+                traceDeferredStmt tryState "try" i tryBody.Length item
+                let stmtStart = buf.Position
                 emitStmt tryState buf item
+                traceDeferredStmtSize tryState "try" i tryBody.Length item stmtStart buf.Position
+            buf.Emit(movRegMem Reg.RDX Reg.RSP)
+            buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RDX)
+            buf.Emit(X64.addImm32 Reg.RSP 56)
             buf.Emit(X64.jmpRel32 0)
             let jmpDonePatch = buf.Position - 4
             let catchPos = buf.Position
-            for patch in tryThrows do
-                patchRel32 buf patch catchPos
-            loadControlStateToReg buf PendingThrow Reg.RAX
-            emitStoreVarFromRax state buf exnVar
-            for item in catchBody do
+            patchRel32 buf catchTargetPatch catchPos
+            buf.Emit(X64.addImm32 Reg.RSP 56)
+            if exnVar <> "" && not (List.isEmpty catchBody) then
+                emitStoreVarFromRax state buf exnVar
+            for i, item in catchBody |> List.indexed do
+                traceDeferredStmt state "catch" i catchBody.Length item
+                let stmtStart = buf.Position
                 emitStmt state buf item
-            let donePos = buf.Position
-            patchRel32 buf jmpDonePatch donePos
-        | Some cleanup ->
-            let tryThrows = ResizeArray<int>()
-            let tryState = { state with ThrowStack = tryThrows :: state.ThrowStack }
-            for item in tryBody do
-                emitStmt tryState buf item
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
-            storeControlStateFromRax buf PendingThrowMode
-            buf.Emit(X64.jmpRel32 0)
-            let jmpFinallyFromTryPatch = buf.Position - 4
-
-            let catchPos = buf.Position
-            for patch in tryThrows do
-                patchRel32 buf patch catchPos
-
-            let jmpFinallyFromCatchPatch =
-                if exnVar = "" && List.isEmpty catchBody then
-                    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 1)))
-                    storeControlStateFromRax buf PendingThrowMode
-                    buf.Emit(X64.jmpRel32 0)
-                    buf.Position - 4
-                else
-                    let catchThrows = ResizeArray<int>()
-                    let catchState = { state with ThrowStack = catchThrows :: state.ThrowStack }
-                    loadControlStateToReg buf PendingThrow Reg.RAX
-                    emitStoreVarFromRax state buf exnVar
-                    for item in catchBody do
-                        emitStmt catchState buf item
-                    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
-                    storeControlStateFromRax buf PendingThrowMode
-                    buf.Emit(X64.jmpRel32 0)
-                    let jmpFinallyFromCatchPatch = buf.Position - 4
-
-                    let catchThrowPos = buf.Position
-                    for patch in catchThrows do
-                        patchRel32 buf patch catchThrowPos
-                    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 1)))
-                    storeControlStateFromRax buf PendingThrowMode
-                    buf.Emit(X64.jmpRel32 0)
-                    let jmpFinallyFromCatchThrowPatch = buf.Position - 4
-                    let finallyForwardPos = buf.Position
-                    patchRel32 buf jmpFinallyFromCatchThrowPatch finallyForwardPos
-                    jmpFinallyFromCatchPatch
-
-            let finallyPos = buf.Position
-            patchRel32 buf jmpFinallyFromTryPatch finallyPos
-            patchRel32 buf jmpFinallyFromCatchPatch finallyPos
-            let finallyState = { state with ThrowStack = state.ThrowStack }
-            for item in cleanup do
-                emitStmt finallyState buf item
-            loadControlStateToReg buf PendingThrowMode Reg.RAX
-            buf.Emit(X64.cmpImm32 Reg.RAX (int (Js.Value.Tagged.mkSmi 1)))
-            buf.Emit(X64.jeRel32 0)
-            let jeRethrowPatch = buf.Position - 4
-            buf.Emit(X64.jmpRel32 0)
-            let jmpDonePatch = buf.Position - 4
-            let rethrowPos = buf.Position
-            patchRel32 buf jeRethrowPatch rethrowPos
-            emitPropagateThrow state buf
+                traceDeferredStmtSize state "catch" i catchBody.Length item stmtStart buf.Position
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+            setSingleJsResultFromRax buf
             let donePos = buf.Position
             patchRel32 buf jmpDonePatch donePos
             normalizeJoinNoResult ()
+        | Some cleanup ->
+            if exnVar <> "" || not (List.isEmpty catchBody) then
+                emitStmt state buf (STry([ STry(tryBody, exnVar, catchBody, None) ], "", [], Some cleanup))
+            else
+                buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionHandlerChainDisp)
+                buf.Emit(X64.subImm32 Reg.RSP 56)
+                buf.Emit(movMemReg Reg.RSP Reg.RDX)
+                let finallyThrowTargetPatch = emitLeaRipRel32Placeholder buf Reg.RDX
+                buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
+                buf.Emit(movMemDisp8Reg Reg.RSP 16y Reg.RBP)
+                buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 gcRootSpillBaseDisp)
+                buf.Emit(movMemDisp8Reg Reg.RSP 24y Reg.RDX)
+                buf.Emit(movMemDisp8Reg Reg.RSP 32y Reg.R13)
+                buf.Emit(movMemDisp8Reg Reg.RSP 40y Reg.R14)
+                buf.Emit(movMemDisp8Reg Reg.RSP 48y Reg.R15)
+                buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RSP)
+                let tryState =
+                    { state with
+                        ActiveExceptionHandlers = state.ActiveExceptionHandlers + 1
+                        ActiveFinallyCleanups = cleanup :: state.ActiveFinallyCleanups
+                        ActiveUnwindRegions = { HasExceptionHandler = true; FinallyCleanup = Some cleanup } :: state.ActiveUnwindRegions }
+                for i, item in tryBody |> List.indexed do
+                    traceDeferredStmt tryState "try" i tryBody.Length item
+                    let stmtStart = buf.Position
+                    emitStmt tryState buf item
+                    traceDeferredStmtSize tryState "try" i tryBody.Length item stmtStart buf.Position
+                buf.Emit(movRegMem Reg.RDX Reg.RSP)
+                buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RDX)
+                buf.Emit(X64.addImm32 Reg.RSP 56)
+                let cleanupState =
+                    { state with
+                        ActiveExceptionHandlers = 0
+                        ActiveFinallyCleanups = []
+                        ActiveUnwindRegions = [] }
+                for i, item in cleanup |> List.indexed do
+                    traceDeferredStmt cleanupState "finally" i cleanup.Length item
+                    let stmtStart = buf.Position
+                    emitStmt cleanupState buf item
+                    traceDeferredStmtSize cleanupState "finally" i cleanup.Length item stmtStart buf.Position
+                buf.Emit(X64.jmpRel32 0)
+                let jmpDonePatch = buf.Position - 4
+
+                let finallyThrowPos = buf.Position
+                patchRel32 buf finallyThrowTargetPatch finallyThrowPos
+                buf.Emit(X64.addImm32 Reg.RSP 56)
+                storeControlStateFromRax buf PendingThrow
+                for i, item in cleanup |> List.indexed do
+                    traceDeferredStmt cleanupState "finally" i cleanup.Length item
+                    let stmtStart = buf.Position
+                    emitStmt cleanupState buf item
+                    traceDeferredStmtSize cleanupState "finally" i cleanup.Length item stmtStart buf.Position
+                loadControlStateToReg buf PendingThrow Reg.RAX
+                emitThrowValueInRax state buf
+
+                let donePos = buf.Position
+                patchRel32 buf jmpDonePatch donePos
+                normalizeJoinNoResult ()
     | _ ->
         notYet (sprintf "BaselineJIT3.emitStmt %A" stmt)
 
@@ -6689,55 +7475,78 @@ and private collectEscapingFunctionRefs (body: Stmt list) =
     List.fold collectEscapingFunctionRefsStmt Set.empty body
 
 and private emitHoistedFunctionDeclarations (state: CompilerState) (buf: CodeBuffer) (body: Stmt list) =
-    let escapingFunctionRefs = collectEscapingFunctionRefs body
-    for stmt in body do
-        match stmt with
-        | SFunction(name, parameters, fnBody) ->
-            emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters false false (Set.contains name escapingFunctionRefs) false fnBody
+    let hoistedFunctions =
+        body
+        |> List.choose (function
+            | SFunction(name, parameters, fnBody) -> Some(name, parameters, false, false, false, fnBody)
+            | SAsyncFunction(name, parameters, fnBody) -> Some(name, parameters, true, false, true, fnBody)
+            | SGeneratorFunction(name, parameters, fnBody) -> Some(name, parameters, false, true, true, fnBody)
+            | _ -> None)
+    if not (List.isEmpty hoistedFunctions) then
+        let escapingFunctionRefs = collectEscapingFunctionRefs body
+        for name, parameters, isAsync, isGenerator, activationLazyDefault, fnBody in hoistedFunctions do
+            let activationLazy = activationLazyDefault || Set.contains name escapingFunctionRefs
+            emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters isAsync isGenerator activationLazy false fnBody
             match tryResolveLocal state name with
             | Some disp ->
-                storeLocalSlotFromRax buf disp
+                if Set.contains name state.NeedsBoxing then
+                    emitStoreLocalBoxValueFromRax buf disp
+                else
+                    storeLocalSlotFromRax buf disp
                 if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
             | None -> emitStoreGlobalNamedFromRax state buf name
             normalizeJoinNoResult ()
-        | SAsyncFunction(name, parameters, fnBody) ->
-            emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters true false true false fnBody
-            match tryResolveLocal state name with
-            | Some disp ->
-                storeLocalSlotFromRax buf disp
-                if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
-            | None -> emitStoreGlobalNamedFromRax state buf name
-            normalizeJoinNoResult ()
-        | SGeneratorFunction(name, parameters, fnBody) ->
-            emitCreateFunctionObject state buf IncomingThisArg (Some name) parameters false true true false fnBody
-            match tryResolveLocal state name with
-            | Some disp ->
-                storeLocalSlotFromRax buf disp
-                if isScriptGlobalName state name then emitStoreGlobalNamedFromRax state buf name
-            | None -> emitStoreGlobalNamedFromRax state buf name
-            normalizeJoinNoResult ()
-        | _ ->
-            ()
 
 and private emitFunctionBody (state: CompilerState) (parameters: string list) (body: Stmt list) =
-    let buf = CodeBuffer()
+    let estimatedBytes = max 1024 (body.Length * 128)
+    let buf = CodeBuffer(estimatedBytes)
     let previousState = currentEmitterState
+    let traceBodySetup = traceDeferredCompilation() && body.Length >= 50
+    let logBodySetup stage =
+        if traceBodySetup then
+            eprintfn
+                "[blv3-defer] emit-setup function=%s stage=%s elapsed=%dms locals=%d"
+                (defaultArg state.CurrentFunctionName "<anon>")
+                stage
+                (currentDeferredEmitElapsedMs())
+                state.Scope.Locals.Count
     currentEmitterState <- Some state
     try
+        logBodySetup "start"
         emitFramePrologue buf (functionFrameSize state)
+        logBodySetup "prologue"
         emitInitializeJsRootRegion state buf
+        logBodySetup "roots"
         emitInitializeLocalSlotsToUndefined state buf
+        logBodySetup "locals-undefined"
         emitInitializeFixedParameters state parameters buf
+        logBodySetup "fixed-params"
         emitInitializeRestParameters state parameters buf
-        for KeyValue(name, disp) in state.Scope.Locals do
-            if Set.contains name state.NeedsBoxing then
-                emitBoxSlotIfNeeded state buf name disp
+        logBodySetup "rest-params"
+        let boxedLocalBindings =
+            state.NeedsBoxing
+            |> Seq.choose (fun name ->
+                match Map.tryFind name state.Scope.Locals with
+                | Some disp -> Some(name, disp)
+                | None -> None)
+            |> Seq.toArray
+        emitEnsureInlineBoxCapacity buf boxedLocalBindings.Length
+        for name, disp in boxedLocalBindings do
+            emitBoxSlotIfNeeded state buf name disp
+        logBodySetup "boxing"
         if List.isEmpty body then
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
         else
             emitHoistedFunctionDeclarations state buf body
-            for stmt in body do
+            logBodySetup "hoisted"
+            for i, stmt in body |> List.indexed do
+                if traceDeferredCompilation() && body.Length >= 50 then
+                    eprintfn "[blv3-defer] emit-stmt-start function=%s %d/%d %s elapsed=%dms" (defaultArg state.CurrentFunctionName "<anon>") (i + 1) body.Length (stmtShape stmt) (currentDeferredEmitElapsedMs())
+                let stmtStart = buf.Position
                 emitStmt state buf stmt
+                traceDeferredStmtSize state "stmt" i body.Length stmt stmtStart buf.Position
+                if traceDeferredCompilation() && body.Length >= 50 then
+                    eprintfn "[blv3-defer] emit-stmt-done function=%s %d/%d %s elapsed=%dms" (defaultArg state.CurrentFunctionName "<anon>") (i + 1) body.Length (stmtShape stmt) (currentDeferredEmitElapsedMs())
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
         if state.IsAsyncFunction then
             emitWrapCurrentResultInPromiseStaticMethod state buf "resolve"
@@ -6745,6 +7554,90 @@ and private emitFunctionBody (state: CompilerState) (parameters: string list) (b
     finally
         currentEmitterState <- previousState
     buf.ToArray()
+
+and private compileDeferredFunctionBody (ftIdx: int32) : int64 =
+    let idx = int ftIdx
+    match deferredFunctionCompileInfos.TryGetValue idx with
+    | true, info ->
+        try
+            if traceDeferredCompilation() then
+                eprintfn "[blv3-defer] compile ftIdx=%d name=%s stmts=%d" idx (defaultArg info.NameOpt "<anon>") info.Body.Length
+            let sw = if traceDeferredCompilation() then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+            let fullPlan = planFunctionLayout info.Parent info.Plan.ThisBinding info.Parameters info.Body
+            match sw with
+            | Some sw -> eprintfn "[blv3-defer] plan ftIdx=%d elapsed=%dms" idx sw.ElapsedMilliseconds
+            | None -> ()
+            let state = createFunctionState info.Parent fullPlan info.NameOpt info.IsAsync (Some idx) info.Body
+            match sw with
+            | Some sw -> eprintfn "[blv3-defer] state ftIdx=%d elapsed=%dms" idx sw.ElapsedMilliseconds
+            | None -> ()
+            if traceDeferredCompilation() then
+                resetDeferredEmitTiming ()
+                currentDeferredEmitStartTicks <- System.Diagnostics.Stopwatch.GetTimestamp()
+            let code = emitFunctionBody state info.Parameters info.Body
+            match sw with
+            | Some sw ->
+                eprintfn
+                    "[blv3-defer] emit ftIdx=%d elapsed=%dms bytes=%d fnObjs=%d fnInfo=%dms closurePlan=%dms stubs=%dms"
+                    idx
+                    sw.ElapsedMilliseconds
+                    code.Length
+                    deferredEmitTiming.FunctionObjects
+                    (ticksToMs deferredEmitTiming.FunctionInfoTicks)
+                    (ticksToMs deferredEmitTiming.ClosurePlanTicks)
+                    (ticksToMs deferredEmitTiming.DeferredStubTicks)
+            | None -> ()
+            currentDeferredEmitStartTicks <- 0L
+            let addr = int64 (info.Parent.Jit.WriteCode(code))
+            Js.Runtime.FuncTable.patch idx addr
+            deferredFunctionCompileInfos.Remove idx |> ignore
+            if traceDeferredCompilation() then
+                eprintfn "[blv3-defer] patched ftIdx=%d addr=0x%X" idx addr
+            addr
+        with ex ->
+            eprintfn "[blv3-defer] ERROR compiling ftIdx=%d: %s" idx ex.Message
+            0L
+    | _ ->
+        let addr = Js.Runtime.FuncTable.lookup idx
+        if addr = 0L then
+            eprintfn "[blv3-defer] ERROR missing deferred metadata for ftIdx=%d" idx
+        addr
+
+and private ensureDeferredCompileDelegate () =
+    if isNull deferredCompileDelegate then
+        deferredCompileDelegate <- BaselineV3DeferredCompileDelegate(compileDeferredFunctionBody)
+    deferredCompileDelegate
+
+and private compileDeferredFunctionStub (jit: JitCompiler) (ftIdx: int) =
+    let timingStart = System.Diagnostics.Stopwatch.GetTimestamp()
+    let callbackPtr = Marshal.GetFunctionPointerForDelegate(ensureDeferredCompileDelegate())
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+    buf.Emit(andImm32 Reg.RAX 15)
+    buf.Emit(subRegReg Reg.RSP Reg.RAX)
+    buf.Emit([| 0xBFuy |])
+    buf.Emit(System.BitConverter.GetBytes(int32 ftIdx))
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(jmpReg Reg.RAX)
+    let addr = int64 (jit.WriteCode(buf.ToArray()))
+    if traceDeferredCompilation() then
+        deferredEmitTiming.DeferredStubTicks <- deferredEmitTiming.DeferredStubTicks + (System.Diagnostics.Stopwatch.GetTimestamp() - timingStart)
+    addr
 
 and private compileFunctionInfo
     (parent: CompilerState)
@@ -6756,16 +7649,50 @@ and private compileFunctionInfo
     (activationLazy: bool)
     (body: Stmt list)
     =
-    let body = normalizeWithProgram body
-    let plan = planFunctionLayout parent thisBinding parameters body
+    let functionInfoStart = System.Diagnostics.Stopwatch.GetTimestamp()
+    let traceLargeFunction = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_FUNCTION_TIMING") = "1"
+    let sw = if traceLargeFunction then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+    let logStage stage =
+        match sw with
+        | Some sw when body.Length >= 50 || sw.ElapsedMilliseconds >= 1000L ->
+            eprintfn "[blv3-fn-stage] name=%s stmts=%d stage=%s elapsed=%dms" (defaultArg nameOpt "<anon>") body.Length stage sw.ElapsedMilliseconds
+        | None -> ()
+        | _ -> ()
+    let deferBody = (not isGenerator) && shouldDeferFunctionBody()
+    let planStart = System.Diagnostics.Stopwatch.GetTimestamp()
+    let plan =
+        if deferBody then
+            planDeferredFunctionClosure parent thisBinding parameters body
+        else
+            planFunctionLayout parent thisBinding parameters body
+    if traceDeferredCompilation() then
+        deferredEmitTiming.ClosurePlanTicks <- deferredEmitTiming.ClosurePlanTicks + (System.Diagnostics.Stopwatch.GetTimestamp() - planStart)
+    logStage "layout"
     let funcIdx =
         if isGenerator then
             // Generators are compiled through the shared HL pipeline on demand.
             Js.Runtime.FuncTable.register 0L
+        elif deferBody then
+            let idx = Js.Runtime.FuncTable.allocSlot()
+            if traceDeferredCompilation() && body.Length >= 50 then
+                eprintfn "[blv3-defer] register ftIdx=%d name=%s stmts=%d" idx (defaultArg nameOpt "<anon>") body.Length
+            deferredFunctionCompileInfos.[idx] <- {
+                Parent = parent
+                Plan = plan
+                NameOpt = nameOpt
+                Parameters = parameters
+                IsAsync = isAsync
+                Body = body
+            }
+            let stubAddr = compileDeferredFunctionStub parent.Jit idx
+            Js.Runtime.FuncTable.patch idx stubAddr
+            idx
         else
             let idx = Js.Runtime.FuncTable.allocSlot()
             let state = createFunctionState parent plan nameOpt isAsync (Some idx) body
+            logStage "before-emit-body"
             let code = emitFunctionBody state parameters body
+            logStage "emit-body"
             let addr = int64 (parent.Jit.WriteCode(code))
             if activationLazy && baselineV3ActivationStubsEnabled() then
                 let stubAddr = compileActivationStub parent.Jit idx addr
@@ -6784,6 +7711,12 @@ and private compileFunctionInfo
         match nameOpt with
         | Some name when not (String.IsNullOrWhiteSpace name) -> name
         | _ -> sprintf "__blv3_ft_%d" funcIdx
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_FUNCTIONS") = "1" then
+        let bodyPreview =
+            let text = sprintf "%A" body
+            if text.Length > 1200 then text.Substring(0, 1200) + "..." else text
+        eprintfn "[blv3-function] ftIdx=%d name=%s params=%s async=%b generator=%b captures=%d body=%s"
+            funcIdx tierName (String.concat "," parameters) isAsync isGenerator plan.EnvLayout.Captures.Length bodyPreview
     registerTierUpFunctionInfo funcIdx {
         Name = tierName
         NameOpt = nameOpt
@@ -6792,13 +7725,17 @@ and private compileFunctionInfo
         FunctionKind = functionKind
         HasClosure = not (List.isEmpty plan.EnvLayout.Captures)
     }
+    if traceDeferredCompilation() then
+        deferredEmitTiming.FunctionObjects <- deferredEmitTiming.FunctionObjects + 1L
+        deferredEmitTiming.FunctionInfoTicks <- deferredEmitTiming.FunctionInfoTicks + (System.Diagnostics.Stopwatch.GetTimestamp() - functionInfoStart)
     let funcIdxSmiBits = int64 ((funcIdx <<< 3) ||| 1)
     let nameBits =
         match nameOpt with
         | Some name -> getStringLiteralBits name
         | None -> int64 Js.Value.Tagged.jsUndefined
     { FuncIdxSmiBits = funcIdxSmiBits
-      NameBits = nameBits }
+      NameBits = nameBits
+      Plan = plan }
 
 and private emitCreateFunctionObject
     (state: CompilerState)
@@ -6815,7 +7752,7 @@ and private emitCreateFunctionObject
     if isGenerator then
         failwith "BaselineJIT3: generator functions must bail out before b-v3 emission"
     let info = compileFunctionInfo state thisBinding nameOpt parameters isAsync isGenerator activationLazy body
-    let plan = planFunctionLayout state thisBinding parameters body
+    let plan = info.Plan
     let emitPreparedFuncIdxToRax (buf: CodeBuffer) =
         buf.Emit(X64.movImm64 Reg.RAX (uint64 info.FuncIdxSmiBits))
     match plan.EnvLayout.Captures with
@@ -6947,20 +7884,23 @@ and private emitCreateFunctionObject
             pushImmediate (int64 Js.Value.Tagged.jsUndefined)
             pushSlot RootedReceiver)
     | captures ->
-        emitCreateEmptyArray buf
-        storeArgsArrayTargetWithRawRax buf
-        let captureLoaders =
-            captures
-            |> List.map (fun cap ->
-                fun (buf: CodeBuffer) ->
-                    emitLoadBindingForClosureEnv state buf cap.Name cap.CellKind)
-        emitBuildNonSpreadCollectionFromValueLoaderList state buf ArgsArrayTarget captureLoaders
         emitPreparedFuncIdxToRax buf
         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
         buf.Emit(X64.movImm64 Reg.RSI (uint64 Js.Value.Tagged.jsUndefined))
         buf.Emit(X64.movImm64 Reg.RDX (uint64 info.NameBits))
-        loadArgsArrayTargetToReg buf Reg.RCX
-        emitBuiltinCall4RdiRsiRdxRcx buf (getBuiltinAddr "closure_create_env")
+        buf.Emit(X64.movImm64 Reg.RCX (uint64 (Js.Value.Tagged.mkSmi captures.Length)))
+        emitBuiltinCall4RdiRsiRdxRcx buf (getBuiltinAddr "closure_create_empty_env")
+        storeRootedValueSlotFromRax state buf RootedReceiver
+        captures
+        |> List.iteri (fun i cap ->
+            emitLoadBindingForClosureEnv state buf cap.Name cap.CellKind
+            buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+            loadRootedValueSlotToReg state buf RootedReceiver Reg.RCX
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 -8L))
+            buf.Emit(andRegReg Reg.RCX Reg.RAX)
+            buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+            buf.Emit(movMemDisp32Reg Reg.RCX (16 + i * 4) Reg.RDX))
+        loadRootedValueSlotToRax state buf RootedReceiver
     storeRootedValueSlotFromRax state buf RootedReceiver
     loadRootedValueSlotToRax state buf RootedReceiver
 
@@ -6972,9 +7912,16 @@ let private emitScriptBody (state: CompilerState) (program: Program) =
         emitFramePrologue buf (functionFrameSize state)
         emitScriptContextInit buf
         emitInitializeJsRootRegion state buf
-        for KeyValue(name, disp) in state.Scope.Locals do
-            if Set.contains name state.NeedsBoxing then
-                emitBoxSlotIfNeeded state buf name disp
+        let boxedLocalBindings =
+            state.NeedsBoxing
+            |> Seq.choose (fun name ->
+                match Map.tryFind name state.Scope.Locals with
+                | Some disp -> Some(name, disp)
+                | None -> None)
+            |> Seq.toArray
+        emitEnsureInlineBoxCapacity buf boxedLocalBindings.Length
+        for name, disp in boxedLocalBindings do
+            emitBoxSlotIfNeeded state buf name disp
         if List.isEmpty program then
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
         else
@@ -7000,11 +7947,20 @@ let private emitScriptBody (state: CompilerState) (program: Program) =
         emitFrameEpilogue buf (functionFrameSize state)
     finally
         currentEmitterState <- previousState
-    { Code = buf.ToArray(); LabelOffsets = Map.empty }
+    { Code = buf.ToArray(); LabelOffsets = Map.empty; AddrPatches = List.ofSeq state.AddrPatches }
 
 let compileScriptAst (jit: JitCompiler) (builtins: BuiltinRegistry) (program: Program) : CompileResult =
+    let traceTiming = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_COMPILE_TIMING") = "1"
+    let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+    let logStage stage =
+        match sw with
+        | Some sw -> eprintfn "[blv3-compile-stage] %s=%dms" stage sw.ElapsedMilliseconds
+        | None -> ()
+    runThreadedEmitterSelfTest jit
     seedJsIrFrameSafepoints program
+    logStage "seed-jsir"
     let program = normalizeWithProgram program
+    logStage "normalize"
     let state =
         createState jit builtins Script
         |> resolveScript program
@@ -7012,7 +7968,11 @@ let compileScriptAst (jit: JitCompiler) (builtins: BuiltinRegistry) (program: Pr
             { state with
                 MutableLocals = collectMutableLocals [] program
                 NeedsBoxing = collectNeedsBoxing [] program }
+    logStage "resolve-analysis"
     emitScriptBody state program
+    |> fun result ->
+        logStage "emit"
+        result
 
 let compileModuleAst (jit: JitCompiler) (builtins: BuiltinRegistry) (program: Program) : CompileResult =
     seedJsIrFrameSafepoints program

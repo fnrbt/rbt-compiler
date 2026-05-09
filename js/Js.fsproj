@@ -58,6 +58,7 @@
     <Compile Include="Compile\JsToHL.fs" />
     <Compile Include="Compile\BaselineJIT2.fs" />
     <Compile Include="Compile\BaselineJIT3.fs" />
+    <Compile Include="Compile\BaselineThreadedJsIR.fs" />
     <Compile Include="Compile\BaselineJIT.fs" />
     <Compile Include="Compile\BaselineV3OsrTypes.fs" />
     <Compile Include="Compile\BaselineV3OsrMaterialize.fs" />
@@ -89,7 +90,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../compiler/Compiler.fsproj" />
-    <ProjectReference Include="../../unicode/src/Unicode/Unicode.fsproj" />
+    <ProjectReference Include="../../text/unicode/src/Unicode/Unicode.fsproj" />
   </ItemGroup>
 
 </Project>

@@ -18,7 +18,8 @@ type JitCompiler(regionSize: int) =
     let ensureCapacity (neededBytes: int) =
         let cur = segments.[activeSegment]
         if cur.Position + neededBytes > cur.Size then
-            segments.Add(new DualMappedRegion(regionSize))
+            let newSize = max regionSize neededBytes
+            segments.Add(new DualMappedRegion(newSize))
             activeSegment <- segments.Count - 1
 
     let mutable printedBase = false

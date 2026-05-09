@@ -57,6 +57,50 @@ let private baselineV3BuiltinAccessEnabled () =
 let private baselineV3GeneralEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_GENERAL") = "1"
 
+let private b3CompileTimerMs () =
+    match System.Environment.GetEnvironmentVariable("JS_B3_COMPILE_TIMER_MS") with
+    | null
+    | "" -> 0L
+    | raw ->
+        match Int64.TryParse raw with
+        | true, value when value > 0L -> value
+        | _ -> 0L
+
+let private b3CompileTraceEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_B3_COMPILE_TRACE") = "1"
+
+let mutable private b3CompileTimerDepth = 0
+
+let private withB3CompileTimer (label: string) (work: unit -> 'T) : 'T =
+    let thresholdMs = b3CompileTimerMs ()
+    let trace = b3CompileTraceEnabled ()
+    if b3CompileTimerDepth > 0 || (thresholdMs <= 0L && not trace) then
+        work ()
+    else
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        b3CompileTimerDepth <- b3CompileTimerDepth + 1
+        use timeoutTimer =
+            if thresholdMs > 0L then
+                new System.Threading.Timer(
+                    (fun _ ->
+                        eprintfn "[b3-compile-timeout] label=%s threshold=%dms elapsed=%dms" label thresholdMs sw.ElapsedMilliseconds),
+                    null,
+                    int thresholdMs,
+                    System.Threading.Timeout.Infinite)
+            else
+                null
+        try
+            try
+                let result = work ()
+                if trace || (thresholdMs > 0L && sw.ElapsedMilliseconds >= thresholdMs) then
+                    eprintfn "[b3-compile-done] label=%s elapsed=%dms" label sw.ElapsedMilliseconds
+                result
+            with ex ->
+                eprintfn "[b3-compile-failed] label=%s elapsed=%dms error=%s" label sw.ElapsedMilliseconds ex.Message
+                reraise ()
+        finally
+            b3CompileTimerDepth <- b3CompileTimerDepth - 1
+
 // ============================================================================
 // Builtin Registry Bridge
 // ============================================================================
@@ -346,6 +390,9 @@ type CompiledFuncWithHeap = delegate of nativeint -> int64
 /// Legacy signature for compatibility (no heap)
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type CompiledFunc = delegate of unit -> int64
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type GcTrampolineFunc = delegate of int64 * int64 -> int64
 
 // ============================================================================
 // Full Compilation Pipeline
@@ -3364,8 +3411,7 @@ let private allocRegexResultArray (elements: int32[]) : int64 =
     let newAlloc = newAbs + nativeint sizeBytes
     Js.Runtime.Context.writeCtx (int ContextOffsets.AllocPtr) newAlloc
     Js.Runtime.Heap.syncWithJitAllocPtr newAlloc
-    let heapBase = Js.Runtime.Heap.get().FromSpaceBase()
-    int64 (int32 (newAbs - heapBase))
+    int64 (int32 (int64 newAbs - int64 Js.Value.Tagged.heapBase))
 
 let private tryRunLinearRegex (reAbs: nativeint) (text: string) (startPos: int) : int[] option =
     let flags = Marshal.ReadByte(reAbs + 1n) |> int
@@ -4142,7 +4188,7 @@ let registerDomBuiltin3WithAddress (jit: JitCompiler) (name: string) (callback: 
     registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback))
 
 let private tryResolveHeapObjectForBuiltin (bits: int32) : struct (nativeint * byte) option =
-    if not (Js.Value.Tagged.isHeap bits) || bits <= 0 || bits >= 0x20000000 then
+    if not (Js.Value.Tagged.isHeap bits) || bits <= 0 then
         None
     else
         let mutable curBits = bits
@@ -4151,7 +4197,7 @@ let private tryResolveHeapObjectForBuiltin (bits: int32) : struct (nativeint * b
         let mutable hops = 0
         while heapTag = 7uy && hops < 16 do
             let fwd = Marshal.ReadInt32(absPtr + 4n)
-            if fwd <= 0 || (fwd &&& 7) <> 0 || fwd >= 0x20000000 then
+            if fwd <= 0 || (fwd &&& 7) <> 0 then
                 hops <- 16
             else
                 curBits <- fwd
@@ -4228,8 +4274,7 @@ let private allocExtendedArrayForBuiltin (oldAbs: nativeint) (oldLen: int) (newI
     Js.Runtime.Heap.syncWithJitAllocPtr newAlloc
     if oldAbs <> 0n then
         Marshal.WriteByte(oldAbs, 7uy)
-        let heapBase = Js.Runtime.Heap.get().FromSpaceBase()
-        let newOff = int32 (newAbs - heapBase)
+        let newOff = int32 (int64 newAbs - int64 Js.Value.Tagged.heapBase)
         Marshal.WriteInt32(oldAbs + 4n, newOff)
 
 let registerArrayAccessBuiltins (jit: JitCompiler) =
@@ -4445,7 +4490,14 @@ let domFloat (d: float) : int64 =
 /// The handler receives a frame pointer (nativeint) and reads this/args via MethodFrame.
 /// Does NOT register in BuiltinRegistry — only writes JIT code and returns the code address.
 let registerJsCallTrampoline (jit: JitCompiler) (name: string) (handler: nativeint -> int64) : int64 =
-    let del = MethodDelegate(handler)
+    let del = MethodDelegate(fun frame ->
+        let traceManagedJsCall = System.Environment.GetEnvironmentVariable("JS_CALL_TRAMPOLINE_TRACE") = "1"
+        let fatalManagedJsCall = System.Environment.GetEnvironmentVariable("JS_CALL_TRAMPOLINE_FATAL") = "1"
+        if traceManagedJsCall || fatalManagedJsCall then
+            eprintfn "[js-call-trampoline] enter %s argc=%d" name (MethodFrame.argCount frame)
+        if fatalManagedJsCall then
+            failwithf "Managed JS-call trampoline reached: %s" name
+        handler frame)
     methodDelegates <- del :: methodDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(del)
     let buf = CodeBuffer()
@@ -6319,11 +6371,15 @@ let private compileBaselineAstDirect
     let builtins = getBuiltinRegistry()
     let result =
         match entryKind with
-        | Js.Compile.BaselineJIT3.Script
+        | Js.Compile.BaselineJIT3.Script ->
+            withB3CompileTimer "baseline-v3.script" (fun () ->
+                Js.Compile.BaselineJIT3.compileScriptAst jit builtins program)
         | Js.Compile.BaselineJIT3.FunctionBody ->
-            Js.Compile.BaselineJIT3.compileScriptAst jit builtins program
+            withB3CompileTimer "baseline-v3.function-body" (fun () ->
+                Js.Compile.BaselineJIT3.compileScriptAst jit builtins program)
         | Js.Compile.BaselineJIT3.Module ->
-            Js.Compile.BaselineJIT3.compileModuleAst jit builtins program
+            withB3CompileTimer "baseline-v3.module" (fun () ->
+                Js.Compile.BaselineJIT3.compileModuleAst jit builtins program)
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_DUMP_PATH") with
     | null
     | "" -> ()
@@ -6332,48 +6388,104 @@ let private compileBaselineAstDirect
             System.IO.File.WriteAllBytes(dumpPath, result.Code)
         with _ ->
             ()
-    let addr = jit.WriteCode(result.Code)
+    let addr =
+        match result.AddrPatches with
+        | [] -> jit.WriteCode(result.Code)
+        | patches -> jit.WriteCodeWithPatches(result.Code, patches)
     registerCodeBlock (int64 addr) result.Code.Length result.LabelOffsets
     eprintfn "[compile-baseline-v3] total=%dms code=%d bytes base=0x%X" sw.ElapsedMilliseconds result.Code.Length addr
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
-let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    activeLazyJit <- Some jit
-    let compileShapes = createCompileShapeRegistry ()
-    let ast = parse source
-    if useBaselineJIT && baselineV3Enabled() then
-        let baselineAst =
-            ast
-            |> desugarSimpleGeneratorsForBaselineV3
-            |> desugarThrowingConstructorsForBaselineV3
-            |> preserveFinalTryCompletionForBaselineV3
-        if programContainsCpsOnlyFeatures baselineAst then
-            eprintfn "[baseline-v3] async/generator syntax detected; bailing out to CPS path"
-            compileAstViaHlPath allowGlobalConstFold true jit compileShapes baselineAst
+let private threadedJsIrEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_THREADED_JSIR") = "1"
+
+let private compileBaselineThreadedJsIr
+    (jit: JitCompiler)
+    (compileShapes: Js.Object.Shape.ShapeRegistry)
+    (program: Js.Lang.Ast.Program)
+    : CompiledFuncWithHeap =
+    withB3CompileTimer "baseline-v3.threaded-jsir" (fun () ->
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        syncShapeTable compileShapes
+        resetCompileWithFunctionsState ()
+        lazyCompilations <- lazyCompilations + 1
+        initTierUp jit
+        lazyJit <- Some jit
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram program
+        let lowerMs = sw.ElapsedMilliseconds
+        let result = Js.Compile.BaselineThreadedJsIR.compileProgram jit jsir
+        let emitMs = sw.ElapsedMilliseconds - lowerMs
+        let addr =
+            match result.AddrPatches with
+            | [] -> jit.WriteCode(result.Code)
+            | patches -> jit.WriteCodeWithPatches(result.Code, patches)
+        registerCodeBlock (int64 addr) result.Code.Length Map.empty
+        eprintfn
+            "[compile-threaded-jsir] lower=%dms emit=%dms total=%dms code=%d words=%d unsupported=%d base=0x%X"
+            lowerMs
+            emitMs
+            sw.ElapsedMilliseconds
+            result.Code.Length
+            result.WordCount
+            result.UnsupportedCount
+            addr
+        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr))
+
+let private compileBaselineAstDirectOrCps
+    (allowGlobalConstFold: bool)
+    (jit: JitCompiler)
+    (compileShapes: Js.Object.Shape.ShapeRegistry)
+    (entryKind: Js.Compile.BaselineJIT3.EntryKind)
+    (program: Js.Lang.Ast.Program)
+    : CompiledFuncWithHeap =
+    try
+        if threadedJsIrEnabled () && entryKind = Js.Compile.BaselineJIT3.Script then
+            compileBaselineThreadedJsIr jit compileShapes program
         else
-            compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script baselineAst
-    else
-        let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
-        if jsIrProgOpt.IsSome then
-            let preview =
-                if source.Length <= 220 then source
-                else source.Substring(0, 220) + "..."
-            eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-        let largeSource = source.Length >= 500_000
-        match jsIrProgOpt with
-        | Some jsIr when useBaselineJIT ->
-            compileBaselineJsIrDirect jit compileShapes largeSource jsIr
-        | _ ->
-            eprintfn "[jsir-wrapper] branch=legacy baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
-            if useBaselineJIT then
-                let savedBaseline = useBaselineJIT
-                useBaselineJIT <- false
-                try
+            compileBaselineAstDirect jit compileShapes entryKind program
+    with
+    | :? Js.Compile.BaselineJIT3.BaselineV3NotYetImplemented as ex ->
+        eprintfn "[baseline-v3] bailout=%s" ex.Message
+        compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
+
+let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    let compile () =
+        activeLazyJit <- Some jit
+        let compileShapes = createCompileShapeRegistry ()
+        let ast = parse source
+        if useBaselineJIT && baselineV3Enabled() then
+            let baselineAst =
+                ast
+                |> desugarSimpleGeneratorsForBaselineV3
+                |> desugarThrowingConstructorsForBaselineV3
+                |> preserveFinalTryCompletionForBaselineV3
+            compileBaselineAstDirectOrCps allowGlobalConstFold jit compileShapes Js.Compile.BaselineJIT3.Script baselineAst
+        else
+            let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
+            if jsIrProgOpt.IsSome then
+                let preview =
+                    if source.Length <= 220 then source
+                    else source.Substring(0, 220) + "..."
+                eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+            let largeSource = source.Length >= 500_000
+            match jsIrProgOpt with
+            | Some jsIr when useBaselineJIT ->
+                compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+            | _ ->
+                eprintfn "[jsir-wrapper] branch=legacy baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
+                if useBaselineJIT then
+                    let savedBaseline = useBaselineJIT
+                    useBaselineJIT <- false
+                    try
+                        compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
+                    finally
+                        useBaselineJIT <- savedBaseline
+                else
                     compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
-                finally
-                    useBaselineJIT <- savedBaseline
-            else
-                compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
+    if useBaselineJIT && baselineV3Enabled() then
+        withB3CompileTimer (sprintf "baseline-v3.source len=%d" source.Length) compile
+    else
+        compile ()
 
 // Wire up the dynamic compilation function reference now that the core compiler is defined.
 do dynCompileFunc <- Some (compileWithFunctionsCore true)
@@ -6390,13 +6502,19 @@ let private readJsString (v: int32) : string =
 let private invokeDynCompiled (func: CompiledFuncWithHeap) : int64 =
     let savedChain = readCtx64 (int ContextOffsets.ExceptionHandlerChain)
     let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
+    let savedGcRootSpillBase = readCtx64 (int ContextOffsets.GcRootSpillBase)
+    let savedGcRootSpillCount = readCtx64 (int ContextOffsets.GcRootSpillCount)
     writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
     writeCtx64 (int ContextOffsets.EntryRBP) 0L
+    writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+    writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
     writeCtx64 (int ContextOffsets.ExceptionValue) 0L
     let result = func.Invoke(contextPtr)
     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
     writeCtx64 (int ContextOffsets.ExceptionHandlerChain) savedChain
     writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
+    writeCtx64 (int ContextOffsets.GcRootSpillBase) savedGcRootSpillBase
+    writeCtx64 (int ContextOffsets.GcRootSpillCount) savedGcRootSpillCount
     // If inner code threw (abort path sets ExceptionValue), clear it —
     // dyn_compile is a builtin call, it returns a value, not an exception
     let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
@@ -7278,43 +7396,44 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
         else
             not directOptimizing
     try
-        let sw0 = System.Diagnostics.Stopwatch.StartNew()
-        let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
-        let tParse = sw0.ElapsedMilliseconds
-        if useBaselineJIT then
-            let compileShapes = createCompileShapeRegistry ()
-            if baselineV3Enabled() && baselineV3BuiltinAccessEnabled() then
-                if programContainsCpsOnlyFeatures ast then
-                    eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3 bailout=async/generator" tParse
-                    compileAstViaHlPath true true jit compileShapes ast
-                else
+        let compile () =
+            let sw0 = System.Diagnostics.Stopwatch.StartNew()
+            let ast = parse source |> Js.Lang.Ast.rewriteBuiltins
+            let tParse = sw0.ElapsedMilliseconds
+            if useBaselineJIT then
+                let compileShapes = createCompileShapeRegistry ()
+                if baselineV3Enabled() && baselineV3BuiltinAccessEnabled() then
                     eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3" tParse
-                    compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
+                    compileBaselineAstDirectOrCps true jit compileShapes Js.Compile.BaselineJIT3.Script ast
+                else
+                    let jsIr =
+                        try
+                            ast |> Js.Compile.JsAstToJsIR.compileProgram
+                        with
+                        | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                            failwithf "baseline builtin-access compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+                    let tIR = sw0.ElapsedMilliseconds
+                    eprintfn "[compileWithBuiltinAccess] parse=%dms JsIR=%dms" tParse (tIR - tParse)
+                    let largeSource = source.Length >= 500_000
+                    compileBaselineJsIrDirect jit compileShapes largeSource jsIr
             else
-                let jsIr =
-                    try
-                        ast |> Js.Compile.JsAstToJsIR.compileProgram
-                    with
-                    | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                        failwithf "baseline builtin-access compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+                let compileShapes = createCompileShapeRegistry ()
+                let prog =
+                    Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
+                        true
+                        directOptimizing
+                        compileShapes
+                        ast
                 let tIR = sw0.ElapsedMilliseconds
-                eprintfn "[compileWithBuiltinAccess] parse=%dms JsIR=%dms" tParse (tIR - tParse)
-                let largeSource = source.Length >= 500_000
-                compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+                eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
+                let backend = X64Backend() :> IBackend
+                syncShapeTable compileShapes
+                let addr = compileProgramToMachineCode backend jit prog
+                Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+        if useBaselineJIT && baselineV3Enabled() then
+            withB3CompileTimer (sprintf "baseline-v3.builtin-source len=%d" source.Length) compile
         else
-            let compileShapes = createCompileShapeRegistry ()
-            let prog =
-                Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-                    true
-                    directOptimizing
-                    compileShapes
-                    ast
-            let tIR = sw0.ElapsedMilliseconds
-            eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
-            let backend = X64Backend() :> IBackend
-            syncShapeTable compileShapes
-            let addr = compileProgramToMachineCode backend jit prog
-            Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+            compile ()
     finally
         useBaselineJIT <- prev
 
@@ -7325,41 +7444,39 @@ let compilePageScript (jit: JitCompiler) (source: string) : CompiledFuncWithHeap
     let prev = useBaselineJIT
     useBaselineJIT <- true
     try
-        activeLazyJit <- Some jit
-        let compileShapes = createCompileShapeRegistry ()
-        let ast = parse source
-        if baselineV3Enabled() then
-            let preview =
-                if source.Length <= 220 then source
-                else source.Substring(0, 220) + "..."
-            eprintfn "[page-ast-v3] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-            if programContainsCpsOnlyFeatures ast then
-                eprintfn "[page-ast-v3] bailout=async/generator"
-                compileAstViaHlPath true true jit compileShapes ast
+        let compile () =
+            activeLazyJit <- Some jit
+            let compileShapes = createCompileShapeRegistry ()
+            let ast = parse source
+            if baselineV3Enabled() then
+                let preview =
+                    if source.Length <= 220 then source
+                    else source.Substring(0, 220) + "..."
+                eprintfn "[page-ast-v3] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+                compileBaselineAstDirectOrCps true jit compileShapes Js.Compile.BaselineJIT3.Script ast
+            elif not (baselineLegacyAvailable ()) then
+                let preview =
+                    if source.Length <= 220 then source
+                    else source.Substring(0, 220) + "..."
+                eprintfn "[page-ast-v3-fallback] legacy unavailable, using v3 for source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+                compileBaselineAstDirectOrCps true jit compileShapes Js.Compile.BaselineJIT3.Script ast
             else
-                compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
-        elif not (baselineLegacyAvailable ()) then
-            let preview =
-                if source.Length <= 220 then source
-                else source.Substring(0, 220) + "..."
-            eprintfn "[page-ast-v3-fallback] legacy unavailable, using v3 for source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-            if programContainsCpsOnlyFeatures ast then
-                compileAstViaHlPath true true jit compileShapes ast
-            else
-                compileBaselineAstDirect jit compileShapes Js.Compile.BaselineJIT3.Script ast
+                let jsIr =
+                    try
+                        ast |> Js.Compile.JsAstToJsIR.compileProgram
+                    with
+                    | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+                        failwithf "baseline page-script compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
+                let preview =
+                    if source.Length <= 220 then source
+                    else source.Substring(0, 220) + "..."
+                eprintfn "[page-jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+                let largeSource = source.Length >= 500_000
+                compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+        if baselineV3Enabled() || not (baselineLegacyAvailable ()) then
+            withB3CompileTimer (sprintf "baseline-v3.page-source len=%d" source.Length) compile
         else
-            let jsIr =
-                try
-                    ast |> Js.Compile.JsAstToJsIR.compileProgram
-                with
-                | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                    failwithf "baseline page-script compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
-            let preview =
-                if source.Length <= 220 then source
-                else source.Substring(0, 220) + "..."
-            eprintfn "[page-jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-            let largeSource = source.Length >= 500_000
-            compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+            compile ()
     finally
         useBaselineJIT <- prev
 
@@ -7505,7 +7622,7 @@ let private compileManagedICSlowPathCaller (jit: JitCompiler) : int64 =
 
     // Dispatch through the shared runtime object lookup builtin.
     buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
     buf.Emit(X64.callReg Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
@@ -8013,7 +8130,12 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let arg2ReadyPos = buf.Position
     buf.PatchInt32(jmpArg2ReadyPos + 1, arg2ReadyPos - (jmpArg2ReadyPos + 5))
 
-    buf.Emit(X64.push Reg.R8)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDX)
     emitReloadAllocPtrForAdapter buf
@@ -8022,6 +8144,11 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     emitPublishAllocPtrFromAdapter buf
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
+    buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
     int64 (jit.WriteCode(buf.ToArray()))
@@ -8855,7 +8982,7 @@ let createBoundFunctionValue
         Marshal.WriteInt32(ptr + 24n, int32 rooted.[2])
         Marshal.WriteInt32(ptr + 28n, 0)
         Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
-        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
     finally
         Js.Runtime.NetRuntime.popTemporaryRoots rootStart
 
@@ -8953,12 +9080,15 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
 let private compileFnApply (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
     let allowTransientNonCallable =
         System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
     let diagBadFnSentinel =
         System.Environment.GetEnvironmentVariable("JS_FN_APPLY_BADFN_SENTINEL") = "1"
     let diagOkSentinel =
         System.Environment.GetEnvironmentVariable("JS_FN_APPLY_OK_SENTINEL") = "1"
+    let diagExceptionSentinel =
+        System.Environment.GetEnvironmentVariable("JS_FN_APPLY_EXCEPTION_SENTINEL") = "1"
     // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
     // R12=allocPtr, R14=heapBase+context (callee-saved, pinned)
 
@@ -8966,6 +9096,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RBP)
     buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
     buf.Emit(X64.push Reg.RBX)        // closure value / scratch
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RSP 8)  // alignment pad
 
     // Load parameters: [RBP+16]=fn, [RBP+24]=thisArg, [RBP+32]=argsArray
     buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)    // RBX = fn (closure, heap offset)
@@ -8985,11 +9117,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let jnzBadFnPos = buf.Position
     buf.Emit(X64.jneRel32 0)                         // JNE .bad_fn (patch later)
     badFnJumps.Add(jnzBadFnPos, 771)
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)        // require offset < heap guard max
-    let jgeBadFnPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |]) // JGE .bad_fn (patch later)
-    badFnJumps.Add(jgeBadFnPos, 772)
-
     // Extract function pointer from closure via function table
     // fn is a heap offset with tag=000. absolute = R14 + fn
     // Closure layout: [tag:1=3][flags:1][reserved:2][funcId:4][capturedVars...]
@@ -9093,15 +9220,14 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.jeRel32 0)                           // JE .zero_len (patch later)
 
     // Stack alignment: we will push N (array elems) + 3 (closure, argCount, thisArg),
-    // then CALL pushes ret addr. We want RSP % 16 == 0 before CALL so callee enters
-    // with RSP % 16 == 8 (correct per SysV for managed callbacks).
-    // Compute: expected RSP = (RBP - 8) - (N+3)*8. If not 16-aligned, push a dummy pad.
+    // then CALL pushes ret addr. The saved-register prologue leaves RSP at RBP-24.
+    // Compute: expected RSP = (RBP - 24) - (N+3)*8. If not 16-aligned, push a dummy pad.
     buf.Emit(X64.movRegReg Reg.R9 Reg.RAX)            // save array base in R9
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addImm32 Reg.R8 3)                   // R8 = N + 3
     buf.Emit(X64.shlImm Reg.R8 3)                     // R8 = (N+3) * 8
     buf.Emit(X64.movRegReg Reg.RAX Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RAX 8)                  // RAX = base RSP after prologue
+    buf.Emit(X64.subImm32 Reg.RAX 24)                 // RAX = base RSP after prologue
     buf.Emit(subRegReg Reg.RAX Reg.R8)                // RAX = (RBP-8) - (N+3)*8
     buf.Emit(andImm32 Reg.RAX 0xF)                     // RAX = expected RSP & 0xF
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
@@ -9158,12 +9284,22 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
+    if diagExceptionSentinel then
+        let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+        buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionValueDisp)
+        buf.Emit(X64.truncate32 Reg.R11)
+        buf.Emit(X64.cmpImm32 Reg.R11 0)
+        let jeNoExceptionPos = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 999)))
+        let noExceptionPos = buf.Position
+        buf.PatchInt32(jeNoExceptionPos + 2, noExceptionPos - (jeNoExceptionPos + 6))
     if diagOkSentinel then
         buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 555)))
 
     // Restore RSP (undo all dynamic pushes)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.subImm32 Reg.RSP 24)
 
     // A JS callee may publish a newer allocPtr into context while restoring the caller's
     // callee-saved R12 on return. Refresh from context here instead of writing caller R12 back.
@@ -9171,6 +9307,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 
     // Epilogue
     let epiloguePos = buf.Position
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.pop Reg.RBP)
@@ -9191,9 +9329,9 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.PatchInt32(jzZeroLenPos + 2, noArgsPos - (jzZeroLenPos + 6))
 
     // Push closure only, argCount=1, thisArg (3 pushes)
-    // Alignment: check if (RBP - 8) - 3*8 is 16-aligned; if not, pad
+    // Alignment: check if (RBP - 24) - 3*8 is 16-aligned; if not, pad
     buf.Emit(X64.movRegReg Reg.RAX Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RAX 32)                 // RAX = (RBP - 8) - 24
+    buf.Emit(X64.subImm32 Reg.RAX 48)                 // RAX = (RBP - 24) - 24
     buf.Emit(andImm32 Reg.RAX 0xF)
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jzNoArgsPadPos = buf.Position
@@ -9208,15 +9346,25 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
+    if diagExceptionSentinel then
+        let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+        buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionValueDisp)
+        buf.Emit(X64.truncate32 Reg.R11)
+        buf.Emit(X64.cmpImm32 Reg.R11 0)
+        let jeNoExceptionPos = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 999)))
+        let noExceptionPos = buf.Position
+        buf.PatchInt32(jeNoExceptionPos + 2, noExceptionPos - (jeNoExceptionPos + 6))
     if diagOkSentinel then
         buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 555)))
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.subImm32 Reg.RSP 24)
     // See main call path above: refresh caller R12 from the authoritative context value.
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    // Jump to epilogue
-    let jmpEpilogueOffset = epiloguePos - (buf.Position + 2)
-    buf.Emit(X64.jmpRel8 (int8 jmpEpilogueOffset))
+    // Jump to epilogue. Keep this rel32: fn_apply is hand-sized and grows as
+    // guard paths are added, so a short jump can silently wrap into later code.
+    buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
     // .bad_fn: non-callable/invalid fn input.
     // Baseline-v2 YouTube bring-up tolerated some transient bootstrap-time
@@ -9229,13 +9377,14 @@ let private compileFnApply (jit: JitCompiler) : int64 =
             let labelPos = buf.Position
             buf.PatchInt32(patchPos + 2, labelPos - (patchPos + 6))
             buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi sentinel)))
+            buf.Emit(X64.addImm32 Reg.RSP 8)
+            buf.Emit(X64.pop Reg.R15)
             buf.Emit(X64.pop Reg.RBX)
             buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
             buf.Emit(X64.pop Reg.RBP)
             buf.Emit(X64.ret ())
     else
         buf.PatchInt32(jnzBadFnPos + 2, badFnDefaultPos - (jnzBadFnPos + 6))
-        buf.PatchInt32(jgeBadFnPos + 2, badFnDefaultPos - (jgeBadFnPos + 6))
         buf.PatchInt32(jzBadFnForwardedPos + 2, badFnDefaultPos - (jzBadFnForwardedPos + 6))
         buf.PatchInt32(jbBadFnAbsPos + 2, badFnDefaultPos - (jbBadFnAbsPos + 6))
         buf.PatchInt32(jaBadFnAbsPos + 2, badFnDefaultPos - (jaBadFnAbsPos + 6))
@@ -9260,8 +9409,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
             buf.Emit(X64.addImm32 Reg.RSP 8)
         buf.Emit(X64.movImm64 Reg.RAX 3UL)
     if not diagBadFnSentinel then
-        let badFnJmpEpilogueOffset = epiloguePos - (buf.Position + 2)
-        buf.Emit(X64.jmpRel8 (int8 badFnJmpEpilogueOffset))
+        buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
     let code = buf.ToArray()
     let addr = jit.WriteCode(code)
@@ -9275,6 +9423,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 /// Also handles proxy SET: if ProxyTarget != 0, calls setTrap(target, propKey, value, receiver) via fn_apply
 let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
+    let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
     // Context is at [R14 - contextSize]. Read setter fields from context.
     let ctxSize = ContextSize
     let setterFnOff = int ContextOffsets.AccessorSetterFn
@@ -9324,10 +9473,6 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzBadProxySetterPos = buf.Position
     buf.Emit(X64.jneRel32 0)                                // JNE .setter_return
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)
-    let jgeBadProxySetterPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])     // JGE .setter_return
-
     // Resolve closure -> JsCall code pointer.
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
@@ -9387,51 +9532,31 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzBadSetterPos = buf.Position
     buf.Emit(X64.jneRel32 0)                            // JNE .setter_return (patch later)
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)           // require offset < heap guard max
-    let jgeBadSetterPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])  // JGE .setter_return (patch later)
-
-    // Extract function pointer from closure via function table
-    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)              // RSI = fn heap offset
-    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)               // RSI = absolute closure address
-    // Follow forwarding pointers for setter closure and keep RBX in sync.
-    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])               // .set_fwd_check: cmp byte ptr [rsi], 7
-    buf.Emit([| 0x75uy; 0x0Buy |])                        // jne .set_not_fwd (+11)
-    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)        // ebx = forwarded heap offset
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)              // rsi = new heap offset
-    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)              // rsi = new absolute address
-    buf.Emit([| 0xEBuy; 0xF0uy |])                        // jmp .set_fwd_check (-16)
-    // .set_not_fwd
-    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])       // movsxd rsi, [rsi+4] — funcId
-    buf.Emit(andImm32 Reg.RSI -8)                         // RSI = funcId & ~7 = idx * 8
-    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
-    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)               // RSI = funcTableBase + idx*8
-    buf.Emit(movRegMem Reg.RSI Reg.RSI)                   // RSI = code pointer
-
-    // Push value as argument
-    buf.Emit(X64.push Reg.RDX)        // arg: value
-
-    // Push closure as first arg
-    buf.Emit(X64.push Reg.RBX)        // closure
-
-    // Push argCount = 2 (closure + value)
-    buf.Emit(X64.movImm64 Reg.RAX 2UL)
-    buf.Emit(X64.push Reg.RAX)        // argCount
-
-    // Push thisArg
-    buf.Emit(X64.push Reg.RCX)        // thisArg
-
-    // Call the setter function
-    buf.Emit(callReg Reg.RSI)
+    // Dispatch through fn_apply with argsArray=[value]. This keeps accessor
+    // setter calls on the same hardened function-call path as managed callers.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)              // RAX = args array absolute addr
+    let setterArgsHeader = 4L ||| (0x42L <<< 8) ||| (1L <<< 16)
+    buf.Emit(X64.movImm32 Reg.RSI (uint32 setterArgsHeader))
+    buf.Emit(movMemReg32 Reg.RAX Reg.RSI)
+    buf.Emit(X64.movImm32 Reg.RSI 0u)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RSI)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.RDX)        // elem0 = setter value
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(subRegReg Reg.RDX Reg.R14)                  // RDX = args array heap offset
+    buf.Emit(X64.addImm32 Reg.R12 16)
+    buf.Emit(movMemDisp32Reg Reg.R14 (allocPtrOff - ctxSize) Reg.R12)
+    buf.Emit(X64.push Reg.RAX)                           // alignment pad
+    buf.Emit(X64.push Reg.RDX)                           // argsArray
+    buf.Emit(X64.push Reg.RCX)                           // thisArg
+    buf.Emit(X64.push Reg.RBX)                           // fn
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+    buf.Emit(X64.callReg Reg.RAX)
 
     // .setter_return
     let setterReturnPos = buf.Position
     buf.PatchInt32(jnzBadProxySetterPos + 2, setterReturnPos - (jnzBadProxySetterPos + 6))
-    buf.PatchInt32(jgeBadProxySetterPos + 2, setterReturnPos - (jgeBadProxySetterPos + 6))
     buf.PatchInt32(jzBadProxySetterCodePos + 2, setterReturnPos - (jzBadProxySetterCodePos + 6))
     buf.PatchInt32(jnzBadSetterPos + 2, setterReturnPos - (jnzBadSetterPos + 6))
-    buf.PatchInt32(jgeBadSetterPos + 2, setterReturnPos - (jgeBadSetterPos + 6))
     buf.PatchInt32(jmpToReturnPos + 1, setterReturnPos - (jmpToReturnPos + 5))
 
     // Accessor/proxy dispatch context is scratch for a single property
@@ -9446,8 +9571,10 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(movMemDisp32Reg Reg.R14 propKeyDispClear Reg.RAX)
     buf.Emit(movMemDisp32Reg Reg.R14 receiverDispClear Reg.RAX)
 
-    // Restore RSP
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    // Do not rely on the callee preserving R15; JIT code uses its own internal
+    // convention. Restore this trampoline's post-save stack position from RBP.
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
 
     // Sync R12 (allocPtr) to context so callers see updated value
     let allocPtrDisp2 = allocPtrOff - ctxSize
@@ -9515,10 +9642,6 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzBadProxyGetterPos = buf.Position
     buf.Emit(X64.jneRel32 0)                                  // JNE .getter_return
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)
-    let jgeBadProxyGetterPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])       // JGE .getter_return
-
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
@@ -9585,10 +9708,6 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzBadGetterPos = buf.Position
     buf.Emit(X64.jneRel32 0)                            // JNE .getter_return (patch later)
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)           // require offset < heap guard max
-    let jgeBadGetterPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])  // JGE .getter_return (patch later)
-
     // Extract function pointer from closure via function table
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
@@ -9630,10 +9749,8 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     // .getter_return
     let getterReturnPos = buf.Position
     buf.PatchInt32(jnzBadProxyGetterPos + 2, getterReturnPos - (jnzBadProxyGetterPos + 6))
-    buf.PatchInt32(jgeBadProxyGetterPos + 2, getterReturnPos - (jgeBadProxyGetterPos + 6))
     buf.PatchInt32(jzBadProxyGetterCodePos + 2, getterReturnPos - (jzBadProxyGetterCodePos + 6))
     buf.PatchInt32(jnzBadGetterPos + 2, getterReturnPos - (jnzBadGetterPos + 6))
-    buf.PatchInt32(jgeBadGetterPos + 2, getterReturnPos - (jgeBadGetterPos + 6))
     buf.PatchInt32(jmpToReturnPos + 1, getterReturnPos - (jmpToReturnPos + 5))
 
     // Accessor/proxy dispatch context is scratch for a single property
@@ -9717,16 +9834,12 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     // Save RSP in R15 for stack cleanup
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
-    // Validate closure offset: must be tag-0 heap pointer with offset < guard
+    // Validate closure offset: must be tag-0 heap pointer.
     buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
     buf.Emit(andImm32 Reg.RAX 7)
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzSkipPos = buf.Position
     buf.Emit(X64.jneRel32 0)              // JNE → skip (patch later)
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)
-    let jgeSkipPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])  // JGE → skip (patch later)
-
     // Resolve closure: follow forwarding pointers
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)  // RSI = absolute address of closure
@@ -9765,7 +9878,6 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     // .skip (for invalid closure)
     let skipPos = buf.Position
     buf.PatchInt32(jnzSkipPos + 2, skipPos - (jnzSkipPos + 6))
-    buf.PatchInt32(jgeSkipPos + 2, skipPos - (jgeSkipPos + 6))
 
     // Restore RSP from R15
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
@@ -9825,10 +9937,6 @@ let private compileManagedClosureCaller (jit: JitCompiler) (arity: int) : int64 
     buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
     let jnzSkipPos = buf.Position
     buf.Emit(X64.jneRel32 0)
-    buf.Emit(X64.cmpImm32 Reg.RBX 0x20000000)
-    let jgeSkipPos = buf.Position
-    buf.Emit([| 0x0Fuy; 0x8Duy; 0uy; 0uy; 0uy; 0uy |])
-
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
     buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])
@@ -9871,7 +9979,6 @@ let private compileManagedClosureCaller (jit: JitCompiler) (arity: int) : int64 
 
     let skipPos = buf.Position
     buf.PatchInt32(jnzSkipPos + 2, skipPos - (jnzSkipPos + 6))
-    buf.PatchInt32(jgeSkipPos + 2, skipPos - (jgeSkipPos + 6))
 
     // Do not rely on the callee preserving R15: JIT code uses its own internal
     // convention. Restore this trampoline's post-save stack position from RBP.
@@ -9964,6 +10071,12 @@ let private compileManagedFnApplyCaller (jit: JitCompiler) : int64 =
     funcAddr
 
 let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (argsArrayBits: int64) : int64 =
+    let traceManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_TRACE") = "1"
+    let fatalManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_FATAL") = "1"
+    if traceManagedToJit || fatalManagedToJit then
+        eprintfn "[managed-to-jit] invokeFnApplyManaged fn=0x%X this=0x%X args=0x%X" (uint64 fnBits) (uint64 thisArgBits) (uint64 argsArrayBits)
+    if fatalManagedToJit then
+        failwith "Managed-to-JIT invokeFnApplyManaged reached"
     let caller =
         match managedFnApplyCallerDelegate with
         | Some d -> d
@@ -10016,21 +10129,39 @@ let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64)
                         else
                             sprintf "heap(tag=%d,bits=%d)" htag bits
                     else sprintf "raw(%d)" bits
-                eprintfn "[bre-apply] fn=%d funcIdx=%d name=%s label=%s code=0x%X bytes=%s this=%d args=%d companion=%s nameVal=%s"
+                let describeArray (bits: int64) =
+                    let raw = int32 bits
+                    if Js.Value.Tagged.isHeap raw then
+                        try
+                            let abs = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+                            let header = Marshal.ReadInt32(abs)
+                            let htag = header &&& 0xFF
+                            let len = (header >>> 16) &&& 0xFFFF
+                            sprintf "tag=%d len=%d header=0x%X" htag len header
+                        with _ -> "array-read-failed"
+                    else "nonheap"
+                eprintfn "[bre-apply] fn=%d funcIdx=%d name=%s label=%s code=0x%X bytes=%s this=%d args=%d argsMeta=%s companion=%s nameVal=%s"
                     fnBits funcIdx (ftIdxNameHint funcIdx) codeLabel codeAddr codeBytes thisArgBits argsArrayBits
-                    (describeBits companionBits) (describeBits nameBits)
+                    (describeArray argsArrayBits) (describeBits companionBits) (describeBits nameBits)
                 traced <- true
         if not traced then
             eprintfn "[bre-apply] fn=%d nonclosure this=%d args=%d" fnBits thisArgBits argsArrayBits
     let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
     let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
     let savedArgs = readCtx64 (int ContextOffsets.AccessorSetterValue)
+    let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
     try
         writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
         writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
         writeCtx64 (int ContextOffsets.AccessorSetterValue) argsArrayBits
-        caller.Invoke(contextPtr)
+        writeCtx64 (int ContextOffsets.ExceptionValue) 0L
+        writeCtx64 (int ContextOffsets.EntryRBP) 0L
+        let result = caller.Invoke(contextPtr)
+        let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
+        writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
+        if exnVal <> 0L then int64 Js.Value.Tagged.jsUndefined else result
     finally
+        writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArgs
@@ -10049,7 +10180,7 @@ let private createManagedArrayValue (items: int64 array) : int64 =
         for i = 0 to rootedItems.Length - 1 do
             Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
         Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
-        int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
     finally
         Js.Runtime.NetRuntime.popTemporaryRoots rootStart
 
@@ -10082,7 +10213,7 @@ let createManagedBoundFunctionValue
     Marshal.WriteInt32(ptr + 8n, int32 Js.Value.Tagged.jsUndefined)
     Marshal.WriteInt32(ptr + 12n, 0)
     Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
-    int64 (int32 (int64 ptr - int64 (heap.FromSpaceBase())))
+    int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
 
 let invokeClosureCallManaged0 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) : int64 =
     let caller =
@@ -11061,6 +11192,18 @@ let initializeGC (jit: JitCompiler) =
         else compileNativeGcTrampoline jit
     Js.IR.LowCodeGen.setGcTrampoline gcAddr
 
+let forceMinorGcForTesting () =
+    let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
+    if gcAddr <> 0L then
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+        writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
+        let del = Marshal.GetDelegateForFunctionPointer<GcTrampolineFunc>(nativeint gcAddr)
+        let result = del.Invoke(0L, 0L)
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        result
+    else 0L
+
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
@@ -11147,8 +11290,14 @@ let initializeIC (jit: JitCompiler) =
         for b in arrayFromBuiltins do
             yield (b, List.length b.Parameters)
     ]
-    compileInvokeAccessorGetter jit |> ignore
-    compileInvokeAccessorSetter jit |> ignore
+    let invokeAccessorGetterAddr = compileInvokeAccessorGetter jit
+    let invokeAccessorSetterAddr = compileInvokeAccessorSetter jit
+    let proxyPrepareGetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_get_call"
+    let proxyPrepareSetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_set_call"
+    compileBatchBuiltins jit [
+        for b in createBaselineV3NamedAccessBuiltins objGetByNameAddr objSetPropAddr proxyPrepareGetCallAddr proxyPrepareSetCallAddr fnApplyAddr invokeAccessorGetterAddr invokeAccessorSetterAddr do
+            yield (b, List.length b.Parameters)
+    ]
     compileMicrotaskCaller jit |> ignore
     compileManagedFnApplyCaller jit |> ignore
     // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
@@ -11245,7 +11394,67 @@ let jitValueToAbsolute (v: int64) : int64 =
     else
         v
 
-/// Run a compiled function with heap state and process microtask queue
+/// Process the microtask queue to quiescence.
+let private drainMicrotasksBounded (maxIterations: int) : int =
+    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+    let mutable iterations = 0
+    let maxIterations = max 0 maxIterations
+    while readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n && iterations < maxIterations do
+        iterations <- iterations + 1
+        let nodePtr = readCtx(int ContextOffsets.MicrotaskQueueHead)
+        let callback = Marshal.ReadInt64(nodePtr, 0)
+        let next = Marshal.ReadInt64(nodePtr, 16)
+        if microtaskDebugEnabled.Value && (iterations <= 50 || iterations % 100 = 0) then
+            eprintfn "[microtask] iter=%d node=0x%X callback=0x%X next=0x%X" iterations (int64 nodePtr) (uint64 callback) (uint64 next)
+
+        writeCtx(int ContextOffsets.MicrotaskQueueHead) (nativeint next)
+        if next = 0L then
+            writeCtx(int ContextOffsets.MicrotaskQueueTail) 0n
+
+        if callback <> 0L then
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            let emptyArgsPtr = Js.Runtime.Heap.get().AllocRaw(8)
+            Marshal.WriteInt32(emptyArgsPtr, 4 ||| (0x42 <<< 8))
+            Marshal.WriteInt32(emptyArgsPtr + 4n, 0)
+            let emptyArgsBits = int64 (int32 (int64 emptyArgsPtr - int64 Js.Value.Tagged.heapBase))
+            writeCtx(int ContextOffsets.AllocPtr) (Js.Runtime.Heap.get().FreePtr())
+            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorGetterFn), callback)
+            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorThisObj), 5L)
+            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterValue), emptyArgsBits)
+            writeCtx64 (int ContextOffsets.EntryRBP) 0L
+            match managedFnApplyCallerDelegate with
+            | Some caller ->
+                writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+                writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
+                let thread = System.Threading.Thread(
+                    (fun () -> caller.Invoke(contextPtr) |> ignore),
+                    jitExecutionThreadStackSize)
+                thread.Start()
+                thread.Join()
+            | None ->
+                match microtaskCallerDelegate with
+                | Some caller ->
+                    writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+                    writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
+                    let thread = System.Threading.Thread(
+                        (fun () -> caller.Invoke(contextPtr) |> ignore),
+                        jitExecutionThreadStackSize)
+                    thread.Start()
+                    thread.Join()
+                | None -> ()
+    if microtaskDebugEnabled.Value && iterations > 0 then
+        eprintfn "[microtask] drained=%d remainingHead=0x%X" iterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
+    if iterations >= maxIterations && readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n then
+        eprintfn "[microtask] hit iteration cap=%d remainingHead=0x%X" maxIterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
+    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+    iterations
+
+let performMicrotaskCheckpointBounded (maxIterations: int) : int =
+    drainMicrotasksBounded maxIterations
+
+let performMicrotaskCheckpoint () : int =
+    performMicrotaskCheckpointBounded 10000
+
 let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     // Sync context AllocPtr with F# heap's nextFree before running JIT code
     // This ensures JIT doesn't overwrite F# allocations
@@ -11259,6 +11468,10 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
 
     // Clear ExceptionHandlerChain to avoid stale stack pointers from previous thread
     writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
+    // GC root spill frames also live on the JIT thread stack. Never let a new
+    // JIT invocation inherit a pointer into a previous thread's dead stack.
+    writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+    writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
     // Accessor/proxy dispatch state is scratch for the currently executing property
     // operation. It must not leak across top-level script invocations.
     writeCtx64 (int ContextOffsets.AccessorGetterFn) 0L
@@ -11397,62 +11610,7 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     // This ensures F# allocations don't overwrite JIT allocations
     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
 
-    // Process microtask queue (promise continuations)
-    // Queue node layout: [callback:8][arg:8][next:8]
-    // Callback is a closure heap offset (Val), dispatched via call_microtask trampoline
-    let mutable iterations = 0
-    let maxIterations = 10000  // Prevent infinite loops
-    while readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n && iterations < maxIterations do
-        iterations <- iterations + 1
-        let nodePtr = readCtx(int ContextOffsets.MicrotaskQueueHead)
-        let callback = Marshal.ReadInt64(nodePtr, 0)  // closure heap offset (Val)
-        let next = Marshal.ReadInt64(nodePtr, 16)
-        if microtaskDebugEnabled.Value && (iterations <= 50 || iterations % 100 = 0) then
-            eprintfn "[microtask] iter=%d node=0x%X callback=0x%X next=0x%X" iterations (int64 nodePtr) (uint64 callback) (uint64 next)
-
-        // Update queue head
-        writeCtx(int ContextOffsets.MicrotaskQueueHead) (nativeint next)
-        if next = 0L then
-            writeCtx(int ContextOffsets.MicrotaskQueueTail) 0n
-
-        // Call the closure via call_microtask trampoline
-        // Set closure in AccessorGetterFn, thisArg=undefined in AccessorThisObj.
-        // Use the hardened fn_apply managed caller for the actual invocation;
-        // the older direct microtask trampoline duplicated call-frame setup and
-        // diverged from baseline-v3's normal function-call path.
-        if callback <> 0L then
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            let emptyArgsPtr = Js.Runtime.Heap.get().AllocRaw(8)
-            Marshal.WriteInt32(emptyArgsPtr, 4 ||| (0x42 <<< 8))
-            Marshal.WriteInt32(emptyArgsPtr + 4n, 0)
-            let emptyArgsBits = int64 (int32 (int64 emptyArgsPtr - int64 Js.Value.Tagged.heapBase))
-            writeCtx(int ContextOffsets.AllocPtr) (Js.Runtime.Heap.get().FreePtr())
-            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorGetterFn), callback)
-            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorThisObj), 5L) // undefined
-            Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterValue), emptyArgsBits)
-            writeCtx64 (int ContextOffsets.EntryRBP) 0L
-            match managedFnApplyCallerDelegate with
-            | Some caller ->
-                let thread = System.Threading.Thread(
-                    (fun () -> caller.Invoke(contextPtr) |> ignore),
-                    jitExecutionThreadStackSize)
-                thread.Start()
-                thread.Join()
-            | None ->
-                match microtaskCallerDelegate with
-                | Some caller ->
-                    let thread = System.Threading.Thread(
-                        (fun () -> caller.Invoke(contextPtr) |> ignore),
-                        jitExecutionThreadStackSize)
-                    thread.Start()
-                    thread.Join()
-                | None -> ()
-    if microtaskDebugEnabled.Value && iterations > 0 then
-        eprintfn "[microtask] drained=%d remainingHead=0x%X" iterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
-    if iterations >= maxIterations then
-        eprintfn "[microtask] hit iteration cap=%d remainingHead=0x%X" maxIterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
-    // Sync heap after microtask callbacks may have allocated
-    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+    drainMicrotasksBounded 10000 |> ignore
 
     // Flush console output buffer
     let consPos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))

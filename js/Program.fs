@@ -2,6 +2,7 @@
 module Js.Program
 
 open System
+open System.Runtime.InteropServices
 open Js.Value.Tagged
 open Js.Object.Shape
 open Js.Object.JsObject
@@ -17,7 +18,7 @@ open Js.Asm.Jit
 let mutable private globalTestJit: JitCompiler option = None
 
 let private getConfiguredHeapSizeBytes () =
-    let defaultSize = 1024 * 1024 * 1024
+    let defaultSize = Js.Runtime.Heap.DEFAULT_HEAP_SIZE
     match Environment.GetEnvironmentVariable("JS_HEAP_SIZE_MB") with
     | null
     | "" -> defaultSize
@@ -26,12 +27,24 @@ let private getConfiguredHeapSizeBytes () =
         | true, mb when mb > 0 -> mb * 1024 * 1024
         | _ -> failwithf "Invalid JS_HEAP_SIZE_MB value: %s" raw
 
-// Checkpoint state — saved after prelude init, restored before each navigation.
-// This prevents shape table accumulation across page loads (32K+ shapes × 32KB = OOM).
-let mutable private checkpointAllocPtr: nativeint = 0n
-let mutable private checkpointShapeCount: int64 = 0L
-let mutable private checkpointValidityCell: int64 = 0L
-let mutable private checkpointSaved = false
+type private RuntimeImage =
+    { AllocPtr: nativeint
+      ShapeCount: int64
+      ValidityCell: int64
+      GlobalStore: Map<string, int64>
+      HiddenCarriers: (int64 * int64)[]
+      AccessorGetters: (int64 * string * int64)[]
+      AccessorSetters: (int64 * string * int64)[]
+      WeakMapNativeStores: (int * (int64 * int64)[])[]
+      ContextBytes: byte[]
+      HeapBytesOffset: int64
+      HeapBytes: byte[]
+      ShapeBytes: byte[]
+      ValidityBytes: byte[] }
+
+// Runtime image: one canonical initialized JS world. New page worlds are cloned
+// from this immutable image while sharing compiled machine code/FuncTable state.
+let mutable private runtimeImage: RuntimeImage option = None
 
 // Cached compiled bridge prelude delegates — compiled once, re-executed on each navigation.
 // Split into sections for faster compilation (super-linear compile time).
@@ -61,6 +74,37 @@ let private shouldTraceRunPageScriptTiming () =
     | "False"
     | "FALSE" -> false
     | _ -> true
+
+let private baselineExecutionTimeoutMs () =
+    let baselineActive =
+        Js.Compile.Compile.useBaselineJIT
+        || Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
+        || Environment.GetEnvironmentVariable("JS_BASELINE_V3_THREADED_JSIR") = "1"
+    if not baselineActive then 0
+    else
+        match Environment.GetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS") with
+        | null
+        | "" -> 5000
+        | raw ->
+            match Int32.TryParse raw with
+            | true, ms when ms > 0 -> ms
+            | true, _ -> 0
+            | _ -> 5000
+
+let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T =
+    let timeoutMs = baselineExecutionTimeoutMs ()
+    if timeoutMs <= 0 then
+        body()
+    else
+        use timer =
+            new System.Threading.Timer(
+                System.Threading.TimerCallback(fun _ ->
+                    eprintfn "[baseline-timeout] label=%s timeout=%dms" label timeoutMs
+                    Environment.Exit(124)),
+                null,
+                timeoutMs,
+                System.Threading.Timeout.Infinite)
+        body()
 
 let private coreGlobalSyncNames =
     [ "Object"
@@ -105,27 +149,59 @@ let private coreGlobalSyncNames =
 let private syncCoreGlobalsToGlobalThis () =
     Js.Runtime.NetRuntime.syncSelectedGlobalsToGlobalThis coreGlobalSyncNames
 
-/// Reset JS runtime to post-prelude state.
-/// Call before compiling/running each page's bridge prelude + scripts.
-/// Preserves prelude objects (Object.prototype, globalThis, etc.) on the heap
-/// while freeing all objects from the previous navigation.
-let resetForNavigation () =
-    if not checkpointSaved then () // Not yet initialized
-    else
+let syncCoreRuntimeGlobalsToGlobalThis () =
+    syncCoreGlobalsToGlobalThis ()
+
+/// Create a new mutable JS world by cloning the immutable initialized runtime image.
+/// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
+let newWorldFromRuntimeImage () =
+    match runtimeImage with
+    | None -> () // Runtime image is created by ensureJitInitialized.
+    | Some image ->
+        // These caches can contain compiled code with heap constants from the
+        // previous mutable world. Builtin/JIT registrations remain shared.
+        cachedBridgePrelude <- None
+        cachedBridgePreludeMode <- None
+        pageSnippetCache.Clear()
+        Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
+        Js.Runtime.ObjectDef.clearSourceMethodCacheForTesting()
+        Js.Runtime.NetRuntime.restoreHiddenCarriers image.HiddenCarriers
+        Js.Runtime.NetRuntime.restoreAccessorGetters image.AccessorGetters
+        Js.Runtime.NetRuntime.restoreAccessorSetters image.AccessorSetters
+        Js.Runtime.NetRuntime.restoreWeakMapNativeStores image.WeakMapNativeStores
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        Js.Compile.Compile.clearShapeTableRange checkpointShapeCount oldShapeCount
-        // Reset heap allocation pointer to just after prelude objects
-        Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) checkpointAllocPtr
-        // Reset shape counter so new shapes reuse the same IDs
-        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
-        Js.Object.Shape.registry.ResetCounter(checkpointShapeCount)
-        // Reset validity cells
-        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
-        // Sync heap's managed state with the restored pointer
-        let heap = Js.Runtime.Heap.get()
-        heap.SyncWithJitAllocPtr(checkpointAllocPtr)
-        syncCoreGlobalsToGlobalThis ()
-        Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
+        Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
+        if image.HeapBytes.Length > 0 then
+            let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
+            Marshal.Copy(image.HeapBytes, 0, heapBase, image.HeapBytes.Length)
+        if image.ShapeBytes.Length > 0 then
+            Marshal.Copy(image.ShapeBytes, 0, nativeint (Js.Compile.Compile.getShapeTableBase()), image.ShapeBytes.Length)
+        if image.ValidityBytes.Length > 0 then
+            Js.Runtime.Context.ensureValidityCellCapacity image.ValidityBytes.Length
+            Marshal.Copy(image.ValidityBytes, 0, Js.Runtime.Context.validityCellPtr, image.ValidityBytes.Length)
+        Js.Compile.Compile.clearShapeTableRange image.ShapeCount oldShapeCount
+        Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) image.AllocPtr
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) image.ShapeCount
+        Js.Object.Shape.registry.ResetCounter(image.ShapeCount)
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) image.ValidityCell
+        Js.Runtime.Heap.get().SyncWithJitAllocPtr(image.AllocPtr)
+        Js.Runtime.NetRuntime.setGlobalStore image.GlobalStore
+        for name in coreGlobalSyncNames do
+            match Map.tryFind name image.GlobalStore with
+            | Some value -> Js.Runtime.NetRuntime.setGlobal name value
+            | None -> ()
+
+let resetForNavigation () =
+    newWorldFromRuntimeImage ()
+
+let resetEngineForTesting () =
+    globalTestJit <- None
+    runtimeImage <- None
+    cachedBridgePrelude <- None
+    cachedBridgePreludeMode <- None
+    pageSnippetCache.Clear()
+    Js.Runtime.ObjectDef.clearSourceMethodCacheForTesting()
+    Js.Runtime.NetRuntime.setGlobalStore Map.empty
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
@@ -314,15 +390,47 @@ let ensureJitInitialized() =
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
             t0 (t1-t0) (t2-t1) (t3-t2) t3
 
-        // Save checkpoint after prelude init — restored before each page navigation.
-        // Sync heap state so checkpoint captures the correct allocation pointer.
+        // Capture the initialized runtime image. Page worlds clone this image;
+        // compiled builtin/trampoline code is shared outside the JS heap.
         let heap = Js.Runtime.Heap.get()
         heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
-        checkpointAllocPtr <- Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
-        checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
-        checkpointSaved <- true
-        resetForNavigation()
+        let imageAllocPtr = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
+        let imageShapeCount = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let imageValidityCell = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
+        let imageGlobalStore = Js.Runtime.NetRuntime.getGlobalStore()
+        let imageHiddenCarriers = Js.Runtime.NetRuntime.snapshotHiddenCarriers()
+        let imageAccessorGetters = Js.Runtime.NetRuntime.snapshotAccessorGetters()
+        let imageAccessorSetters = Js.Runtime.NetRuntime.snapshotAccessorSetters()
+        let imageWeakMapNativeStores = Js.Runtime.NetRuntime.snapshotWeakMapNativeStores()
+        let imageHeapBytesBase = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.YoungFromBase)
+        let imageHeapBytesOffset = int64 imageHeapBytesBase - int64 Js.Value.Tagged.heapBase
+        let imageHeapBytesLen = int (imageAllocPtr - imageHeapBytesBase)
+        let imageHeapBytes = Array.zeroCreate<byte> imageHeapBytesLen
+        Marshal.Copy(imageHeapBytesBase, imageHeapBytes, 0, imageHeapBytesLen)
+        let imageContextBytes = Array.zeroCreate<byte> Js.Runtime.Context.ContextSize
+        Marshal.Copy(Js.Runtime.Context.contextPtr, imageContextBytes, 0, imageContextBytes.Length)
+        let imageShapeBytesLen = int (imageShapeCount * int64 Js.Runtime.Context.ShapeDescriptorSize)
+        let imageShapeBytes = Array.zeroCreate<byte> imageShapeBytesLen
+        if imageShapeBytesLen > 0 then
+            Marshal.Copy(nativeint (Js.Compile.Compile.getShapeTableBase()), imageShapeBytes, 0, imageShapeBytesLen)
+        let imageValidityBytesLen = Js.Runtime.Context.getValidityCellSize()
+        let imageValidityBytes = Array.zeroCreate<byte> imageValidityBytesLen
+        Marshal.Copy(Js.Runtime.Context.validityCellPtr, imageValidityBytes, 0, imageValidityBytesLen)
+        runtimeImage <- Some
+            { AllocPtr = imageAllocPtr
+              ShapeCount = imageShapeCount
+              ValidityCell = imageValidityCell
+              GlobalStore = imageGlobalStore
+              HiddenCarriers = imageHiddenCarriers
+              AccessorGetters = imageAccessorGetters
+              AccessorSetters = imageAccessorSetters
+              WeakMapNativeStores = imageWeakMapNativeStores
+              ContextBytes = imageContextBytes
+              HeapBytesOffset = imageHeapBytesOffset
+              HeapBytes = imageHeapBytes
+              ShapeBytes = imageShapeBytes
+              ValidityBytes = imageValidityBytes }
+        newWorldFromRuntimeImage()
         if System.Environment.GetEnvironmentVariable("JS_TRACE_RESET_GLOBALS") = "1" then
             let gt = Js.Runtime.NetRuntime.getGlobalThis ()
             let storeObject = Js.Runtime.NetRuntime.tryGetGlobal "Object"
@@ -333,19 +441,19 @@ let ensureJitInitialized() =
                 elif v.IsFunction then sprintf "function(0x%X)" (uint64 bits)
                 elif v.IsObject then sprintf "object(0x%X)" (uint64 bits)
                 else sprintf "0x%X" (uint64 bits)
-            eprintfn "[reset-globals] gt=0x%X store.Object=%s prop.Object=%s"
+            eprintfn "[new-world-globals] gt=0x%X store.Object=%s prop.Object=%s"
                 (uint64 gt)
                 (match storeObject with | Some bits -> showBits bits | None -> "<none>")
                 (showBits propObject)
-        let resetProbeDesc =
+        let newWorldProbeDesc =
             match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
             | "1" -> "<skipped under JSIR>"
             | _ ->
-                let resetProbeFunc = compileWithFunctions jit "typeof Object + ':' + (typeof globalThis !== 'undefined' ? typeof globalThis.Object : 'no-global')"
-                let resetProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap resetProbeFunc))
-                if resetProbe.IsString then Js.Runtime.NetRuntime.valueToString resetProbe
-                else sprintf "0x%X" (uint64 resetProbe.Bits)
-        eprintfn "[post-checkpoint-reset-probe] %s" resetProbeDesc
+                let newWorldProbeFunc = compileWithFunctions jit "typeof Object + ':' + (typeof globalThis !== 'undefined' ? typeof globalThis.Object : 'no-global')"
+                let newWorldProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap newWorldProbeFunc))
+                if newWorldProbe.IsString then Js.Runtime.NetRuntime.valueToString newWorldProbe
+                else sprintf "0x%X" (uint64 newWorldProbe.Bits)
+        eprintfn "[post-new-world-probe] %s" newWorldProbeDesc
 
         globalTestJit <- Some jit
         jit
@@ -354,6 +462,7 @@ let ensureJitInitialized() =
 let run (code: string) : JsValue =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
+    withBaselineExecutionTimeout (sprintf "run len=%d" code.Length) (fun () ->
     let func = compileWithFunctions jit code
     syncCoreGlobalsToGlobalThis ()
     // Ensure shape table has room for runtime shape allocation
@@ -364,39 +473,47 @@ let run (code: string) : JsValue =
     let throwCount = Js.IR.LowCodeGen.throwCallbackCount
     if abortFT > 0L || throwCount > 0 then
         eprintfn "[post-run] icAbortFallthroughs=%d throwCallbackCount=%d typeErrorDiagCount=%d" abortFT throwCount Js.IR.LowCodeGen.typeErrorDiagCount
-    JsValue.FromBits(int32 result))
+    JsValue.FromBits(int32 result)))
 
 /// Run a JS module file (with import/export) and its dependency graph.
 /// Resolves relative imports from the filesystem.
 let runModule (entryPath: string) : JsValue =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
+    withBaselineExecutionTimeout (sprintf "module-file %s" entryPath) (fun () ->
     let func = Js.Compile.Compile.compileModuleFile jit entryPath
     syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
-    JsValue.FromBits(int32 result))
+    JsValue.FromBits(int32 result)))
 
 /// Run a pre-resolved module graph (for browser-side URL-based modules).
 let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
+    withBaselineExecutionTimeout (sprintf "module-graph count=%d" modules.Length) (fun () ->
     let func = Js.Compile.Compile.compileModuleGraph jit modules
     syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
-    JsValue.FromBits(int32 result))
+    JsValue.FromBits(int32 result)))
 
 /// Run a page script (no $builtin rewriting, safe for user code with $ variables).
 let runPageScript (code: string) : JsValue =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
+    withBaselineExecutionTimeout (sprintf "page-script len=%d" code.Length) (fun () ->
     let traceTiming = shouldTraceRunPageScriptTiming()
     let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
     if traceTiming then
         eprintfn "[runPageScript] compile-start len=%d" code.Length
+    Js.Runtime.NetRuntime.repairGlobalThisForwarding()
+    syncCoreGlobalsToGlobalThis ()
+    Js.Runtime.NetRuntime.repairGlobalThisForwarding()
+    Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
+    pageSnippetCache.Clear()
     let func =
         if code.Length <= 8192 then
             match pageSnippetCache.TryGetValue(code) with
@@ -407,7 +524,6 @@ let runPageScript (code: string) : JsValue =
                 compiled
         else
             compilePageScript jit code
-    syncCoreGlobalsToGlobalThis ()
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] compile-done len=%d elapsed=%dms" code.Length ms
@@ -420,10 +536,10 @@ let runPageScript (code: string) : JsValue =
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
-    JsValue.FromBits(int32 result))
+    JsValue.FromBits(int32 result)))
 
-/// Run the bridge prelude (compiled once, cached, re-executed on each navigation).
-/// Must call resetForNavigation() before this to reset heap state.
+/// Run the bridge prelude (compiled once, cached, re-executed for each new page world).
+/// Must call newWorldFromRuntimeImage() before this so page-owned heap state is fresh.
 /// Accepts a list of JS sections that are compiled independently for speed.
 let private runBridgePreludeCore (sections: string list) : JsValue =
     let jit = ensureJitInitialized()

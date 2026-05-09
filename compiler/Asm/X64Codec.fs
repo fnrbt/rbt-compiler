@@ -10,6 +10,13 @@ open Js.Asm.Encoding
 let inline private hi (r: Reg) = Reg.rexBit r
 let inline private lo (r: Reg) = Reg.low3 r
 
+let inline private writeInt32LE (arr: byte[]) offset (value: int32) =
+    let u = uint32 value
+    arr.[offset] <- byte u
+    arr.[offset + 1] <- byte (u >>> 8)
+    arr.[offset + 2] <- byte (u >>> 16)
+    arr.[offset + 3] <- byte (u >>> 24)
+
 /// REX.W + opcode + ModRM(mod, reg, rm) — reg=src, rm=dst (standard ALU)
 let inline private rrOp op (dst: Reg) (src: Reg) =
     [| rex 1 (hi src) 0 (hi dst); op; modrm 0b11 (lo src) (lo dst) |]
@@ -52,11 +59,28 @@ let inline private optRex (r: Reg) (x: Reg) (b: Reg) =
 
 /// MOV r64, [r64+disp8]
 let movRegMemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
-    Array.append (regMemOp 0x8Buy 0b01 dst src) [| byte disp |]
+    if lo src = 4 then
+        [| rex 1 (hi dst) 0 (hi src); 0x8Buy; modrm 0b01 (lo dst) 4; 0x24uy; byte disp |]
+    else
+        [| rex 1 (hi dst) 0 (hi src); 0x8Buy; modrm 0b01 (lo dst) (lo src); byte disp |]
 
 /// MOV r64, [r64+disp32]
 let movRegMemDisp32 (dst: Reg) (src: Reg) (disp: int32) =
-    Array.append (regMemOp 0x8Buy 0b10 dst src) (System.BitConverter.GetBytes(disp))
+    if lo src = 4 then
+        let arr = Array.zeroCreate<byte> 8
+        arr.[0] <- rex 1 (hi dst) 0 (hi src)
+        arr.[1] <- 0x8Buy
+        arr.[2] <- modrm 0b10 (lo dst) 4
+        arr.[3] <- 0x24uy
+        writeInt32LE arr 4 disp
+        arr
+    else
+        let arr = Array.zeroCreate<byte> 7
+        arr.[0] <- rex 1 (hi dst) 0 (hi src)
+        arr.[1] <- 0x8Buy
+        arr.[2] <- modrm 0b10 (lo dst) (lo src)
+        writeInt32LE arr 3 disp
+        arr
 
 /// MOV r32, [r64+disp32] — 32-bit load, zero-extends to full r64
 /// Like movRegMemDisp32 but without REX.W (32-bit operand size)
@@ -72,11 +96,28 @@ let mov32RegMemDisp32 (dst: Reg) (src: Reg) (disp: int32) =
 
 /// MOV [r64+disp8], r64
 let movMemDisp8Reg (dst: Reg) (disp: int8) (src: Reg) =
-    Array.append (regMemOp 0x89uy 0b01 src dst) [| byte disp |]
+    if lo dst = 4 then
+        [| rex 1 (hi src) 0 (hi dst); 0x89uy; modrm 0b01 (lo src) 4; 0x24uy; byte disp |]
+    else
+        [| rex 1 (hi src) 0 (hi dst); 0x89uy; modrm 0b01 (lo src) (lo dst); byte disp |]
 
 /// MOV [r64+disp32], r64
 let movMemDisp32Reg (dst: Reg) (disp: int32) (src: Reg) =
-    Array.append (regMemOp 0x89uy 0b10 src dst) (System.BitConverter.GetBytes(disp))
+    if lo dst = 4 then
+        let arr = Array.zeroCreate<byte> 8
+        arr.[0] <- rex 1 (hi src) 0 (hi dst)
+        arr.[1] <- 0x89uy
+        arr.[2] <- modrm 0b10 (lo src) 4
+        arr.[3] <- 0x24uy
+        writeInt32LE arr 4 disp
+        arr
+    else
+        let arr = Array.zeroCreate<byte> 7
+        arr.[0] <- rex 1 (hi src) 0 (hi dst)
+        arr.[1] <- 0x89uy
+        arr.[2] <- modrm 0b10 (lo src) (lo dst)
+        writeInt32LE arr 3 disp
+        arr
 
 /// MOV r64, [r64]
 let movRegMem (dst: Reg) (baseReg: Reg) = regMemOp 0x8Buy 0b00 dst baseReg
@@ -185,13 +226,35 @@ let movMemDisp8Reg32 (dst: Reg) (disp: int8) (src: Reg) =
 let movMemDisp32Reg32 (dst: Reg) (disp: int32) (src: Reg) =
     let r = optRex src (enum 0) dst
     if lo dst = 4 then  // RSP/R12 needs SIB byte
-        let prefix = if r <> 0uy then [| r; 0x89uy; modrm 0b10 (lo src) 4; 0x24uy |]
-                     else [| 0x89uy; modrm 0b10 (lo src) 4; 0x24uy |]
-        Array.append prefix (System.BitConverter.GetBytes(disp))
+        if r <> 0uy then
+            let arr = Array.zeroCreate<byte> 8
+            arr.[0] <- r
+            arr.[1] <- 0x89uy
+            arr.[2] <- modrm 0b10 (lo src) 4
+            arr.[3] <- 0x24uy
+            writeInt32LE arr 4 disp
+            arr
+        else
+            let arr = Array.zeroCreate<byte> 7
+            arr.[0] <- 0x89uy
+            arr.[1] <- modrm 0b10 (lo src) 4
+            arr.[2] <- 0x24uy
+            writeInt32LE arr 3 disp
+            arr
     else
-        let prefix = if r <> 0uy then [| r; 0x89uy; modrm 0b10 (lo src) (lo dst) |]
-                     else [| 0x89uy; modrm 0b10 (lo src) (lo dst) |]
-        Array.append prefix (System.BitConverter.GetBytes(disp))
+        if r <> 0uy then
+            let arr = Array.zeroCreate<byte> 7
+            arr.[0] <- r
+            arr.[1] <- 0x89uy
+            arr.[2] <- modrm 0b10 (lo src) (lo dst)
+            writeInt32LE arr 3 disp
+            arr
+        else
+            let arr = Array.zeroCreate<byte> 6
+            arr.[0] <- 0x89uy
+            arr.[1] <- modrm 0b10 (lo src) (lo dst)
+            writeInt32LE arr 2 disp
+            arr
 
 /// MOVZX r64, byte [r64]
 let movzxRegMemByte (dst: Reg) (src: Reg) =
@@ -262,6 +325,40 @@ let movReg32MemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
         [| 0x8Buy; 0x04uy + ((byte dst &&& 7uy) <<< 3)
            ((byte index &&& 7uy) <<< 3) + (byte baseReg &&& 7uy) |]
 
+/// MOV r32, [base + index*scale + disp8]  (SIB, zero-extends to r64)
+let movReg32MemSibDisp8 (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) (disp: int8) =
+    let s = match scale with 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3 | _ -> failwithf "Invalid scale %d" scale
+    let r = optRex dst index baseReg
+    if r <> 0uy then
+        [| r; 0x8Buy; modrm 0b01 (lo dst) 0b100
+           byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
+           byte disp |]
+    else
+        [| 0x8Buy; modrm 0b01 (lo dst) 0b100
+           byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
+           byte disp |]
+
+/// MOV [base + index*scale + disp8], r32
+let movMemSibDisp8Reg32 (baseReg: Reg) (index: Reg) (scale: int) (disp: int8) (src: Reg) =
+    let s = match scale with 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3 | _ -> failwithf "Invalid scale %d" scale
+    let r = optRex src index baseReg
+    if r <> 0uy then
+        [| r; 0x89uy; modrm 0b01 (lo src) 0b100
+           byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
+           byte disp |]
+    else
+        [| 0x89uy; modrm 0b01 (lo src) 0b100
+           byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
+           byte disp |]
+
+/// MOV [base + index*scale + disp8], r64
+let movMemSibDisp8Reg (baseReg: Reg) (index: Reg) (scale: int) (disp: int8) (src: Reg) =
+    let s = match scale with 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3 | _ -> failwithf "Invalid scale %d" scale
+    [| rex 1 (if int src >= 8 then 1 else 0) (if int index >= 8 then 1 else 0) (if int baseReg >= 8 then 1 else 0)
+       0x89uy; modrm 0b01 (lo src) 0b100
+       byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
+       byte disp |]
+
 /// MOVSXD r64, [r64+r64]  (sign-extend dword, SIB)
 let movsxdRegMemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
     [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy)
@@ -269,6 +366,16 @@ let movsxdRegMemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
                ||| (if int baseReg >= 8 then 0x01uy else 0uy)
        0x63uy; 0x04uy + ((byte dst &&& 7uy) <<< 3)
        ((byte index &&& 7uy) <<< 3) + (byte baseReg &&& 7uy) |]
+
+/// MOVSXD r64, [base + index*scale + disp8]
+let movsxdRegMemSibDisp8 (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) (disp: int8) =
+    let s = match scale with 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3 | _ -> failwithf "Invalid scale %d" scale
+    [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy)
+               ||| (if int index >= 8 then 0x02uy else 0uy)
+               ||| (if int baseReg >= 8 then 0x01uy else 0uy)
+       0x63uy; modrm 0b01 (lo dst) 0b100
+       byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
+       byte disp |]
 
 // ============================================================================
 // Bitwise operations (64-bit, REX.W)
