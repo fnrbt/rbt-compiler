@@ -49,6 +49,8 @@ let mutable private wordSemanticNamedWriteAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
 let mutable private wordSemanticObjectAddr = 0L
 let mutable private wordSemanticArrayAddr = 0L
+let mutable private wordSemanticObjectSetAddr = 0L
+let mutable private wordSemanticArrayPushAddr = 0L
 let mutable private wordSemanticFunctionAddr = 0L
 let mutable private wordSemanticThrowAddr = 0L
 
@@ -338,6 +340,125 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
+let private compilePropertyReadWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.subImm32 Reg.R13 16)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "obj_get_by_val")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compilePropertyWriteWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.subImm32 Reg.R13 24)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "obj_set_by_val")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileCreateObjectWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.movImm64 Reg.RAX 0UL)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RAX)
+    emitRawCall buf (getBuiltinAddr "obj_create_default")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileCreateArrayWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    emitRawCall buf (getBuiltinAddr "emptyArray")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileObjectSetWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 24)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "obj_set_by_val")
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileArrayPushWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 16)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "arr_push")
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.RAX)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
 let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (invertBool: bool) =
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 16)
@@ -377,10 +498,17 @@ let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.Mul -> Some(getBinaryBuiltinWord jit "js_mul_slow" false)
     | Js.Lang.Ast.Div -> Some(getBinaryBuiltinWord jit "js_div_slow" false)
     | Js.Lang.Ast.Mod -> Some(getBinaryBuiltinWord jit "js_mod_slow" false)
+    | Js.Lang.Ast.Exp -> Some(getBinaryBuiltinWord jit "math_pow" false)
     | Js.Lang.Ast.Eq -> Some(getBinaryBuiltinWord jit "loose_eq" false)
     | Js.Lang.Ast.Ne -> Some(getBinaryBuiltinWord jit "loose_eq" true)
     | Js.Lang.Ast.StrictEq -> Some(getBinaryBuiltinWord jit "strictEqual" false)
     | Js.Lang.Ast.StrictNe -> Some(getBinaryBuiltinWord jit "strictEqual" true)
+    | Js.Lang.Ast.BitAnd -> Some(getBinaryBuiltinWord jit "js_bitand" false)
+    | Js.Lang.Ast.BitOr -> Some(getBinaryBuiltinWord jit "js_bitor" false)
+    | Js.Lang.Ast.BitXor -> Some(getBinaryBuiltinWord jit "js_bitxor" false)
+    | Js.Lang.Ast.Shl -> Some(getBinaryBuiltinWord jit "js_shl" false)
+    | Js.Lang.Ast.Shr -> Some(getBinaryBuiltinWord jit "js_shr" false)
+    | Js.Lang.Ast.UShr -> Some(getBinaryBuiltinWord jit "js_ushr" false)
     | _ -> None
 
 let private compileSemanticCountedWord (jit: JitCompiler) (extraPop: int) (pushUndefined: bool) =
@@ -450,11 +578,11 @@ let private getSemanticBinaryFallbackWord jit =
     wordSemanticBinaryFallbackAddr
 
 let private getSemanticReadWord jit =
-    if wordSemanticReadAddr = 0L then wordSemanticReadAddr <- compileSemanticWord jit 2 true
+    if wordSemanticReadAddr = 0L then wordSemanticReadAddr <- compilePropertyReadWord jit
     wordSemanticReadAddr
 
 let private getSemanticWriteWord jit =
-    if wordSemanticWriteAddr = 0L then wordSemanticWriteAddr <- compileSemanticWord jit 3 true
+    if wordSemanticWriteAddr = 0L then wordSemanticWriteAddr <- compilePropertyWriteWord jit
     wordSemanticWriteAddr
 
 let private getSemanticNamedReadWord jit =
@@ -470,12 +598,20 @@ let private getSemanticCallWord jit =
     wordSemanticCallAddr
 
 let private getSemanticObjectWord jit =
-    if wordSemanticObjectAddr = 0L then wordSemanticObjectAddr <- compileSemanticCountedWord jit 0 true
+    if wordSemanticObjectAddr = 0L then wordSemanticObjectAddr <- compileCreateObjectWord jit
     wordSemanticObjectAddr
 
 let private getSemanticArrayWord jit =
-    if wordSemanticArrayAddr = 0L then wordSemanticArrayAddr <- compileSemanticCountedWord jit 0 true
+    if wordSemanticArrayAddr = 0L then wordSemanticArrayAddr <- compileCreateArrayWord jit
     wordSemanticArrayAddr
+
+let private getSemanticObjectSetWord jit =
+    if wordSemanticObjectSetAddr = 0L then wordSemanticObjectSetAddr <- compileObjectSetWord jit
+    wordSemanticObjectSetAddr
+
+let private getSemanticArrayPushWord jit =
+    if wordSemanticArrayPushAddr = 0L then wordSemanticArrayPushAddr <- compileArrayPushWord jit
+    wordSemanticArrayPushAddr
 
 let private getSemanticFunctionWord jit =
     if wordSemanticFunctionAddr = 0L then wordSemanticFunctionAddr <- compileSemanticWord jit 0 true
@@ -570,17 +706,18 @@ let rec private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EGlobalThis ->
         emitPushGlobalThisInline emitter
     | EObject props ->
+        emitThreadedCall emitter (getSemanticObjectWord jit)
         for (key, value) in props do
             match key with
             | Computed keyExpr -> emitExpr jit emitter keyExpr
-            | _ -> emitPushBits jit emitter (int64 (Js.Value.Tagged.mkSmi (propertyKeyOperand key)))
+            | _ -> emitPushBits jit emitter (propertyKeyBits key)
             emitExpr jit emitter value
-        emitThreadedCall emitter (getSemanticObjectWord jit)
-        emitI32 emitter (props.Length * 2)
+            emitThreadedCall emitter (getSemanticObjectSetWord jit)
     | EArray items ->
-        for item in items do emitExpr jit emitter item
         emitThreadedCall emitter (getSemanticArrayWord jit)
-        emitI32 emitter items.Length
+        for item in items do
+            emitExpr jit emitter item
+            emitThreadedCall emitter (getSemanticArrayPushWord jit)
     | EFunction _fn ->
         emitThreadedCall emitter (getSemanticFunctionWord jit)
         emitI32 emitter 0

@@ -6412,6 +6412,7 @@ let private compileBaselineThreadedJsIr
         initTierUp jit
         lazyJit <- Some jit
         let jsir = Js.Compile.JsAstToJsIR.compileProgram program
+        let jsirNodes = Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body
         let lowerMs = sw.ElapsedMilliseconds
         let result = Js.Compile.BaselineThreadedJsIR.compileProgram jit jsir
         let emitMs = sw.ElapsedMilliseconds - lowerMs
@@ -6420,12 +6421,15 @@ let private compileBaselineThreadedJsIr
             | [] -> jit.WriteCode(result.Code)
             | patches -> jit.WriteCodeWithPatches(result.Code, patches)
         registerCodeBlock (int64 addr) result.Code.Length Map.empty
+        let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
         eprintfn
-            "[compile-threaded-jsir] lower=%dms emit=%dms total=%dms code=%d words=%d unsupported=%d base=0x%X"
+            "[compile-threaded-jsir] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d base=0x%X"
             lowerMs
             emitMs
             sw.ElapsedMilliseconds
             result.Code.Length
+            jsirNodes
+            bytesPerNode
             result.WordCount
             result.UnsupportedCount
             addr
