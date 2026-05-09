@@ -129,8 +129,6 @@ let mutable private diagFlattenSCalls = 0
 let mutable private diagBlocksBefore = 0
 let mutable private currentCompileFuncName = ""
 let mutable private currentRootTraceFilter : string option = None
-let private heapOffsetGuardMax = 0x20000000L
-
 let private shouldTraceGcRoots () =
     match currentRootTraceFilter with
     | Some s when s <> "" -> currentCompileFuncName.Contains(s)
@@ -4806,11 +4804,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.movRegReg Reg.RDX Reg.RAX)
                         Instr(andImm32 Reg.RDX 7)
                     ]))
-                    ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_range"))
-                    ("ic_range", seqList [
-                        Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
-                        Br(Cond.CBelow(Reg.RAX, Reg.RCX), "ic_fast", "ic_undef")
-                    ])
+                    ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_fast"))
                     ("ic_undef", seqList [
                         // RDX = tag (obj & 7), RAX = original value
                         // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
@@ -5019,11 +5013,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         Instr(X64.movRegReg Reg.RDX Reg.RAX)
                         Instr(andImm32 Reg.RDX 7)
                     ]))
-                    ("pic_guard", Br(Cond.CNotZero(Reg.RDX), "pic_undef", "pic_range"))
-                    ("pic_range", seqList [
-                        Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
-                        Br(Cond.CBelow(Reg.RAX, Reg.RCX), "pic_fast", "pic_undef")
-                    ])
+                    ("pic_guard", Br(Cond.CNotZero(Reg.RDX), "pic_undef", "pic_fast"))
                     ("pic_undef", seqList [
                         // RDX = tag (obj & 7), RAX = original value
                         // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
@@ -6357,11 +6347,7 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(andImm32 Reg.RDX 7)
             ]))
-            (il "ic_guard", Br(Cond.CNotZero(Reg.RDX), il "ic_undef", il "ic_range"))
-            (il "ic_range", seqList [
-                Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
-                Br(Cond.CBelow(Reg.RAX, Reg.RCX), il "ic_fast", il "ic_undef")
-            ])
+            (il "ic_guard", Br(Cond.CNotZero(Reg.RDX), il "ic_undef", il "ic_fast"))
             (il "ic_undef", seqList [
                 Instr(X64.movRegReg Reg.RCX Reg.RDX)
                 Instr(andImm32 Reg.RCX -2)
@@ -6551,11 +6537,7 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(andImm32 Reg.RDX 7)
             ]))
-            (pl "pic_guard", Br(Cond.CNotZero(Reg.RDX), pl "pic_undef", pl "pic_range"))
-            (pl "pic_range", seqList [
-                Instr(X64.movImm64 Reg.RCX (uint64 heapOffsetGuardMax))
-                Br(Cond.CBelow(Reg.RAX, Reg.RCX), pl "pic_fast", pl "pic_undef")
-            ])
+            (pl "pic_guard", Br(Cond.CNotZero(Reg.RDX), pl "pic_undef", pl "pic_fast"))
             (pl "pic_undef", seqList [
                 Instr(X64.movRegReg Reg.RCX Reg.RDX)
                 Instr(andImm32 Reg.RCX -2)
