@@ -10,9 +10,6 @@ open Js.Object.JsObject
 module Tagged = Js.Value.Tagged
 
 /// Default heap size (1 GB total).
-/// Large real-world pages like YouTube still put heavy pressure on the heap
-/// during bootstrap, and avoiding early collections makes browser bring-up
-/// materially more stable while GC repair continues.
 [<Literal>]
 let DEFAULT_HEAP_SIZE = 1024 * 1024 * 1024
 
