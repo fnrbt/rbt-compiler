@@ -1153,7 +1153,29 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Set array length
         define "small_arr_set_len" <@ fun (arr: Val) (len: int32) ->
-            Arr.setLength (Arr.open_ arr) (int64 len)
+            let rawLen =
+                if (len &&& 7) = 1 then int64 (decodeSmi len)
+                elif (len &&& 7) = 0 && len <> 0 then
+                    let absLen = toAbsolute len
+                    if load8i absLen = 0L then
+                        let bits = Num.bits absLen
+                        let sign = (bits >>> 63) &&& 1L
+                        let exp = (bits >>> 52) &&& 0x7FFL
+                        let man = bits &&& 0x000FFFFFFFFFFFFFL
+                        let intPart =
+                            if exp = 0x7FFL then 0L
+                            elif exp = 0L then 0L
+                            else
+                                let e = exp - 1023L
+                                if e < 0L || e > 62L then 0L
+                                else
+                                    let mant = (1L <<< 52) ||| man
+                                    if e >= 52L then mant <<< int (e - 52L)
+                                    else mant >>> int (52L - e)
+                        if sign = 1L then -intPart else intPart
+                    else int64 len
+                else int64 len
+            Arr.setLength (Arr.open_ arr) rawLen
             len
         @>
 
@@ -6527,8 +6549,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // closure_create_env: allocate a function closure with an arbitrary flat env payload.
         // Layout:
         // [header:4][funcIdxSmi:4][companionSmi:4][nameVal:4][cap0:4]...[capN:4]
+        define "closure_create_empty_env" <@ fun (funcIdxSmi: Val) (companionSmi: Val) (nameVal: Val) (capCountSmi: Val) ->
+            let capCount = int64 (decodeSmi capCountSmi)
+            let slotCount = 3L + capCount
+            let objAddr0 = allocPtr()
+            let rawEnd0 = objAddr0 + 16L + capCount * 4L
+            let objEnd0 = (rawEnd0 + 7L) &&& -8L
+            let allocEnd0 = load64i(contextBase() + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    allocPtrSet objEnd0 |> ignore
+                    allocPtr()
+                else
+                    objAddr0
+            let rawEnd = objAddr + 16L + capCount * 4L
+            let objEnd = (rawEnd + 7L) &&& -8L
+            store32i objAddr (int32 (3L ||| (0x42L <<< 8) ||| (slotCount <<< 16))) |> ignore
+            store32i (objAddr + 4L) (int32 funcIdxSmi) |> ignore
+            store32i (objAddr + 8L) (int32 companionSmi) |> ignore
+            store32i (objAddr + 12L) (int32 nameVal) |> ignore
+            let mutable i = 0L
+            while i < capCount do
+                store32i (objAddr + 16L + i * 4L) 3 |> ignore
+                i <- i + 1L
+            allocPtrSet objEnd |> ignore
+            toOffset objAddr
+        @>
+
         define "closure_create_env" <@ fun (funcIdxSmi: Val) (companionSmi: Val) (nameVal: Val) (capsArr: Val) ->
-            let caps = Arr.open_ capsArr
+            store64i (contextBase() + plainCtxValueOff) (int64 capsArr) |> ignore
+            let caps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
             let capCount = Arr.length caps
             let slotCount = 3L + capCount
             let objAddr0 = allocPtr()
@@ -6547,7 +6597,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store32i (objAddr + 4L) (int32 funcIdxSmi) |> ignore
             store32i (objAddr + 8L) (int32 companionSmi) |> ignore
             store32i (objAddr + 12L) (int32 nameVal) |> ignore
-            let liveCaps = Arr.open_ capsArr
+            let liveCaps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
             let mutable i = 0L
             while i < capCount do
                 store32i (objAddr + 16L + i * 4L) (load32i (liveCaps + 8L + i * 4L)) |> ignore
