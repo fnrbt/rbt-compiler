@@ -3195,6 +3195,57 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+
+    // --- Inline array-element fast path: arr[smi] where arr is a heap
+    // Array. Bails to the generic obj_get_by_val on anything else.
+    let slowPatches = System.Collections.Generic.List<int>()
+    let slowPatch () =
+        buf.Emit(X64.jneRel32 0)
+        slowPatches.Add(buf.Position - 4)
+    // obj must be heap (low 3 bits 000)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    slowPatch ()
+    // key must be Smi (low 3 bits 001)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    slowPatch ()
+    // abs(obj) in R8, header in ECX
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    // header low byte = heap tag; must be 4 (Array)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
+    buf.Emit(andImm32 Reg.RAX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RAX 4)
+    slowPatch ()
+    // length = (header >> 16) & 0xFFFF
+    buf.Emit(X64.shrImm Reg.RCX 16)
+    buf.Emit(andImm32 Reg.RCX 0xFFFF)
+    // idx = rsi >> 3 (signed)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    // negative index → slow
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jlRel32 0)
+    slowPatches.Add(buf.Position - 4)
+    // out of bounds → slow
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jgeRel32 0)
+    slowPatches.Add(buf.Position - 4)
+    // load element at R8 + RAX*4 + 8 (32-bit, zero-extends)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 8y)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- Slow path: generic obj_get_by_val. ---
+    let slowPos = buf.Position
+    for p in slowPatches do patchRel32 buf p slowPos
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
@@ -3238,6 +3289,48 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.subImm32 Reg.R13 24)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+
+    // --- Inline array-element-write fast path. ---
+    let slowPatches = System.Collections.Generic.List<int>()
+    let slowPatch () =
+        buf.Emit(X64.jneRel32 0)
+        slowPatches.Add(buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    slowPatch ()
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    slowPatch ()
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
+    buf.Emit(andImm32 Reg.RAX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RAX 4)
+    slowPatch ()
+    buf.Emit(X64.shrImm Reg.RCX 16)
+    buf.Emit(andImm32 Reg.RCX 0xFFFF)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    // Store 32-bit value at R8 + RAX*4 + 8
+    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 8y Reg.RDX)
+    // Push value as the assignment result.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- Slow path: generic obj_set_by_val. ---
+    let slowPos = buf.Position
+    for p in slowPatches do patchRel32 buf p slowPos
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
