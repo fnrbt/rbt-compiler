@@ -178,6 +178,9 @@ let private baselineV4ProfileEnabled () =
 let private baselineV4StackCacheEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_STACK_CACHE") = "1"
 
+let private baselineV4MonoICEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MONOIC") <> "0"
+
 let private baselineV4ProfileNodeStatsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODES") = "1"
 
@@ -482,6 +485,7 @@ let mutable private wordSemanticBinaryFallbackAddr = 0L
 let mutable private wordSemanticReadAddr = 0L
 let mutable private wordSemanticWriteAddr = 0L
 let mutable private wordSemanticNamedReadAddr = 0L
+let mutable private wordSemanticNamedReadICAddr = 0L
 let mutable private wordMethodNamedReadAddr = 0L
 let mutable private wordMethodValueReadAddr = 0L
 let mutable private wordGlobalBindingReadAddr = 0L
@@ -1529,6 +1533,19 @@ let private getPropertyNameOffset (value: string) =
 let private getInternedStringBits (value: string) =
     getPropertyNameOffset value
 
+/// Allocate a per-call-site IC slot for a named-property read.  Pre-loads
+/// the IC slot with NameStr at +72 (shared convention with JIT3's IC) and
+/// propHash at +24 (the monomorphic slot doesn't otherwise use this offset);
+/// the slow path reads it back to call ic_slow_get.  Returns the absolute
+/// slot address — baked as an 8-byte immediate into the threaded call stream.
+let private allocNamedReadICSlot (name: string) : int64 =
+    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    let propHash = Js.Runtime.Builtins.hashPropertyName name
+    let nameStr = getPropertyNameOffset name
+    Marshal.WriteInt32(nativeint addr + 72n, int32 nameStr)
+    Marshal.WriteInt64(nativeint addr + 24n, propHash)
+    addr
+
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with
     | true, addr -> addr
@@ -2556,6 +2573,142 @@ let private compileNamedReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+/// IC-aware named-read word.  Call-stream layout after the call site:
+///   <symbol_idx: 4 bytes>
+///   <ic_slot_addr: 8 bytes>
+/// Fast path: tag-check obj, compare its shape ID to the cached shape (low 32
+/// bits at slot+8), require ProtoValidity==0 (own property), and read the
+/// cached value at obj + ByteOffset (slot+16).  Slow path: call ic_slow_get,
+/// which performs the property lookup AND updates the IC slot for next time.
+/// The propHash needed by ic_slow_get is pre-baked into slot+24 by
+/// allocNamedReadICSlot.
+let private compileNamedReadICWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
+    if icSlowGetAddr = 0L then
+        failwith "BaselineV4 IC: ic_slow_get not yet compiled"
+
+    // --- Read 12 bytes of immediates from the call stream ---
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)         // RAX = symbol_idx (4 bytes)
+    buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)            // R9 = ic_slot_addr (8 bytes)
+    buf.Emit(X64.addImm32 Reg.R10 12)
+    buf.Emit(X64.push Reg.R10)
+
+    // --- Pop obj from the value stack ---
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+
+    // --- TypeError for undefined / null ---
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let jeUndefinedPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsNull))
+    buf.Emit(X64.jeRel32 0)
+    let jeNullPatch = buf.Position - 4
+
+    // --- Tag check: only heap objects use the inline cache. ---
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RDI)
+    buf.Emit(andImm32 Reg.RDX 7)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jneRel32 0)
+    let jneNonHeapPatch = buf.Position - 4
+
+    // --- Heap: convert offset → abs in R8, load shape ID. ---
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)                // R8 = abs(obj)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)          // RCX = shape ID (also kills tag=7 case)
+
+    // --- Compare shape against cached low-32-bits. ---
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 8)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.RDX)
+    buf.Emit(X64.jneRel32 0)
+    let jneShapeMissPatch = buf.Position - 4
+
+    // --- ProtoValidity must be zero (own property) for the inline path. ---
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 20)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jneRel32 0)
+    let jneInheritedPatch = buf.Position - 4
+
+    // --- Hit: load byte offset, load value, push, ret. ---
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 16)         // RDX = byteOffset (zero-extended)
+    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)       // EAX = obj[byteOffset]
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- Slow path: shape mismatch / inherited / non-heap.  Call
+    // ic_slow_get(obj, propHash, ic_slot_addr).  The builtin updates the slot.
+    let slowPos = buf.Position
+    patchRel32 buf jneNonHeapPatch slowPos
+    patchRel32 buf jneShapeMissPatch slowPos
+    patchRel32 buf jneInheritedPatch slowPos
+
+    // Set CurrentNameSymbol (some downstream builtins use it as a fast-find hint).
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+
+    // Load propHash from the IC slot at +24 into RSI.
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 24y)
+
+    // ic_slow_get(obj=rdi, propHash=rsi, icSlotAddr=rdx).
+    buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
+
+    // Flush alloc ptr to context, push value-stack root frame, push args.
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 8
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf icSlowGetAddr
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+    // ic_slow_get returns 0x7 (Reserved2 tag) when it found an accessor; the
+    // getter function + thisObj have been stashed in context state.  Invoke
+    // the getter trampoline to actually run the JS getter.
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotAccessorPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 8
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr "invoke_accessor_getter")
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let notAccessorPos = buf.Position
+    patchRel32 buf jneNotAccessorPatch notAccessorPos
+
+    // Push result, return.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- TypeError path for undefined / null receivers. ---
+    let throwPos = buf.Position
+    patchRel32 buf jeUndefinedPatch throwPos
+    patchRel32 buf jeNullPatch throwPos
+    buf.Emit(X64.push Reg.RDI)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 typeErrorThrowAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
     int64 (jit.WriteCode(buf.ToArray()))
 
 let private compileMethodNamedReadWord (jit: JitCompiler) =
@@ -4434,6 +4587,10 @@ let private getSemanticNamedReadWord jit =
     if wordSemanticNamedReadAddr = 0L then wordSemanticNamedReadAddr <- compileNamedReadWord jit
     wordSemanticNamedReadAddr
 
+let private getSemanticNamedReadICWord jit =
+    if wordSemanticNamedReadICAddr = 0L then wordSemanticNamedReadICAddr <- compileNamedReadICWord jit
+    wordSemanticNamedReadICAddr
+
 let private getMethodNamedReadWord jit =
     if wordMethodNamedReadAddr = 0L then wordMethodNamedReadAddr <- compileMethodNamedReadWord jit
     wordMethodNamedReadAddr
@@ -5707,6 +5864,11 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | ERead(baseExpr, key, _isOptional) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
         match key with
+        | Named name when baselineV4MonoICEnabled () ->
+            let icSlotAddr = allocNamedReadICSlot name
+            emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+            emitI32 emitter (propertyKeyOperand key)
+            emitI64 emitter icSlotAddr
         | Named _ ->
             emitThreadedCall emitter (getSemanticNamedReadWord jit)
             emitI32 emitter (propertyKeyOperand key)
