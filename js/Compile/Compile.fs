@@ -11634,13 +11634,16 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetFunctionCompanionByHashBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjGetFunctionByNameBuiltin ctxAddr) 2 |> ignore
     let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
-    compileSingleBuiltin jit (createObjGetByValBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createNameSymbolTryFindByStringBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createDynPropGetBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createDynPropSetBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsInBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsInstanceOfBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createLookupPropertyDirectBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHasOwnPropertyLookupBuiltin ctxAddr) 2 |> ignore
     compileICSlowPath jit ctxAddr |> ignore
-    compileSingleBuiltin jit (createObjSetByValBuiltin()) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objGetByNameAddr objSetPropAddr) 2 |> ignore
     // Compile Object enumeration/assign builtins as one shared batch
@@ -11731,6 +11734,7 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     Js.Runtime.NameSymbols.installInContext()
+    Js.Runtime.Context.initNativeDynamicPropertyTable()
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.EntryRBP) 0L  // set by main entry prologue
@@ -11750,6 +11754,7 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     // Float-to-string trampoline (may be 0 if not yet initialized; set by Program.fs after initNumToStrTrampoline)
     writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
+    Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
 
 /// Initialize heap state for a specific tab's heap and shape table.
 /// Used by JsTabContext to set up a new tab's context without affecting global state.
@@ -11765,6 +11770,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     Js.Runtime.NameSymbols.installInContext()
+    Js.Runtime.Context.initNativeDynamicPropertyTable()
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.EntryRBP) 0L
@@ -11779,6 +11785,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
+    Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.

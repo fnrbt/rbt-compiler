@@ -2520,14 +2520,15 @@ let enumerateOwnSymbolKeys (obj: int64) : int64 array =
 /// Fast map-based global store for compiler
 /// Maps global name -> native root slot index.
 let mutable private globalStore : Map<string, int> = Map.empty
+let private nativeScratchRootCount = 4
 let mutable private globalRootCapacity = 4096
 let mutable private globalRootTable =
     let bytes = globalRootCapacity * 8
     let p = Marshal.AllocHGlobal(bytes)
     for i in 0..bytes-1 do Marshal.WriteByte(p + nativeint i, 0uy)
     p
-let mutable private globalRootCount = 0
-let mutable private pinnedRootFloor = 0
+let mutable private globalRootCount = nativeScratchRootCount
+let mutable private pinnedRootFloor = nativeScratchRootCount
 let mutable private persistentRootActiveCount = 0
 let private persistentRootFreeSlots = Collections.Generic.Stack<int>()
 let private persistentRootFreeSet = Collections.Generic.HashSet<int>()
@@ -2542,6 +2543,13 @@ let private readGlobalRootValueByIndex (index: int) =
 
 let private writeGlobalRootValueByIndex (index: int) (value: int64) =
     Marshal.WriteInt64(globalRootTable + nativeint (index * 8), value)
+
+let private clearNativeScratchRootsUnsafe () =
+    for i = 0 to nativeScratchRootCount - 1 do
+        writeGlobalRootValueByIndex i 0L
+
+let private isPersistentRootSlot (slot: int) =
+    slot >= nativeScratchRootCount && slot < globalRootCount
 
 let private ensureGlobalRootCapacity (neededCount: int) =
     if neededCount > globalRootCapacity then
@@ -2579,14 +2587,15 @@ let getGlobalStore () =
 /// Set the entire global store (for per-tab restore)
 let setGlobalStore (store: Map<string, int64>) =
     lock globalRootTableLock (fun () ->
-        let count = store.Count
+        let count = nativeScratchRootCount + store.Count
         ensureGlobalRootCapacity count
         globalStore <- Map.empty
-        globalRootCount <- 0
-        pinnedRootFloor <- 0
+        globalRootCount <- nativeScratchRootCount
+        pinnedRootFloor <- nativeScratchRootCount
         persistentRootActiveCount <- 0
         persistentRootFreeSlots.Clear()
         persistentRootFreeSet.Clear()
+        clearNativeScratchRootsUnsafe ()
         for KeyValue(name, value) in store do
             ensureGlobalRootCapacity (globalRootCount + 1)
             let slot = globalRootCount
@@ -2643,7 +2652,7 @@ let allocPersistentRoot (value: int64) =
 
 let readPersistentRoot (slot: int) =
     lock globalRootTableLock (fun () ->
-        if slot < 0 || slot >= globalRootCount then int64 jsUndefined
+        if not (isPersistentRootSlot slot) then int64 jsUndefined
         else readGlobalRootValueByIndex slot |> normalizeForwardedHeapValue)
 
 do
@@ -2652,7 +2661,7 @@ do
 
 let writePersistentRoot (slot: int) (value: int64) =
     lock globalRootTableLock (fun () ->
-        if slot >= 0 && slot < globalRootCount then
+        if isPersistentRootSlot slot then
             writeGlobalRootValueByIndex slot (normalizeForwardedHeapValue value))
 
 do
@@ -2660,7 +2669,7 @@ do
 
 let releasePersistentRoot (slot: int) =
     lock globalRootTableLock (fun () ->
-        if slot >= 0 && slot < pinnedRootFloor && persistentRootFreeSet.Add(slot) then
+        if slot >= nativeScratchRootCount && slot < pinnedRootFloor && persistentRootFreeSet.Add(slot) then
             writeGlobalRootValueByIndex slot (int64 jsUndefined)
             persistentRootActiveCount <- max 0 (persistentRootActiveCount - 1)
             persistentRootFreeSlots.Push(slot))

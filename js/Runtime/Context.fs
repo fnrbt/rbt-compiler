@@ -2,6 +2,7 @@
 /// These define the memory layout accessed by generated code
 module Js.Runtime.Context
 
+open System
 open System.Runtime.InteropServices
 open Js.QuoteLang.TypedPtr
 
@@ -235,6 +236,13 @@ type RuntimeContext =
     val mutable NameMapBase: int64               // [536:8] Native name interning map base
     val mutable NameMapCapacity: int64           // [544:8] Native name interning map capacity
     val mutable CurrentNameSymbol: int64         // [552:8] Last named-property symbol operand
+    // Native dynamic-property side table for computed string keys that are not
+    // present in the interned source-name table.
+    val mutable DynPropBucketsBase: int64         // [560:8] int64 bucket heads (1-based entry indexes)
+    val mutable DynPropBucketCapacity: int64      // [568:8] power-of-two bucket count
+    val mutable DynPropEntriesBase: int64         // [576:8] dense DynamicPropEntry array
+    val mutable DynPropEntryCapacity: int64       // [584:8] entry capacity
+    val mutable DynPropCount: int64               // [592:8] used entry count
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -327,6 +335,11 @@ module ContextOffsets =
     let NameMapBase = 536L
     let NameMapCapacity = 544L
     let CurrentNameSymbol = 552L
+    let DynPropBucketsBase = 560L
+    let DynPropBucketCapacity = 568L
+    let DynPropEntriesBase = 576L
+    let DynPropEntryCapacity = 584L
+    let DynPropCount = 592L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -343,7 +356,59 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 560
+let ContextSize = 600
+
+[<Literal>]
+let NativeDynamicPropBucketCapacity = 1 <<< 22
+
+[<Literal>]
+let NativeDynamicPropEntryCapacity = 1 <<< 24
+
+[<Literal>]
+let NativeDynamicPropBucketSize = 8
+
+[<Literal>]
+let NativeDynamicPropEntrySize = 40
+
+module private NativeVirtualMemory =
+    [<Literal>]
+    let private PROT_READ = 0x1
+    [<Literal>]
+    let private PROT_WRITE = 0x2
+    [<Literal>]
+    let private MAP_PRIVATE = 0x02
+    [<Literal>]
+    let private MAP_ANONYMOUS = 0x20
+    [<Literal>]
+    let private MAP_NORESERVE = 0x4000
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern nativeint private mmap(nativeint addr, UIntPtr length, int prot, int flags, int fd, nativeint offset)
+
+    [<DllImport("libc", EntryPoint = "memset")>]
+    extern nativeint private memset(nativeint dest, int value, UIntPtr length)
+
+    let private fallbackAlloc (bytes: int64) =
+        let ptr = Marshal.AllocHGlobal(nativeint bytes)
+        memset(ptr, 0, UIntPtr(uint64 bytes)) |> ignore
+        ptr
+
+    let allocateZeroed (bytes: int64) =
+        try
+            let ptr =
+                mmap(
+                    0n,
+                    UIntPtr(uint64 bytes),
+                    PROT_READ ||| PROT_WRITE,
+                    MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_NORESERVE,
+                    -1,
+                    0n)
+            if ptr = 0n || ptr = nativeint -1 then fallbackAlloc bytes else ptr
+        with _ ->
+            fallbackAlloc bytes
+
+    let clear (ptr: nativeint) (bytes: int64) =
+        memset(ptr, 0, UIntPtr(uint64 bytes)) |> ignore
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.
@@ -369,6 +434,30 @@ let migrateContextToHeap (heapContextBase: nativeint) =
         let oldPtr = contextPtr
         contextPtr <- heapContextBase
         Marshal.FreeHGlobal(oldPtr)
+
+let mutable private nativeDynPropBuckets = 0n
+let mutable private nativeDynPropEntries = 0n
+
+let initNativeDynamicPropertyTable () =
+    if nativeDynPropBuckets = 0n then
+        nativeDynPropBuckets <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeDynamicPropBucketCapacity * int64 NativeDynamicPropBucketSize)
+    else
+        NativeVirtualMemory.clear
+            nativeDynPropBuckets
+            (int64 NativeDynamicPropBucketCapacity * int64 NativeDynamicPropBucketSize)
+
+    if nativeDynPropEntries = 0n then
+        nativeDynPropEntries <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeDynamicPropEntryCapacity * int64 NativeDynamicPropEntrySize)
+
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropBucketsBase), int64 nativeDynPropBuckets)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropBucketCapacity), int64 NativeDynamicPropBucketCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntriesBase), int64 nativeDynPropEntries)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntryCapacity), int64 NativeDynamicPropEntryCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropCount), 0L)
 
 // Validity cell array for proto IC caching (growable)
 // Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")

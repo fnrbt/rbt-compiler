@@ -171,6 +171,7 @@ let newWorldFromRuntimeImage () =
         Js.Runtime.NetRuntime.restoreWeakMapNativeStores image.WeakMapNativeStores
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
+        Js.Runtime.Context.initNativeDynamicPropertyTable()
         if image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
             Marshal.Copy(image.HeapBytes, 0, heapBase, image.HeapBytes.Length)
@@ -3810,6 +3811,10 @@ let testLevel55() =
     test "computed prop" "var key = 'x'; var o = {}; o[key] = 42; o.x" "42"
     // Computed property in literal
     test "computed literal" "var k = 'name'; var o = {[k]: 'Alice'}; o.name" "Alice"
+    // Computed property key whose evaluation contains a function expression
+    test "computed literal fn key" "var o = { [function(){ return 'k'; }()]: 7 }; o.k" "7"
+    // with-object expression containing a function expression
+    test "with fn object expr" "var r = 0; with (function(){ return {}; }()) { r = 9; } r" "9"
     // Dynamic method dispatch
     test "dyn dispatch" "var o = {add: function(a,b){return a+b;}, mul: function(a,b){return a*b;}}; var op = 'add'; o[op](3,4)" "7"
     // Property enumeration
@@ -3828,6 +3833,12 @@ let testLevel55() =
     test "arr-like" "var o = {0: 'a', 1: 'b', 2: 'c', length: 3}; var r = ''; for (var i = 0; i < o.length; i++) r += o[i]; r" "abc"
     // String as property key
     test "str key" "var o = {}; var k = 'hello world'; o[k] = 99; o['hello world']" "99"
+    // Dynamic string keys that are not present as source literals use the native side table.
+    test "dyn side key" "var a = 'dyn'; var b = 'side'; var k = a + b; var o = {}; o[k] = 123; o[a + b]" "123"
+    test "array side key" "var a = 'arr'; var b = 'side'; var k = a + b; var xs = []; xs[k] = 9; xs[a + b]" "9"
+    if Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1" then
+        test "b4 gc named local" "function f(){ var o = {}; o.v = 12; __forceMinorGC(); return o.v; } f()" "12"
+        test "b4 gc dyn side local" "function f(){ var a = 'dyn'; var b = 'side'; var k = a + b; var o = {}; o[k] = 41; __forceMinorGC(); return o[a + b]; } f()" "41"
     // Number as property key
     test "num key" "var o = {}; o[42] = 'x'; o['42']" "x"
 
@@ -4376,6 +4387,9 @@ let private mainInner (args: string[]) =
     let baselineV4Mode = args |> Array.exists (fun a -> a = "--baseline-v4")
     if args |> Array.exists (fun a -> a = "--baseline" || a = "--baseline-v4") then
         Js.Compile.Compile.useBaselineJIT <- true
+    if baselineV4Mode then
+        for name, value in baselineV4RegressionEnv do
+            Environment.SetEnvironmentVariable(name, defaultArg value null)
     let args =
         args
         |> Array.filter (fun a -> a <> "--baseline" && a <> "--baseline-v4")

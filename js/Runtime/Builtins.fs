@@ -1375,8 +1375,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
     let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
     let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
+    let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))
+    let proxyPropKeyOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyPropKey"))
+    let proxyReceiverOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyReceiver"))
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
     let nativeRootCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootCount"))
+    let dynPropEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropEntriesBase"))
+    let dynPropCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropCount"))
     let shapeTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -1538,12 +1543,31 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
                 accIdx <- accIdx + 1L
 
+            let mutable proxyIdx = 0L
+            while proxyIdx < 3L do
+                let off =
+                    if proxyIdx = 0L then proxyTargetOffset
+                    elif proxyIdx = 1L then proxyPropKeyOffset
+                    else proxyReceiverOffset
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                proxyIdx <- proxyIdx + 1L
+
             let nativeRootBase = load64i (ctxAddr + nativeRootTableBaseOffset)
             let nativeRootCount = load64i (ctxAddr + nativeRootCountOffset)
             let mutable nri = 0L
             while nri < nativeRootCount do
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (nativeRootBase + nri * 8L)
                 nri <- nri + 1L
+
+            let dynEntriesBase = load64i (ctxAddr + dynPropEntriesBaseOffset)
+            let dynEntryCount = load64i (ctxAddr + dynPropCountOffset)
+            let mutable dynIdx = 0L
+            while dynIdx < dynEntryCount do
+                let dynEntry = dynEntriesBase + dynIdx * int64 NativeDynamicPropEntrySize
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (dynEntry + 8L)
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (dynEntry + 16L)
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (dynEntry + 24L)
+                dynIdx <- dynIdx + 1L
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
             while rootFrame <> 0L do
@@ -1749,6 +1773,9 @@ let private symbolKeyToStringBits (sym: int64) =
 
 let objSetNamedObjectProp (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectProp"
 let obj_get_by_name (obj: int64) (nameStr: int64) : int64 = builtinStub "obj_get_by_name"
+let name_symbol_try_find_by_string (nameStr: int64) : int64 = builtinStub "name_symbol_try_find_by_string"
+let dyn_prop_get (obj: int64) (keyStr: int64) : int64 = builtinStub "dyn_prop_get"
+let dyn_prop_set (obj: int64) (keyStr: int64) (value: int64) : int64 = builtinStub "dyn_prop_set"
 let obj_get_by_val (obj: int64) (key: int64) : int64 =
     let objVal = JsValue.FromBits(int32 (resolveForwardedHeapBits obj))
     let keyTag = key &&& 7L
@@ -2346,6 +2373,9 @@ let objSetNamedObjectPropInvalidateShapeCell (curDescAddr: int64) (newDescAddr: 
 let objSetNamedObjectPropNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropNewShape"
 let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_name @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ name_symbol_try_find_by_string @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ dyn_prop_get @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ dyn_prop_set @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_val @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_by_val @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_keys @>)
@@ -4003,9 +4033,302 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_get_by_name" quot.Raw
 
-let createObjGetByValBuiltin () : Builtin =
+let createNameSymbolTryFindByStringBuiltin (ctxAddr: int64) : Builtin =
+    let nameTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableBase"))
+    let nameMapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameMapBase"))
+    let nameMapCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameMapCapacity"))
+    let nameEntrySize = int64 NameSymbols.EntrySize
+    let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let mapEntrySize = int64 NameSymbols.MapEntrySize
+    let mapHashOffset = int64 NameSymbols.MapHashOffset
+    let mapSymbolOffset = int64 NameSymbols.MapSymbolOffset
+    let quot = <@
+        fun (nameStr: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
+            let stringHash (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable i = 0L
+                let mutable h = ~~~0x340d631b7bdddcdaL
+                while i < len do
+                    h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                    i <- i + 1L
+                h
+            let stringEquals (aBits: int64) (bBits: int64) =
+                if aBits = bBits then
+                    true
+                elif aBits = 0L || bBits = 0L then
+                    false
+                else
+                    let a = Str.open_ (int32 aBits)
+                    let b = Str.open_ (int32 bBits)
+                    let len = Str.length a
+                    if len <> Str.length b then
+                        false
+                    else
+                        let mutable i = 0L
+                        let mutable ok = true
+                        while i < len && ok do
+                            if Str.get a i <> Str.get b i then ok <- false
+                            i <- i + 1L
+                        ok
+            let liveNameStr = normalizeHeapBits nameStr
+            if liveNameStr = 0L || (liveNameStr &&& 7L) <> 0L then
+                0L
+            else
+                let nameAbs = toAbsolute (int32 liveNameStr)
+                let nameTag = int64 (load32i nameAbs) &&& 0xFFL
+                if nameTag <> 1L then
+                    0L
+                else
+                    let mapBase = load64i(ctxAddr + nameMapBaseOffset)
+                    let mapCap = load64i(ctxAddr + nameMapCapacityOffset)
+                    let tableBase = load64i(ctxAddr + nameTableBaseOffset)
+                    if mapBase = 0L || mapCap <= 0L || tableBase = 0L then
+                        0L
+                    else
+                        let hash = stringHash liveNameStr
+                        let mask = mapCap - 1L
+                        let mutable slot = (hash &&& 0x7FFFFFFFFFFFFFFFL) &&& mask
+                        let mutable probes = 0L
+                        let mutable result = 0L
+                        let mutable keepGoing = true
+                        while keepGoing && probes < mapCap do
+                            let entry = mapBase + slot * mapEntrySize
+                            let symbol = int64 (load32i(entry + mapSymbolOffset))
+                            if symbol = 0L then
+                                keepGoing <- false
+                            else
+                                let entryHash = load64i(entry + mapHashOffset)
+                                if entryHash = hash then
+                                    let symbolNameStr = int64 (load32i(tableBase + symbol * nameEntrySize + nameEntryStringBitsOffset))
+                                    if stringEquals liveNameStr symbolNameStr then
+                                        result <- symbol
+                                        keepGoing <- false
+                                slot <- (slot + 1L) &&& mask
+                                probes <- probes + 1L
+                        result
+    @>
+    defineBuiltin "name_symbol_try_find_by_string" quot.Raw
+
+let createDynPropGetBuiltin (ctxAddr: int64) : Builtin =
+    let dynPropBucketsBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropBucketsBase"))
+    let dynPropBucketCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropBucketCapacity"))
+    let dynPropEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropEntriesBase"))
+    let dynEntrySize = int64 NativeDynamicPropEntrySize
+    let quot = <@
+        fun (obj: int64) (keyStr: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
+            let stringHash (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable i = 0L
+                let mutable h = ~~~0x340d631b7bdddcdaL
+                while i < len do
+                    h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                    i <- i + 1L
+                h
+            let stringEquals (aBits: int64) (bBits: int64) =
+                if aBits = bBits then
+                    true
+                elif aBits = 0L || bBits = 0L then
+                    false
+                else
+                    let a = Str.open_ (int32 aBits)
+                    let b = Str.open_ (int32 bBits)
+                    let len = Str.length a
+                    if len <> Str.length b then
+                        false
+                    else
+                        let mutable i = 0L
+                        let mutable ok = true
+                        while i < len && ok do
+                            if Str.get a i <> Str.get b i then ok <- false
+                            i <- i + 1L
+                        ok
+            let liveObj = normalizeHeapBits obj
+            let liveKey = normalizeHeapBits keyStr
+            if liveObj = 0L || (liveObj &&& 7L) <> 0L || liveKey = 0L || (liveKey &&& 7L) <> 0L then
+                3L
+            else
+                let keyAbs = toAbsolute (int32 liveKey)
+                if (int64 (load32i keyAbs) &&& 0xFFL) <> 1L then
+                    3L
+                else
+                    let buckets = load64i(ctxAddr + dynPropBucketsBaseOffset)
+                    let bucketCap = load64i(ctxAddr + dynPropBucketCapacityOffset)
+                    let entries = load64i(ctxAddr + dynPropEntriesBaseOffset)
+                    if buckets = 0L || bucketCap <= 0L || entries = 0L then
+                        3L
+                    else
+                        let hash = stringHash liveKey
+                        let bucketAddr = buckets + ((hash &&& 0x7FFFFFFFFFFFFFFFL) &&& (bucketCap - 1L)) * 8L
+                        let mutable idx1 = load64i bucketAddr
+                        let mutable result = 3L
+                        let mutable keepGoing = true
+                        while idx1 <> 0L && keepGoing do
+                            let entry = entries + (idx1 - 1L) * dynEntrySize
+                            if load64i entry = hash then
+                                let storedObj0 = load64i(entry + 8L)
+                                let storedObj = normalizeHeapBits storedObj0
+                                if storedObj <> storedObj0 then store64i(entry + 8L) storedObj |> ignore
+                                if storedObj = liveObj then
+                                    let storedKey0 = load64i(entry + 16L)
+                                    let storedKey = normalizeHeapBits storedKey0
+                                    if storedKey <> storedKey0 then store64i(entry + 16L) storedKey |> ignore
+                                    if stringEquals liveKey storedKey then
+                                        let value0 = load64i(entry + 24L)
+                                        let value = normalizeHeapBits value0
+                                        if value <> value0 then store64i(entry + 24L) value |> ignore
+                                        if value <> 7L then result <- value
+                                        keepGoing <- false
+                            if keepGoing then idx1 <- load64i(entry + 32L)
+                        result
+    @>
+    defineBuiltin "dyn_prop_get" quot.Raw
+
+let createDynPropSetBuiltin (ctxAddr: int64) : Builtin =
+    let dynPropBucketsBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropBucketsBase"))
+    let dynPropBucketCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropBucketCapacity"))
+    let dynPropEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropEntriesBase"))
+    let dynPropEntryCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropEntryCapacity"))
+    let dynPropCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropCount"))
+    let dynEntrySize = int64 NativeDynamicPropEntrySize
+    let quot = <@
+        fun (obj: int64) (keyStr: int64) (value: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
+            let stringHash (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable i = 0L
+                let mutable h = ~~~0x340d631b7bdddcdaL
+                while i < len do
+                    h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                    i <- i + 1L
+                h
+            let stringEquals (aBits: int64) (bBits: int64) =
+                if aBits = bBits then
+                    true
+                elif aBits = 0L || bBits = 0L then
+                    false
+                else
+                    let a = Str.open_ (int32 aBits)
+                    let b = Str.open_ (int32 bBits)
+                    let len = Str.length a
+                    if len <> Str.length b then
+                        false
+                    else
+                        let mutable i = 0L
+                        let mutable ok = true
+                        while i < len && ok do
+                            if Str.get a i <> Str.get b i then ok <- false
+                            i <- i + 1L
+                        ok
+            let liveObj = normalizeHeapBits obj
+            let liveKey = normalizeHeapBits keyStr
+            let liveValue = normalizeHeapBits value
+            if liveObj = 0L || (liveObj &&& 7L) <> 0L || liveKey = 0L || (liveKey &&& 7L) <> 0L then
+                liveValue
+            else
+                let keyAbs = toAbsolute (int32 liveKey)
+                if (int64 (load32i keyAbs) &&& 0xFFL) <> 1L then
+                    liveValue
+                else
+                    let buckets = load64i(ctxAddr + dynPropBucketsBaseOffset)
+                    let bucketCap = load64i(ctxAddr + dynPropBucketCapacityOffset)
+                    let entries = load64i(ctxAddr + dynPropEntriesBaseOffset)
+                    let entryCap = load64i(ctxAddr + dynPropEntryCapacityOffset)
+                    if buckets = 0L || bucketCap <= 0L || entries = 0L then
+                        objSetNamedObjectProp liveObj liveKey liveValue
+                    else
+                        let hash = stringHash liveKey
+                        let bucketAddr = buckets + ((hash &&& 0x7FFFFFFFFFFFFFFFL) &&& (bucketCap - 1L)) * 8L
+                        let mutable idx1 = load64i bucketAddr
+                        let mutable found = 0L
+                        let mutable keepGoing = true
+                        while idx1 <> 0L && keepGoing do
+                            let entry = entries + (idx1 - 1L) * dynEntrySize
+                            if load64i entry = hash then
+                                let storedObj0 = load64i(entry + 8L)
+                                let storedObj = normalizeHeapBits storedObj0
+                                if storedObj <> storedObj0 then store64i(entry + 8L) storedObj |> ignore
+                                if storedObj = liveObj then
+                                    let storedKey0 = load64i(entry + 16L)
+                                    let storedKey = normalizeHeapBits storedKey0
+                                    if storedKey <> storedKey0 then store64i(entry + 16L) storedKey |> ignore
+                                    if stringEquals liveKey storedKey then
+                                        store64i(entry + 24L) liveValue |> ignore
+                                        found <- 1L
+                                        keepGoing <- false
+                            if keepGoing then idx1 <- load64i(entry + 32L)
+                        if found = 1L then
+                            liveValue
+                        else
+                            let count = load64i(ctxAddr + dynPropCountOffset)
+                            if count >= entryCap then
+                                objSetNamedObjectProp liveObj liveKey liveValue
+                            else
+                                let entry = entries + count * dynEntrySize
+                                let oldHead = load64i bucketAddr
+                                store64i entry hash |> ignore
+                                store64i(entry + 8L) liveObj |> ignore
+                                store64i(entry + 16L) liveKey |> ignore
+                                store64i(entry + 24L) liveValue |> ignore
+                                store64i(entry + 32L) oldHead |> ignore
+                                store64i bucketAddr (count + 1L) |> ignore
+                                store64i(ctxAddr + dynPropCountOffset) (count + 1L) |> ignore
+                                liveValue
+    @>
+    defineBuiltin "dyn_prop_set" quot.Raw
+
+let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
+    let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
+    let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
     let quot = <@
         fun (obj: int64) (key: int64) ->
+            let nativeScratchRootAddr (slot: int64) =
+                load64i (ctxAddr + nativeRootTableBaseOffset) + slot * 8L
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
             let symbolKeyToString (sym: int64) =
                 let tag = sym &&& 7L
                 if tag = 6L then
@@ -4067,16 +4390,54 @@ let createObjGetByValBuiltin () : Builtin =
                         abs <- toAbsolute (int32 fwd)
                         tag <- int64 (load32i abs) &&& 0xFFL
                     tag
+            let isLengthString (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                Str.length s = 6L &&
+                Str.get s 0L = 108L &&
+                Str.get s 1L = 101L &&
+                Str.get s 2L = 110L &&
+                Str.get s 3L = 103L &&
+                Str.get s 4L = 116L &&
+                Str.get s 5L = 104L
+            let parseArrayIndexString (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable idx = 0L
+                let mutable valid = if len > 0L then 1L else 0L
+                let mutable i = 0L
+                while i < len && valid = 1L do
+                    let ch = Str.get s i
+                    if ch >= 48L && ch <= 57L then
+                        idx <- idx * 10L + (ch - 48L)
+                    else
+                        valid <- 0L
+                    i <- i + 1L
+                if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
             let keyTag = key &&& 7L
             if keyTag = 1L then
                 let objTag = objectHeapTag obj
                 if objTag = 4L then
                     arr_get obj key
                 else
+                    let rootObj = nativeScratchRootAddr 0L
+                    let rootKey = nativeScratchRootAddr 1L
+                    store64i rootObj obj |> ignore
                     let keyName = intKeyToString (key >>> 3)
-                    obj_get_by_name obj keyName
+                    store64i rootKey keyName |> ignore
+                    let sym = name_symbol_try_find_by_string (load64i rootKey)
+                    let result =
+                        if sym <> 0L then
+                            store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                            obj_get_by_name (load64i rootObj) (load64i rootKey)
+                        else
+                            store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                            dyn_prop_get (load64i rootObj) (load64i rootKey)
+                    store64i rootObj 0L |> ignore
+                    store64i rootKey 0L |> ignore
+                    result
             elif keyTag = 6L then
                 let keyName = symbolKeyToString key
+                store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
                 obj_get_by_name obj keyName
             elif keyTag = 0L && key <> 0L then
                 let mutable keyAbs = toAbsolute (int32 key)
@@ -4086,9 +4447,33 @@ let createObjGetByValBuiltin () : Builtin =
                     keyAbs <- toAbsolute (int32 fwd)
                     keyHeapTag <- load8i keyAbs
                 if keyHeapTag = 1L then
-                    obj_get_by_name obj key
+                    let liveKey = normalizeHeapBits (keyAbs - QMarkers.heapBase())
+                    let objTag = objectHeapTag obj
+                    if objTag = 4L && isLengthString liveKey then
+                        arr_len_smi obj
+                    elif objTag = 4L then
+                        let idx = parseArrayIndexString liveKey
+                        if idx >= 0L then
+                            arr_get obj (int64 (mkSmi (int32 idx)))
+                        else
+                            let sym = name_symbol_try_find_by_string liveKey
+                            if sym <> 0L then
+                                store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                                obj_get_by_name obj liveKey
+                            else
+                                store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                                dyn_prop_get obj liveKey
+                    else
+                        let sym = name_symbol_try_find_by_string liveKey
+                        if sym <> 0L then
+                            store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                            obj_get_by_name obj liveKey
+                        else
+                            store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                            dyn_prop_get obj liveKey
                 elif keyHeapTag = 5L then
-                    obj_get_by_name obj key
+                    store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                    obj_get_by_name obj (keyAbs - QMarkers.heapBase())
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
                     let sign = (bits >>> 63) &&& 1L
@@ -4112,8 +4497,22 @@ let createObjGetByValBuiltin () : Builtin =
                         if objTag = 4L then
                             arr_get obj keySmi
                         else
+                            let rootObj = nativeScratchRootAddr 0L
+                            let rootKey = nativeScratchRootAddr 1L
+                            store64i rootObj obj |> ignore
                             let keyName = intKeyToString signedInt
-                            obj_get_by_name obj keyName
+                            store64i rootKey keyName |> ignore
+                            let sym = name_symbol_try_find_by_string (load64i rootKey)
+                            let result =
+                                if sym <> 0L then
+                                    store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                                    obj_get_by_name (load64i rootObj) (load64i rootKey)
+                                else
+                                    store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                                    dyn_prop_get (load64i rootObj) (load64i rootKey)
+                            store64i rootObj 0L |> ignore
+                            store64i rootKey 0L |> ignore
+                            result
                 else
                     3L
             else
@@ -4121,9 +4520,24 @@ let createObjGetByValBuiltin () : Builtin =
     @>
     defineBuiltin "obj_get_by_val" quot.Raw
 
-let createObjSetByValBuiltin () : Builtin =
+let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
+    let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
+    let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
     let quot = <@
         fun (obj: int64) (key: int64) (value: int64) ->
+            let nativeScratchRootAddr (slot: int64) =
+                load64i (ctxAddr + nativeRootTableBaseOffset) + slot * 8L
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
             let symbolKeyToString (sym: int64) =
                 let tag = sym &&& 7L
                 if tag = 6L then
@@ -4201,15 +4615,84 @@ let createObjSetByValBuiltin () : Builtin =
                         abs <- toAbsolute (int32 fwd)
                         tag <- int64 (load32i abs) &&& 0xFFL
                     if (int64 (load32i (abs + 4L)) &&& 0xFFL) = 2L then 1L else 0L
+            let isLengthString (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                Str.length s = 6L &&
+                Str.get s 0L = 108L &&
+                Str.get s 1L = 101L &&
+                Str.get s 2L = 110L &&
+                Str.get s 3L = 103L &&
+                Str.get s 4L = 116L &&
+                Str.get s 5L = 104L
+            let parseArrayIndexString (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable idx = 0L
+                let mutable valid = if len > 0L then 1L else 0L
+                let mutable i = 0L
+                while i < len && valid = 1L do
+                    let ch = Str.get s i
+                    if ch >= 48L && ch <= 57L then
+                        idx <- idx * 10L + (ch - 48L)
+                    else
+                        valid <- 0L
+                    i <- i + 1L
+                if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
+            let setArrayLength (objBits: int64) (newValue: int64) =
+                let newLen =
+                    if newValue &&& 7L = 1L then newValue >>> 3
+                    elif newValue &&& 7L = 0L && newValue <> 0L then
+                        let valueAbs = toAbsolute (int32 newValue)
+                        if load8i valueAbs = 0L then
+                            let bits = Num.bits valueAbs
+                            let sign = (bits >>> 63) &&& 1L
+                            let exp = (bits >>> 52) &&& 0x7FFL
+                            let man = bits &&& 0x000FFFFFFFFFFFFFL
+                            let intPart =
+                                if exp = 0x7FFL then 0L
+                                elif exp = 0L then 0L
+                                else
+                                    let e = exp - 1023L
+                                    if e < 0L || e > 62L then 0L
+                                    else
+                                        let mant = (1L <<< 52) ||| man
+                                        if e >= 52L then mant <<< int (e - 52L)
+                                        else mant >>> int (52L - e)
+                            if sign = 1L then -intPart else intPart
+                        else 0L
+                    else 0L
+                let arrAbs = Arr.open_ (int32 objBits)
+                let oldHeader = int64 (load32i arrAbs)
+                let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
+                store32i arrAbs (int32 newHeader) |> ignore
+                newValue
             let keyTag = key &&& 7L
             if keyTag = 1L then
                 if arr_is_array obj = int64 jsTrue then
                     arr_set obj key value
                 else
+                    let rootObj = nativeScratchRootAddr 0L
+                    let rootKey = nativeScratchRootAddr 1L
+                    let rootValue = nativeScratchRootAddr 2L
+                    store64i rootObj obj |> ignore
+                    store64i rootValue value |> ignore
                     let keyName = intKeyToString (key >>> 3)
-                    objSetNamedObjectProp obj keyName value
+                    store64i rootKey keyName |> ignore
+                    let sym = name_symbol_try_find_by_string (load64i rootKey)
+                    let result =
+                        if sym <> 0L then
+                            store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                            objSetNamedObjectProp (load64i rootObj) (load64i rootKey) (load64i rootValue)
+                        else
+                            store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                            dyn_prop_set (load64i rootObj) (load64i rootKey) (load64i rootValue)
+                    store64i rootObj 0L |> ignore
+                    store64i rootKey 0L |> ignore
+                    store64i rootValue 0L |> ignore
+                    result
             elif keyTag = 6L then
                 let keyName = symbolKeyToString key
+                store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
                 objSetNamedObjectProp obj keyName value
             elif keyTag = 0L && key <> 0L then
                 let mutable keyAbs = toAbsolute (int32 key)
@@ -4218,39 +4701,34 @@ let createObjSetByValBuiltin () : Builtin =
                     let fwd = int64 (load32i (keyAbs + 4L))
                     keyAbs <- toAbsolute (int32 fwd)
                     keyHeapTag <- load8i keyAbs
-                if keyHeapTag = 1L || keyHeapTag = 5L then
-                    let mutable handledLength = 0L
-                    if arr_is_array obj = int64 jsTrue then
-                        let s = Str.open_ (int32 key)
-                        if Str.length s = 6L && Str.get s 0L = 108L && Str.get s 1L = 101L && Str.get s 2L = 110L && Str.get s 3L = 103L && Str.get s 4L = 116L && Str.get s 5L = 104L then
-                            let newLen =
-                                if value &&& 7L = 1L then value >>> 3
-                                elif value &&& 7L = 0L && value <> 0L then
-                                    let valueAbs = toAbsolute (int32 value)
-                                    if load8i valueAbs = 0L then
-                                        let bits = Num.bits valueAbs
-                                        let sign = (bits >>> 63) &&& 1L
-                                        let exp = (bits >>> 52) &&& 0x7FFL
-                                        let man = bits &&& 0x000FFFFFFFFFFFFFL
-                                        let intPart =
-                                            if exp = 0x7FFL then 0L
-                                            elif exp = 0L then 0L
-                                            else
-                                                let e = exp - 1023L
-                                                if e < 0L || e > 62L then 0L
-                                                else
-                                                    let mant = (1L <<< 52) ||| man
-                                                    if e >= 52L then mant <<< int (e - 52L)
-                                                    else mant >>> int (52L - e)
-                                        if sign = 1L then -intPart else intPart
-                                    else 0L
-                                else 0L
-                            let arrAbs = Arr.open_ (int32 obj)
-                            let oldHeader = int64 (load32i arrAbs)
-                            let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
-                            store32i arrAbs (int32 newHeader) |> ignore
-                            handledLength <- 1L
-                    if handledLength = 1L then value else objSetNamedObjectProp obj key value
+                if keyHeapTag = 1L then
+                    let liveKey = normalizeHeapBits (keyAbs - QMarkers.heapBase())
+                    let objTag = objectHeapTag obj
+                    if objTag = 4L && isLengthString liveKey then
+                        setArrayLength obj value
+                    elif objTag = 4L then
+                        let idx = parseArrayIndexString liveKey
+                        if idx >= 0L then
+                            arr_set obj (int64 (mkSmi (int32 idx))) value
+                        else
+                            let sym = name_symbol_try_find_by_string liveKey
+                            if sym <> 0L then
+                                store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                                objSetNamedObjectProp obj liveKey value
+                            else
+                                store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                                dyn_prop_set obj liveKey value
+                    else
+                        let sym = name_symbol_try_find_by_string liveKey
+                        if sym <> 0L then
+                            store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                            objSetNamedObjectProp obj liveKey value
+                        else
+                            store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                            dyn_prop_set obj liveKey value
+                elif keyHeapTag = 5L then
+                    store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                    objSetNamedObjectProp obj (keyAbs - QMarkers.heapBase()) value
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
                     let sign = (bits >>> 63) &&& 1L
@@ -4273,8 +4751,25 @@ let createObjSetByValBuiltin () : Builtin =
                         if objectHeapTag obj = 4L then
                             arr_set obj keySmi value
                         else
+                            let rootObj = nativeScratchRootAddr 0L
+                            let rootKey = nativeScratchRootAddr 1L
+                            let rootValue = nativeScratchRootAddr 2L
+                            store64i rootObj obj |> ignore
+                            store64i rootValue value |> ignore
                             let keyName = intKeyToString signedInt
-                            objSetNamedObjectProp obj keyName value
+                            store64i rootKey keyName |> ignore
+                            let sym = name_symbol_try_find_by_string (load64i rootKey)
+                            let result =
+                                if sym <> 0L then
+                                    store64i (ctxAddr + currentNameSymbolOffset) sym |> ignore
+                                    objSetNamedObjectProp (load64i rootObj) (load64i rootKey) (load64i rootValue)
+                                else
+                                    store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                                    dyn_prop_set (load64i rootObj) (load64i rootKey) (load64i rootValue)
+                            store64i rootObj 0L |> ignore
+                            store64i rootKey 0L |> ignore
+                            store64i rootValue 0L |> ignore
+                            result
                 else
                     value
             else
