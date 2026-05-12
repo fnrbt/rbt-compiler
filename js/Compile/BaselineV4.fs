@@ -4048,6 +4048,83 @@ let private emitSmiSmiStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -
     buf.Emit(sete Reg.RAX)
     buf.Emit(X64.orImm32 Reg.RAX 4)
 
+/// Smi & Smi: a = (av<<3)|1, b = (bv<<3)|1.  a & b = ((av&bv)<<3) | 1,
+/// already the right encoding.
+let private emitSmiSmiBitAndFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andRegReg Reg.RAX Reg.RSI)
+
+/// Smi | Smi: a | b = ((av|bv)<<3) | 1, already encoded.
+let private emitSmiSmiBitOrFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(orRegReg Reg.RAX Reg.RSI)
+
+/// Smi ^ Smi: a ^ b = ((av^bv)<<3) | 0 — XOR clears the duplicate tag bits.
+/// Restore the Smi tag with OR 1.
+let private emitSmiSmiBitXorFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RSI)
+    buf.Emit(X64.orImm32 Reg.RAX 1)
+
+/// Verify the value in RAX (64-bit signed) fits the 29-bit Smi range
+/// [-2^28, 2^28 - 1] and re-encode it as a Smi. On overflow, jumps to slow.
+let private emitSmiRangeCheckAndEncode (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x10000000)
+    buf.Emit(X64.jgeRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RAX -0x10000000)
+    buf.Emit(X64.jlRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.shlImm Reg.RAX 3)
+    buf.Emit(X64.orImm32 Reg.RAX 1)
+
+/// Smi << Smi: strip both tags, shift by (bv & 31), re-tag. Bail to slow
+/// path if the result doesn't fit in the 29-bit Smi range.  Uses RCX as the
+/// shift count (required by SHL r/m32, CL).
+let private emitSmiSmiShlFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RCX 3)
+    buf.Emit(andImm32 Reg.RCX 31)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.Emit(shlRegCl32 Reg.RAX)
+    buf.Emit(X64.movsxd Reg.RAX)
+    emitSmiRangeCheckAndEncode buf recordSlowPatch
+
+/// Smi >> Smi (arithmetic): result always fits since we're losing precision.
+let private emitSmiSmiShrFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RCX 3)
+    buf.Emit(andImm32 Reg.RCX 31)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.Emit(sarRegCl32 Reg.RAX)
+    buf.Emit(X64.movsxd Reg.RAX)
+    buf.Emit(X64.shlImm Reg.RAX 3)
+    buf.Emit(X64.orImm32 Reg.RAX 1)
+
+/// Smi >>> Smi (zero-extending shift): result is uint32, which may exceed
+/// 2^28-1.  Bail to slow path on overflow so the slow path can allocate a
+/// heap number.
+let private emitSmiSmiUShrFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RCX 3)
+    buf.Emit(andImm32 Reg.RCX 31)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    // Truncate to uint32 before the shift so SHR produces a logical right
+    // shift of the unsigned representation.  movsxd-ing av first means
+    // negative inputs have ffffffff80000000-style high bits; we re-truncate
+    // to 32 bits by zero-extending with `mov eax, eax`.
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(shrRegCl32 Reg.RAX)
+    // Result in EAX (zero-extended).  Range check: must be < 2^28 to encode.
+    emitSmiRangeCheckAndEncode buf recordSlowPatch
+
 let private compileAddWord (jit: JitCompiler) =
     if isNull addDelegate then
         addDelegate <- AddDelegate(addCallback jit)
@@ -4266,6 +4343,12 @@ let private binaryBuiltinSmiFastPath = function
     | "js_sub_slow"  -> Some emitSmiSmiSubFastPath
     | "jsLessThan"   -> Some emitSmiSmiLtFastPath
     | "strictEqual"  -> Some emitSmiSmiStrictEqFastPath
+    | "js_bitand"    -> Some emitSmiSmiBitAndFastPath
+    | "js_bitor"     -> Some emitSmiSmiBitOrFastPath
+    | "js_bitxor"    -> Some emitSmiSmiBitXorFastPath
+    | "js_shl"       -> Some emitSmiSmiShlFastPath
+    | "js_shr"       -> Some emitSmiSmiShrFastPath
+    | "js_ushr"      -> Some emitSmiSmiUShrFastPath
     | _ -> None
 
 let private getBinaryBuiltinWord jit builtinName invertBool =
