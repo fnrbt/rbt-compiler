@@ -436,93 +436,15 @@ let private cleanParameterNames (parameters: string list) =
 let private tierUpFunctions = Dictionary<int, TierUpFunctionInfo>()
 let private tieredUpFunctions = HashSet<int>()
 
-type OsrPointKind =
-    | AwaitPoint
-    | YieldPoint
-    | HotLoopPoint
-
-type OsrFrameSlotKind =
-    | OsrThisSlot
-    | OsrArgSlot of int
-    | OsrLocalSlot of int
-    | OsrCaptureSlot of int
-    | OsrEvalSlot of int
-    | OsrControlSlot of int
-
-type OsrFrameSlot = {
-    Kind: OsrFrameSlotKind
-    Name: string option
-    Origin: FrameSlotOrigin
-}
-
-type OsrPointInfo = {
-    Id: int
-    FunctionName: string
-    FunctionIndex: int option
-    Kind: OsrPointKind
-    Locals: string list
-    Captures: string list
-    Parameters: string list
-    EvalStackDepth: int
-    FrameSlots: OsrFrameSlot list
-    CanonicalEvalStack: FrameSlotOrigin list
-    CanonicalControlStack: FrameSlotOrigin list
-    CanonicalPending: FrameSlotOrigin option
-    CanonicalResume: FrameSlotOrigin option
-    IsAsyncFunction: bool
-}
-
-let private osrPoints = Dictionary<int, OsrPointInfo>()
-let mutable private nextOsrPointId = 1
-let private jsirFrameSafepointsByFunction = Dictionary<string, Js.Compile.JsIRFrameState.Safepoint list>()
-let private jsirFrameSafepointCursor = Dictionary<string, int>()
-
-let private buildOsrFrameSlots (parameters: string list) (locals: string list) (captures: string list) (evalDepth: int) (canonicalEvalStack: FrameSlotOrigin list) (controlDepth: int) (canonicalControlStack: FrameSlotOrigin list) =
-    [ yield { Kind = OsrThisSlot; Name = Some "this"; Origin = FrameThis }
-      yield! parameters |> List.mapi (fun i name -> { Kind = OsrArgSlot i; Name = Some name; Origin = FrameArg i })
-      yield! locals |> List.mapi (fun i name -> { Kind = OsrLocalSlot i; Name = Some name; Origin = FrameLocal name })
-      yield! captures |> List.mapi (fun i name -> { Kind = OsrCaptureSlot i; Name = Some name; Origin = FrameCapture i })
-      yield! [0 .. max 0 evalDepth - 1] |> List.map (fun i -> { Kind = OsrEvalSlot i; Name = None; Origin = canonicalEvalStack |> List.tryItem i |> Option.defaultValue (FrameEval i) })
-      yield! [0 .. max 0 controlDepth - 1] |> List.map (fun i -> { Kind = OsrControlSlot i; Name = None; Origin = canonicalControlStack |> List.tryItem i |> Option.defaultValue (FrameControl i) }) ]
-
-let private updateOsrPointEvalDepth (id: int) (evalDepth: int) =
-    match osrPoints.TryGetValue id with
-    | true, info ->
-        let depth = max evalDepth info.CanonicalEvalStack.Length
-        let controlDepth = max 2 info.CanonicalControlStack.Length
-        let info' = { info with EvalStackDepth = depth; FrameSlots = buildOsrFrameSlots info.Parameters info.Locals info.Captures depth info.CanonicalEvalStack controlDepth info.CanonicalControlStack }
-        osrPoints.[id] <- info'
-    | _ -> ()
-
-let private tryTakeCanonicalSafepoint (functionName: string) =
-    match jsirFrameSafepointsByFunction.TryGetValue functionName with
-    | true, points when points.Length > 0 ->
-        let idx = match jsirFrameSafepointCursor.TryGetValue functionName with true, v -> v | _ -> 0
-        jsirFrameSafepointCursor.[functionName] <- idx + 1
-        if idx < points.Length then Some points.[idx] else None
-    | _ -> None
+type OsrPointKind = Js.Compile.BaselineOsr.OsrPointKind
+type OsrFrameSlotKind = Js.Compile.BaselineOsr.OsrFrameSlotKind
+type OsrFrameSlot = Js.Compile.BaselineOsr.OsrFrameSlot
+type OsrPointInfo = Js.Compile.BaselineOsr.OsrPointInfo
 
 let private seedJsIrFrameSafepoints (program: Program) =
-    jsirFrameSafepointsByFunction.Clear()
-    jsirFrameSafepointCursor.Clear()
-    try
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram program
-        let byFn = Js.Compile.JsIRFrameState.collectFunctionSafepoints jsir
-        for KeyValue(name, points) in byFn do
-            jsirFrameSafepointsByFunction.[name] <- points
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") with
-        | "1" ->
-            for KeyValue(name, points) in byFn do
-                for p in points do
-                    eprintfn "[blv3-osr-jsir-frame] fn=%s %s" name (Js.Compile.JsIRFrameState.formatSafepoint p)
-        | _ -> ()
-    with ex ->
-        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-            eprintfn "[blv3-osr-jsir-frame] unavailable: %s" ex.Message
+    Js.Compile.BaselineOsr.seedJsIrFrameSafepoints program
 
 let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
-    let id = nextOsrPointId
-    nextOsrPointId <- nextOsrPointId + 1
     let localNames =
         state.Scope.Locals
         |> Map.toList
@@ -530,46 +452,16 @@ let private registerOsrPoint (state: CompilerState) (kind: OsrPointKind) =
         |> List.map fst
         |> List.sort
     let captureNames = state.Scope.Captures |> Map.toList |> List.map fst |> List.sort
-    let canonical = tryTakeCanonicalSafepoint (defaultArg state.CurrentFunctionName "<script>")
-    let canonicalEvalStack = canonical |> Option.map (fun p -> p.EvalStack) |> Option.defaultValue []
-    let canonicalControlStack = canonical |> Option.map (fun p -> p.ControlStack) |> Option.defaultValue []
-    let evalDepth = max state.JsEvalStackDepth canonicalEvalStack.Length
-    let controlDepth = max 2 canonicalControlStack.Length
-    let frameSlots = buildOsrFrameSlots state.CurrentParameters localNames captureNames evalDepth canonicalEvalStack controlDepth canonicalControlStack
-    let info = {
-        Id = id
-        FunctionName = defaultArg state.CurrentFunctionName "<script>"
-        FunctionIndex = state.CurrentFunctionIndex
-        Kind = kind
-        Locals = localNames
-        Captures = captureNames
-        Parameters = state.CurrentParameters
-        EvalStackDepth = evalDepth
-        FrameSlots = frameSlots
-        CanonicalEvalStack = canonicalEvalStack
-        CanonicalControlStack = canonicalControlStack
-        CanonicalPending = canonical |> Option.map (fun p -> p.Pending)
-        CanonicalResume = canonical |> Option.map (fun p -> p.ResumeValue)
-        IsAsyncFunction = state.IsAsyncFunction
-    }
-    osrPoints.[id] <- info
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-        eprintfn "[blv3-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b localNames=[%s] captureNames=[%s] params=[%s]"
-            id kind info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
-            (String.concat "," info.Locals) (String.concat "," info.Captures) (String.concat "," info.Parameters)
-    id
+    Js.Compile.BaselineOsr.registerOsrPoint kind (defaultArg state.CurrentFunctionName "<script>") state.CurrentFunctionIndex localNames captureNames state.CurrentParameters state.JsEvalStackDepth state.IsAsyncFunction
 
 let getOsrPointsSnapshot () : OsrPointInfo list =
-    osrPoints.Values |> Seq.toList |> List.sortBy (fun p -> p.Id)
+    Js.Compile.BaselineOsr.getOsrPointsSnapshot()
 
 let tryGetOsrPointInfo (id: int) : OsrPointInfo option =
-    match osrPoints.TryGetValue id with
-    | true, info -> Some info
-    | _ -> None
+    Js.Compile.BaselineOsr.tryGetOsrPointInfo id
 
 let clearOsrPoints () =
-    osrPoints.Clear()
-    nextOsrPointId <- 1
+    Js.Compile.BaselineOsr.clearOsrPoints()
 
 let private tryMakeImmediateNumberBits (n: float) : int64 option =
     let isNegativeZero = n = 0.0 && BitConverter.DoubleToInt64Bits(n) = BitConverter.DoubleToInt64Bits(-0.0)
@@ -645,6 +537,9 @@ let private getBuiltinAddr (name: string) =
 
 let private registerTierUpFunctionInfo (ftIdx: int) (info: TierUpFunctionInfo) =
     tierUpFunctions.[ftIdx] <- info
+
+let registerExternalTierUpFunctionInfo (ftIdx: int) (info: TierUpFunctionInfo) =
+    registerTierUpFunctionInfo ftIdx info
 
 let tryGetTierUpFunctionInfo (ftIdx: int) : TierUpFunctionInfo option =
     match tierUpFunctions.TryGetValue ftIdx with
@@ -3478,15 +3373,15 @@ let private emitOsrAwaitSnapshot (state: CompilerState) (buf: CodeBuffer) (osrPo
         | Some s -> s.JsEvalStackDepth
         | None -> state.JsEvalStackDepth
     let canonicalEvalStack, canonicalControlStack =
-        match osrPoints.TryGetValue osrPointId with
-        | true, info -> info.CanonicalEvalStack, info.CanonicalControlStack
+        match Js.Compile.BaselineOsr.tryGetOsrPointInfo osrPointId with
+        | Some info -> info.CanonicalEvalStack, info.CanonicalControlStack
         | _ -> [], []
     let canonicalPhysicalEvalSlots =
         match currentEmitterState with
         | Some s -> s.CanonicalPhysicalEvalSlots
         | None -> state.CanonicalPhysicalEvalSlots
     let evalDepth = max physicalEvalDepth canonicalEvalStack.Length
-    updateOsrPointEvalDepth osrPointId evalDepth
+    Js.Compile.BaselineOsr.updateOsrPointEvalDepth osrPointId evalDepth
     let emitLoadCaptureSlotToRdx slot =
         buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
         buf.Emit(X64.movImm64 Reg.RDX (uint64 -8L))
@@ -5741,7 +5636,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr actualGetByValBuiltinName)
             setSingleJsResultFromRax buf
     | EAwait awaited ->
-        let osrPointId = registerOsrPoint state AwaitPoint
+        let osrPointId = registerOsrPoint state Js.Compile.BaselineOsr.AwaitPoint
         emitExpr state buf awaited
         storeRootedValueSlotFromRax state buf RootedValue
         loadRootedValueSlotToRax state buf RootedValue

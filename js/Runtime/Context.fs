@@ -29,12 +29,14 @@ type PropHash = int64
 // ============================================================================
 
 /// Single property descriptor within a shape
-/// 16 bytes: hash + slot index + name string
+/// 24 bytes: hash + slot index + name string + interned name symbol
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type PropDescriptor =
     val mutable NameHash: int64    // Property name hash (8 bytes)
     val mutable SlotIndex: int32   // Slot index within object (4 bytes)
     val mutable NameStr: int32     // Tagged string value for property name (4 bytes)
+    val mutable NameSymbol: int32  // Interned property name symbol (4 bytes; 0 = unknown)
+    val mutable Padding: int32     // Keep descriptor size 8-byte aligned
 
 /// Shape descriptor header (variable size follows)
 /// Fixed part: 16 bytes, followed by PropDescriptor array
@@ -75,12 +77,15 @@ type ShapeProp =
     member x.NameHashPtr = x.Ptr.field(fun d -> d.NameHash)
     member x.SlotIndexPtr = x.Ptr.field(fun d -> d.SlotIndex)
     member x.NameStrPtr = x.Ptr.field(fun d -> d.NameStr)
+    member x.NameSymbolPtr = x.Ptr.field(fun d -> d.NameSymbol)
     member x.NameHash = x.NameHashPtr.load()
     member x.SlotIndex = x.SlotIndexPtr.load()
     member x.NameStr = x.NameStrPtr.load()
+    member x.NameSymbol = x.NameSymbolPtr.load()
     member x.WriteNameHash(v) = x.NameHashPtr.store(v)
     member x.WriteSlotIndex(v) = x.SlotIndexPtr.store(v)
     member x.WriteNameStr(v) = x.NameStrPtr.store(v)
+    member x.WriteNameSymbol(v) = x.NameSymbolPtr.store(v)
 
 [<Struct>]
 type ShapeBlock =
@@ -224,6 +229,12 @@ type RuntimeContext =
     val mutable SymbolToPrimitiveValue: int64    // [488:8] Active Symbol.toPrimitive value
     val mutable SymbolToStringTagValue: int64    // [496:8] Active Symbol.toStringTag value
     val mutable SymbolHasInstanceValue: int64    // [504:8] Active Symbol.hasInstance value
+    val mutable NameTableBase: int64             // [512:8] Native NameEntry table base
+    val mutable NameTableCount: int64            // [520:8] Number of allocated name symbols
+    val mutable NameTableCapacity: int64         // [528:8] Allocated NameEntry capacity
+    val mutable NameMapBase: int64               // [536:8] Native name interning map base
+    val mutable NameMapCapacity: int64           // [544:8] Native name interning map capacity
+    val mutable CurrentNameSymbol: int64         // [552:8] Last named-property symbol operand
 
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
@@ -310,6 +321,12 @@ module ContextOffsets =
     let SymbolToPrimitiveValue = 488L
     let SymbolToStringTagValue = 496L
     let SymbolHasInstanceValue = 504L
+    let NameTableBase = 512L
+    let NameTableCount = 520L
+    let NameTableCapacity = 528L
+    let NameMapBase = 536L
+    let NameMapCapacity = 544L
+    let CurrentNameSymbol = 552L
 
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
@@ -326,7 +343,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 512
+let ContextSize = 560
 
 // Use native memory (Marshal.AllocHGlobal) instead of pinned managed arrays
 // to avoid GC scanning these buffers as potential managed references.

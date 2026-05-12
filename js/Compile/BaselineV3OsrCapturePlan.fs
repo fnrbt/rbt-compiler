@@ -62,7 +62,7 @@ type CapturePlan = {
 
 let build
     (functionName: string)
-    (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo)
+    (pointInfo: Js.Compile.BaselineOsr.OsrPointInfo)
     (awaitOutcome: BaselineV3OsrAwaitOutcome)
     (osrLinearProg: Linearity.LProgram)
     (info: Linearity.AwaitResumeInfo)
@@ -76,15 +76,15 @@ let build
         |> List.collect (fun slot ->
             let atom =
                 match slot.Kind with
-                | Js.Compile.BaselineJIT3.OsrThisSlot -> OsrCaptureThis
-                | Js.Compile.BaselineJIT3.OsrArgSlot i -> OsrCaptureArg i
-                | Js.Compile.BaselineJIT3.OsrLocalSlot i -> OsrCaptureLocal i
-                | Js.Compile.BaselineJIT3.OsrCaptureSlot i -> OsrCaptureCapture i
-                | Js.Compile.BaselineJIT3.OsrEvalSlot i -> OsrCaptureEval i
-                | Js.Compile.BaselineJIT3.OsrControlSlot i -> OsrCaptureControl i
+                | Js.Compile.BaselineOsr.OsrThisSlot -> OsrCaptureThis
+                | Js.Compile.BaselineOsr.OsrArgSlot i -> OsrCaptureArg i
+                | Js.Compile.BaselineOsr.OsrLocalSlot i -> OsrCaptureLocal i
+                | Js.Compile.BaselineOsr.OsrCaptureSlot i -> OsrCaptureCapture i
+                | Js.Compile.BaselineOsr.OsrEvalSlot i -> OsrCaptureEval i
+                | Js.Compile.BaselineOsr.OsrControlSlot i -> OsrCaptureControl i
             [ yield slot.Origin, atom
               match slot.Kind, slot.Name with
-              | Js.Compile.BaselineJIT3.OsrCaptureSlot _, Some name -> yield Js.IR.FrameState.FrameLocal name, atom
+              | Js.Compile.BaselineOsr.OsrCaptureSlot _, Some name -> yield Js.IR.FrameState.FrameLocal name, atom
               | _ -> () ])
         |> Map.ofList
 
@@ -331,7 +331,7 @@ let build
         | OsrCaptureConst bits -> Js.IR.FrameState.FrameConst bits
         | OsrCaptureThis -> Js.IR.FrameState.FrameThis
         | OsrCaptureArg i -> Js.IR.FrameState.FrameArg i
-        | OsrCaptureLocal i -> pointInfo.FrameSlots |> List.tryPick (fun s -> match s.Kind with Js.Compile.BaselineJIT3.OsrLocalSlot j when i = j -> Some s.Origin | _ -> None) |> Option.defaultValue (Js.IR.FrameState.FrameLocal(sprintf "local%d" i))
+        | OsrCaptureLocal i -> pointInfo.FrameSlots |> List.tryPick (fun s -> match s.Kind with Js.Compile.BaselineOsr.OsrLocalSlot j when i = j -> Some s.Origin | _ -> None) |> Option.defaultValue (Js.IR.FrameState.FrameLocal(sprintf "local%d" i))
         | OsrCaptureCapture i -> Js.IR.FrameState.FrameCapture i
         | OsrCaptureEval i -> Js.IR.FrameState.FrameEval i
         | OsrCaptureControl i | OsrCaptureAwaitControl i -> Js.IR.FrameState.FrameControl i

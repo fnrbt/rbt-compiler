@@ -79,7 +79,7 @@ let private baselineExecutionTimeoutMs () =
     let baselineActive =
         Js.Compile.Compile.useBaselineJIT
         || Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
-        || Environment.GetEnvironmentVariable("JS_BASELINE_V3_THREADED_JSIR") = "1"
+        || Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
     if not baselineActive then 0
     else
         match Environment.GetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS") with
@@ -445,14 +445,19 @@ let ensureJitInitialized() =
                 (uint64 gt)
                 (match storeObject with | Some bits -> showBits bits | None -> "<none>")
                 (showBits propObject)
+        let baselineV4Active =
+            System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
         let newWorldProbeDesc =
             match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
             | "1" -> "<skipped under JSIR>"
             | _ ->
-                let newWorldProbeFunc = compileWithFunctions jit "typeof Object + ':' + (typeof globalThis !== 'undefined' ? typeof globalThis.Object : 'no-global')"
-                let newWorldProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap newWorldProbeFunc))
-                if newWorldProbe.IsString then Js.Runtime.NetRuntime.valueToString newWorldProbe
-                else sprintf "0x%X" (uint64 newWorldProbe.Bits)
+                if baselineV4Active then
+                    "<skipped under baseline v4>"
+                else
+                    let newWorldProbeFunc = compileWithFunctions jit "typeof Object + ':' + (typeof globalThis !== 'undefined' ? typeof globalThis.Object : 'no-global')"
+                    let newWorldProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap newWorldProbeFunc))
+                    if newWorldProbe.IsString then Js.Runtime.NetRuntime.valueToString newWorldProbe
+                    else sprintf "0x%X" (uint64 newWorldProbe.Bits)
         eprintfn "[post-new-world-probe] %s" newWorldProbeDesc
 
         globalTestJit <- Some jit
@@ -512,6 +517,7 @@ let runPageScript (code: string) : JsValue =
     Js.Runtime.NetRuntime.repairGlobalThisForwarding()
     syncCoreGlobalsToGlobalThis ()
     Js.Runtime.NetRuntime.repairGlobalThisForwarding()
+    Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
     Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
     pageSnippetCache.Clear()
     let func =
@@ -682,7 +688,11 @@ let private safeTopLevelDisplay (v: JsValue) : string option =
     elif isNull bits then Some "null"
     elif isBool bits then Some(if toBool bits then "true" else "false")
     elif isSmi bits then Some(sprintf "%d" (toInt32 bits))
-    elif isHeap bits then Some(sprintf "[heap %08X]" bits)
+    elif isHeap bits || isSymbolImmediate bits then
+        try
+            Some(Js.Runtime.NetRuntime.valueToString v)
+        with _ ->
+            Some(sprintf "[heap %08X]" bits)
     else Some(sprintf "[unknown %08X]" bits)
 
 /// Demo: NaN-boxing value representation
@@ -770,8 +780,10 @@ let runTest (name: string) (code: string) (expected: string option) =
     printf "  %-40s " name
     System.Console.Out.Flush()  // Ensure output appears immediately
     try
+        if Environment.GetEnvironmentVariable("JS_RUNTEST_RESET_WORLD") = "1" then
+            resetForNavigation()
         let result = run code
-        let resultStr = valueToString result
+        let resultStr = safeTopLevelDisplay result |> Option.defaultValue "undefined"
         match expected with
         | Some exp when resultStr = exp ->
             printfn "[PASS] -> %s" resultStr
@@ -799,6 +811,13 @@ let withEnvVars (vars: (string * string option) list) (f: unit -> 'T) : 'T =
     finally
         for (name, prev) in saved do
             Environment.SetEnvironmentVariable(name, prev)
+
+let private baselineV4RegressionEnv =
+    [ "JS_BASELINE_V3", Some "1"
+      "JS_BASELINE_V4", Some "1"
+      "JS_BASELINE_USE_JSIR", Some "1"
+      "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1"
+      "JS_RUNTEST_RESET_WORLD", Some "1" ]
 
 /// Level 1: Literals and basic expressions
 let testLevel1() =
@@ -3212,6 +3231,10 @@ let testLevel41() =
     // test "tostring false" "Object.prototype.toString.call(false)" "[object Boolean]"
     // test "tostring zero" "Object.prototype.toString.call(0)" "[object Number]"
     // test "tostring float" "Object.prototype.toString.call(3.14)" "[object Number]"
+    if Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1" then
+        test "b4 tostring mixed" "Object.prototype.toString.call([]) + ',' + Object.prototype.toString.call(function(){}) + ',' + Object.prototype.toString.call(null) + ',' + Object.prototype.toString.call(undefined)" "[object Array],[object Function],[object Null],[object Undefined]"
+        test "b4 tostring primitives" "Object.prototype.toString.call(42) + ',' + Object.prototype.toString.call('hello') + ',' + Object.prototype.toString.call(true)" "[object Number],[object String],[object Boolean]"
+        test "b4 boolean source methods" "Boolean.prototype.toString.call(false) + ',' + Boolean.prototype.valueOf.call(true)" "false,true"
 
     printfn "  Level 41: %d/%d passed" passed total
     (passed, total)
@@ -3996,6 +4019,8 @@ let testLevel60() =
     test "obj iter" "var o = {a:1,b:2,c:3}; var sum = 0; var keys = Object.keys(o); for (var i = 0; i < keys.length; i++) sum += o[keys[i]]; sum" "6"
     // typeof checks
     test "typeof" "typeof 42 + ',' + typeof 'hi' + ',' + typeof true + ',' + typeof undefined + ',' + typeof null + ',' + typeof {}" "number,string,boolean,undefined,object,object"
+    // Short-circuit truthiness checks
+    test "truthiness branches" "var n=0; function bump(x){ n=n*10+x; return x; } var a='' || 'fallback'; var b='x' && 'kept'; var c=0.0 || 'zero'; var d=NaN || 'nan'; var e=!''; var f=!(-1); var g=(-1) || 'bad'; var h=null ?? bump(3); var i=7 ?? bump(4); String(a)+':'+String(b)+':'+String(c)+':'+String(d)+':'+String(e)+':'+String(f)+':'+String(g)+':'+String(h)+':'+String(i)+':'+String(n)" "fallback:kept:zero:nan:true:false:-1:3:7:3"
 
     printfn "  Level 60: %d/%d passed" passed total
     (passed, total)
@@ -4148,6 +4173,60 @@ let runAllTests() =
         (float totalPassed / float totalTests * 100.0)
     printfn "==========================================\n"
 
+let private levelFunctions () =
+    dict [
+        1, testLevel1; 2, testLevel2; 3, testLevel3; 4, testLevel4; 5, testLevel5
+        6, testLevel6; 7, testLevel7; 8, testLevel8; 9, testLevel9; 10, testLevel10
+        11, testLevel11; 12, testLevel12; 13, testLevel13; 14, testLevel14; 15, testLevel15
+        16, testLevel16; 17, testLevel17; 18, testLevel18; 19, testLevel19; 20, testLevel20
+        21, testLevel21; 22, testLevel22; 23, testLevel23; 24, testLevel24; 25, testLevel25
+        26, testLevel26; 27, testLevel27; 28, testLevel28; 29, testLevel29; 30, testLevel30
+        31, testLevel31; 32, testLevel32; 33, testLevel33; 34, testLevel34; 35, testLevel35
+        36, testLevel36; 37, testLevel37; 38, testLevel38; 39, testLevel39; 40, testLevel40
+        41, testLevel41; 42, testLevel42; 43, testLevel43; 44, testLevel44; 45, testLevel45
+        46, testLevel46; 47, testLevel47; 48, testLevel48; 49, testLevel49
+        50, testLevel50; 51, testLevel51; 52, testLevel52; 53, testLevel53
+        54, testLevel54; 55, testLevel55; 56, testLevel56; 57, testLevel57
+        58, testLevel58; 59, testLevel59; 60, testLevel60; 61, testLevel61
+    ]
+
+let private runLevelByNumber level =
+    initDefault()
+    match (levelFunctions()).TryGetValue(level) with
+    | true, fn ->
+        let (passed, total) = fn()
+        printfn "\nLevel %d: %d/%d passed" level passed total
+        if passed = total then 0 else 1
+    | false, _ ->
+        eprintfn "Unknown level: %d" level
+        1
+
+let private runBaselineV4Levels maxLevel =
+    Js.Compile.Compile.useBaselineJIT <- true
+    withEnvVars baselineV4RegressionEnv (fun () ->
+        initDefault()
+        let fns = levelFunctions()
+        let mutable firstFailed = None
+        let mutable totalPassed = 0
+        let mutable totalTests = 0
+        let mutable level = 1
+        while level <= maxLevel && firstFailed.IsNone do
+            match fns.TryGetValue(level) with
+            | true, fn ->
+                let passed, total = fn()
+                totalPassed <- totalPassed + passed
+                totalTests <- totalTests + total
+                if passed <> total then firstFailed <- Some(level, passed, total)
+            | false, _ ->
+                firstFailed <- Some(level, 0, 0)
+            level <- level + 1
+        printfn "\nB4 regression sweep: %d/%d passed" totalPassed totalTests
+        match firstFailed with
+        | Some(level, passed, total) ->
+            eprintfn "First failing B4 level: %d (%d/%d)" level passed total
+            1
+        | None -> 0)
+
 /// Demo: Show how shapes enable fast property access
 let demoShapePerformance() =
     printfn "=== Shape-Based Property Access Demo ==="
@@ -4286,14 +4365,20 @@ let private mainInner (args: string[]) =
 
     let args =
         args
-        |> Array.collect (fun a -> if a = "--baseline-level" then [| "--level"; "--baseline" |] else [| a |])
+        |> Array.collect (fun a ->
+            match a with
+            | "--baseline-level" -> [| "--level"; "--baseline" |]
+            | "--baseline-v4-level" -> [| "--level"; "--baseline-v4" |]
+            | "--baseline-v4-all" -> [| "--baseline-v4-sweep" |]
+            | _ -> [| a |])
 
     // Check for --baseline flag (can be combined with any mode)
-    if args |> Array.exists (fun a -> a = "--baseline") then
+    let baselineV4Mode = args |> Array.exists (fun a -> a = "--baseline-v4")
+    if args |> Array.exists (fun a -> a = "--baseline" || a = "--baseline-v4") then
         Js.Compile.Compile.useBaselineJIT <- true
     let args =
         args
-        |> Array.filter (fun a -> a <> "--baseline")
+        |> Array.filter (fun a -> a <> "--baseline" && a <> "--baseline-v4")
 
     // Check for REPL mode early - skip demos to avoid state issues
     if args.Length > 0 && args.[0] = "--repl" then
@@ -4301,40 +4386,22 @@ let private mainInner (args: string[]) =
         0
     elif args.Length > 1 && args.[0] = "--level" then
         let level = int args.[1]
-        let runLevel () =
-            initDefault()
-            let levelFns = dict [
-                1, testLevel1; 2, testLevel2; 3, testLevel3; 4, testLevel4; 5, testLevel5
-                6, testLevel6; 7, testLevel7; 8, testLevel8; 9, testLevel9; 10, testLevel10
-                11, testLevel11; 12, testLevel12; 13, testLevel13; 14, testLevel14; 15, testLevel15
-                16, testLevel16; 17, testLevel17; 18, testLevel18; 19, testLevel19; 20, testLevel20
-                21, testLevel21; 22, testLevel22; 23, testLevel23; 24, testLevel24; 25, testLevel25
-                26, testLevel26; 27, testLevel27; 28, testLevel28; 29, testLevel29; 30, testLevel30
-                31, testLevel31; 32, testLevel32; 33, testLevel33; 34, testLevel34; 35, testLevel35
-                36, testLevel36; 37, testLevel37; 38, testLevel38; 39, testLevel39; 40, testLevel40
-                41, testLevel41; 42, testLevel42; 43, testLevel43; 44, testLevel44; 45, testLevel45
-                46, testLevel46; 47, testLevel47; 48, testLevel48; 49, testLevel49
-                50, testLevel50; 51, testLevel51; 52, testLevel52; 53, testLevel53
-                54, testLevel54; 55, testLevel55; 56, testLevel56; 57, testLevel57
-                58, testLevel58; 59, testLevel59; 60, testLevel60; 61, testLevel61
-            ]
-            match levelFns.TryGetValue(level) with
-            | true, fn ->
-                let (passed, total) = fn()
-                printfn "\nLevel %d: %d/%d passed" level passed total
-                if passed = total then 0 else 1
-            | false, _ ->
-                eprintfn "Unknown level: %d" level
-                1
-        if Js.Compile.Compile.useBaselineJIT then
+        if baselineV4Mode then
+            withEnvVars baselineV4RegressionEnv (fun () -> runLevelByNumber level)
+        elif Js.Compile.Compile.useBaselineJIT then
             let prevBaselineV3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
             try
-                runLevel ()
+                runLevelByNumber level
             finally
                 System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevBaselineV3)
         else
-            runLevel ()
+            runLevelByNumber level
+    elif args.Length > 0 && args.[0] = "--baseline-v4-sweep" then
+        let maxLevel =
+            if args.Length > 1 then int args.[1]
+            else 61
+        runBaselineV4Levels maxLevel
     elif args.Length > 1 && args.[0] = "--parse" then
         // Parse-only mode for testing (no JIT)
         let filePath = args.[1]

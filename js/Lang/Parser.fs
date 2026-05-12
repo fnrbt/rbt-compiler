@@ -1598,40 +1598,20 @@ and private parseFor state =
             let stmts = ResizeArray<Stmt>()
             desugarDestructRecursive state makeDecl (EVar valueTmp) stmts
             expect state TOf
-            let iterTmp = sprintf "forOfIterTmp%d" n
-            let resultTmp = sprintf "forOfResultTmp%d" n
             let iterable = parseExpr state
             expect state TRParen
             let body = parseStmt state
-            let srcTmp = sprintf "forOfSourceTmp%d" n
             let arrTmp = sprintf "forOfArrayTmp%d" n
             let idxTmp = sprintf "forOfIndexTmp%d" n
-            // Array fast path: copy to separate var
-            let isArrayCheck = ECall(EProperty(EVar "Array", "isArray"), [EVar srcTmp])
-            let arrayLoop =
-                SBlock [
-                    SVar(arrTmp, Some (EVar srcTmp))
-                    SFor(
-                        Some (SVar(idxTmp, Some (ENumber 0.0))),
-                        Some (EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length"))),
-                        Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
-                        SBlock ([
-                            SVar(valueTmp, Some (EIndex(EVar arrTmp, EVar idxTmp)))
-                        ] @ List.ofSeq stmts @ [body]))
-                ]
-            // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
-            let iterLoop =
-                SBlock [
-                    SVar(iterTmp, Some (ECall(EIndex(EVar srcTmp, EProperty(EVar "Symbol", "iterator")), [])))
-                    SWhile(EBool true, SBlock ([
-                        SVar(resultTmp, Some (ECall(EProperty(EVar iterTmp, "next"), [])))
-                        SIf(EProperty(EVar resultTmp, "done"), SBreak None, None)
-                        SVar(valueTmp, Some (EProperty(EVar resultTmp, "value")))
-                    ] @ List.ofSeq stmts @ [body]))
-                ]
             SBlock [
-                SVar(srcTmp, Some iterable)
-                SIf(isArrayCheck, arrayLoop, Some iterLoop)
+                SVar(arrTmp, Some (ECall(EVar "forOfIter", [iterable])))
+                SFor(
+                    Some (SVar(idxTmp, Some (ENumber 0.0))),
+                    Some (EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length"))),
+                    Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
+                    SBlock ([
+                        SVar(valueTmp, Some (EIndex(EVar arrTmp, EVar idxTmp)))
+                    ] @ List.ofSeq stmts @ [body]))
             ]
         | _ ->
         match tryConsumeIdent state with
@@ -1652,23 +1632,7 @@ and private parseFor state =
                 let body = parseStmt state
                 SForIn(varDecl, obj, body)
             | TOf ->
-                // for-of: for (var/let/const x of iterable) body
-                // Desugar with array fast-path and iterator fallback:
-                //   { var forOfSourceTmp = iterable;
-                //     if (Array.isArray(forOfSourceTmp)) {
-                //       var forOfArrayTmp = forOfSourceTmp;
-                //       for (var forOfIndexTmp = 0; forOfIndexTmp < forOfArrayTmp.length; forOfIndexTmp++) {
-                //         var x = forOfArrayTmp[forOfIndexTmp]; body; } }
-                //     else {
-                //       while (true) { var forOfResultTmp = forOfSourceTmp.next();
-                //                      if (forOfResultTmp.done) break; var x = forOfResultTmp.value; body; } } }
                 advance state |> ignore
-                forOfTmpCounter <- forOfTmpCounter + 1
-                let n = forOfTmpCounter
-                let srcTmp = sprintf "forOfSourceTmp%d" n
-                let arrTmp = sprintf "forOfArrayTmp%d" n
-                let idxTmp = sprintf "forOfIndexTmp%d" n
-                let resultTmp = sprintf "forOfResultTmp%d" n
                 let iterable = parseExpr state
                 expect state TRParen
                 let body = parseStmt state
@@ -1678,44 +1642,7 @@ and private parseFor state =
                     | TLet -> ForLet name
                     | TConst -> ForConst name
                     | _ -> failwith "unreachable"
-                let declToSVar vd expr =
-                    match vd with
-                    | ForVar nm -> SVar(nm, Some expr)
-                    | ForLet nm -> SLet(nm, Some expr)
-                    | ForConst nm -> SConst(nm, expr)
-                    | ForExisting nm -> SExpr(EAssign(EVar nm, expr))
-                // Array fast path: copy to separate var to avoid codegen conflicts
-                // Use SFor so that `continue` still executes the increment
-                let isArrayCheck = ECall(EProperty(EVar "Array", "isArray"), [EVar srcTmp])
-                let arrayLoop =
-                    SBlock [
-                        SVar(arrTmp, Some (EVar srcTmp))
-                        SFor(
-                            Some (SVar(idxTmp, Some (ENumber 0.0))),
-                            Some (EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length"))),
-                            Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
-                            SBlock [
-                                declToSVar varDeclOf (EIndex(EVar arrTmp, EVar idxTmp))
-                                body
-                            ])
-                    ]
-                // Iterator protocol path: call [Symbol.iterator]() to get iterator, then .next()
-                let iterTmp = sprintf "forOfIterTmp%d" n
-                let iterLoop =
-                    SBlock [
-                        // Get the iterator by calling src[Symbol.iterator]()
-                        SVar(iterTmp, Some (ECall(EIndex(EVar srcTmp, EProperty(EVar "Symbol", "iterator")), [])))
-                        SWhile(EBool true, SBlock [
-                            SVar(resultTmp, Some (ECall(EProperty(EVar iterTmp, "next"), [])))
-                            SIf(EProperty(EVar resultTmp, "done"), SBreak None, None)
-                            declToSVar varDeclOf (EProperty(EVar resultTmp, "value"))
-                            body
-                        ])
-                    ]
-                SBlock [
-                    SVar(srcTmp, Some iterable)
-                    SIf(isArrayCheck, arrayLoop, Some iterLoop)
-                ]
+                SForOf(varDeclOf, iterable, body)
             | _ ->
                 // Regular for: for (var x = ...; ...; ...) or multi-var for (var i=0, j=10; ...)
                 let makeDecl n initE =

@@ -4,7 +4,7 @@ open Js.Compile.BaselineV3OsrTypes
 
 let awaitSafepointDescriptorsForPoint (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo) =
     Js.Compile.BaselineJIT3.getOsrPointsSnapshot()
-    |> List.filter (fun p -> p.FunctionName = pointInfo.FunctionName && p.Kind = Js.Compile.BaselineJIT3.AwaitPoint)
+    |> List.filter (fun p -> p.FunctionName = pointInfo.FunctionName && p.Kind = Js.Compile.BaselineOsr.AwaitPoint)
     |> List.sortBy (fun p -> p.Id)
     |> List.choose (fun p ->
         match p.CanonicalPending, p.CanonicalResume with

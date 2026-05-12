@@ -50,7 +50,7 @@ type JsTabContext(heapSize: int) =
     member _.Activate() =
         Js.Runtime.Heap.globalHeap <- Some heap
         Js.Runtime.Context.contextPtr <- heap.ContextBase
-        Js.Value.Tagged.initHeapBase(heap.FromSpaceBase())
+        Js.Value.Tagged.initHeapBase heap.HeapBase
         Js.Object.Shape.registry <- shapeRegistry
         Js.Compile.Compile.setShapeTable shapeTableBase shapeCapacity
         Js.Compile.Compile.setPropNameStringCache propNameStringCache
@@ -83,7 +83,7 @@ type JsTabContext(heapSize: int) =
     member this.Initialize(jit: Js.Asm.Jit.JitCompiler) =
         this.Activate()
         Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
-        Js.Runtime.Gc.initGcFields (heap.FromSpaceBase()) heap.SpaceSize
+        Js.Runtime.Gc.initGcFields heap.HeapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
         Js.Runtime.Context.initConsoleOutput()
         Js.Runtime.NetRuntime.initGlobalThis() |> ignore
         Js.Runtime.ObjectDef.bootstrapCoreRuntime jit

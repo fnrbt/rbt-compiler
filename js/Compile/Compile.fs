@@ -50,12 +50,18 @@ let private baselineLegacyAvailable () =
 let private baselineV3Enabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
 
+let private baselineV4Enabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
+
 let private baselineV3BuiltinAccessEnabled () =
     let explicit = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS")
     explicit = "1" || (baselineV3Enabled() && explicit <> "0")
 
 let private baselineV3GeneralEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_GENERAL") = "1"
+
+let private baselineCompilerEnabled () =
+    baselineV3Enabled() || baselineV4Enabled()
 
 let private b3CompileTimerMs () =
     match System.Environment.GetEnvironmentVariable("JS_B3_COMPILE_TIMER_MS") with
@@ -317,7 +323,8 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
                             let v = heap.AllocPermanentStringValue(kv.Key).Bits
                             propNameStringCache.[kv.Key] <- v
                             v
-                    (nameHash, kv.Value, nameStr))
+                    let nameSymbol = Js.Runtime.NameSymbols.internName kv.Key
+                    (nameHash, kv.Value, nameStr, nameSymbol))
                 |> Seq.toList
             let flags = (if shape.HasProto then 1 else 0) ||| (if shape.IsProxy then 2 else 0)
             let propCount = List.length propsWithHash
@@ -343,10 +350,12 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
                         let ovAddr = nativeint (shapeTableBase + int64 overflowIdx * int64 ShapeDescriptorSize)
                         overflowIdx <- overflowIdx + 1
                         // Write link descriptor in slot 30 of current block
-                        let linkDescAddr = curBlockAddr + 16n + nativeint (MaxPropsPerBlock * 16)
+                        let descSize = Marshal.SizeOf<PropDescriptor>()
+                        let linkDescAddr = curBlockAddr + nativeint (Marshal.SizeOf<ShapeHeader>()) + nativeint (MaxPropsPerBlock * descSize)
                         Marshal.WriteInt64(linkDescAddr, int64 ovAddr)          // NameHash = next block ptr
                         Marshal.WriteInt32(linkDescAddr + 8n, 0xFFFF)           // SlotIndex = link sentinel
                         Marshal.WriteInt32(linkDescAddr + 12n, 0)               // NameStr = unused
+                        Marshal.WriteInt32(linkDescAddr + 16n, 0)               // NameSymbol = unused
                         // Zero overflow block header
                         Marshal.WriteInt32(ovAddr, 0)
                         Marshal.WriteInt32(ovAddr + 4n, 0)
@@ -354,11 +363,13 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
                         Marshal.WriteInt32(ovAddr + 12n, 0)
                         curBlockAddr <- ovAddr
                         slotInBlock <- 0
-                    let (nameHash, slotIndex, nameStr) = propsWithHash.[i]
-                    let descAddr = curBlockAddr + 16n + nativeint (slotInBlock * 16)
+                    let (nameHash, slotIndex, nameStr, nameSymbol) = propsWithHash.[i]
+                    let descSize = Marshal.SizeOf<PropDescriptor>()
+                    let descAddr = curBlockAddr + nativeint (Marshal.SizeOf<ShapeHeader>()) + nativeint (slotInBlock * descSize)
                     Marshal.WriteInt64(descAddr, nameHash)
                     Marshal.WriteInt32(descAddr + 8n, slotIndex)  // SlotIndex in low 16 bits, flags=0 in upper
                     Marshal.WriteInt32(descAddr + 12n, nameStr)
+                    Marshal.WriteInt32(descAddr + 16n, nameSymbol)
                     slotInBlock <- slotInBlock + 1
     // Patch ProtoCtorShape: make 'constructor' property non-enumerable
     // (writable=1, enumerable=0, configurable=1 → flags=5, raw=5|0x80=0x85)
@@ -4716,29 +4727,20 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
     else
         None
 
-/// Baseline-v3 deliberately does not own async/generator lowering yet.
-///
-/// Async/await and generators require resumable activations: await suspension,
-/// generator yield state, promise continuation wiring, and eventually OSR/deopt
-/// metadata for suspended frames. The existing HL/CPS pipeline already models
-/// those control-flow splits naturally, while b-v3 is an AST-direct baseline
-/// intended for straight-line/common JS execution with native runtime helpers.
-///
-/// Therefore any script containing these features is routed to the CPS path
-/// before b-v3 code generation. This is a feature-level bailout, not a name- or
-/// source-pattern special case.
+/// Baseline owns the outer async path and only transfers to CPS/OSR at real
+/// suspension points. Generators still require a full resumable state machine
+/// here and remain CPS-only until baseline has equivalent yield machinery.
 let private baselineV3AwaitOsrScaffoldEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") <> "0"
 
 let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
-    let allowAwaitOsrScaffold = baselineV3AwaitOsrScaffoldEnabled()
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
         match expr with
         | Js.Lang.Ast.EYield _
         | Js.Lang.Ast.EYieldStar _
         | Js.Lang.Ast.EGeneratorFunction _ -> true
-        | Js.Lang.Ast.EAwait _
-        | Js.Lang.Ast.EAsyncFunction _ -> not allowAwaitOsrScaffold
+        | Js.Lang.Ast.EAsyncFunction(_, _, body) ->
+            List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.EBinary(_, a, b)
         | Js.Lang.Ast.EAssign(a, b)
         | Js.Lang.Ast.ECompoundAssign(_, a, b)
@@ -4773,7 +4775,8 @@ let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
     and stmtHasCpsOnlyFeature (stmt: Js.Lang.Ast.Stmt) =
         match stmt with
         | Js.Lang.Ast.SGeneratorFunction _ -> true
-        | Js.Lang.Ast.SAsyncFunction _ -> not allowAwaitOsrScaffold
+        | Js.Lang.Ast.SAsyncFunction(_, _, body) ->
+            List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.SExpr e -> exprHasCpsOnlyFeature e
         | Js.Lang.Ast.SVar(_, init)
         | Js.Lang.Ast.SLet(_, init) ->
@@ -4817,6 +4820,91 @@ let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
             | _ -> false
         | _ -> false
     List.exists stmtHasCpsOnlyFeature program
+
+let private programContainsAwaitOrAsync (program: Js.Lang.Ast.Program) =
+    let rec exprHasAwaitOrAsync (expr: Js.Lang.Ast.Expr) =
+        match expr with
+        | Js.Lang.Ast.EAwait _
+        | Js.Lang.Ast.EAsyncFunction _ -> true
+        | Js.Lang.Ast.EBinary(_, a, b)
+        | Js.Lang.Ast.EAssign(a, b)
+        | Js.Lang.Ast.ECompoundAssign(_, a, b)
+        | Js.Lang.Ast.EIndex(a, b) ->
+            exprHasAwaitOrAsync a || exprHasAwaitOrAsync b
+        | Js.Lang.Ast.EUnary(_, e)
+        | Js.Lang.Ast.ESpread e
+        | Js.Lang.Ast.EProperty(e, _) ->
+            exprHasAwaitOrAsync e
+        | Js.Lang.Ast.ECall(fn, args)
+        | Js.Lang.Ast.ENew(fn, args) ->
+            exprHasAwaitOrAsync fn || List.exists exprHasAwaitOrAsync args
+        | Js.Lang.Ast.EObject props ->
+            props |> List.exists (fun (key, value) ->
+                let keyHasAwait =
+                    match key with
+                    | Js.Lang.Ast.PropExpr e -> exprHasAwaitOrAsync e
+                    | _ -> false
+                keyHasAwait || exprHasAwaitOrAsync value)
+        | Js.Lang.Ast.EArray items
+        | Js.Lang.Ast.EComma items ->
+            List.exists exprHasAwaitOrAsync items
+        | Js.Lang.Ast.ETernary(c, t, f) ->
+            exprHasAwaitOrAsync c || exprHasAwaitOrAsync t || exprHasAwaitOrAsync f
+        | Js.Lang.Ast.EFunction(_, _, body)
+        | Js.Lang.Ast.EGeneratorFunction(_, _, body)
+        | Js.Lang.Ast.EArrowFunction(_, body) ->
+            List.exists stmtHasAwaitOrAsync body
+        | Js.Lang.Ast.ETemplateLiteral(_, exprs)
+        | Js.Lang.Ast.EBuiltinCall(_, exprs) ->
+            List.exists exprHasAwaitOrAsync exprs
+        | _ -> false
+    and stmtHasAwaitOrAsync (stmt: Js.Lang.Ast.Stmt) =
+        match stmt with
+        | Js.Lang.Ast.SAsyncFunction _ -> true
+        | Js.Lang.Ast.SExpr e -> exprHasAwaitOrAsync e
+        | Js.Lang.Ast.SVar(_, init)
+        | Js.Lang.Ast.SLet(_, init) ->
+            init |> Option.exists exprHasAwaitOrAsync
+        | Js.Lang.Ast.SConst(_, e)
+        | Js.Lang.Ast.SThrow e
+        | Js.Lang.Ast.SExportDefault e -> exprHasAwaitOrAsync e
+        | Js.Lang.Ast.SBlock stmts
+        | Js.Lang.Ast.SSeq stmts -> List.exists stmtHasAwaitOrAsync stmts
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            exprHasAwaitOrAsync cond
+            || stmtHasAwaitOrAsync thn
+            || (els |> Option.exists stmtHasAwaitOrAsync)
+        | Js.Lang.Ast.SWhile(cond, body)
+        | Js.Lang.Ast.SDoWhile(body, cond) ->
+            exprHasAwaitOrAsync cond || stmtHasAwaitOrAsync body
+        | Js.Lang.Ast.SFor(init, cond, incr, body) ->
+            (init |> Option.exists stmtHasAwaitOrAsync)
+            || (cond |> Option.exists exprHasAwaitOrAsync)
+            || (incr |> Option.exists exprHasAwaitOrAsync)
+            || stmtHasAwaitOrAsync body
+        | Js.Lang.Ast.SForIn(_, obj, body)
+        | Js.Lang.Ast.SForOf(_, obj, body) ->
+            exprHasAwaitOrAsync obj || stmtHasAwaitOrAsync body
+        | Js.Lang.Ast.SFunction(_, _, body)
+        | Js.Lang.Ast.SGeneratorFunction(_, _, body) ->
+            List.exists stmtHasAwaitOrAsync body
+        | Js.Lang.Ast.STry(body, _, handler, cleanup) ->
+            List.exists stmtHasAwaitOrAsync body
+            || List.exists stmtHasAwaitOrAsync handler
+            || (cleanup |> Option.exists (List.exists stmtHasAwaitOrAsync))
+        | Js.Lang.Ast.SSwitch(e, cases) ->
+            exprHasAwaitOrAsync e
+            || (cases |> List.exists (fun c ->
+                (c.Test |> Option.exists exprHasAwaitOrAsync)
+                || List.exists stmtHasAwaitOrAsync c.Body))
+        | Js.Lang.Ast.SWith(e, body) ->
+            exprHasAwaitOrAsync e || List.exists stmtHasAwaitOrAsync body
+        | Js.Lang.Ast.SExport clause ->
+            match clause with
+            | Js.Lang.Ast.ExportDecl stmt -> stmtHasAwaitOrAsync stmt
+            | _ -> false
+        | _ -> false
+    List.exists stmtHasAwaitOrAsync program
 
 let private programContainsTryNew (program: Js.Lang.Ast.Program) =
     let rec exprContainsNew = function
@@ -6396,43 +6484,278 @@ let private compileBaselineAstDirect
     eprintfn "[compile-baseline-v3] total=%dms code=%d bytes base=0x%X" sw.ElapsedMilliseconds result.Code.Length addr
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
-let private threadedJsIrEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_THREADED_JSIR") = "1"
+let private baselineV4JsIrEnabled () =
+    baselineV4Enabled()
 
-let private compileBaselineThreadedJsIr
+let private baselineV4ProfileEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE") = "1"
+
+let private compileTicksToUs ticks =
+    ticks * 1000000L / System.Diagnostics.Stopwatch.Frequency
+
+let private measureCompileTicks enabled (work: unit -> 'T) =
+    if enabled then
+        let start = System.Diagnostics.Stopwatch.GetTimestamp()
+        let result = work()
+        result, System.Diagnostics.Stopwatch.GetTimestamp() - start
+    else
+        work(), 0L
+
+let private measureCompileUnitTicks enabled (work: unit -> unit) =
+    if enabled then
+        let start = System.Diagnostics.Stopwatch.GetTimestamp()
+        work()
+        System.Diagnostics.Stopwatch.GetTimestamp() - start
+    else
+        work()
+        0L
+
+type private BaselineV4TierUpAstFunction = {
+    Name: string
+    NameOpt: string option
+    Parameters: string list
+    Body: Js.Lang.Ast.Stmt list
+    FunctionKind: Js.Compile.BaselineJIT3.TierUpFunctionKind
+}
+
+let private cleanBaselineV4TierUpParameter (name: string) =
+    if name.StartsWith("...", StringComparison.Ordinal) then name.Substring(3) else name
+
+let private collectBaselineV4TierUpFunctions (program: Js.Lang.Ast.Program) =
+    let functions = System.Collections.Generic.Queue<BaselineV4TierUpAstFunction>()
+    let enqueue nameOpt parameters body functionKind =
+        let name =
+            match nameOpt with
+            | Some name when not (String.IsNullOrWhiteSpace name) -> name
+            | _ -> ""
+        functions.Enqueue {
+            Name = name
+            NameOpt = nameOpt
+            Parameters = parameters |> List.map cleanBaselineV4TierUpParameter
+            Body = body
+            FunctionKind = functionKind
+        }
+    let rec visitExpr expr =
+        match expr with
+        | Js.Lang.Ast.EFunction(nameOpt, parameters, body) ->
+            enqueue nameOpt parameters body Js.Compile.BaselineJIT3.OrdinaryFunction
+            visitStmtList body
+        | Js.Lang.Ast.EArrowFunction(parameters, body) ->
+            enqueue None parameters body Js.Compile.BaselineJIT3.ArrowFunction
+            visitStmtList body
+        | Js.Lang.Ast.EAsyncFunction(nameOpt, parameters, body) ->
+            enqueue nameOpt parameters body Js.Compile.BaselineJIT3.AsyncFunction
+            visitStmtList body
+        | Js.Lang.Ast.EGeneratorFunction(nameOpt, parameters, body) ->
+            enqueue nameOpt parameters body Js.Compile.BaselineJIT3.GeneratorFunction
+            visitStmtList body
+        | Js.Lang.Ast.EBinary(_, a, b)
+        | Js.Lang.Ast.ECompoundAssign(_, a, b)
+        | Js.Lang.Ast.EAssign(a, b)
+        | Js.Lang.Ast.EIndex(a, b) ->
+            visitExpr a
+            visitExpr b
+        | Js.Lang.Ast.EUnary(_, inner)
+        | Js.Lang.Ast.EProperty(inner, _)
+        | Js.Lang.Ast.EAwait inner
+        | Js.Lang.Ast.EYield inner
+        | Js.Lang.Ast.EYieldStar inner
+        | Js.Lang.Ast.ESpread inner ->
+            visitExpr inner
+        | Js.Lang.Ast.ECall(fn, args)
+        | Js.Lang.Ast.ENew(fn, args) ->
+            visitExpr fn
+            args |> List.iter visitExpr
+        | Js.Lang.Ast.EObject props ->
+            props |> List.iter (fun (key, value) ->
+                match key with
+                | Js.Lang.Ast.PropExpr keyExpr -> visitExpr keyExpr
+                | _ -> ()
+                visitExpr value)
+        | Js.Lang.Ast.EArray items
+        | Js.Lang.Ast.EComma items ->
+            items |> List.iter visitExpr
+        | Js.Lang.Ast.ETernary(cond, thn, els) ->
+            visitExpr cond
+            visitExpr thn
+            visitExpr els
+        | Js.Lang.Ast.ETemplateLiteral(_, exprs) ->
+            exprs |> List.iter visitExpr
+        | Js.Lang.Ast.EBuiltinCall(_, args) ->
+            args |> List.iter visitExpr
+        | Js.Lang.Ast.ENumber _
+        | Js.Lang.Ast.EString _
+        | Js.Lang.Ast.EBool _
+        | Js.Lang.Ast.ENull
+        | Js.Lang.Ast.EUndefined
+        | Js.Lang.Ast.EThis
+        | Js.Lang.Ast.EVar _
+        | Js.Lang.Ast.ERegex _
+        | Js.Lang.Ast.EPrivateSymbol _ -> ()
+    and visitStmt stmt =
+        match stmt with
+        | Js.Lang.Ast.SFunction(name, parameters, body) ->
+            enqueue (Some name) parameters body Js.Compile.BaselineJIT3.OrdinaryFunction
+            visitStmtList body
+        | Js.Lang.Ast.SAsyncFunction(name, parameters, body) ->
+            enqueue (Some name) parameters body Js.Compile.BaselineJIT3.AsyncFunction
+            visitStmtList body
+        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) ->
+            enqueue (Some name) parameters body Js.Compile.BaselineJIT3.GeneratorFunction
+            visitStmtList body
+        | Js.Lang.Ast.SVar(_, init)
+        | Js.Lang.Ast.SLet(_, init) -> init |> Option.iter visitExpr
+        | Js.Lang.Ast.SConst(_, init)
+        | Js.Lang.Ast.SExpr init
+        | Js.Lang.Ast.SThrow init
+        | Js.Lang.Ast.SExportDefault init -> visitExpr init
+        | Js.Lang.Ast.SBlock body
+        | Js.Lang.Ast.SSeq body -> visitStmtList body
+        | Js.Lang.Ast.SWith(expr, body) ->
+            visitExpr expr
+            visitStmtList body
+        | Js.Lang.Ast.SIf(cond, thn, els) ->
+            visitExpr cond
+            visitStmt thn
+            els |> Option.iter visitStmt
+        | Js.Lang.Ast.SWhile(cond, body)
+        | Js.Lang.Ast.SDoWhile(body, cond) ->
+            visitExpr cond
+            visitStmt body
+        | Js.Lang.Ast.SFor(init, cond, step, body) ->
+            init |> Option.iter visitStmt
+            cond |> Option.iter visitExpr
+            step |> Option.iter visitExpr
+            visitStmt body
+        | Js.Lang.Ast.SForIn(_, obj, body)
+        | Js.Lang.Ast.SForOf(_, obj, body) ->
+            visitExpr obj
+            visitStmt body
+        | Js.Lang.Ast.SReturn value -> value |> Option.iter visitExpr
+        | Js.Lang.Ast.SLabel(_, body) -> visitStmt body
+        | Js.Lang.Ast.STry(body, _, catchBody, finallyBody) ->
+            visitStmtList body
+            visitStmtList catchBody
+            finallyBody |> Option.iter visitStmtList
+        | Js.Lang.Ast.SSwitch(expr, cases) ->
+            visitExpr expr
+            cases |> List.iter (fun c ->
+                c.Test |> Option.iter visitExpr
+                visitStmtList c.Body)
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> visitStmt decl
+        | Js.Lang.Ast.SBreak _
+        | Js.Lang.Ast.SContinue _
+        | Js.Lang.Ast.SEmpty
+        | Js.Lang.Ast.SImport _
+        | Js.Lang.Ast.SExport _
+        | Js.Lang.Ast.SPrivateSymbolDecl _ -> ()
+    and visitStmtList stmts =
+        stmts |> List.iter visitStmt
+    visitStmtList program
+    functions
+
+let private compileBaselineV4
     (jit: JitCompiler)
     (compileShapes: Js.Object.Shape.ShapeRegistry)
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
-    withB3CompileTimer "baseline-v3.threaded-jsir" (fun () ->
+    withB3CompileTimer "baseline-v4.script" (fun () ->
+        let profileEnabled = baselineV4ProfileEnabled()
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        syncShapeTable compileShapes
-        resetCompileWithFunctionsState ()
-        lazyCompilations <- lazyCompilations + 1
-        initTierUp jit
-        lazyJit <- Some jit
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram program
-        let jsirNodes = Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body
+        let initTicks =
+            measureCompileUnitTicks profileEnabled (fun () ->
+                resetCompileWithFunctionsState ()
+                lazyCompilations <- lazyCompilations + 1
+                initTierUp jit
+                lazyJit <- Some jit)
+        let hasAwaitOrAsync, awaitScanTicks =
+            measureCompileTicks profileEnabled (fun () -> programContainsAwaitOrAsync program)
+        let osrSeedTicks =
+            measureCompileUnitTicks profileEnabled (fun () ->
+                if hasAwaitOrAsync then
+                    Js.Compile.BaselineOsr.seedJsIrFrameSafepoints program
+                else
+                    Js.Compile.BaselineOsr.clearJsIrFrameSafepoints())
+        let tierUpFunctions, tierCollectTicks =
+            measureCompileTicks profileEnabled (fun () -> collectBaselineV4TierUpFunctions program)
+        let jsir, jsirTicks =
+            measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
+        let jsirNodes, nodeCountTicks =
+            measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
         let lowerMs = sw.ElapsedMilliseconds
-        let result = Js.Compile.BaselineThreadedJsIR.compileProgram jit jsir
+        let registerTierUpInfo funcIdx (fn: Js.Compile.JsIR.FuncDef) hasClosure =
+            if tierUpFunctions.Count > 0 then
+                let astFn = tierUpFunctions.Dequeue()
+                let tierName =
+                    match astFn.NameOpt, fn.Name with
+                    | Some name, _ when not (String.IsNullOrWhiteSpace name) -> name
+                    | _, Some name when not (String.IsNullOrWhiteSpace name) -> name
+                    | _ -> sprintf "__blv4_ft_%d" funcIdx
+                Js.Compile.BaselineJIT3.registerExternalTierUpFunctionInfo funcIdx {
+                    Name = tierName
+                    NameOpt = if astFn.NameOpt.IsSome then astFn.NameOpt else fn.Name
+                    Parameters = astFn.Parameters
+                    Body = astFn.Body
+                    FunctionKind = astFn.FunctionKind
+                    HasClosure = hasClosure
+                }
+        let result, b4CompileTicks =
+            measureCompileTicks profileEnabled (fun () ->
+                Js.Compile.BaselineV4.compileProgramWithTierUpRegistration jit (Some registerTierUpInfo) (Some compileShapes) jsir)
+        let syncShapeTicks =
+            measureCompileUnitTicks profileEnabled (fun () ->
+                syncShapeTable compileShapes)
+        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" && result.UnsupportedCount > 0 then
+            failwithf "baseline-v4 emitted %d unsupported node(s)" result.UnsupportedCount
         let emitMs = sw.ElapsedMilliseconds - lowerMs
-        let addr =
-            match result.AddrPatches with
-            | [] -> jit.WriteCode(result.Code)
-            | patches -> jit.WriteCodeWithPatches(result.Code, patches)
-        registerCodeBlock (int64 addr) result.Code.Length Map.empty
+        let addr, writeTicks =
+            measureCompileTicks profileEnabled (fun () ->
+                match result.AddrPatches with
+                | [] -> jit.WriteCode(result.Code)
+                | patches -> jit.WriteCodeWithPatches(result.Code, patches))
+        let registerTicks =
+            measureCompileUnitTicks profileEnabled (fun () ->
+                registerCodeBlock (int64 addr) result.Code.Length Map.empty)
         let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
+        let totalMs = sw.ElapsedMilliseconds
         eprintfn
-            "[compile-threaded-jsir] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d base=0x%X"
+            "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d base=0x%X"
             lowerMs
             emitMs
-            sw.ElapsedMilliseconds
+            totalMs
             result.Code.Length
             jsirNodes
             bytesPerNode
             result.WordCount
             result.UnsupportedCount
             addr
+        if profileEnabled then
+            let p = result.Profile
+            eprintfn
+                "[compile-baseline-v4-profile] syncShapes=%dus init=%dus awaitScan=%dus osrSeed=%dus tierCollect=%dus astToJsir=%dus nodeCount=%dus b4Total=%dus b4Analyze=%dus b4StackSlots=%dus b4Init=%dus b4Hoist=%dus b4Body=%dus b4Finish=%dus jitWrite=%dus register=%dus rootCode=%d nestedFns=%d nestedCode=%d nestedWrite=%dus totalCode=%d"
+                (compileTicksToUs syncShapeTicks)
+                (compileTicksToUs initTicks)
+                (compileTicksToUs awaitScanTicks)
+                (compileTicksToUs osrSeedTicks)
+                (compileTicksToUs tierCollectTicks)
+                (compileTicksToUs jsirTicks)
+                (compileTicksToUs nodeCountTicks)
+                (compileTicksToUs b4CompileTicks)
+                p.AnalyzeUs
+                p.StackSlotsUs
+                p.InitUs
+                p.HoistUs
+                p.BodyUs
+                p.FinishUs
+                (compileTicksToUs writeTicks)
+                (compileTicksToUs registerTicks)
+                result.Code.Length
+                p.NestedFunctionCount
+                p.NestedFunctionBytes
+                p.NestedFunctionWriteUs
+                (result.Code.Length + p.NestedFunctionBytes)
+            for line in p.NodeProfileLines do
+                eprintfn "%s" line
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr))
 
 let private compileBaselineAstDirectOrCps
@@ -6443,8 +6766,11 @@ let private compileBaselineAstDirectOrCps
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
     try
-        if threadedJsIrEnabled () && entryKind = Js.Compile.BaselineJIT3.Script then
-            compileBaselineThreadedJsIr jit compileShapes program
+        if programContainsCpsOnlyFeatures program then
+            eprintfn "[baseline-v3] bailout=cps-only async/generator"
+            compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
+        elif baselineV4JsIrEnabled () && entryKind = Js.Compile.BaselineJIT3.Script then
+            compileBaselineV4 jit compileShapes program
         else
             compileBaselineAstDirect jit compileShapes entryKind program
     with
@@ -6457,7 +6783,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
         activeLazyJit <- Some jit
         let compileShapes = createCompileShapeRegistry ()
         let ast = parse source
-        if useBaselineJIT && baselineV3Enabled() then
+        if useBaselineJIT && baselineCompilerEnabled() then
             let baselineAst =
                 ast
                 |> desugarSimpleGeneratorsForBaselineV3
@@ -6486,8 +6812,8 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
                         useBaselineJIT <- savedBaseline
                 else
                     compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
-    if useBaselineJIT && baselineV3Enabled() then
-        withB3CompileTimer (sprintf "baseline-v3.source len=%d" source.Length) compile
+    if useBaselineJIT && baselineCompilerEnabled() then
+        withB3CompileTimer (sprintf "%s.source len=%d" (if baselineV4Enabled() then "baseline-v4" else "baseline-v3") source.Length) compile
     else
         compile ()
 
@@ -6676,21 +7002,31 @@ let private compileBaselineV3OsrContinuation (awaitOutcome: BaselineV3OsrAwaitOu
     | _ ->
         match tierUpJit, tierUpCompileMiniModule, Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo ftIdx, Js.Compile.BaselineJIT3.tryGetOsrPointInfo osrPointId with
         | Some jit, Some _, Some fnInfo, Some pointInfo ->
-            match tryCompileRealBaselineV3AwaitContinuation jit awaitOutcome fnInfo pointInfo with
-            | Some realPlan ->
-                osrContinuationCache.[key] <- realPlan
-                if Js.Compile.BaselineV3OsrRuntime.traceEnabled() && realPlan.Address <> 0L then
-                    let captureSummary =
-                        (realPlan.CaptureAtoms, realPlan.CaptureLabels)
-                        ||> List.map2 (fun atom label -> sprintf "%s/%s" label (formatOsrCaptureAtom atom))
-                        |> String.concat ","
-                    eprintfn "[blv3-osr-real-compile] ft=%d point=%d fn=%s wrapper=0x%X inner=0x%X captures=[%s]"
-                        ftIdx osrPointId fnInfo.Name realPlan.Address (uint64 (defaultArg realPlan.InnerContinuationAddress 0L)) captureSummary
-                realPlan
-            | None ->
+            let metadataMatches =
+                fnInfo.Name = pointInfo.FunctionName
+                || fnInfo.NameOpt = Some pointInfo.FunctionName
+                || (fnInfo.Name = "<script>" && pointInfo.FunctionName = "<script>")
+            if not metadataMatches then
                 if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                    eprintfn "[blv3-osr-real-compile] missing AwaitResume metadata ft=%d point=%d fn=%s" ftIdx osrPointId fnInfo.Name
+                    eprintfn "[blv3-osr-compile] metadata mismatch ft=%d point=%d fn=%s pointFn=%s"
+                        ftIdx osrPointId fnInfo.Name pointInfo.FunctionName
                 cacheEmptyContinuation ()
+            else
+                match tryCompileRealBaselineV3AwaitContinuation jit awaitOutcome fnInfo pointInfo with
+                | Some realPlan ->
+                    osrContinuationCache.[key] <- realPlan
+                    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() && realPlan.Address <> 0L then
+                        let captureSummary =
+                            (realPlan.CaptureAtoms, realPlan.CaptureLabels)
+                            ||> List.map2 (fun atom label -> sprintf "%s/%s" label (formatOsrCaptureAtom atom))
+                            |> String.concat ","
+                        eprintfn "[blv3-osr-real-compile] ft=%d point=%d fn=%s wrapper=0x%X inner=0x%X captures=[%s]"
+                            ftIdx osrPointId fnInfo.Name realPlan.Address (uint64 (defaultArg realPlan.InnerContinuationAddress 0L)) captureSummary
+                    realPlan
+                | None ->
+                    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
+                        eprintfn "[blv3-osr-real-compile] missing AwaitResume metadata ft=%d point=%d fn=%s" ftIdx osrPointId fnInfo.Name
+                    cacheEmptyContinuation ()
         | _ ->
             if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
                 eprintfn "[blv3-osr-compile] missing metadata ft=%d point=%d" ftIdx osrPointId
@@ -7353,9 +7689,21 @@ let initTypeErrorThrow (jit: JitCompiler) =
     eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_COMPILE_SOURCE") = "1" then
+        let preview =
+            if source.Length <= 180 then source
+            else source.Substring(0, 180) + "..."
+        eprintfn "[compile-source] len=%d baselineV3=%s baselineV4=%s baselineGeneral=%s preview=%s"
+            source.Length
+            (string (baselineV3Enabled()))
+            (string (baselineV4Enabled()))
+            (string (baselineV3GeneralEnabled()))
+            (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
     let prev = useBaselineJIT
     useBaselineJIT <-
-        if baselineV3Enabled() then
+        if baselineV4Enabled() then
+            true
+        elif baselineV3Enabled() then
             prev || baselineV3GeneralEnabled()
         else
             not (directOptimizingEntryEnabled ())
@@ -9443,6 +9791,11 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.push Reg.R15)
+    let allocPtrDisp = allocPtrOff - ctxSize
+    // Accessor trampolines can be reached from QuoteLang builtins after a
+    // semispace flip. Treat context AllocPtr as authoritative; caller R12 may
+    // still carry the old from-space base.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
     // Save RSP for restoration
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
@@ -9580,9 +9933,10 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 16)
 
-    // Sync R12 (allocPtr) to context so callers see updated value
-    let allocPtrDisp2 = allocPtrOff - ctxSize
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp2 Reg.R12)
+    // The accessor callee may have published a newer allocPtr while this
+    // trampoline's callee-saved R12 was restored on return. Treat context as
+    // authoritative so we do not write a stale semispace pointer back.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
     // Return undefined (3L)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
@@ -9620,6 +9974,11 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.push Reg.R15)
+    let allocPtrDisp = allocPtrOff - ctxSize
+    // Accessor trampolines can be reached from QuoteLang builtins after a
+    // semispace flip. Treat context AllocPtr as authoritative; caller R12 may
+    // still carry the old from-space base.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
 
     // Check ProxyTarget: if non-zero, this is a proxy GET
@@ -9768,12 +10127,14 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(movMemDisp32Reg Reg.R14 propKeyDispClear Reg.RDX)
     buf.Emit(movMemDisp32Reg Reg.R14 receiverDispClear Reg.RDX)
 
-    // Restore RSP
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    // Do not rely on the callee preserving R15; JIT code uses its own internal
+    // convention. Restore this trampoline's post-save stack position from RBP.
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
 
-    // Sync R12 (allocPtr) to context so callers see updated value
-    let allocPtrDisp2 = allocPtrOff - ctxSize
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp2 Reg.R12)
+    // The getter result is in RAX. Refresh caller R12 from the authoritative
+    // context value without touching RAX.
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
     // Epilogue
     buf.Emit(X64.pop Reg.R15)
@@ -10096,7 +10457,10 @@ let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64)
             | _ ->
                 match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
                 | true, n -> n
-                | _ -> "<unknown>"
+                | _ ->
+                    match Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo idx with
+                    | Some info -> info.Name
+                    | None -> "<unknown>"
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_APPLY") = "1" then
         let mutable traced = false
         if Js.Value.Tagged.isHeap (int32 fnBits) then
@@ -10161,6 +10525,7 @@ let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64)
         writeCtx64 (int ContextOffsets.ExceptionValue) 0L
         writeCtx64 (int ContextOffsets.EntryRBP) 0L
         let result = caller.Invoke(contextPtr)
+        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx (int ContextOffsets.AllocPtr))
         let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
         writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
         if exnVal <> 0L then int64 Js.Value.Tagged.jsUndefined else result
@@ -11176,14 +11541,25 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
         [ (Js.Runtime.Builtins.createGcCollectBuiltin ctxAddr, 2) ]
     let gcCollectAddr = Js.Runtime.BuiltinRegistry.getAddress "gc_collect_minor"
     let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.R14)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 ctxAddr))
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RAX (int8 ContextOffsets.HeapBase))
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RAX (int8 ContextOffsets.AllocPtr))
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
     // The compiled builtin expects stack args: [ret][arg1=currentRbp][arg2=currentRsp].
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 gcCollectAddr))
     buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.R14)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.pop Reg.R12)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
     int64 (jit.WriteCode(buf.ToArray()))
@@ -11199,12 +11575,30 @@ let initializeGC (jit: JitCompiler) =
 let forceMinorGcForTesting () =
     let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
     if gcAddr <> 0L then
+        let traceForceGc = System.Environment.GetEnvironmentVariable("JS_TRACE_FORCE_GC") = "1"
+        if traceForceGc then
+            eprintfn
+                "[force-gc] before alloc=0x%X youngFrom=0x%X youngTo=0x%X heapFrom=0x%X"
+                (readCtx(int ContextOffsets.AllocPtr))
+                (readCtx(int ContextOffsets.YoungFromBase))
+                (readCtx(int ContextOffsets.YoungToBase))
+                (Js.Runtime.Heap.get().FromSpaceBase())
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
         writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
         writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
         let del = Marshal.GetDelegateForFunctionPointer<GcTrampolineFunc>(nativeint gcAddr)
         let result = del.Invoke(0L, 0L)
-        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        Js.Runtime.Heap.get().SyncWithNativeYoungState(
+            readCtx(int ContextOffsets.YoungFromBase),
+            readCtx(int ContextOffsets.AllocPtr))
+        if traceForceGc then
+            eprintfn
+                "[force-gc] after result=0x%X alloc=0x%X youngFrom=0x%X youngTo=0x%X heapFrom=0x%X"
+                result
+                (readCtx(int ContextOffsets.AllocPtr))
+                (readCtx(int ContextOffsets.YoungFromBase))
+                (readCtx(int ContextOffsets.YoungToBase))
+                (Js.Runtime.Heap.get().FromSpaceBase())
         result
     else 0L
 
@@ -11329,13 +11723,14 @@ let initHeapState () =
     migrateContextToHeap heap.ContextBase
     Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
     let allocPtr = heap.FreePtr()
-    let heapBase = heap.FromSpaceBase()
+    let heapBase = heap.HeapBase
     printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X, ContextBase = 0x%X" allocPtr heapBase heap.ContextBase
     writeCtx(int ContextOffsets.AllocPtr) allocPtr
     writeCtx(int ContextOffsets.AllocEnd) (heap.FromSpaceBase() + nativeint heap.SpaceSize)
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    Js.Runtime.NameSymbols.installInContext()
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.EntryRBP) 0L  // set by main entry prologue
@@ -11363,12 +11758,13 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     migrateContextToHeap heap.ContextBase
     Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
     let allocPtr = heap.FreePtr()
-    let heapBase = heap.FromSpaceBase()
+    let heapBase = heap.HeapBase
     writeCtx(int ContextOffsets.AllocPtr) allocPtr
     writeCtx(int ContextOffsets.AllocEnd) (heap.FromSpaceBase() + nativeint heap.SpaceSize)
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    Js.Runtime.NameSymbols.installInContext()
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.EntryRBP) 0L
@@ -11460,10 +11856,15 @@ let performMicrotaskCheckpoint () : int =
     performMicrotaskCheckpointBounded 10000
 
 let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
-    // Sync context AllocPtr with F# heap's nextFree before running JIT code
-    // This ensures JIT doesn't overwrite F# allocations
+    // Sync context allocation state with the heap before running JIT code.
+    // R14 is loaded from the fixed compressed-pointer base. YoungFromBase and
+    // AllocEnd track semispace flips; HeapBase must stay anchored before space 0
+    // because context fields are addressed at negative offsets from R14.
     let heap = Js.Runtime.Heap.get()
+    Js.Value.Tagged.initHeapBase heap.HeapBase
     writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+    writeCtx(int ContextOffsets.AllocEnd) (heap.FromSpaceBase() + nativeint heap.SpaceSize)
+    writeCtx(int ContextOffsets.HeapBase) heap.HeapBase
 
     // Reset EntryRBP so the JIT entry prologue sets it to the CURRENT RBP.
     // Without this, EntryRBP would point to a PREVIOUS JIT invocation's (e.g. prelude's)

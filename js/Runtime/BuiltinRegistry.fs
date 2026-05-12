@@ -38,6 +38,9 @@ type CompiledBuiltin = {
     MethodInfo: MethodInfo option
 }
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private BinaryValueDelegate = delegate of int64 * int64 -> int64
+
 /// Global registry state - now indexed by MethodInfo
 /// Using Dictionary instead of Map because MethodInfo doesn't support comparison
 let private builtinsByMethod = Dictionary<MethodInfo, CompiledBuiltin>()
@@ -45,6 +48,9 @@ let mutable private builtinsByName: Map<string, CompiledBuiltin> = Map.empty
 let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
+let mutable private managedDivSlowDelegate: BinaryValueDelegate = null
+let mutable private managedModSlowDelegate: BinaryValueDelegate = null
+let mutable private managedPowDelegate: BinaryValueDelegate = null
 
 let private hashPropertyName (name: string) : int64 =
     let mutable hash = 0xcbf29ce484222325UL
@@ -52,6 +58,87 @@ let private hashPropertyName (name: string) : int64 =
         hash <- hash ^^^ uint64 c
         hash <- hash * 0x100000001b3UL
     int64 hash
+
+let private syncHeapFromJitAllocPtr () =
+    let ctx = Js.Runtime.Context.contextPtr
+    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
+    if jitAllocPtr > 0L then
+        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
+
+let private writeJitAllocPtrFromHeap () =
+    let ctx = Js.Runtime.Context.contextPtr
+    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
+
+let private managedValueToNumber (valueBits: int64) =
+    let v = Js.Value.Tagged.JsValue.FromBits(int32 valueBits)
+    if v.IsSmi then
+        float (v.ToSmi())
+    elif v.IsNumber then
+        v.AsDouble
+    elif v.IsBool then
+        if valueBits = int64 Js.Value.Tagged.jsTrue then 1.0 else 0.0
+    elif v.IsNull then
+        0.0
+    elif v.IsUndefined then
+        nan
+    elif v.IsString then
+        nan
+    else
+        nan
+
+let private managedDivSlowCallback (a: int64) (b: int64) =
+    syncHeapFromJitAllocPtr ()
+    let result = (managedValueToNumber a) / (managedValueToNumber b)
+    let value =
+        if not (Double.IsNaN result) && not (Double.IsInfinity result) then
+            let ri = int64 result
+            if float ri = result && ri >= -268435456L && ri <= 268435455L then
+                int64 (Js.Value.Tagged.mkSmi (int32 ri))
+            else
+                int64 (Js.Runtime.Heap.allocNumber result).Bits
+        else
+            int64 (Js.Runtime.Heap.allocNumber result).Bits
+    writeJitAllocPtrFromHeap ()
+    value
+
+let private managedNumberResult (result: double) =
+    if not (Double.IsNaN result) && not (Double.IsInfinity result) then
+        let ri = int64 result
+        if float ri = result && ri >= -268435456L && ri <= 268435455L then
+            int64 (Js.Value.Tagged.mkSmi (int32 ri))
+        else
+            int64 (Js.Runtime.Heap.allocNumber result).Bits
+    else
+        int64 (Js.Runtime.Heap.allocNumber result).Bits
+
+let private managedModSlowCallback (a: int64) (b: int64) =
+    syncHeapFromJitAllocPtr ()
+    let result = (managedValueToNumber a) % (managedValueToNumber b)
+    let value = managedNumberResult result
+    writeJitAllocPtrFromHeap ()
+    value
+
+let private managedPowCallback (a: int64) (b: int64) =
+    syncHeapFromJitAllocPtr ()
+    let result = Math.Pow(managedValueToNumber a, managedValueToNumber b)
+    let value = managedNumberResult result
+    writeJitAllocPtrFromHeap ()
+    value
+
+let private registerManagedBuiltinByAddress (name: string) (address: int64) (paramCount: int) =
+    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None }
+    builtinsByName <- Map.add name builtin builtinsByName
+
+let private registerManagedArithmeticOverrides () =
+    if isNull managedDivSlowDelegate then
+        managedDivSlowDelegate <- BinaryValueDelegate(managedDivSlowCallback)
+    if isNull managedModSlowDelegate then
+        managedModSlowDelegate <- BinaryValueDelegate(managedModSlowCallback)
+    if isNull managedPowDelegate then
+        managedPowDelegate <- BinaryValueDelegate(managedPowCallback)
+    registerManagedBuiltinByAddress "js_div_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedDivSlowDelegate)) 2
+    registerManagedBuiltinByAddress "js_mod_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedModSlowDelegate)) 2
+    registerManagedBuiltinByAddress "math_pow" (int64 (Marshal.GetFunctionPointerForDelegate managedPowDelegate)) 2
 
 // ============================================================================
 // MethodInfo Extraction
@@ -2916,63 +3003,76 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "js_div_slow" <@ fun (a: Val) (b: Val) ->
             let tagA = a &&& 7
             let tagB = b &&& 7
-            let mutable fa = 0L
-            let mutable fb = 0L
-            if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-            elif tagA = 0 && a <> 0 then
-                let absA = toAbsolute a
-                let htA = load8i absA
-                if htA = 0L then fa <- Num.bits absA
-                elif htA = 1L then
-                    let s = absA
-                    let len = Str.length s
-                    let mutable r = 0L
-                    let mutable i = 0L
-                    let mutable neg = 0L
-                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
-                    if i >= len then fa <- FloatI.fromInt 0L  // empty/whitespace → 0
-                    else
-                        if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
-                        elif i < len && Str.get s i = 43L then i <- i + 1L
-                        let mutable valid = 0L
-                        while i < len do
-                            let c = Str.get s i
-                            if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
-                            else i <- len + 1L
-                        if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
-                        else fa <- 0x7FF8000000000000L
+            let mutable fast = 0L
+            let mutable fastResult = 3L
+            if tagA = 1 && tagB = 1 then
+                let ai = int64 (decodeSmi a)
+                let bi = int64 (decodeSmi b)
+                if bi <> 0L && ai % bi = 0L then
+                    let q = ai / bi
+                    if q >= -268435456L && q <= 268435455L then
+                        fast <- 1L
+                        fastResult <- mkSmi (int32 q)
+            if fast = 1L then
+                fastResult
+            else
+                let mutable fa = 0L
+                let mutable fb = 0L
+                if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
+                elif tagA = 0 && a <> 0 then
+                    let absA = toAbsolute a
+                    let htA = load8i absA
+                    if htA = 0L then fa <- Num.bits absA
+                    elif htA = 1L then
+                        let s = absA
+                        let len = Str.length s
+                        let mutable r = 0L
+                        let mutable i = 0L
+                        let mutable neg = 0L
+                        while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                        if i >= len then fa <- FloatI.fromInt 0L  // empty/whitespace → 0
+                        else
+                            if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                            elif i < len && Str.get s i = 43L then i <- i + 1L
+                            let mutable valid = 0L
+                            while i < len do
+                                let c = Str.get s i
+                                if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                                else i <- len + 1L
+                            if valid = 1L then fa <- FloatI.fromInt (if neg = 1L then -r else r)
+                            else fa <- 0x7FF8000000000000L
+                    else fa <- 0x7FF8000000000000L
+                elif a = 5 then fa <- FloatI.fromInt 1L
+                elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
                 else fa <- 0x7FF8000000000000L
-            elif a = 5 then fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
-            else fa <- 0x7FF8000000000000L
-            if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-            elif tagB = 0 && b <> 0 then
-                let absB = toAbsolute b
-                let htB = load8i absB
-                if htB = 0L then fb <- Num.bits absB
-                elif htB = 1L then
-                    let s = absB
-                    let len = Str.length s
-                    let mutable r = 0L
-                    let mutable i = 0L
-                    let mutable neg = 0L
-                    while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
-                    if i >= len then fb <- FloatI.fromInt 0L  // empty/whitespace → 0
-                    else
-                        if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
-                        elif i < len && Str.get s i = 43L then i <- i + 1L
-                        let mutable valid = 0L
-                        while i < len do
-                            let c = Str.get s i
-                            if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
-                            else i <- len + 1L
-                        if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
-                        else fb <- 0x7FF8000000000000L
+                if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
+                elif tagB = 0 && b <> 0 then
+                    let absB = toAbsolute b
+                    let htB = load8i absB
+                    if htB = 0L then fb <- Num.bits absB
+                    elif htB = 1L then
+                        let s = absB
+                        let len = Str.length s
+                        let mutable r = 0L
+                        let mutable i = 0L
+                        let mutable neg = 0L
+                        while i < len && (Str.get s i = 32L || Str.get s i = 9L) do i <- i + 1L
+                        if i >= len then fb <- FloatI.fromInt 0L  // empty/whitespace → 0
+                        else
+                            if i < len && Str.get s i = 45L then neg <- 1L; i <- i + 1L
+                            elif i < len && Str.get s i = 43L then i <- i + 1L
+                            let mutable valid = 0L
+                            while i < len do
+                                let c = Str.get s i
+                                if c >= 48L && c <= 57L then r <- r * 10L + (c - 48L); valid <- 1L; i <- i + 1L
+                                else i <- len + 1L
+                            if valid = 1L then fb <- FloatI.fromInt (if neg = 1L then -r else r)
+                            else fb <- 0x7FF8000000000000L
+                    else fb <- 0x7FF8000000000000L
+                elif b = 5 then fb <- FloatI.fromInt 1L
+                elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
                 else fb <- 0x7FF8000000000000L
-            elif b = 5 then fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
-            else fb <- 0x7FF8000000000000L
-            Num.create (FloatI.div fa fb)
+                Num.create (FloatI.div fa fb)
         @>
 
         define "js_mod_slow" <@ fun (a: Val) (b: Val) ->
@@ -3324,7 +3424,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // JS logical NOT with proper falsy semantics
         // Falsy: false(4), null(2), undefined(3), Smi 0(1), empty string, NaN
         define "js_not" <@ fun (value: Val) ->
-            if value < 5 then 5  // true: immediate falsy (Smi 0, null, undefined, false)
+            if value = 0 || value = 1 || value = 2 || value = 3 || value = 4 then 5  // true: immediate falsy (raw 0, Smi 0, null, undefined, false)
             elif value &&& 7 = 0 && value <> 0 then
                 let absVal = toAbsolute value
                 let heapTag = load8i absVal
@@ -7235,13 +7335,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if keyTag = 0 && nameStr <> 0 then
                     let s = Str.open_ (int32 nameStr)
                     let strLen = Str.length s
-                    let rec hashLoop (i: int64) (h: int64) : int64 =
-                        if i < strLen then
-                            let ch = Str.get s i
-                            let h' = (h ^^^ ch) * 0x100000001b3L
-                            hashLoop (i + 1L) h'
-                        else h
-                    hashLoop 0L (~~~0x340d631b7bdddcdaL)
+                    let mutable hashI = 0L
+                    let mutable hash = ~~~0x340d631b7bdddcdaL
+                    while hashI < strLen do
+                        hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
+                        hashI <- hashI + 1L
+                    hash
                 else
                     -1L
 
@@ -8194,6 +8293,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Compile all builtins in one batch
         compileAllPending jitCompiler (backend.Value)
+        registerManagedArithmeticOverrides ()
 
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true

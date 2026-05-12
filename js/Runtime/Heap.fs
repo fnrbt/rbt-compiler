@@ -59,6 +59,9 @@ type Heap(size: int) =
     /// Context address (start of context prefix, immediately before heap)
     member _.ContextBase = rawMemory
 
+    /// Fixed base used for compressed heap pointers and context-relative JIT access.
+    member _.HeapBase = memory
+
     /// Get base of current from-space
     member _.FromSpaceBase() =
         memory + nativeint (currentSpace * youngSpaceSize)
@@ -116,6 +119,23 @@ type Heap(size: int) =
                 nextFree <- otherOffset
             elif offset <> 0 then
                 eprintfn "WARNING: Invalid JIT allocPtr 0x%X (fromBase=0x%X, offset=%d)" jitAllocPtr fromBase offset
+
+    /// Sync managed semispace state from the native GC context.
+    member this.SyncWithNativeYoungState(youngFromBase: nativeint, jitAllocPtr: nativeint) =
+        let space0 = memory
+        let space1 = memory + nativeint youngSpaceSize
+        if youngFromBase = space0 then
+            currentSpace <- 0
+        elif youngFromBase = space1 then
+            currentSpace <- 1
+        else
+            eprintfn "WARNING: Invalid native youngFromBase 0x%X (space0=0x%X, space1=0x%X)" youngFromBase space0 space1
+        let fromBase = this.FromSpaceBase()
+        let offset = int (jitAllocPtr - fromBase)
+        if offset >= 8 && offset <= youngSpaceSize then
+            nextFree <- offset
+        elif offset <> 0 then
+            eprintfn "WARNING: Invalid native allocPtr 0x%X (youngFromBase=0x%X, offset=%d)" jitAllocPtr fromBase offset
 
     /// Flip spaces (called after GC)
     member this.FlipSpaces(newFree: int) =
@@ -222,7 +242,7 @@ let init (size: int) =
     // Set heap base for pointer compression
     // Note: With 3-bit tagging, special values (null, undefined, true, false)
     // are immediate tagged values, not heap addresses
-    Tagged.initHeapBase (heap.FromSpaceBase())
+    Tagged.initHeapBase heap.HeapBase
 
 /// Initialize with default size
 let initDefault() = init DEFAULT_HEAP_SIZE

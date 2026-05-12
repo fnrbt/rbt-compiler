@@ -67,6 +67,39 @@ let emptyCtx = { TypeEnv = Map.empty; LocalFuncs = Set.empty; FuncFreeVars = Map
 let private zext32To64 (expr: HL.Expr) =
     HL.Op(IAnd W64, [expr; HL.Lit (HL.LInt 0xFFFFFFFFL)])
 
+let private flattenSequential (expr: Expr) =
+    let pending = Stack<Expr>()
+    let parts = ResizeArray<Expr>()
+    pending.Push(expr)
+    while pending.Count > 0 do
+        match pending.Pop() with
+        | Sequential(first, second) ->
+            pending.Push(second)
+            pending.Push(first)
+        | part ->
+            parts.Add(part)
+    parts |> Seq.toList
+
+let private buildSequential (parts: HL.Expr list) =
+    match parts with
+    | [] -> HL.Lit(HL.LInt 0L)
+    | first :: rest -> rest |> List.fold (fun acc part -> HL.Seq(acc, part)) first
+
+let private compileSequential
+    (compileOne: TypeEnv -> Expr -> HL.Expr * TrackedType * TypeEnv)
+    (env: TypeEnv)
+    (expr: Expr)
+    : HL.Expr * TrackedType * TypeEnv =
+    let mutable curEnv = env
+    let mutable curType = TInt64
+    let compiled = ResizeArray<HL.Expr>()
+    for part in flattenSequential expr do
+        let (imp, typ, nextEnv) = compileOne curEnv part
+        compiled.Add(imp)
+        curType <- typ
+        curEnv <- nextEnv
+    (buildSequential (compiled |> Seq.toList), curType, curEnv)
+
 // ============================================================================
 // JsVal/HeapVal Pattern Matching Helpers
 // ============================================================================
@@ -739,7 +772,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
           || mi.Name = "validityCellIdxPtr"
           || mi.Name = "nameHashPtr"
           || mi.Name = "slotIndexPtr"
-          || mi.Name = "nameStrPtr" ->
+          || mi.Name = "nameStrPtr"
+          || mi.Name = "nameSymbolPtr" ->
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let structType =
             let pt = mi.GetParameters().[0].ParameterType
@@ -754,6 +788,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             | "nameHashPtr" -> "NameHash"
             | "slotIndexPtr" -> "SlotIndex"
             | "nameStrPtr" -> "NameStr"
+            | "nameSymbolPtr" -> "NameSymbol"
             | _ -> failwithf "Unhandled typed ptr wrapper %s" mi.Name
         let structLayout = getStructLayout structType
         match findField structLayout fieldName with
@@ -1712,9 +1747,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Sequential: expr1; expr2 (evaluate first for side effects, return second)
     | Sequential(first, second) ->
-        let (firstImp, _, env') = compileExpr env first
-        let (secondImp, secondType, env'') = compileExpr env' second
-        (HL.Seq(firstImp, secondImp), secondType, env'')
+        compileSequential compileExpr env expr
 
     // ========================================================================
     // Statement-like patterns (return unit/TInt64)

@@ -98,105 +98,10 @@ let setProperty (objBits: int32) (name: string) (valueBits: int32) : unit =
     StructuredClone.registerPropertyName name
     NetRuntime.setPropertyNative objPtr name valueBits
 
-/// Set __proto__ on an object.
-/// Creates a native shape with HAS_PROTO flag and writes proto to slot 0.
+/// Set __proto__ on a heap value using the shared runtime prototype path.
 let setProto (objBits: int32) (protoBits: int32) : unit =
-    NetRuntime.setHiddenSlot (int64 objBits) NetRuntime.HiddenSlot.ProtoShadow (int64 protoBits)
-    let mutable objPtr = nativeint (int64 objBits + int64 heapBase)
-    let mutable tag = Marshal.ReadInt32(objPtr) &&& 0xFF
-    let mutable guard = 0
-    while tag = 7 && guard < 32 do
-        let forwarded = Marshal.ReadInt32(objPtr + 4n)
-        objPtr <- nativeint (int64 forwarded + int64 heapBase)
-        tag <- Marshal.ReadInt32(objPtr) &&& 0xFF
-        guard <- guard + 1
-    let ctx = Context.contextPtr
-    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeTableBase))
-    let shapeTable = Context.ShapeTable(shapeTableBase)
-    let maxPB = Context.MaxPropsPerBlock
-
-    let objectSlotCapacity (ptr: nativeint) =
-        let header = Marshal.ReadInt32(ptr)
-        max 0 ((header >>> 16) - 1)
-
-    let ensureCapacity requiredSlot =
-        let capacity = objectSlotCapacity objPtr
-        if requiredSlot >= capacity then
-            let newCapacity = max (requiredSlot + 1) (max 8 (capacity * 2))
-            let oldPtr = objPtr
-            let oldShape = Marshal.ReadInt32(oldPtr + 4n)
-            let newPtr = Heap.get().AllocObject(newCapacity)
-            Marshal.WriteInt32(newPtr + 4n, oldShape)
-            for slot = 0 to capacity - 1 do
-                Marshal.WriteInt32(newPtr + nativeint (8 + slot * 4), Marshal.ReadInt32(oldPtr + nativeint (8 + slot * 4)))
-            let newOffset = int32 (int64 newPtr - int64 heapBase)
-            Marshal.WriteInt32(oldPtr, 7)
-            Marshal.WriteInt32(oldPtr + 4n, newOffset)
-            objPtr <- newPtr
-            syncAllocPtr()
-
-    // Read current shape
-    let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-    let curTableIdx = curShapeId >>> 8
-    let curBlock = shapeTable.Block(curTableIdx)
-    let curPropCount = curBlock.PropCount
-    let curFlags = curBlock.Flags
-
-    if curFlags &&& 1 = 1 then
-        // Already has proto slot — just write to slot 0
-        ensureCapacity curPropCount
-        Marshal.WriteInt32(objPtr + 8n, protoBits)
-    else
-        // Need to create new shape with HAS_PROTO flag
-        let shapeCount = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount))
-        Marshal.WriteInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount), shapeCount + 1L)
-        let newShapeId = (shapeCount <<< 8) ||| 2L
-        let newBlock = shapeTable.Block(shapeCount)
-        let newFlags = curFlags ||| 1  // HAS_PROTO
-        // With HAS_PROTO, slot 0 is reserved for proto, other slots shift by 1
-        let newPropCount = curPropCount
-        newBlock.WritePropCount(newPropCount)
-        let rawSize = 8 + (newPropCount + 1) * 4  // +1 for proto slot
-        newBlock.WriteObjectSize((rawSize + 7) &&& ~~~7)
-        newBlock.WriteFlags(newFlags)
-        newBlock.WriteValidityCellIdx(0)
-
-        // Copy existing property descriptors, incrementing slot indices by 1
-        let mutable srcBlk = curBlock
-        let mutable srcJ = 0
-        let mutable dstBlk = newBlock
-        let mutable dstJ = 0
-        let mutable ci = 0
-        while ci < curPropCount do
-            if srcJ >= maxPB then
-                srcBlk <- srcBlk.NextBlock.Value
-                srcJ <- 0
-            if dstJ >= maxPB then
-                let ovIdx = Marshal.ReadInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount))
-                Marshal.WriteInt64(ctx + nativeint (int Context.ContextOffsets.ShapeCount), ovIdx + 1L)
-                let ovBlk = shapeTable.Block(ovIdx)
-                dstBlk.SetNextBlock(ovBlk)
-                dstBlk <- ovBlk
-                dstJ <- 0
-            let srcPd = srcBlk.Prop(srcJ)
-            let dstPd = dstBlk.Prop(dstJ)
-            dstPd.WriteNameHash(srcPd.NameHash)
-            let oldSlot = int srcPd.SlotIndex &&& 0xFFFF
-            dstPd.WriteSlotIndex(oldSlot + 1)
-            dstPd.WriteNameStr(srcPd.NameStr)
-            srcJ <- srcJ + 1
-            dstJ <- dstJ + 1
-            ci <- ci + 1
-
-        // Update object's shape and write proto to slot 0
-        ensureCapacity curPropCount
-        Marshal.WriteInt32(objPtr + 4n, int32 newShapeId)
-        // Shift existing slot data right by 4 bytes to make room for proto at slot 0
-        // Move from end to start to avoid overwriting
-        for si in curPropCount - 1 .. -1 .. 0 do
-            let v = Marshal.ReadInt32(objPtr + nativeint (8 + si * 4))
-            Marshal.WriteInt32(objPtr + nativeint (8 + (si + 1) * 4), v)
-        Marshal.WriteInt32(objPtr + 8n, protoBits)
+    NetRuntime.setNamedPropertySafe (int64 objBits) NetRuntime.protoPropertyName (int64 protoBits)
+    syncAllocPtr()
 
 /// Register a JsCall-convention trampoline and return the FuncTable index.
 /// Uses Compile.registerJsCallTrampoline for the correct stack frame layout.

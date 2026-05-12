@@ -150,12 +150,14 @@ type NativeShapeHeader =
     val mutable Flags: int32
     val mutable ValidityCellIdx: int32
 
-/// Native property descriptor: [nameHash:8][slotIndex:4][nameStr:4]
+/// Native property descriptor: [nameHash:8][slotIndex:4][nameStr:4][nameSymbol:4][padding:4]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type NativePropDescriptor =
     val mutable NameHash: int64
     val mutable SlotIndex: int32
     val mutable NameStr: int32
+    val mutable NameSymbol: int32
+    val mutable Padding: int32
 
 /// Overflow link stored in the reserved last descriptor slot
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
@@ -230,7 +232,7 @@ module Sizes =
     let NumberHeader = 4L  // sizeOf<JsNumberHeader>()
     let NumberValue = 8L   // sizeOf<JsNumberValue>()
     let ShapeHeader = 16L  // sizeOf<NativeShapeHeader>()
-    let ShapePropDesc = 16L // sizeOf<NativePropDescriptor>()
+    let ShapePropDesc = 24L // sizeOf<NativePropDescriptor>()
     let ShapeBlock = 1024L
     let ShapeDescriptorSlotsPerBlock = (int ((ShapeBlock - ShapeHeader) / ShapePropDesc))
     let ShapePropsPerBlock = ShapeDescriptorSlotsPerBlock - 1
@@ -372,3 +374,4 @@ module ShapeProp =
     let inline nameHashPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.NameHash
     let inline slotIndexPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.SlotIndex
     let inline nameStrPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.NameStr
+    let inline nameSymbolPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.NameSymbol

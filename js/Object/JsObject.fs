@@ -97,13 +97,13 @@ and lookupSlotNative (objPtr: nativeint) (propertyName: string) : int option =
         let shapeTableBase = Marshal.ReadInt64(ctxBase + 16n)
         if shapeTableBase = 0L || tableIdx < 0L then None
         else
-            let shapeDescSize = 1024L  // must match Context.ShapeDescriptorSize
+            let shapeDescSize = 1024L
             let descAddr = nativeint (shapeTableBase + tableIdx * shapeDescSize)
             let propCount = Marshal.ReadInt32(descAddr)
             let nameHash = hashPropertyNameFNV propertyName
             let headerSize = 16
-            let propDescSize = 16
-            let maxPB = 62  // must match Context.MaxPropsPerBlock
+            let propDescSize = 24
+            let maxPB = ((int shapeDescSize - headerSize) / propDescSize) - 1
             let mutable blk = descAddr
             let mutable bj = 0
             let mutable i = 0
