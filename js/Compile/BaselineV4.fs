@@ -6278,7 +6278,10 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EGlobalThis ->
         emitPushGlobalThisInline emitter
     | EObject props ->
-        match tryCreateStaticObjectLiteralDescriptor emitter.ShapeRegistry props with
+        let staticDescriptor =
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_NO_STATIC_OBJ") = "1" then None
+            else tryCreateStaticObjectLiteralDescriptor emitter.ShapeRegistry props
+        match staticDescriptor with
         | Some descriptorAddr ->
             for _, value in props do
                 withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
