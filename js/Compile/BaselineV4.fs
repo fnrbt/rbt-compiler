@@ -492,9 +492,11 @@ let mutable private wordMethodNamedReadAddr = 0L
 let mutable private wordMethodNamedReadICAddr = 0L
 let mutable private wordMethodValueReadAddr = 0L
 let mutable private wordGlobalBindingReadAddr = 0L
+let mutable private wordGlobalBindingReadICAddr = 0L
 let mutable private wordGlobalVarDeclareAddr = 0L
 let mutable private wordSemanticNamedWriteAddr = 0L
 let mutable private wordSemanticGlobalNamedWriteAddr = 0L
+let mutable private wordSemanticGlobalNamedWriteICAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
 let mutable private wordCallFromStackAddr = 0L
 let mutable private wordCallNoThisFromStackAddr = 0L
@@ -3193,6 +3195,167 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
+/// IC-aware global binding read.  Call-stream layout:
+///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
+/// Fast path: load globalThis, compare its shape to the cached shape (slot+8),
+/// require ProtoValidity==0 (own property), and read value at globalThis+ByteOffset.
+/// Slow path: call ic_slow_get on globalThis to populate the IC; result is pushed.
+/// Does NOT throw ReferenceError on undeclared globals — caller is expected to
+/// declare via `var` before access (the common case).  Mismatches that need
+/// the throwing behavior should fall through to compileGlobalBindingReadWord.
+let private compileGlobalBindingReadICWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
+    if icSlowGetAddr = 0L then
+        failwith "BaselineV4 global IC: ic_slow_get not yet compiled"
+
+    // Read 12 bytes of immediates: symbol_idx (4) + ic_slot_addr (8).
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)
+    buf.Emit(X64.addImm32 Reg.R10 12)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+
+    // Load globalThis offset into RDI, absolute address into R8.
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    // Shape ID at [R8+4] vs cached at [R9+8].
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 8)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.RDX)
+    buf.Emit(X64.jneRel32 0)
+    let jneShapeMissPatch = buf.Position - 4
+    // ProtoValidity at [R9+20] must be 0 (own property; globalThis own props are typical).
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 20)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotOwnPatch = buf.Position - 4
+    // Fast hit: load value at obj+byteOffset, push to stack, return.
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 16)
+    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // Slow path: call ic_slow_get(obj=rdi, propHash=rsi, icSlotAddr=rdx).
+    // ic_slow_get updates the IC slot so subsequent calls hit the fast path.
+    let slowPos = buf.Position
+    patchRel32 buf jneShapeMissPatch slowPos
+    patchRel32 buf jneNotOwnPatch slowPos
+    // PropHash is pre-baked at slot+24.
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 24y)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 0
+    // 4-push pattern needs an 8-byte alignment pad before the pushes (see
+    // compileNamedReadICWord for rationale).
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCallNativeAddr buf icSlowGetAddr
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // Handle accessor sentinel (RAX == 0x7) by invoking accessor getter.
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotAccessorPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "invoke_accessor_getter"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let notAccessorPos = buf.Position
+    patchRel32 buf jneNotAccessorPatch notAccessorPos
+    // Push result and return.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+/// IC-aware global named write.  Call-stream layout:
+///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
+/// Fast path: load globalThis, shape-check vs cached, ProtoValidity==0, then
+/// store the popped value into globalThis at the cached byteOffset.
+/// Slow path: fall through to the standard blv3_named_set behavior.
+let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+
+    // Read 12 bytes of immediates: symbol_idx (4) + ic_slot_addr (8).
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)
+    buf.Emit(X64.addImm32 Reg.R10 12)
+    buf.Emit(X64.push Reg.R10)
+
+    // Pop the assigned value off the JS stack into RDX.
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+
+    // Load globalThis offset into RDI, absolute into R8.
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    // Shape check.
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 8)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneShapeMissPatch = buf.Position - 4
+    // ProtoValidity == 0 (own property).
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 20)
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotOwnPatch = buf.Position - 4
+    // Hit: store value at obj+byteOffset.
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.R11 1 0y Reg.RDX)
+    // Push value as the assignment result.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // Slow path: replicate compileGlobalNamedWriteWord using the same
+    // value-on-stack convention.
+    let slowPos = buf.Position
+    patchRel32 buf jneShapeMissPatch slowPos
+    patchRel32 buf jneNotOwnPatch slowPos
+    // Put value back on stack so blv3_named_set sees it.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    // Name-table lookup using symbol_idx (RAX).
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 8 3 "blv3_named_set"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
 let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
@@ -5131,6 +5294,10 @@ let private getGlobalBindingReadWord jit =
     if wordGlobalBindingReadAddr = 0L then wordGlobalBindingReadAddr <- compileGlobalBindingReadWord jit
     wordGlobalBindingReadAddr
 
+let private getGlobalBindingReadICWord jit =
+    if wordGlobalBindingReadICAddr = 0L then wordGlobalBindingReadICAddr <- compileGlobalBindingReadICWord jit
+    wordGlobalBindingReadICAddr
+
 let private getGlobalVarDeclareWord jit =
     if wordGlobalVarDeclareAddr = 0L then wordGlobalVarDeclareAddr <- compileGlobalVarDeclareWord jit
     wordGlobalVarDeclareAddr
@@ -5146,6 +5313,10 @@ let private getSemanticNamedWriteICWord jit =
 let private getSemanticGlobalNamedWriteWord jit =
     if wordSemanticGlobalNamedWriteAddr = 0L then wordSemanticGlobalNamedWriteAddr <- compileGlobalNamedWriteWord jit
     wordSemanticGlobalNamedWriteAddr
+
+let private getSemanticGlobalNamedWriteICWord jit =
+    if wordSemanticGlobalNamedWriteICAddr = 0L then wordSemanticGlobalNamedWriteICAddr <- compileGlobalNamedWriteICWord jit
+    wordSemanticGlobalNamedWriteICAddr
 
 let private getSemanticCallWord jit =
     if wordSemanticCallAddr = 0L then wordSemanticCallAddr <- compileCallWord jit
@@ -5581,8 +5752,17 @@ let private emitLoadNameInline jit emitter name =
     | ParentEnv(depth, slot) ->
         emitLoadEnvSlotInline emitter depth slot
     | Global ->
-        emitThreadedCall emitter (getGlobalBindingReadWord jit)
-        emitI32 emitter (getNameSymbol name)
+        // Use the IC-aware variant when monomorphic IC is enabled: a per-name
+        // IC slot caches globalThis's shape + property byte-offset so hot reads
+        // skip the full named-property lookup path entirely.
+        if baselineV4MonoICEnabled() then
+            let icSlotAddr = getOrAllocNamedICSlot name
+            emitThreadedCall emitter (getGlobalBindingReadICWord jit)
+            emitI32 emitter (getNameSymbol name)
+            emitI64 emitter icSlotAddr
+        else
+            emitThreadedCall emitter (getGlobalBindingReadWord jit)
+            emitI32 emitter (getNameSymbol name)
 
 let private emitPushGlobalThisInline emitter =
     if stackCacheActive emitter then
@@ -5820,8 +6000,14 @@ let private emitPopActiveExceptionHandlersInline emitter =
         emitPopExceptionHandlerInline emitter
 
 let private emitGlobalNamedStore jit emitter name =
-    emitThreadedCall emitter (getSemanticGlobalNamedWriteWord jit)
-    emitI32 emitter (getNameSymbol name)
+    if baselineV4MonoICEnabled() then
+        let icSlotAddr = getOrAllocNamedICSlot name
+        emitThreadedCall emitter (getSemanticGlobalNamedWriteICWord jit)
+        emitI32 emitter (getNameSymbol name)
+        emitI64 emitter icSlotAddr
+    else
+        emitThreadedCall emitter (getSemanticGlobalNamedWriteWord jit)
+        emitI32 emitter (getNameSymbol name)
 
 let private emitGlobalVarDeclare jit emitter name =
     emitThreadedCall emitter (getGlobalVarDeclareWord jit)
@@ -6500,8 +6686,14 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         | EFunction fn ->
             withStackCacheSuppressed emitter (fun () -> emitFunctionExpressionObject jit emitter fn false)
         | ERead(EGlobalThis, Named name, false) ->
-            emitThreadedCall emitter (getGlobalBindingReadWord jit)
-            emitI32 emitter (getNameSymbol name)
+            if baselineV4MonoICEnabled() then
+                let icSlotAddr = getOrAllocNamedICSlot name
+                emitThreadedCall emitter (getGlobalBindingReadICWord jit)
+                emitI32 emitter (getNameSymbol name)
+                emitI64 emitter icSlotAddr
+            else
+                emitThreadedCall emitter (getGlobalBindingReadWord jit)
+                emitI32 emitter (getNameSymbol name)
         | _ -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter target)
         match thisArg with
         | Some thisExpr ->
@@ -6722,8 +6914,14 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             | ForOf ->
                 let sourceTemp = sprintf "$b4$forOfSource%d" suffix
                 emitStoreTopToTempInline emitter sourceTemp
-                emitThreadedCall emitter (getGlobalBindingReadWord jit)
-                emitI32 emitter (getNameSymbol "forOfIter")
+                if baselineV4MonoICEnabled() then
+                    let icSlotAddr = getOrAllocNamedICSlot "forOfIter"
+                    emitThreadedCall emitter (getGlobalBindingReadICWord jit)
+                    emitI32 emitter (getNameSymbol "forOfIter")
+                    emitI64 emitter icSlotAddr
+                else
+                    emitThreadedCall emitter (getGlobalBindingReadWord jit)
+                    emitI32 emitter (getNameSymbol "forOfIter")
                 emitPushTempInline emitter sourceTemp
                 emitCallNoThisFromStackInline emitter 1 Plain
             | _ -> failwith "unreachable"

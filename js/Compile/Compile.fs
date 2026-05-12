@@ -6718,6 +6718,10 @@ let private compileBaselineV4
                 registerCodeBlock (int64 addr) result.Code.Length Map.empty)
         let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
         let totalMs = sw.ElapsedMilliseconds
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DUMP_PATH") with
+        | null | "" -> ()
+        | dumpPath ->
+            try System.IO.File.WriteAllBytes(dumpPath, result.Code) with _ -> ()
         eprintfn
             "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d base=0x%X"
             lowerMs
