@@ -164,6 +164,7 @@ let newWorldFromRuntimeImage () =
         cachedBridgePreludeMode <- None
         pageSnippetCache.Clear()
         Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
+        Js.Compile.BaselineV4.invalidateAllICSlots()
         Js.Runtime.ObjectDef.clearSourceMethodCacheForTesting()
         Js.Runtime.NetRuntime.restoreHiddenCarriers image.HiddenCarriers
         Js.Runtime.NetRuntime.restoreAccessorGetters image.AccessorGetters

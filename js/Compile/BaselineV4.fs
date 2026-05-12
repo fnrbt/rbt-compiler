@@ -486,6 +486,7 @@ let mutable private wordSemanticReadAddr = 0L
 let mutable private wordSemanticWriteAddr = 0L
 let mutable private wordSemanticNamedReadAddr = 0L
 let mutable private wordSemanticNamedReadICAddr = 0L
+let mutable private wordSemanticNamedWriteICAddr = 0L
 let mutable private wordMethodNamedReadAddr = 0L
 let mutable private wordMethodValueReadAddr = 0L
 let mutable private wordGlobalBindingReadAddr = 0L
@@ -1533,18 +1534,43 @@ let private getPropertyNameOffset (value: string) =
 let private getInternedStringBits (value: string) =
     getPropertyNameOffset value
 
-/// Allocate a per-call-site IC slot for a named-property read.  Pre-loads
-/// the IC slot with NameStr at +72 (shared convention with JIT3's IC) and
-/// propHash at +24 (the monomorphic slot doesn't otherwise use this offset);
-/// the slow path reads it back to call ic_slow_get.  Returns the absolute
-/// slot address — baked as an 8-byte immediate into the threaded call stream.
+/// Per-name IC slot table.  Reads and writes for the same property name share
+/// a single slot — reads populate it via ic_slow_get, writes can then use it
+/// for the inline shape+offset write fast path.  Misses the case where the
+/// same property is accessed on different shapes (we'd thrash), but works
+/// well for monomorphic OO code.
+let private namedICSlotByName =
+    System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+
+/// Get or allocate the shared per-name IC slot.  Pre-loads the IC slot with
+/// NameStr at +72 and propHash at +24 (these are stable for a given name).
+let private getOrAllocNamedICSlot (name: string) : int64 =
+    match namedICSlotByName.TryGetValue name with
+    | true, addr -> addr
+    | _ ->
+        let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+        let propHash = Js.Runtime.Builtins.hashPropertyName name
+        let nameStr = getPropertyNameOffset name
+        Marshal.WriteInt32(nativeint addr + 72n, int32 nameStr)
+        Marshal.WriteInt64(nativeint addr + 24n, propHash)
+        namedICSlotByName.[name] <- addr
+        addr
+
+/// Read-only alias for the read IC site emitter; kept under its original
+/// name so existing call-site code reads naturally.
 let private allocNamedReadICSlot (name: string) : int64 =
-    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
-    let propHash = Js.Runtime.Builtins.hashPropertyName name
-    let nameStr = getPropertyNameOffset name
-    Marshal.WriteInt32(nativeint addr + 72n, int32 nameStr)
-    Marshal.WriteInt64(nativeint addr + 24n, propHash)
-    addr
+    getOrAllocNamedICSlot name
+
+/// Invalidate all monomorphic IC slots — called when the world is reset
+/// (JS_RUNTEST_RESET_WORLD, navigation) since shape IDs get re-used and a
+/// cached shape ID from the previous world can spuriously match a different
+/// shape in the new one.  Poisons each slot's ShapeId field with the
+/// 0xDEADBEEF sentinel and clears ProtoValidity.
+let invalidateAllICSlots () =
+    for kv in namedICSlotByName do
+        let addr = nativeint kv.Value
+        Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
+        Marshal.WriteInt32(addr + 20n, 0)
 
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with
@@ -3030,6 +3056,84 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+/// IC-aware named-write word.  Reuses the shared per-name IC slot populated by
+/// reads (via ic_slow_get).  Fast path requires:
+///   - obj is a heap object
+///   - obj's shape matches the cached shape (slot+8)
+///   - ProtoValidity (slot+20) == 0 (own property)
+/// On hit, stores the value directly into obj[ByteOffset].  On miss, falls
+/// through to blv3_named_set; we do NOT update the IC slot here (reads handle
+/// population).  Call-stream layout:
+///   <symbol_idx: 4 bytes>
+///   <ic_slot_addr: 8 bytes>
+let private compileNamedWriteICWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+
+    // --- Read 12 bytes of immediates. ---
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)         // RAX = symbol_idx
+    buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)            // R9 = ic_slot_addr
+    buf.Emit(X64.addImm32 Reg.R10 12)
+    buf.Emit(X64.push Reg.R10)
+
+    // --- Pop obj and value from the value stack. ---
+    buf.Emit(X64.subImm32 Reg.R13 16)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)           // obj
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 8y)           // value
+
+    // --- Tag check: only heap objects ---
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RDI)
+    buf.Emit(andImm32 Reg.RCX 7)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jneRel32 0)
+    let jneNonHeapPatch = buf.Position - 4
+
+    // --- Convert to abs, load and compare shape. ---
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)                // R8 = abs(obj)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)          // obj shape ID
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 8)          // cached shape ID
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneShapeMissPatch = buf.Position - 4
+
+    // --- ProtoValidity must be zero (own property). ---
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 20)
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneInheritedPatch = buf.Position - 4
+
+    // --- Hit: store value to obj + byteOffset. ---
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)         // byteOffset
+    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.R11 1 0y Reg.RDX)  // [R8 + R11 + 0] = EDX
+    // Push value as the assignment result.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- Slow path: call blv3_named_set just like the non-IC word. ---
+    let slowPos = buf.Position
+    patchRel32 buf jneNonHeapPatch slowPos
+    patchRel32 buf jneShapeMissPatch slowPos
+    patchRel32 buf jneInheritedPatch slowPos
+
+    // Load name_str from name table for the builtin call.
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 16 3 "blv3_named_set"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
     int64 (jit.WriteCode(buf.ToArray()))
 
 let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
@@ -4694,6 +4798,10 @@ let private getSemanticNamedWriteWord jit =
     if wordSemanticNamedWriteAddr = 0L then wordSemanticNamedWriteAddr <- compileNamedWriteWord jit
     wordSemanticNamedWriteAddr
 
+let private getSemanticNamedWriteICWord jit =
+    if wordSemanticNamedWriteICAddr = 0L then wordSemanticNamedWriteICAddr <- compileNamedWriteICWord jit
+    wordSemanticNamedWriteICAddr
+
 let private getSemanticGlobalNamedWriteWord jit =
     if wordSemanticGlobalNamedWriteAddr = 0L then wordSemanticGlobalNamedWriteAddr <- compileGlobalNamedWriteWord jit
     wordSemanticGlobalNamedWriteAddr
@@ -5972,6 +6080,16 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
         match key with
+        | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
+            let icSlotAddr = getOrAllocNamedICSlot name
+            emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
+            emitI32 emitter (getNameSymbol name)
+            emitI64 emitter icSlotAddr
+        | Named name when baselineV4MonoICEnabled () ->
+            let icSlotAddr = getOrAllocNamedICSlot name
+            emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
+            emitI32 emitter (propertyKeyOperand key)
+            emitI64 emitter icSlotAddr
         | Computed(ELiteral(LString name)) ->
             emitThreadedCall emitter (getSemanticNamedWriteWord jit)
             emitI32 emitter (getNameSymbol name)
