@@ -202,6 +202,14 @@ module X64 =
         writeInt32LE arr 2 offset
         arr
 
+    /// JO rel32 (jump if overflow)
+    let joRel32 (offset: int32) =
+        let arr = Array.zeroCreate<byte> 6
+        arr.[0] <- 0x0Fuy
+        arr.[1] <- 0x80uy
+        writeInt32LE arr 2 offset
+        arr
+
     /// JLE rel32 (jump if less or equal, signed)
     let jleRel32 (offset: int32) =
         let arr = Array.zeroCreate<byte> 6

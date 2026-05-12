@@ -11644,6 +11644,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createHasOwnPropertyLookupBuiltin ctxAddr) 2 |> ignore
     compileICSlowPath jit ctxAddr |> ignore
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createJsTypeofBuiltin()) 1 |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr
     compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objGetByNameAddr objSetPropAddr) 2 |> ignore
     // Compile Object enumeration/assign builtins as one shared batch

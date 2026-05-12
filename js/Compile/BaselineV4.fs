@@ -3773,25 +3773,7 @@ let private typeofCallback (valueBits: int64) =
     result
 
 let private compileTypeofWord (jit: JitCompiler) =
-    if isNull typeofDelegate then
-        typeofDelegate <- TypeofDelegate(typeofCallback)
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(typeofDelegate)
-    let buf = CodeBuffer()
-    buf.Emit(X64.subImm32 Reg.R13 8)
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R13 8)
-    buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    compileUnaryBuiltinWord jit "js_typeof"
 
 let private numberLiteralCallback (bits: int64) =
     let ctx = Js.Runtime.Context.contextPtr
@@ -3849,12 +3831,87 @@ let private addCallback (jit: JitCompiler) (aBits: int64) (bBits: int64) =
     Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
     result
 
+/// Operand-tag check for Smi+Smi binops.  Branches to slowLabel hooks if
+/// either RDI or RSI is not a Smi (low 3 bits != 001).
+let private emitSmiSmiTagCheck (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); recordSlowPatch (buf.Position - 4)
+
+/// Emit a Smi+Smi fast path for `+`. Operands in RDI and RSI; result in RAX
+/// on success. On miss branches to slowLabel.
+/// a = (av<<3)|1, b = (bv<<3)|1. a + b = (av+bv)<<3 + 2 = ((av+bv)<<3 | 1) + 1.
+/// So result = a + b - 1 (with 32-bit overflow check).
+let private emitSmiSmiAddFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.truncate32 Reg.RDI)
+    buf.Emit(X64.addRegReg32 Reg.RDI Reg.RSI)
+    buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.subImm32 Reg.RAX 1)
+
+/// Emit a Smi-Smi fast path for `-`. Operands in RDI and RSI; result in RAX.
+/// a - b = (av<<3 | 1) - (bv<<3 | 1) = (av - bv) << 3. Restore tag with `+ 1`.
+let private emitSmiSmiSubFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.truncate32 Reg.RDI)
+    buf.Emit(subRegReg32 Reg.RDI Reg.RSI)
+    buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.addImm32 Reg.RAX 1)
+
+/// Emit a Smi-Smi fast path for a signed comparison.  Both operands must be
+/// Smi; the result is jsTrue/jsFalse based on `setccByte(rdi cmp rsi)`.
+let private emitSmiSmiCompareFastPath
+    (setccByte: Reg -> byte[])
+    (buf: CodeBuffer)
+    (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.cmpRegReg32 Reg.RDI Reg.RSI)
+    buf.Emit(setccByte Reg.RAX)
+    // OR rax, 4 -> jsFalse (4) when al was 0, jsTrue (5) when al was 1.
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+
+let private emitSmiSmiLtFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiCompareFastPath setl buf recordSlowPatch
+
+let private emitSmiSmiLeFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiCompareFastPath setle buf recordSlowPatch
+
+/// Emit a Smi===Smi fast path. Returns jsTrue if RDI==RSI, jsFalse otherwise.
+/// This only applies when both operands are Smi (or both are immediate non-
+/// heap values with the same tag pattern); the slow path handles strings and
+/// heap numbers where bit-equality is too coarse.
+let private emitSmiSmiStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    emitSmiSmiTagCheck buf recordSlowPatch
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.cmpRegReg32 Reg.RDI Reg.RSI)
+    buf.Emit(sete Reg.RAX)
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+
 let private compileAddWord (jit: JitCompiler) =
     if isNull addDelegate then
         addDelegate <- AddDelegate(addCallback jit)
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(addDelegate)
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 16)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    let slowPatches = System.Collections.Generic.List<int>()
+    emitSmiSmiAddFastPath buf slowPatches.Add
+    // Fast-path return: push result, bump R13 by one slot.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    // Slow path: fall back to the managed addCallback.
+    let slowPos = buf.Position
+    for p in slowPatches do patchRel32 buf p slowPos
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
@@ -3877,16 +3934,34 @@ let private compileAddCachedWord (jit: JitCompiler) depth =
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(addDelegate)
     let depth = min 2 (max 0 depth)
     let buf = CodeBuffer()
+    // Set up RDI = a, RSI = b from the cached/memory operands.  RSI is
+    // preserved through the Smi+Smi fast path; RDI is clobbered.
     match depth with
     | d when d >= 2 ->
+        // Top-2 = RDX (a), Top-1 = RAX (b).  Memory at -16/-8 is stale.
         buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     | 1 ->
+        // Top-1 = [r13-16] (a, in memory), Top = RAX (b, cached).
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     | _ ->
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
+    let slowPatches = System.Collections.Generic.List<int>()
+    emitSmiSmiAddFastPath buf slowPatches.Add
+    // Fast path: result already in RAX, pop one stack slot.
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    let slowPos = buf.Position
+    for p in slowPatches do patchRel32 buf p slowPos
+    // Slow path: recover RDI=a from a depth-stable source. RSI=b is preserved
+    // through the fast path so we can leave it alone.
+    match depth with
+    | d when d >= 2 ->
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
+    | _ ->
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
@@ -3896,6 +3971,125 @@ let private compileAddCachedWord (jit: JitCompiler) depth =
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+/// Compile a binary builtin word with a Smi+Smi fast path inlined before the
+/// builtin call.  The fast-path emitter must leave the result in RAX (low 32
+/// bits zero-extended) on success.
+let private compileBinaryBuiltinWordWithFastPath
+    (jit: JitCompiler)
+    (builtinName: string)
+    (invertBool: bool)
+    (swapOperands: bool)
+    (emitFastPath: CodeBuffer -> (int -> unit) -> unit) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 16)
+    if swapOperands then
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 8y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 0y)
+    else
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    let slowPatches = System.Collections.Generic.List<int>()
+    emitFastPath buf slowPatches.Add
+    if invertBool then
+        buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkBool false)))
+        buf.Emit(X64.cmove Reg.RAX Reg.RDX)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    let slowPos = buf.Position
+    for p in slowPatches do patchRel32 buf p slowPos
+    if swapOperands then
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 8y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 0y)
+    else
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr builtinName)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    if invertBool then
+        buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkBool false)))
+        buf.Emit(X64.cmove Reg.RAX Reg.RDX)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+/// Compile a cached binary builtin word with an inline Smi+Smi fast path.
+/// Strategy: write the cached values back to memory in the prologue so that
+/// (a) GC during the slow-path call sees the right values and (b) the slow
+/// path can re-read from memory exactly like the uncached version.  The fast
+/// path doesn't touch memory after that (it works on the registers we set
+/// up), so the only extra cost vs the no-flush version is the memory stores.
+let private compileBinaryBuiltinCachedWordWithFastPath
+    (jit: JitCompiler)
+    (builtinName: string)
+    (invertBool: bool)
+    (swapOperands: bool)
+    depth
+    (emitFastPath: CodeBuffer -> (int -> unit) -> unit) =
+    let depth = min 2 (max 0 depth)
+    let buf = CodeBuffer()
+    // Flush stack cache to memory so the slow path can re-read operands.
+    if depth >= 2 then
+        buf.Emit(movMemDisp8Reg Reg.R13 -16y Reg.RDX)
+        buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
+    elif depth >= 1 then
+        buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
+    // Set up RDI/RSI from memory (matches uncached convention).
+    if swapOperands then
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -16y)
+    else
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
+    let slowPatches = System.Collections.Generic.List<int>()
+    emitFastPath buf slowPatches.Add
+    if invertBool then
+        buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkBool false)))
+        buf.Emit(X64.cmove Reg.RAX Reg.RDX)
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    let slowPos = buf.Position
+    for p in slowPatches do patchRel32 buf p slowPos
+    // Slow path: reload operands from memory (which we already flushed in the
+    // prologue).  This mirrors compileBinaryBuiltinCachedWord's slow path.
+    if swapOperands then
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -16y)
+    else
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf (getBuiltinAddr builtinName)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    if invertBool then
+        buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkBool true)))
+        buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkBool false)))
+        buf.Emit(X64.cmove Reg.RAX Reg.RDX)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
@@ -3915,12 +4109,23 @@ let private getTypeofWord jit =
         wordTypeofAddr <- compileTypeofWord jit
     wordTypeofAddr
 
+let private binaryBuiltinSmiFastPath = function
+    | "js_sub_slow"  -> Some emitSmiSmiSubFastPath
+    | "jsLessThan"   -> Some emitSmiSmiLtFastPath
+    | "strictEqual"  -> Some emitSmiSmiStrictEqFastPath
+    | _ -> None
+
 let private getBinaryBuiltinWord jit builtinName invertBool =
     let key = (builtinName, invertBool, false)
     match binaryWordAddrCache.TryGetValue key with
     | true, addr -> addr
     | _ ->
-        let addr = compileBinaryBuiltinWord jit builtinName invertBool false
+        let addr =
+            match binaryBuiltinSmiFastPath builtinName with
+            | Some emitFastPath ->
+                compileBinaryBuiltinWordWithFastPath jit builtinName invertBool false emitFastPath
+            | None ->
+                compileBinaryBuiltinWord jit builtinName invertBool false
         binaryWordAddrCache.[key] <- addr
         addr
 
@@ -3929,7 +4134,12 @@ let private getBinaryBuiltinWordSwapped jit builtinName invertBool =
     match binaryWordAddrCache.TryGetValue key with
     | true, addr -> addr
     | _ ->
-        let addr = compileBinaryBuiltinWord jit builtinName invertBool true
+        let addr =
+            match binaryBuiltinSmiFastPath builtinName with
+            | Some emitFastPath ->
+                compileBinaryBuiltinWordWithFastPath jit builtinName invertBool true emitFastPath
+            | None ->
+                compileBinaryBuiltinWord jit builtinName invertBool true
         binaryWordAddrCache.[key] <- addr
         addr
 
@@ -3947,7 +4157,13 @@ let private getBinaryBuiltinCachedWord jit builtinName invertBool swapOperands d
     match binaryCachedWordAddrCache.TryGetValue key with
     | true, addr -> addr
     | _ ->
-        let addr = compileBinaryBuiltinCachedWord jit builtinName invertBool swapOperands depth
+        let addr =
+            match binaryBuiltinSmiFastPath builtinName with
+            | Some emitFastPath ->
+                compileBinaryBuiltinCachedWordWithFastPath
+                    jit builtinName invertBool swapOperands depth emitFastPath
+            | None ->
+                compileBinaryBuiltinCachedWord jit builtinName invertBool swapOperands depth
         binaryCachedWordAddrCache.[key] <- addr
         addr
 

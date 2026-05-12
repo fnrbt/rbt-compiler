@@ -4777,6 +4777,39 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_set_by_val" quot.Raw
 
+/// JS `typeof` operator: returns an interned string for the type name.
+/// Output strings are allocated via Str.literal at compile time (interned).
+let createJsTypeofBuiltin () : Builtin =
+    let quot = <@
+        fun (value: int64) ->
+            let tag = value &&& 7L
+            if tag = 1L then
+                Str.literal "number"
+            elif tag = 2L then
+                Str.literal "object"          // null
+            elif tag = 3L then
+                Str.literal "undefined"
+            elif tag = 4L || tag = 5L then
+                Str.literal "boolean"
+            elif tag = 6L then
+                Str.literal "symbol"
+            elif tag = 0L && value <> 0L then
+                let mutable abs = toAbsolute (int32 value)
+                let mutable heapTag = load8i abs
+                while heapTag = 7L do
+                    let fwd = int64 (load32i (abs + 4L))
+                    abs <- toAbsolute (int32 fwd)
+                    heapTag <- load8i abs
+                if heapTag = 0L then Str.literal "number"
+                elif heapTag = 1L then Str.literal "string"
+                elif heapTag = 3L then Str.literal "function"
+                elif heapTag = 5L then Str.literal "symbol"
+                else Str.literal "object"
+            else
+                Str.literal "undefined"
+    @>
+    defineBuiltin "js_typeof" quot.Raw
+
 let createBaselineV3NamedAccessBuiltins
     (objGetByNameAddr: int64)
     (objSetPropAddr: int64)
