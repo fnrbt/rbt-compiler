@@ -533,7 +533,16 @@ let private emitFlushStackCache (emitter: ThreadedEmitter) =
     else
         emitter.StackCacheDepth <- 0
 
+let private alignAssertEnabledLazy =
+    lazy (System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_ALIGN_ASSERT") = "1")
+
 let private emitThreadedCallRaw (emitter: ThreadedEmitter) (target: int64) =
+    // Diagnostic: assert body-RSP at every threaded call site is 0 mod 16
+    // (so the called word enters at 8 mod 16, i.e. standard SysV post-CALL).
+    if alignAssertEnabledLazy.Value then
+        emitter.Buffer.Emit([| 0xF7uy; 0xC4uy; 0x0Fuy; 0x00uy; 0x00uy; 0x00uy |]) // test esp, 0xf
+        emitter.Buffer.Emit([| 0x74uy; 0x01uy |])  // jz +1
+        emitter.Buffer.Emit([| 0xCCuy |])           // int3
     let patchOffset = emitter.Buffer.Position + 1
     emitter.Buffer.Emit(X64.callRel32 0)
     emitter.Patches.Add({ Offset = patchOffset; Target = target })
@@ -1582,33 +1591,74 @@ let private getBuiltinAddr (name: string) =
         builtinAddrCache.[name] <- addr
         addr
 
-let private emitRawCall (buf: CodeBuffer) (addr: int64) =
-    // QuoteLang builtins use R13 as the runtime context pointer. The threaded
-    // interpreter uses R13 as its JS value-stack pointer, so callers save R13
-    // before pushing builtin arguments and restore it after the call.
+let private alignAssertEnabled =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_ALIGN_ASSERT") = "1"
+
+/// Emit a runtime assertion that RSP & 0xF == 0 (SysV-correct pre-CALL).
+/// On mismatch: trap with INT3 so lldb stops at the actual misaligned site.
+/// 9 bytes total: test esp,0xf (6) + jz +1 (2) + int3 (1).
+let private emitAlignAssert (buf: CodeBuffer) =
+    if alignAssertEnabled then
+        // test esp, 0xf  →  F7 C4 0F 00 00 00
+        buf.Emit([| 0xF7uy; 0xC4uy; 0x0Fuy; 0x00uy; 0x00uy; 0x00uy |])
+        // jz +1 (skip the int3 if zero)  →  74 01
+        buf.Emit([| 0x74uy; 0x01uy |])
+        // int3
+        buf.Emit([| 0xCCuy |])
+
+/// Common tail: set up the quotelang context pointer in R13 and CALL through R11.
+///
+/// Alignment is NOT handled here — callers must arrange for `rsp & 0xF == 0`
+/// before invoking us, because the args they pushed are read by the callee
+/// at fixed offsets from RBP (e.g. `[rbp + 16 + i*8]`) and any RSP fixup we
+/// did between the push and the CALL would shift those offsets out from under
+/// the callee.  The convention is: a word that pushes N args before calling
+/// either pads BEFORE the pushes (so the args stay at the top-of-stack
+/// positions the callee expects) or arranges its prologue's push count so the
+/// pre-CALL RSP is naturally 0 mod 16.  `emitRootedRawBuiltinCall` handles
+/// this automatically; ad-hoc word emitters must do it themselves (see e.g.
+/// `compileNamedReadICWord`).
+let private emitRawCallCore (buf: CodeBuffer) (addr: int64) (_managed: bool) =
     buf.Emit(X64.movRegReg Reg.R13 Reg.R14)
     buf.Emit(X64.subImm32 Reg.R13 contextSize)
     buf.Emit(X64.movImm64 Reg.R11 (uint64 addr))
+    emitAlignAssert buf
     buf.Emit(X64.callReg Reg.R11)
 
+let private emitRawCall (buf: CodeBuffer) (name: string) =
+    let addr = getBuiltinAddr name
+    let managed = Js.Runtime.BuiltinRegistry.isManaged name
+    emitRawCallCore buf addr managed
+
+let private emitRawCallNativeAddr (buf: CodeBuffer) (addr: int64) =
+    emitRawCallCore buf addr false
+
 let private emitRawCallReg (buf: CodeBuffer) (addrReg: Reg) =
-    // Same convention as emitRawCall, but the target address is already in a
-    // register so threaded words can take it as an inline operand.
     buf.Emit(X64.movRegReg Reg.R13 Reg.R14)
     buf.Emit(X64.subImm32 Reg.R13 contextSize)
+    emitAlignAssert buf
     buf.Emit(X64.callReg addrReg)
 
 let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount builtinName =
     emitPushValueStackRootFrame buf consumedBytes
+    // SysV pre-CALL alignment: word entry RSP is 8 mod 16; rootframe is a
+    // 16-aligned shift (preserves mod-16); we then do (argCount+1) pushes
+    // (the +1 is r13).  For pre-CALL & 0xF == 0 we need (argCount+1) to be
+    // odd ⇒ argCount must be even.  Insert an 8-byte pad before the pushes
+    // when argCount is odd.  The pad goes BEFORE the args so the args remain
+    // at top-of-stack offsets that the callee reads via `[rbp + 16 + i*8]`.
+    let needPad = (argCount &&& 1) = 1
+    if needPad then buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     if argCount >= 3 then buf.Emit(X64.push Reg.RDX)
     if argCount >= 2 then buf.Emit(X64.push Reg.RSI)
     if argCount >= 1 then buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     if argCount > 0 then
         buf.Emit(X64.addImm32 Reg.RSP (argCount * 8))
     buf.Emit(X64.pop Reg.R13)
+    if needPad then buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
 
 let private baselineV4TraceExecEnabled funcIdx =
@@ -1942,6 +1992,12 @@ let private compileBuiltinCall2RdiRsiWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    // SysV alignment pad: prologue does (pop r10; push r15; push r10) = net -8;
+    // then 3 pushes (r13, rsi, rdi) = -24, total -32 mod 16 = 0.  For pre-CALL
+    // to be 0 mod 16 from word entry at 8 mod 16, we need total shift 8 mod 16
+    // (i.e. -40).  Insert -8 pad before the pushes; args remain at the top of
+    // stack so the callee still reads them at `[rbp + 16 + i*8]`.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
@@ -1949,6 +2005,7 @@ let private compileBuiltinCall2RdiRsiWord (jit: JitCompiler) =
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.pop Reg.R10)
@@ -2011,7 +2068,7 @@ let private compileForceMinorGcWord (jit: JitCompiler) =
     buf.Emit(X64.xorRegReg Reg.RSI Reg.RSI)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "gc_collect_minor")
+    emitRawCall buf "gc_collect_minor"
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
     emitPopValueStackRootFrame buf
@@ -2216,7 +2273,7 @@ let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) =
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RAX)
-    emitRawCall buf (getBuiltinAddr "normalize_heap_value")
+    emitRawCall buf "normalize_heap_value"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
@@ -2423,7 +2480,7 @@ let private emitJsNotPreservingThreadState (buf: CodeBuffer) =
     buf.Emit(X64.push Reg.R11)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RAX)
-    emitRawCall buf (getBuiltinAddr "js_not")
+    emitRawCall buf "js_not"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
@@ -2703,16 +2760,21 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
 
     // Flush alloc ptr to context, push value-stack root frame, push args.
+    // SysV pre-CALL alignment pad: 4 pushes (r13+3 args) would land pre-CALL
+    // at 8 mod 16; pad -8 before the pushes to reach 0 mod 16.  Pad sits
+    // below the args so the callee still reads args from `[rbp + 16 + i*8]`.
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 8
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf icSlowGetAddr
+    emitRawCallNativeAddr buf icSlowGetAddr
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
@@ -2725,12 +2787,15 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 8
+    // Same SysV pad rationale: 2 pushes here would also need the pad.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "invoke_accessor_getter")
+    emitRawCall buf "invoke_accessor_getter"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     let notAccessorPos = buf.Position
@@ -2893,16 +2958,21 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 24y)
     buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
 
+    // SysV alignment pad before the 4 pushes — see compileNamedReadICWord
+    // for rationale.  Pad below args so callee can still read them at
+    // `[rbp + 16 + i*8]`.
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf icSlowGetAddr
+    emitRawCallNativeAddr buf icSlowGetAddr
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
@@ -2913,12 +2983,14 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "invoke_accessor_getter")
+    emitRawCall buf "invoke_accessor_getter"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     let notAccessorPos = buf.Position
@@ -3302,14 +3374,17 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(X64.movImm64 Reg.RDX 7UL)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    // SysV alignment pad before 4-push pattern; see compileNamedReadICWord.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "obj_set_by_val")
+    emitRawCall buf "obj_set_by_val"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsTrue))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3409,7 +3484,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "obj_get_by_val")
+    emitRawCall buf "obj_get_by_val"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
@@ -3433,7 +3508,7 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "obj_get_by_val")
+    emitRawCall buf "obj_get_by_val"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
@@ -3498,7 +3573,7 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "obj_set_by_val")
+    emitRawCall buf "obj_set_by_val"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
     buf.Emit(X64.addImm32 Reg.RSP 24)
@@ -3552,7 +3627,7 @@ let private compileCreateArrayWord (jit: JitCompiler) =
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
-    emitRawCall buf (getBuiltinAddr "emptyArray")
+    emitRawCall buf "emptyArray"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -3735,14 +3810,21 @@ let private compileCallFromStackWord (jit: JitCompiler) =
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
         buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
         emitPushValueStackRootFrame buf 24
+    // SysV alignment pad before 4-push pattern.  Word entry RSP = 8 mod 16
+    // (SysV post-CALL); pop+push r10 prologue is net 0; rootframe is 16-
+    // aligned shift; 4 pushes are -32 (0 mod 16); pre-CALL would land at
+    // 8 mod 16 (wrong).  Insert -8 before pushes; args remain at top so the
+    // callee reads them at `[rbp + 16 + i*8]`.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "fn_apply")
+    emitRawCall buf "fn_apply"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3840,14 +3922,17 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
         buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
         emitPushValueStackRootFrame buf 24
+    // SysV alignment pad: same rationale as in compileCallFromStackWord above.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "fn_apply")
+    emitRawCall buf "fn_apply"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3944,7 +4029,7 @@ let private compileObjectSetWord (jit: JitCompiler) =
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "obj_set_by_val")
+    emitRawCall buf "obj_set_by_val"
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -3964,7 +4049,7 @@ let private compileDeleteByValueKeyWord (jit: JitCompiler) =
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "obj_set_by_val")
+    emitRawCall buf "obj_set_by_val"
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -3983,7 +4068,7 @@ let private compileArrayPushWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.RDI)
     buf.Emit(movMemDisp32Reg Reg.R14 accessorSetterValueDisp Reg.RSI)
     buf.Emit(X64.push Reg.R13)
-    emitRawCall buf (getBuiltinAddr "method_arr_push_ctx")
+    emitRawCall buf "method_arr_push_ctx"
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 accessorGetterFnDisp)
@@ -4024,7 +4109,7 @@ let private compileCallWord (jit: JitCompiler) =
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr "fn_apply")
+    emitRawCall buf "fn_apply"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
@@ -4099,7 +4184,7 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
@@ -4122,7 +4207,7 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
@@ -4150,7 +4235,7 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
@@ -4193,7 +4278,7 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
@@ -4600,7 +4685,7 @@ let private compileBinaryBuiltinWordWithFastPath
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
@@ -4666,7 +4751,7 @@ let private compileBinaryBuiltinCachedWordWithFastPath
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf (getBuiltinAddr builtinName)
+    emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
@@ -5652,7 +5737,7 @@ let private emitCloneEnvInline emitter =
 let private emitCreateEmptyArrayToRaxInline emitter =
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitter.Buffer.Emit(X64.push Reg.R13)
-    emitRawCall emitter.Buffer (getBuiltinAddr "emptyArray")
+    emitRawCall emitter.Buffer "emptyArray"
     emitter.Buffer.Emit(X64.truncate32 Reg.RAX)
     emitter.Buffer.Emit(X64.pop Reg.R13)
     emitter.Buffer.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -5708,7 +5793,11 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
 
 let private emitPushExceptionHandlerInline emitter =
     emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionHandlerChainDisp)
-    emitter.Buffer.Emit(X64.subImm32 Reg.RSP 56)
+    // Allocate 64 bytes (was 56).  Frame uses offsets 0..48 (7 qwords); the
+    // 8-byte tail at [rsp+56] is unused padding to keep RSP 16-byte aligned
+    // for downstream threaded calls.  56 = 8 mod 16 would shift body-RSP off
+    // SysV pre-CALL alignment for every threaded call inside a try block.
+    emitter.Buffer.Emit(X64.subImm32 Reg.RSP 64)
     emitter.Buffer.Emit(movMemReg Reg.RSP Reg.RDX)
     let catchTargetPatch = emitLeaRipRel32Placeholder emitter.Buffer Reg.RDX
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
@@ -5724,7 +5813,7 @@ let private emitPushExceptionHandlerInline emitter =
 let private emitPopExceptionHandlerInline emitter =
     emitter.Buffer.Emit(movRegMem Reg.RDX Reg.RSP)
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RDX)
-    emitter.Buffer.Emit(X64.addImm32 Reg.RSP 56)
+    emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
 
 let private emitPopActiveExceptionHandlersInline emitter =
     for _ = 1 to emitter.ActiveExceptionHandlers do
@@ -6138,6 +6227,18 @@ and private compileFunctionBody
         StackCacheDepth = 0
         StackCacheSuppression = 0
     }
+    // Body-entry SysV alignment assert: post-CALL RSP must be 8 mod 16.
+    // Equivalently RSP - 8 must be 0 mod 16, i.e. `test rsp, 0xf` should equal 8.
+    // We do this by lea r10, [rsp-8]; test r10, 0xf; jz +1; int3.
+    if alignAssertEnabled then
+        // lea r10, [rsp-8]  →  4C 8D 54 24 F8
+        emitter.Buffer.Emit([| 0x4Cuy; 0x8Duy; 0x54uy; 0x24uy; 0xF8uy |])
+        // test r10d, 0xf  →  41 F7 C2 0F 00 00 00
+        emitter.Buffer.Emit([| 0x41uy; 0xF7uy; 0xC2uy; 0x0Fuy; 0x00uy; 0x00uy; 0x00uy |])
+        // jz +1
+        emitter.Buffer.Emit([| 0x74uy; 0x01uy |])
+        // int3
+        emitter.Buffer.Emit([| 0xCCuy |])
     emitter.Buffer.Emit(X64.push Reg.RBP)
     emitter.Buffer.Emit(X64.movRegReg Reg.RBP Reg.RSP)
     emitter.Buffer.Emit(X64.push Reg.R12)
@@ -6723,7 +6824,8 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         let noExceptionPatch = emitJumpInline emitter
         let catchPos = emitter.Buffer.Position
         patchRel32 emitter.Buffer catchTargetPatch catchPos
-        emitter.Buffer.Emit(X64.addImm32 Reg.RSP 56)
+        // Match the 64-byte alloc in emitPushExceptionHandlerInline.
+        emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
         match catchClause with
         | Some c ->
             emitter.StackCacheDepth <- 0

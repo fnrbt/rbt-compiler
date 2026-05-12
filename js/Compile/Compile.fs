@@ -10400,11 +10400,15 @@ let private compileManagedFnApplyCaller (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)
     buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 argsDisp)
 
-    // Push builtin args for fn_apply: fn, thisArg, argsArray
-    // SysV requires RSP to be 16-byte aligned before CALL. This helper's
-    // prologue leaves RSP aligned, and the 3 builtin args would misalign it,
-    // so add one dummy pad push before the call.
-    buf.Emit(X64.push Reg.RAX)
+    // Push builtin args for fn_apply: fn, thisArg, argsArray.
+    // SysV requires RSP to be 16-byte aligned before CALL.  Entry RSP is
+    // 8 mod 16 (post-CALL).  The 6 callee-saved pushes (48 bytes = 0 mod 16)
+    // leave RSP at 8 mod 16; the 3 arg pushes (24 bytes = 8 mod 16) bring it
+    // back to 0 mod 16 — exactly what SysV requires before the CALL.  An
+    // earlier "pad push" was added under the mistaken belief that the
+    // prologue ended 16-aligned; it actually misaligned RSP by 8 bytes,
+    // which crashed libcoreclr's caller-saved XMM-spill thunk under deeper
+    // recursive call chains (the MOVDQA at the helper expects RSP & 0xF = 0).
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RCX)
     buf.Emit(X64.push Reg.RBX)

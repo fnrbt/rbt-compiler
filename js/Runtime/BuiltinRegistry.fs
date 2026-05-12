@@ -30,12 +30,17 @@ module FloatI = Js.QuoteLang.Float
 // Registry State
 // ============================================================================
 
-/// Compiled builtin: name, address, parameter count
+/// Compiled builtin: name, address, parameter count.
+/// `IsManaged` is true when `Address` is a `Marshal.GetFunctionPointerForDelegate`
+/// result (a .NET P/Invoke stub) rather than a native CPS-compiled function in
+/// our JIT region.  Managed-delegate calls need SysV pre-CALL stack alignment
+/// because the stub's prologue does MOVDQA-based XMM saves; native calls don't.
 type CompiledBuiltin = {
     Name: string
     Address: int64
     ParamCount: int
     MethodInfo: MethodInfo option
+    IsManaged: bool
 }
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
@@ -126,7 +131,7 @@ let private managedPowCallback (a: int64) (b: int64) =
     value
 
 let private registerManagedBuiltinByAddress (name: string) (address: int64) (paramCount: int) =
-    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None }
+    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = true }
     builtinsByName <- Map.add name builtin builtinsByName
 
 let private registerManagedArithmeticOverrides () =
@@ -273,7 +278,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
         let offset = Map.tryFind labelName labelOffsets |> Option.defaultValue 0
         let addr = int64 codeBase + int64 offset
-        let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi }
+        let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi; IsManaged = false }
         builtinsByName <- Map.add name builtin builtinsByName
         mi |> Option.iter (fun m -> builtinsByMethod.[m] <- builtin)
         if System.Environment.GetEnvironmentVariable("JS_DEBUG_BUILTIN_ADDRS") <> null then
@@ -8300,7 +8305,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
 /// Register a pre-compiled builtin by address (for builtins compiled outside the registry)
 let registerByAddress (name: string) (address: int64) (paramCount: int) =
-    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None }
+    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = false }
     builtinsByName <- Map.add name builtin builtinsByName
     printfn "  registered %s(%d params) @ 0x%X" name paramCount address
 
@@ -8310,6 +8315,14 @@ let getAddress (name: string) : int64 =
     | Some b -> b.Address
     | None when not initialized -> failwithf "Builtin not registered yet: %s" name
     | None -> failwithf "Unknown builtin: %s" name
+
+/// True iff the builtin's `Address` is a managed P/Invoke stub (vs CPS-compiled
+/// native).  Callers should emit a SysV stack-alignment prelude before issuing
+/// the CALL — the .NET stub does MOVDQA-based XMM saves on entry.
+let isManaged (name: string) : bool =
+    match Map.tryFind name builtinsByName with
+    | Some b -> b.IsManaged
+    | None -> false
 
 /// Try to get a builtin by name (legacy API)
 let tryGet (name: string) : CompiledBuiltin option =
