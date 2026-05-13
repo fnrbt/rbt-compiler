@@ -11832,6 +11832,15 @@ let jitValueToAbsolute (v: int64) : int64 =
         v
 
 /// Process the microtask queue to quiescence.
+/// Drain the JS microtask queue.  JS is single-threaded: this function
+/// invokes each callback via the existing managed→JIT trampoline on
+/// THE CURRENT THREAD.  It does NOT spawn a System.Threading.Thread
+/// per microtask — that pattern was the cause of the YT-browse
+/// "deadlock" (the implicit thread.Join was unbounded, and a slow
+/// callback hung the entire event loop).  Callers must therefore run
+/// this on a thread whose stack is large enough for JIT execution —
+/// inside `runWithHeapNamed`'s JIT thread, fold this drain into the
+/// thread body BEFORE the thread exits.
 let private drainMicrotasksBounded (maxIterations: int) : int =
     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
     let mutable iterations = 0
@@ -11859,25 +11868,13 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
             Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorThisObj), 5L)
             Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterValue), emptyArgsBits)
             writeCtx64 (int ContextOffsets.EntryRBP) 0L
+            writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+            writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
             match managedFnApplyCallerDelegate with
-            | Some caller ->
-                writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
-                writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
-                let thread = System.Threading.Thread(
-                    (fun () -> caller.Invoke(contextPtr) |> ignore),
-                    jitExecutionThreadStackSize)
-                thread.Start()
-                thread.Join()
+            | Some caller -> caller.Invoke(contextPtr) |> ignore
             | None ->
                 match microtaskCallerDelegate with
-                | Some caller ->
-                    writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
-                    writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
-                    let thread = System.Threading.Thread(
-                        (fun () -> caller.Invoke(contextPtr) |> ignore),
-                        jitExecutionThreadStackSize)
-                    thread.Start()
-                    thread.Join()
+                | Some caller -> caller.Invoke(contextPtr) |> ignore
                 | None -> ()
     if microtaskDebugEnabled.Value && iterations > 0 then
         eprintfn "[microtask] drained=%d remainingHead=0x%X" iterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
@@ -11943,7 +11940,22 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let thread = System.Threading.Thread(
         (fun () ->
             try
+                if traceJitExec then eprintfn "[jit-thread] entering func.Invoke for %s" label
                 result <- func.Invoke(contextPtr)
+                if traceJitExec then eprintfn "[jit-thread] func.Invoke returned for %s after %dms; result=0x%X" label sw.ElapsedMilliseconds (uint64 result)
+                // Drain the microtask queue on THIS thread before exiting:
+                // JS is single-threaded, so each Promise.then / queueMicrotask
+                // callback runs via the existing managed→JIT trampoline on the
+                // same JIT stack we just used.  No new threads, no thread.Join
+                // hops — those caused the YT browse deadlock (unbounded join
+                // per microtask).
+                try
+                    let drained = drainMicrotasksBounded 10000
+                    if traceJitExec then eprintfn "[jit-thread] drained %d microtasks for %s after %dms" drained label sw.ElapsedMilliseconds
+                with mtEx ->
+                    eprintfn "[JIT-CRASH] Exception draining microtasks: %s (%s)" mtEx.Message (mtEx.GetType().Name)
+                    eprintfn "[JIT-CRASH] %s" mtEx.StackTrace
+                if traceJitExec then eprintfn "[jit-thread] exiting for %s at %dms" label sw.ElapsedMilliseconds
             with ex ->
                 eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
@@ -12052,7 +12064,8 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     // This ensures F# allocations don't overwrite JIT allocations
     Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
 
-    drainMicrotasksBounded 10000 |> ignore
+    // (Microtask drain happens inside the JIT thread body above, so the
+    // single-thread JS event-loop invariant is preserved.)
 
     // Flush console output buffer
     let consPos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
