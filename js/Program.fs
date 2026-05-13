@@ -211,12 +211,41 @@ let ensureJitInitialized() =
     | Some jit -> jit
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let jit = new JitCompiler(256 * 1024 * 1024)  // 256 MB
+        // Try to load a snapshot first.  Returns Some loaded if a valid
+        // JS_SNAPSHOT_LOAD env var pointed at a fresh snapshot; None
+        // otherwise (file missing, magic/version mismatch, or stale source
+        // hash).  Caller should catch all exceptions and fall back.
+        let snapshotLoaded =
+            match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
+            | null | "" -> None
+            | snapPath ->
+                if not (System.IO.File.Exists(snapPath)) then None
+                else
+                    try
+                        let repoRoot =
+                            match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
+                            | null | "" -> System.IO.Directory.GetCurrentDirectory()
+                            | r -> r
+                        let loaded = Js.Runtime.Snapshot.load snapPath repoRoot
+                        eprintfn "[snapshot] loaded %s" snapPath
+                        Some loaded
+                    with ex ->
+                        eprintfn "[snapshot] load failed (%s), falling back to slow init" ex.Message
+                        None
+        let jit =
+            match snapshotLoaded with
+            | Some loaded -> loaded.Jit
+            | None -> new JitCompiler(256 * 1024 * 1024)  // 256 MB
         if Js.Runtime.Heap.globalHeap.IsNone then
             // Larger default heap reduces GC pressure in large benchmark programs.
             // Override with JS_HEAP_SIZE_MB to force smaller heaps while debugging GC.
             Js.Runtime.Heap.init(getConfiguredHeapSizeBytes ())
         initHeapState()
+        // Snapshot covers only the slow JIT-compile artifacts (compiled
+        // builtins, IC slow path, GC trampoline, TypeError stub).  Heap,
+        // Context, shape table, validity cells, and all F# managed state
+        // (Shape.registry, GlobalStore, AccessorGetters, ...) are populated
+        // by the cheap prelude (~120 ms) re-running on a fresh heap below.
         // Browser-mode inline scripts can trigger many dynamic compiles in one process.
         // Keep a larger executable region to avoid JIT code-space exhaustion.
         let t0 = sw.ElapsedMilliseconds
@@ -226,17 +255,26 @@ let ensureJitInitialized() =
 
         // GC must be compiled before the builtin batch so allocPtr() sites inside
         // builtins emit the real slow path instead of a raw R12 read.
-        Js.Compile.Compile.initializeGC(jit)
+        // Snapshot already has the GC trampoline and compiled builtins; skip
+        // those expensive steps when a snapshot was loaded.  initTypeofStrings
+        // must always run: it allocates fresh heap strings whose offsets the
+        // saved builtins expect (allocation order is deterministic, so they
+        // land at the same offsets as at save time).
+        if snapshotLoaded.IsNone then
+            Js.Compile.Compile.initializeGC(jit)
         Js.Runtime.SpecBuiltins.initTypeofStrings (Js.Runtime.Heap.get())
-        // Initialize builtin registry (all builtins compiled in one batch)
-        Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
+        if snapshotLoaded.IsNone then
+            // Initialize builtin registry (all builtins compiled in one batch)
+            Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
         let t1 = sw.ElapsedMilliseconds
 
         // Initialize TypeError throw stub (property access on null/undefined)
-        // Must be before initializeIC so fn_apply can reference typeErrorThrow address
-        Js.Compile.Compile.initTypeErrorThrow jit
-        // Initialize IC slow path (needed for dynamic property access)
-        Js.Compile.Compile.initializeIC jit
+        // Must be before initializeIC so fn_apply can reference typeErrorThrow address.
+        // Snapshot has typeErrorThrow + ic_slow_get baked in.
+        if snapshotLoaded.IsNone then
+            Js.Compile.Compile.initTypeErrorThrow jit
+            // Initialize IC slow path (needed for dynamic property access)
+            Js.Compile.Compile.initializeIC jit
         // Initialize float-to-string managed trampoline (uses .NET Double.ToString)
         Js.Compile.Compile.initNumToStrTrampoline jit
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
@@ -283,17 +321,23 @@ let ensureJitInitialized() =
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and bootstrap runtime-owned globals/prototypes.
-        Js.Runtime.NetRuntime.initGlobalThis() |> ignore
-        let gtBeforePrelude = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
-        Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
-        Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
-        Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-        Js.Runtime.ObjectDef.installArrayCallbackOverrides jit
-        Js.Runtime.ObjectDef.installArrayPushOverride jit
-        syncCoreGlobalsToGlobalThis ()
-        Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
-        Js.Runtime.NetRuntime.syncMissingGlobalStoreToGlobalThis()
-        Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
+        // The prelude is cheap (~120 ms) and populates all the F# managed
+        // state (Shape.registry, GlobalStore, AccessorGetters, ...) — those
+        // would otherwise have to be pickled into the snapshot and replayed,
+        // which is brittle.  So we always run it, snapshot or not.
+        let gtBeforePrelude =
+            Js.Runtime.NetRuntime.initGlobalThis() |> ignore
+            let gt = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+            Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
+            Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
+            Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+            Js.Runtime.ObjectDef.installArrayCallbackOverrides jit
+            Js.Runtime.ObjectDef.installArrayPushOverride jit
+            syncCoreGlobalsToGlobalThis ()
+            Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
+            Js.Runtime.NetRuntime.syncMissingGlobalStoreToGlobalThis()
+            Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
+            gt
         if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_ERGONOMIC") = "1" then
             Js.Runtime.ObjectDef.installErgonomicPrototypeExperiment jit
         if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_NATIVE") = "1" then

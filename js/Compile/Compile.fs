@@ -4175,8 +4175,29 @@ let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackP
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
+    // Snapshot-loaded DOM-builtin trampolines bake the OLD callbackPtr (stale
+    // managed-delegate address from the saving process) into a `movabs rax,
+    // imm64; call rax` sequence.  Other saved builtins call that old address
+    // directly.  After we emit a FRESH trampoline at a new address, patch the
+    // saved trampoline with a `jmp rel32` to the new one so existing baked
+    // call sites land in working code.
+    let priorAddr =
+        match Js.Runtime.BuiltinRegistry.tryGet name with
+        | Some b when b.IsManaged -> Some b.Address
+        | _ -> None
     let addr = jit.WriteCode(buf.ToArray())
     let funcAddr = int64 addr
+    match priorAddr with
+    | Some oldAddr when oldAddr <> funcAddr ->
+        // 5-byte near jump: E9 <rel32>.  rel32 = newAddr - (oldAddr + 5).
+        let rel = funcAddr - (oldAddr + 5L)
+        if rel >= int64 System.Int32.MinValue && rel <= int64 System.Int32.MaxValue then
+            let patch = Array.zeroCreate<byte> 5
+            patch.[0] <- 0xE9uy
+            let relBytes = System.BitConverter.GetBytes(int32 rel)
+            System.Array.Copy(relBytes, 0, patch, 1, 4)
+            jit.TryPatchExecAddress(oldAddr, patch) |> ignore
+    | _ -> ()
     Js.Runtime.BuiltinRegistry.registerByAddress name funcAddr arity
     eprintfn "  registered %s(%d params) @ 0x%X" name arity funcAddr
     funcAddr

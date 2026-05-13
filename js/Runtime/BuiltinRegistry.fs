@@ -134,6 +134,26 @@ let private registerManagedBuiltinByAddress (name: string) (address: int64) (par
     let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = true }
     builtinsByName <- Map.add name builtin builtinsByName
 
+/// Re-register the managed-delegate arithmetic builtins (js_div_slow,
+/// js_mod_slow, math_pow).  Called by the snapshot load path, which skips
+/// the normal `initialize` step but still needs these fresh per-process
+/// delegate function pointers in the registry.
+let registerManagedArithmeticOverridesPublic () =
+    if isNull managedDivSlowDelegate then
+        managedDivSlowDelegate <- BinaryValueDelegate(managedDivSlowCallback)
+    if isNull managedModSlowDelegate then
+        managedModSlowDelegate <- BinaryValueDelegate(managedModSlowCallback)
+    if isNull managedPowDelegate then
+        managedPowDelegate <- BinaryValueDelegate(managedPowCallback)
+    registerManagedBuiltinByAddress "js_div_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedDivSlowDelegate)) 2
+    registerManagedBuiltinByAddress "js_mod_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedModSlowDelegate)) 2
+    registerManagedBuiltinByAddress "math_pow" (int64 (Marshal.GetFunctionPointerForDelegate managedPowDelegate)) 2
+
+/// Mark the builtin registry as initialized.  Called by the snapshot load
+/// path so `getAddress` doesn't throw "Builtin not registered yet".
+let markInitializedForSnapshot () =
+    initialized <- true
+
 let private registerManagedArithmeticOverrides () =
     if isNull managedDivSlowDelegate then
         managedDivSlowDelegate <- BinaryValueDelegate(managedDivSlowCallback)

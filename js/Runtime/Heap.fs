@@ -26,12 +26,33 @@ let CONTEXT_SIZE = Js.Runtime.Context.ContextSize
 
 /// Heap allocator with two young semispaces plus a reserved old generation.
 /// Memory layout: [Context][Young space 0][Young space 1][Old generation][Permanent]
+// Snapshot reload requires the heap's absolute base address to be stable
+// across processes — compiled-builtin closures capture
+// `ctxAddr` (= rawMemory) as an int64 immediate inside their JIT bytes.
+// We bypass the StableAlloc pool (only 4 MiB) and mmap the heap directly
+// at a fixed canonical VA.
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private mmapHeap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
+
+let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
+    let pageSize = 4096
+    let padded = ((size + pageSize - 1) / pageSize) * pageSize
+    let PROT_RW = 1 ||| 2
+    let MAP_PRIVATE_ANON_FIXED_NR = 0x02 ||| 0x20 ||| 0x100000
+    let p = mmapHeap(preferredBase, unativeint padded, PROT_RW, MAP_PRIVATE_ANON_FIXED_NR, -1, 0L)
+    if p = nativeint -1 || p <> preferredBase then
+        if p <> nativeint -1 && p <> preferredBase then
+            ignore (mmapHeap(p, unativeint padded, 0, 0, -1, 0L))
+        Marshal.AllocHGlobal(size)
+    else
+        p
+
 type Heap(size: int) =
     // Permanent space for property name strings (never collected)
     let permSize = max 32768 (size / 10)
     // Allocate extra space for context prefix + permanent space
     let totalAlloc = CONTEXT_SIZE + size + permSize
-    let rawMemory = Marshal.AllocHGlobal(nativeint totalAlloc)
+    let rawMemory = allocFixedHeap (nativeint 0x500000000000L) totalAlloc
     // Zero the context prefix
     do for i in 0..CONTEXT_SIZE-1 do Marshal.WriteByte(rawMemory + nativeint i, 0uy)
     // Heap memory starts after context

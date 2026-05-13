@@ -25,9 +25,23 @@ let private PROT_READ = 1
 let private PROT_WRITE = 2
 let private MAP_PRIVATE = 0x02
 let private MAP_ANONYMOUS = 0x20
+let private MAP_FIXED_NOREPLACE = 0x100000
+
+// Snapshot-stable preferred base: many compiled-builtin closures bake the
+// FuncTable base address as an int64 immediate.
+[<Literal>]
+let private preferredBase = 0x520000000000L
 
 let mutable private tablePtr: nativeint =
-    let ptr = mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
+    // Try MAP_FIXED_NOREPLACE first so addresses survive snapshot reload.
+    let p = mmap(nativeint preferredBase, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_FIXED_NOREPLACE, -1, 0L)
+    let ptr =
+        if p <> nativeint -1 && p = nativeint preferredBase then p
+        else
+            if p <> nativeint -1 && p <> nativeint preferredBase then
+                munmap(p, unativeint reservationSize) |> ignore
+            // Fallback to kernel-chosen address (snapshot loads will fail).
+            mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
     if ptr = nativeint -1 then
         failwithf "FuncTable mmap failed: %d" (Marshal.GetLastWin32Error())
     ptr
@@ -35,10 +49,7 @@ let mutable private tablePtr: nativeint =
 // Capacity is effectively unlimited (limited by virtual address space)
 let mutable private capacity = int (reservationSize / 8L)
 let mutable private count = 0
-let private activationCountPtr =
-    let ptr = Marshal.AllocHGlobal(8)
-    Marshal.WriteInt64(ptr, 0L)
-    ptr
+let private activationCountPtr = Js.Asm.Memory.StableAlloc.alloc 8
 
 /// Get the base address of the function table (stable — never reallocated)
 let baseAddress () : nativeint = tablePtr

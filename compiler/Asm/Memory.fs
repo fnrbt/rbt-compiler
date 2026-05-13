@@ -76,6 +76,10 @@ module Unix =
     let MAP_ANON = 0x1000     // macOS
     [<Literal>]
     let MAP_JIT = 0x0800      // macOS ARM64
+    [<Literal>]
+    let MAP_FIXED = 0x10
+    [<Literal>]
+    let MAP_FIXED_NOREPLACE = 0x100000  // Linux 4.17+
 
     [<Literal>]
     let O_RDWR = 2
@@ -188,7 +192,15 @@ let inline createDelegate<'TDelegate when 'TDelegate :> Delegate> (ptr: nativein
 // ============================================================================
 
 /// Dual-mapped memory region: write to WritePtr, execute from ExecPtr
-type DualMappedRegion(size: int) =
+/// A dual-mapped (RW + RX) memory region.
+///
+/// `desiredExecBase` is an optional preferred virtual address for the
+/// executable mapping.  Used by snapshot load to remap segments at their
+/// saved addresses so any baked-in absolute pointers (heap function
+/// objects → JIT code) stay valid across processes.  Falls back to
+/// kernel-chosen addresses if the preferred base is taken or the platform
+/// doesn't support `MAP_FIXED_NOREPLACE` (Linux ≥ 4.17).
+type DualMappedRegion(size: int, desiredExecBase: nativeint) =
     let mutable writePtr = nativeint 0
     let mutable execPtr = nativeint 0
     let mutable handle = nativeint 0  // Windows: file mapping handle; Unix: fd
@@ -251,13 +263,32 @@ type DualMappedRegion(size: int) =
                 failwithf "mmap (write) failed: %d" (Marshal.GetLastWin32Error())
             writePtr <- wPtr
 
-            // Map executable view
-            let xPtr = Unix.mmap(nativeint 0, unativeint size, Unix.PROT_READ ||| Unix.PROT_EXEC, Unix.MAP_SHARED, fd, 0L)
+            // Map executable view.  If a desired base was supplied, try
+            // MAP_FIXED_NOREPLACE first so snapshot loads can keep absolute
+            // addresses inside the JIT bytes valid.  If that fails (address
+            // taken, kernel too old), fall back to kernel-chosen address.
+            let xPtr =
+                if isLinux && desiredExecBase <> nativeint 0 then
+                    let flags = Unix.MAP_SHARED ||| Unix.MAP_FIXED_NOREPLACE
+                    let p = Unix.mmap(desiredExecBase, unativeint size, Unix.PROT_READ ||| Unix.PROT_EXEC, flags, fd, 0L)
+                    if p = nativeint -1 || p <> desiredExecBase then
+                        // Either the syscall errored or returned a different
+                        // address (older kernels treat unknown flags as 0,
+                        // giving us a fallback mapping).
+                        if p <> nativeint -1 && p <> desiredExecBase then
+                            Unix.munmap(p, unativeint size) |> ignore
+                        failwithf "MAP_FIXED_NOREPLACE failed at desired base 0x%X" (int64 desiredExecBase)
+                    p
+                else
+                    Unix.mmap(nativeint 0, unativeint size, Unix.PROT_READ ||| Unix.PROT_EXEC, Unix.MAP_SHARED, fd, 0L)
             if xPtr = nativeint -1 then
                 Unix.munmap(wPtr, unativeint size) |> ignore
                 Unix.close(fd) |> ignore
                 failwithf "mmap (exec) failed: %d" (Marshal.GetLastWin32Error())
             execPtr <- xPtr
+
+    /// Alternate constructor without a desired exec base (kernel chooses).
+    new(size: int) = new DualMappedRegion(size, nativeint 0)
 
     /// Pointer for writing code (RW)
     member _.WritePtr = writePtr
@@ -296,3 +327,54 @@ type DualMappedRegion(size: int) =
                     Unix.munmap(writePtr, unativeint size) |> ignore
                 if handle <> nativeint 0 then
                     Unix.close(int handle) |> ignore
+
+/// Bump-allocator carved out of a fixed-address mmap'd region.
+///
+/// Background: the F# CPS pipeline frequently captures the absolute
+/// address of a `Marshal.AllocHGlobal(...)` buffer as an `int64` constant
+/// in quotations, which the compiler then bakes into compiled-builtin JIT
+/// bytes as a `movabs imm64`.  AllocHGlobal addresses are randomized by
+/// libc/.NET ASLR, so the snapshot's saved JIT bytes contain stale
+/// addresses on reload and crash with SIGSEGV.
+///
+/// Fix: route every such allocation through this allocator, which carves
+/// out a 4 MiB region at a fixed high-canonical virtual address using
+/// MAP_FIXED_NOREPLACE.  Falls back to per-call AllocHGlobal if the slot
+/// is unavailable (rare; snapshots then won't load, but the process still
+/// works).
+module StableAlloc =
+    [<Literal>]
+    let private PreferredBase = 0x500100000000L  // just above heap region at 0x500000000000
+    [<Literal>]
+    let private RegionSize = 4 * 1024 * 1024  // 4 MiB
+
+    let private mutex = obj()
+    let mutable private regionBase : nativeint = nativeint 0
+    let mutable private cursor = 0
+
+    let private ensureRegion () =
+        if regionBase = nativeint 0 then
+            if isLinux then
+                let flags = Unix.MAP_PRIVATE ||| Unix.MAP_ANON_FLAG ||| Unix.MAP_FIXED_NOREPLACE
+                let p = Unix.mmap(nativeint PreferredBase, unativeint RegionSize, Unix.PROT_READ ||| Unix.PROT_WRITE, flags, -1, 0L)
+                if p <> nativeint -1 && p = nativeint PreferredBase then
+                    regionBase <- p
+                else
+                    if p <> nativeint -1 && p <> nativeint PreferredBase then
+                        Unix.munmap(p, unativeint RegionSize) |> ignore
+
+    /// Allocate `bytes` from the stable region, 8-byte aligned.  Returns
+    /// AllocHGlobal address if the stable region is unavailable.
+    let alloc (bytes: int) : nativeint =
+        lock mutex (fun () ->
+            ensureRegion ()
+            let aligned = (bytes + 7) &&& ~~~7
+            if regionBase = nativeint 0 || cursor + aligned > RegionSize then
+                Marshal.AllocHGlobal(bytes)
+            else
+                let p = regionBase + nativeint cursor
+                cursor <- cursor + aligned
+                // Zero out
+                for i in 0 .. bytes - 1 do
+                    Marshal.WriteByte(p + nativeint i, 0uy)
+                p)

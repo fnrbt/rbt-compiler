@@ -8,12 +8,21 @@ open Js.Asm.Encoding
 open Js.Asm.Memory
 
 /// Simple JIT compiler (W^X compliant via dual mapping)
-type JitCompiler(regionSize: int) =
+type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
     let segments = ResizeArray<DualMappedRegion>()
-    do segments.Add(new DualMappedRegion(regionSize))
     let syncRoot = obj()
-
     let mutable activeSegment = 0
+
+    do
+        if List.isEmpty segmentSizes then
+            segments.Add(new DualMappedRegion(regionSize))
+        else
+            // Snapshot path: pre-allocate each saved segment at its original
+            // exec base so absolute JIT addresses (function-object pointers,
+            // call targets baked at compile time) survive reload.
+            for (sz, desiredBase) in segmentSizes do
+                segments.Add(new DualMappedRegion(sz, desiredBase))
+        activeSegment <- segments.Count - 1
 
     let ensureCapacity (neededBytes: int) =
         let cur = segments.[activeSegment]
@@ -33,6 +42,9 @@ type JitCompiler(regionSize: int) =
             let startOffset = seg.Position
             let execAddr = seg.Write(code)
             (seg, startOffset, execAddr))
+
+    /// Plain constructor: kernel chooses the segment address.
+    new(regionSize: int) = new JitCompiler(regionSize, [])
 
     /// Indirect-call guard base for codegen.
     /// Segmented code heaps are non-contiguous, so range guarding is disabled.

@@ -69,24 +69,59 @@ let private MAGIC = "BLV4SNAP"
 [<Literal>]
 let private VERSION = 1u
 
-/// Hash key source files so a stale snapshot (compiled against older
-/// builtin sources) is rejected on load.  Keep the list tight — adding
-/// files that legitimately change without affecting the compiled-builtin
-/// output will cause spurious cache misses.
-let private sourceFilesToHash =
+/// Source inputs hashed for snapshot freshness.  A file or directory is
+/// listed here iff editing it can change the bytes/contents of the
+/// compiled-builtin blob saved into the snapshot.
+///
+/// What DOES belong here:
+///   - Builtin definitions (Builtins.fs, SpecBuiltins.fs, BuiltinRegistry.fs)
+///   - The entire compiler/ pipeline that turns F# quotations into JIT
+///     bytes (IR/, CodeGen/LowCodeGen.fs, QuoteLang/, and the Asm
+///     subproject), since any change there alters the emitted code.
+///
+/// What DOES NOT belong here (intentionally excluded so dev iteration is
+/// fast):
+///   - js/Compile/BaselineV4.fs / BaselineV3.fs / BaselineJIT*.fs — the
+///     baseline JIT compiles per-script at runtime; its source has no
+///     bearing on the snapshot's builtin bytes.
+///   - js/Lang/*, js/Compile/Js*.fs — front-end (parser, AST lowering)
+///     for user JS, not for builtin compilation.
+///   - js/Runtime/NetRuntime.fs and other managed runtime helpers — those
+///     are called via managed delegates that are re-resolved per process.
+///   - js/Program.fs and the rest of Program/entry plumbing.
+///
+/// Note: the entries below can be either file paths (single file) or
+/// directory paths (every .fs file under the directory, sorted by path).
+let private sourceInputsToHash =
     [ "js/Runtime/Builtins.fs"
-      "js/Runtime/Intrinsics.fs"
       "js/Runtime/BuiltinRegistry.fs"
-      "compiler/CodeGen/LowCodeGen.fs" ]
+      "js/Runtime/SpecBuiltins.fs"
+      "compiler/IR"
+      "compiler/CodeGen/LowCodeGen.fs"
+      "compiler/CodeGen/LinearCodeGen.fs"
+      "compiler/QuoteLang"
+      "compiler/Asm" ]
+
+let private enumerateSourceFiles (repoRoot: string) : string list =
+    [ for relPath in sourceInputsToHash do
+        let p = Path.Combine(repoRoot, relPath)
+        if File.Exists(p) then
+            yield p
+        elif Directory.Exists(p) then
+            yield! Directory.GetFiles(p, "*.fs", SearchOption.AllDirectories)
+                   |> Array.sort ]
 
 let private computeSourceHash (repoRoot: string) : byte[] =
     use sha = SHA256.Create()
     use ms = new MemoryStream()
-    for relPath in sourceFilesToHash do
-        let p = Path.Combine(repoRoot, relPath)
-        if File.Exists(p) then
-            let bytes = File.ReadAllBytes(p)
-            ms.Write(bytes, 0, bytes.Length)
+    // Include the file path in the hash so that adding/removing a file
+    // from a hashed directory causes a fresh hash even if total bytes
+    // happen to match.
+    for path in enumerateSourceFiles repoRoot do
+        let relBytes = Encoding.UTF8.GetBytes(path.Replace(repoRoot, ""))
+        ms.Write(relBytes, 0, relBytes.Length)
+        let bytes = File.ReadAllBytes(path)
+        ms.Write(bytes, 0, bytes.Length)
     sha.ComputeHash(ms.ToArray())
 
 let private writeU32 (w: BinaryWriter) (v: uint32) = w.Write(v)
@@ -116,54 +151,78 @@ let private writeJit (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) =
     for seg in segs do
         writeJitSegment w seg
 
-/// Snapshot the active heap-young-space used prefix + the validity cell
-/// array.  Doesn't capture the inactive semispace (assumed empty at
-/// snapshot time — caller must ensure no GC promotion is mid-flight).
-let private writeHeap (w: BinaryWriter) (heap: Js.Runtime.Heap.Heap) =
-    let allocPtr = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
-    let fromBase = heap.FromSpaceBase()
-    let usedBytes = int (int64 allocPtr - int64 fromBase)
-    writeU64 w (uint64 (int64 heap.HeapBase))
-    writeU64 w (uint64 usedBytes)
-    if usedBytes > 0 then
-        let buf = Array.zeroCreate<byte> usedBytes
-        Marshal.Copy(fromBase, buf, 0, usedBytes)
-        writeBytes w buf
-    // Context struct
-    let ctxBytes = Array.zeroCreate<byte> Js.Runtime.Context.ContextSize
-    Marshal.Copy(Js.Runtime.Context.contextPtr, ctxBytes, 0, ctxBytes.Length)
-    writeU32 w (uint32 ctxBytes.Length)
-    writeBytes w ctxBytes
-    // Shape table
-    let shapeCount = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
-    let shapeBytesLen = int (shapeCount * int64 Js.Runtime.Context.ShapeDescriptorSize)
-    writeU64 w (uint64 shapeCount)
-    writeU64 w (uint64 shapeBytesLen)
-    if shapeBytesLen > 0 then
-        let buf = Array.zeroCreate<byte> shapeBytesLen
-        Marshal.Copy(nativeint (Js.Compile.Compile.getShapeTableBase()), buf, 0, shapeBytesLen)
-        writeBytes w buf
-    // Validity cell array
-    let validitySize = Js.Runtime.Context.getValidityCellSize()
-    let validityBuf = Array.zeroCreate<byte> validitySize
-    Marshal.Copy(Js.Runtime.Context.validityCellPtr, validityBuf, 0, validitySize)
-    writeU32 w (uint32 validitySize)
-    writeBytes w validityBuf
+// NOTE: This snapshot intentionally does NOT serialize heap content, the
+// Context struct, the shape table, or validity cells.  Those depend on
+// many F# in-memory data structures (Shape.registry transitions, GlobalStore,
+// AccessorGetters, etc.) that are expensive to pickle and easy to get
+// subtly wrong across processes.  Instead, we save only the slow parts of
+// init (compiled-builtin JIT bytes + IC slow path + GC trampoline +
+// compile-time stub addresses) and let the load path re-run the cheap
+// prelude (~120 ms) on a fresh heap.  Heap allocations are deterministic
+// in order, so the prelude produces the same heap offsets the saved
+// builtins expect.
 
-/// Snapshot the builtin registry name→address mapping.  Captures the
-/// subset of state needed to re-register addresses after the JIT bytes
-/// are remapped at the same exec base on load.
-let private writeBuiltinRegistry (w: BinaryWriter) =
+/// Find which JIT segment a given absolute address lives in, and return
+/// (segment_index, offset_within_segment).  Used to store builtin
+/// addresses as PIC offsets so the snapshot can be loaded at any base.
+let private locateAddressInSegments (jit: Js.Asm.Jit.JitCompiler) (addr: int64) : (int * int64) option =
+    let mutable result = None
+    let mutable idx = 0
+    for seg in jit.Segments do
+        let segBase = int64 seg.ExecPtr
+        let segEnd = segBase + int64 seg.Position
+        if addr >= segBase && addr < segEnd then
+            result <- Some (idx, addr - segBase)
+        idx <- idx + 1
+    result
+
+/// Snapshot the F# compile-time mutable cells that hold key JIT-stub
+/// addresses (IC slow path, TypeError throw, GC trampoline, ...) which the
+/// baseline emitter consults at compile time but are never registered by
+/// name in BuiltinRegistry.  Without these the snapshot loads cleanly but
+/// the first dynamic compile fails with "ic_slow_get not yet compiled".
+let private writeCompileTimeAddrs (w: BinaryWriter) =
+    writeI64 w (Js.IR.LowCodeGen.getICSlowPath())
+    writeI64 w (Js.IR.LowCodeGen.getPolyICSlowPath())
+    writeI64 w (Js.IR.LowCodeGen.getTypeErrorThrow())
+    writeI64 w (Js.IR.LowCodeGen.getGcTrampoline())
+
+/// Snapshot the builtin registry as (name, segment_index, offset, paramCount,
+/// isManaged) tuples.  Storing offsets instead of absolute addresses keeps
+/// the snapshot relocatable: the loader computes
+///     new_address = new_segments.[segment_index].ExecPtr + offset
+/// to re-register each builtin against the freshly-mmap'd JIT region.
+/// Managed-delegate builtins (IsManaged=true) skip the offset path — their
+/// addresses come from Marshal.GetFunctionPointerForDelegate on load and
+/// will differ per process.
+let private writeBuiltinRegistry (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) =
     let names = Js.Runtime.BuiltinRegistry.getAllNames()
-    writeU32 w (uint32 (List.length names))
-    for name in names do
-        match Js.Runtime.BuiltinRegistry.tryGet name with
-        | Some b ->
-            writeString w b.Name
-            writeU64 w (uint64 b.Address)
-            writeU32 w (uint32 b.ParamCount)
-            writeU8 w (if b.IsManaged then 1uy else 0uy)
-        | None -> failwithf "Snapshot: builtin '%s' disappeared mid-write" name
+    // Pre-filter so we know the count before writing.
+    let entries =
+        names
+        |> List.choose (fun name ->
+            Js.Runtime.BuiltinRegistry.tryGet name
+            |> Option.map (fun b -> (name, b)))
+    writeU32 w (uint32 (List.length entries))
+    for (name, b) in entries do
+        writeString w name
+        writeU32 w (uint32 b.ParamCount)
+        writeU8 w (if b.IsManaged then 1uy else 0uy)
+        if b.IsManaged then
+            // Managed delegates can't be relocated.  Loader will re-resolve
+            // these via Marshal.GetFunctionPointerForDelegate at runtime.
+            writeU32 w 0xFFFFFFFFu
+            writeU64 w 0UL
+        else
+            match locateAddressInSegments jit b.Address with
+            | Some (segIdx, off) ->
+                writeU32 w (uint32 segIdx)
+                writeU64 w (uint64 off)
+            | None ->
+                // Address isn't inside any segment — probably a managed
+                // delegate that wasn't flagged.  Record sentinel.
+                writeU32 w 0xFFFFFFFEu
+                writeU64 w (uint64 b.Address)
 
 /// Write a snapshot of the current runtime state to `path`.  Caller is
 /// responsible for invoking this only after init has completed and no
@@ -179,21 +238,119 @@ let save (path: string) (jit: Js.Asm.Jit.JitCompiler) (repoRoot: string) : int64
     writeBytes w (computeSourceHash repoRoot)
     // Body
     writeJit w jit
-    writeHeap w heap
-    writeBuiltinRegistry w
+    writeCompileTimeAddrs w
+    writeBuiltinRegistry w jit
     fs.Length
 
-/// TODO: load(path) — see module-level docstring for the open items.
-/// Roughly:
-///   1. Parse header, validate MAGIC + VERSION + source hash.
-///   2. For each JIT segment: mmap(MAP_FIXED_NOREPLACE) at recorded exec_base
-///      with the recorded size, copy bytes in.  Fail if the address is taken.
-///   3. mmap the heap region at recorded heap_base, copy heap bytes in,
-///      restore context struct + shape table + validity cells.
-///   4. Walk the builtin registry section and call
-///      BuiltinRegistry.registerByAddress for each entry so subsequent
-///      getAddress lookups resolve correctly.
-///   5. Return a fully-initialized JitCompiler that ensureJitInitialized
-///      can adopt instead of running the slow compile path.
-let load (_path: string) : unit =
-    failwith "Snapshot.load not yet implemented — see module docstring"
+let private readU32 (r: BinaryReader) : uint32 = r.ReadUInt32()
+let private readU64 (r: BinaryReader) : uint64 = r.ReadUInt64()
+let private readI64 (r: BinaryReader) : int64 = r.ReadInt64()
+let private readU8 (r: BinaryReader) : byte = r.ReadByte()
+let private readBytes (r: BinaryReader) (n: int) : byte[] = r.ReadBytes(n)
+let private readString (r: BinaryReader) : string =
+    let len = int (readU32 r)
+    Encoding.UTF8.GetString(readBytes r len)
+
+/// Result of a successful Snapshot.load.  Only the JitCompiler is
+/// returned — heap/context/shape state are NOT in the snapshot;
+/// the caller re-runs the prelude on a fresh heap.
+type LoadedSnapshot = {
+    /// The JitCompiler that owns the loaded JIT bytes.  Subsequent emissions
+    /// (trampolines, per-page scripts) append to this same compiler.
+    Jit: Js.Asm.Jit.JitCompiler
+}
+
+/// Parse a snapshot file from `path` and apply the JIT + builtin-registry
+/// portions.  Returns the heap/context/shape/validity state for the caller
+/// to apply once the heap is initialized.  Does NOT touch the heap or
+/// Context directly — the caller orchestrates that since heap allocation
+/// and Context initialization live in the init flow.
+///
+/// Throws if the file is missing, has the wrong magic/version, or the
+/// source-hash check fails (i.e., builtin sources changed since save).
+/// Caller should catch and fall back to the slow init path.
+let load (path: string) (repoRoot: string) : LoadedSnapshot =
+    use fs = File.OpenRead(path)
+    use r = new BinaryReader(fs)
+    // Header
+    let magicBytes = readBytes r MAGIC.Length
+    let magic = Encoding.ASCII.GetString(magicBytes)
+    if magic <> MAGIC then
+        failwithf "Snapshot magic mismatch: got %A, want %A" magic MAGIC
+    let version = readU32 r
+    if version <> VERSION then
+        failwithf "Snapshot version mismatch: got %d, want %d" version VERSION
+    let _createdUnix = readI64 r
+    let savedHash = readBytes r 32
+    let currentHash = computeSourceHash repoRoot
+    if not (System.Linq.Enumerable.SequenceEqual(savedHash, currentHash)) then
+        failwith "Snapshot stale: source files changed since save (sha256 mismatch)"
+    // JIT segments — remap each saved segment at its original exec base via
+    // MAP_FIXED_NOREPLACE.  This keeps absolute pointers inside JIT code (and
+    // heap-stored function-object code pointers) valid across processes.
+    // If MAP_FIXED_NOREPLACE fails for any segment (address taken, kernel
+    // too old) we propagate the failure so the caller falls back to a slow
+    // init from scratch.
+    let segCount = int (readU32 r)
+    // First pass: read headers + bytes into RAM so we know all desired bases
+    // before constructing the JitCompiler.
+    let segData = Array.zeroCreate<nativeint * byte[]> segCount
+    for i = 0 to segCount - 1 do
+        let savedExecBase = readU64 r
+        let usedBytes = int (readU64 r)
+        let bytes = if usedBytes > 0 then readBytes r usedBytes else [||]
+        segData.[i] <- (nativeint (int64 savedExecBase), bytes)
+    // Reserve enough room in each segment for the saved bytes plus headroom
+    // for additional emissions (page scripts) that will be appended after
+    // load.  The default region size matches the slow-init path.
+    let regionSize = 256 * 1024 * 1024
+    let segmentSizes =
+        segData
+        |> Array.map (fun (base_, bytes) -> (max regionSize bytes.Length, base_))
+        |> Array.toList
+    let jit = new Js.Asm.Jit.JitCompiler(regionSize, segmentSizes)
+    let segBases = Array.zeroCreate<nativeint> segCount
+    let segs = jit.Segments |> Seq.toArray
+    for i = 0 to segCount - 1 do
+        let (_, bytes) = segData.[i]
+        let seg = segs.[i]
+        if bytes.Length > 0 then
+            seg.Write(bytes) |> ignore
+        segBases.[i] <- seg.ExecPtr
+    // Compile-time mutable cells (IC slow path, TypeError throw, GC
+    // trampoline, poly IC).  These addresses live inside the JIT region;
+    // MAP_FIXED keeps them valid across reload, so we just push the saved
+    // values back into LowCodeGen.
+    let icSlowAddr = readI64 r
+    let polyIcSlowAddr = readI64 r
+    let typeErrorAddr = readI64 r
+    let gcTrampAddr = readI64 r
+    if icSlowAddr <> 0L then Js.IR.LowCodeGen.setICSlowPath icSlowAddr
+    if polyIcSlowAddr <> 0L then Js.IR.LowCodeGen.setPolyICSlowPath polyIcSlowAddr
+    if typeErrorAddr <> 0L then Js.IR.LowCodeGen.setTypeErrorThrow typeErrorAddr
+    if gcTrampAddr <> 0L then Js.IR.LowCodeGen.setGcTrampoline gcTrampAddr
+    // Managed-delegate arithmetic overrides (js_div_slow, js_mod_slow,
+    // math_pow) and the initialized flag — both normally set by
+    // BuiltinRegistry.initialize, which we skipped.
+    Js.Runtime.BuiltinRegistry.registerManagedArithmeticOverridesPublic ()
+    Js.Runtime.BuiltinRegistry.markInitializedForSnapshot ()
+    // Builtin registry — re-register each entry at its new address.  Skip
+    // managed-delegate entries: the loader's environment will re-register
+    // them via the normal initialization helpers.
+    let builtinCount = int (readU32 r)
+    for _ = 1 to builtinCount do
+        let name = readString r
+        let paramCount = int (readU32 r)
+        let isManaged = readU8 r <> 0uy
+        let segIdx = int (readU32 r)
+        let off = readU64 r
+        if not isManaged && segIdx < segCount then
+            let newAddr = int64 segBases.[segIdx] + int64 off
+            Js.Runtime.BuiltinRegistry.registerByAddress name newAddr paramCount
+        elif isManaged then
+            // Sentinel: managed delegates are re-resolved on load — skip.
+            ()
+        else
+            // Address outside any segment (unexpected). Skip.
+            ()
+    { Jit = jit }

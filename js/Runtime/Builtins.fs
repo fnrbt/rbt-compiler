@@ -155,7 +155,11 @@ type BuiltinPerfSnapshot = {
     HotName3Count: int64
 }
 
-let private builtinPerfBuf = Marshal.AllocHGlobal(304)
+// Snapshot reload requires this buffer's absolute address to be the same
+// across processes (baked into compiled-builtin JIT bytes as int64
+// immediates).  Allocate from the StableAlloc fixed-address pool instead
+// of AllocHGlobal so addresses are consistent across runs.
+let private builtinPerfBuf = Js.Asm.Memory.StableAlloc.alloc 304
 do
     for i in 0 .. 37 do
         Marshal.WriteInt64(builtinPerfBuf + nativeint (i * 8), 0L)

@@ -233,7 +233,9 @@ let getTypeErrorThrow () = typeErrorThrowAddr
 
 /// Diagnostic: pinned buffer where typeErrorThrow writes its return address
 /// Layout: [0:8] return address, [8:8] property hash, [16:8] reason code, [24:8] aux value
-let typeErrorDiagBuf = Marshal.AllocHGlobal(32)
+/// Use StableAlloc so the buffer's address survives snapshot reload (the
+/// address is baked as an int64 immediate in compiled-builtin JIT bytes).
+let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc 32
 do
     Marshal.WriteInt64(typeErrorDiagBuf, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
@@ -252,7 +254,7 @@ let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagBuf + 24n)
 type TypeErrorDiagCallback = delegate of int64 -> unit
 let mutable typeErrorDiagCount = 0
 /// Pinned counter for raw JIT increment (no managed call needed)
-let private typeErrorDiagCountBuf = Marshal.AllocHGlobal(8)
+let private typeErrorDiagCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
 do Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
 let typeErrorDiagCountPtr = typeErrorDiagCountBuf
 let getTypeErrorDiagCountRaw () = Marshal.ReadInt64(typeErrorDiagCountBuf)
@@ -276,7 +278,7 @@ let mutable findLabelForAddressHook : (int64 -> (string * int64 * int * int) opt
 let mutable findFuncLabelForAddressHook : (int64 -> (string * int64 * int * int) option) option = None
 
 let mutable typeErrorAbortCount = 0
-let private typeErrorAbortCountBuf = Marshal.AllocHGlobal(8)
+let private typeErrorAbortCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
 do Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
 let getTypeErrorAbortCountRaw () = Marshal.ReadInt64(typeErrorAbortCountBuf)
 let private abortCallbackImpl (_dummy: int64) =
@@ -317,13 +319,13 @@ let throwCallbackAddr =
     Marshal.GetFunctionPointerForDelegate(throwCallback) |> int64
 
 /// Counter for IC abort fallthroughs (pinned memory for JIT access)
-let private icAbortFallthroughCountBuf = Marshal.AllocHGlobal(8)
+let private icAbortFallthroughCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
 do Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
 let icAbortFallthroughCountPtr = icAbortFallthroughCountBuf
 let getIcAbortFallthroughCount () = Marshal.ReadInt64(icAbortFallthroughCountBuf)
 
 /// Counter for ThrowWithUnwind instruction (raw, pinned for JIT)
-let private throwWithUnwindCountBuf = Marshal.AllocHGlobal(48)  // [count:8][lastValue:8][lastIP:8][lastSiteId:8][lastChain:8][tookAbort:8]
+let private throwWithUnwindCountBuf = Js.Asm.Memory.StableAlloc.alloc 48  // [count:8][lastValue:8][lastIP:8][lastSiteId:8][lastChain:8][tookAbort:8]
 do for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 8), 0L)
 let throwWithUnwindCountPtr = throwWithUnwindCountBuf
 let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
