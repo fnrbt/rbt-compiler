@@ -1805,7 +1805,26 @@ let obj_get_by_val (obj: int64) (key: int64) : int64 =
             int64 jsUndefined
     else
         int64 jsUndefined
-let obj_set_by_val (obj: int64) (key: int64) (value: int64) : int64 = builtinStub "obj_set_by_val"
+/// F#-side fallback for `obj[key] = value`, used when managed code (e.g.
+/// BrowserDomBridge's ArrayBuffer zero-fill loop) calls this directly.
+/// The JIT-compiled version registered via `defineBuiltin "obj_set_by_val"`
+/// only resolves from QuoteLang IR.  We handle the integer-indexed-array
+/// case (the only path the bridge exercises today); other key shapes are
+/// no-ops, matching how the symmetric `obj_get_by_val` fast-paths arrays
+/// and routes to stubs for non-array.
+let obj_set_by_val (obj: int64) (key: int64) (value: int64) : int64 =
+    let objVal = JsValue.FromBits(int32 (resolveForwardedHeapBits obj))
+    if objVal.IsArray then
+        match tryIntegralIndexBits key with
+        | Some idx ->
+            match arrayLengthBits obj with
+            | Some len when idx >= 0 && idx < len ->
+                let v = JsValue.FromBits(int32 (resolveForwardedHeapBits obj))
+                let ptr = v.ToPointer()
+                Marshal.WriteInt32(ptr + 8n + nativeint (idx * 4), int32 value)
+            | _ -> ()
+        | None -> ()
+    int64 jsUndefined
 let symbol_to_key (sym: int64) : int64 = symbolKeyToStringBits sym
 let obj_keys (obj: int64) : int64 = builtinStub "obj_keys"
 let obj_keys_enum (obj: int64) : int64 = builtinStub "obj_keys_enum"
