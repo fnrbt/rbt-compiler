@@ -178,14 +178,15 @@ let private baselineV4ProfileEnabled () =
 let private baselineV4StackCacheEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_STACK_CACHE") = "1"
 
-/// Per-name monomorphic IC for global var read/write.  Off by default because
-/// the IC fast path requires the slot to be populated on miss, and the
-/// natural way to populate (ic_slow_get) re-enters JS through accessor
-/// invocation in a way that overflows the stack on the YouTube prelude.
-/// Set JS_BASELINE_V4_GLOBAL_IC=1 to enable for benchmarking; once a safe
-/// population path lands, this default can flip.
+/// Per-name monomorphic IC for global var read/write.  On by default — the
+/// slow path now populates the slot via `populateGlobalICSlotCallback`,
+/// which walks globalThis's shape descriptors directly and skips slot
+/// writes for getter properties.  That sidesteps the YT-bridge recursion
+/// bug (commit c6bc361, caused by ic_slow_get's accessor branch invoking
+/// `invoke_accessor_getter` and re-entering the global IC).  Set
+/// JS_BASELINE_V4_GLOBAL_IC=0 to disable for A/B comparison.
 let private globalICEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") = "1"
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") <> "0"
 
 let private baselineV4MonoICEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MONOIC") <> "0"
@@ -465,7 +466,38 @@ let private nameTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.NameTab
 let private currentNameSymbolDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentNameSymbol - int64 contextSize)
 let private validityCellBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ValidityCellBase - int64 contextSize)
 let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectProtoAddr - int64 contextSize)
+let private shapeTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ShapeTableBase - int64 contextSize)
 let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
+
+// Shape descriptor layout (mirrored from Js.Runtime.Context).
+//   ShapeHeader (16 bytes):
+//     [0:4]  PropCount
+//     [4:4]  ObjectSize
+//     [8:4]  Flags
+//     [12:4] ValidityCellIdx
+//   PropDescriptor (24 bytes), repeated:
+//     [0:8]  NameHash
+//     [8:4]  SlotIndex (low 16 bits = slot, bits 16-23 = prop flags)
+//     [12:4] NameStr (tagged value)
+//     [16:4] NameSymbol (interned id; 0 = unknown)
+//     [20:4] Padding
+//   Last slot in a block is the int64 link to the next overflow block.
+let private shapeHeaderSize = 16
+let private propDescriptorSize = 24
+let private maxPropsPerShapeBlock = Js.Runtime.Context.MaxPropsPerBlock
+let private shapeOverflowLinkOffset = shapeHeaderSize + maxPropsPerShapeBlock * propDescriptorSize
+let private descSlotIndexOffset = 8
+let private descNameSymbolOffset = 16
+/// IC slot layout for global binding read (matches compileGlobalBindingReadICWord).
+///   [icSlot+8]  shape ID (i32)
+///   [icSlot+16] byte offset within obj (i32)
+///   [icSlot+20] proto validity cell index (i32; 0 = own property)
+let private icSlotShapeIdOffset = 8y
+let private icSlotByteOffsetOffset = 16y
+let private icSlotProtoValidityOffset = 20y
+/// GETTER flag in PropDescriptor.SlotIndex high byte (bits 16-23).
+/// Bit 3 (value 8) = accessor / getter property.
+let private propFlagGetterBit = 0x08
 
 let mutable private wordPushI64Addr = 0L
 let mutable private wordPushI32Addr = 0L
@@ -3097,6 +3129,67 @@ let private getGlobalBindingReadCallbackWord () =
         globalBindingReadDelegate <- PropertyGetStringKeyDelegate(globalBindingReadCallback)
     int64 (Marshal.GetFunctionPointerForDelegate(globalBindingReadDelegate))
 
+/// Populate an IC slot for a successful global-binding read.
+///
+/// Called from the IC's slow path AFTER `globalBindingReadCallback` confirms
+/// the property exists and returns its value.  We walk globalThis's shape
+/// descriptors directly here — no `ic_slow_get` and no accessor invocation,
+/// which sidesteps the YT-bridge recursion bug (commit c6bc361):
+///   ic_slow_get's accessor branch invokes `invoke_accessor_getter`, which
+///   re-enters JS, which hits the global IC again → unbounded recursion.
+///
+/// On match for a non-accessor (no GETTER flag): writes shape ID + byte
+/// offset into the IC slot so the next read hits the fast path.  On match
+/// for an accessor or on no match: leaves the slot untouched.
+type private PopulateGlobalICSlotDelegate = delegate of int64 * int64 -> unit
+let mutable private populateGlobalICSlotDelegate : PopulateGlobalICSlotDelegate = null
+let private populateGlobalICSlotCallback (symbolIdx: int64) (icSlotAddr: int64) =
+    let ctx = Js.Runtime.Context.contextPtr
+    if symbolIdx <= 0L || icSlotAddr = 0L then () else
+    let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+    if globalThisOffset = 0 then () else
+    let globalThisAbs = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
+    let shapeId = Marshal.ReadInt32(globalThisAbs + 4n)
+    let tableIdx = int64 (shapeId >>> 8)
+    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
+    let mutable blkAddr = nativeint (shapeTableBase + tableIdx * int64 Js.Runtime.Context.ShapeDescriptorSize)
+    let propCount = Marshal.ReadInt32(blkAddr)
+    let mutable found = false
+    let mutable byteOffset = 0
+    let mutable isGetter = false
+    let mutable bj = 0
+    let mutable i = 0
+    let maxPB = Js.Runtime.Context.MaxPropsPerBlock
+    let headerSize = nativeint shapeHeaderSize
+    let descSize = nativeint propDescriptorSize
+    let linkOffset = nativeint shapeOverflowLinkOffset
+    while i < propCount && not found do
+        if bj >= maxPB then
+            blkAddr <- nativeint (Marshal.ReadInt64(blkAddr + linkOffset))
+            bj <- 0
+        let pdAddr = blkAddr + headerSize + nativeint bj * descSize
+        let descSymbol = Marshal.ReadInt32(pdAddr + nativeint descNameSymbolOffset)
+        if descSymbol <> 0 && int64 descSymbol = symbolIdx then
+            let rawSI = Marshal.ReadInt32(pdAddr + nativeint descSlotIndexOffset)
+            let slotIdx = rawSI &&& 0xFFFF
+            let flags = (rawSI >>> 16) &&& 0xFF
+            byteOffset <- 8 + slotIdx * 4
+            isGetter <- (flags &&& propFlagGetterBit) <> 0
+            found <- true
+        else
+            bj <- bj + 1
+            i <- i + 1
+    if found && not isGetter then
+        let slotPtr = nativeint icSlotAddr
+        Marshal.WriteInt32(slotPtr + nativeint (int icSlotShapeIdOffset), shapeId)
+        Marshal.WriteInt32(slotPtr + nativeint (int icSlotByteOffsetOffset), byteOffset)
+        Marshal.WriteInt32(slotPtr + nativeint (int icSlotProtoValidityOffset), 0)
+
+let private getPopulateGlobalICSlotCallbackAddr () =
+    if isNull populateGlobalICSlotDelegate then
+        populateGlobalICSlotDelegate <- PopulateGlobalICSlotDelegate(populateGlobalICSlotCallback)
+    int64 (Marshal.GetFunctionPointerForDelegate(populateGlobalICSlotDelegate))
+
 let private globalVarDeclareCallback (_globalBits: int64) (keyBits: int64) =
     let ctx = Js.Runtime.Context.contextPtr
     let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
@@ -3248,16 +3341,18 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    // Slow path: replicate compileGlobalBindingReadWord's callback-based lookup.
-    // This preserves the full ReferenceError-on-undefined semantics and avoids
-    // ic_slow_get edge cases (deleted-property sentinels, accessor re-entry).
-    // Trade-off: the IC slot is NOT populated on miss — subsequent reads keep
-    // hitting the slow path until something else populates the slot.  This is
-    // acceptable for the steady-state case (where the slot is populated by an
-    // earlier read on the same name) but means cold reads stay slow.
+    // Slow path: call globalBindingReadCallback to look up the property,
+    // then (on success) call populateGlobalICSlotCallback to fill the IC
+    // slot for the next read.  Both callbacks walk shapes themselves and
+    // never invoke accessors, sidestepping the c6bc361 recursion bug.
     let slowPos = buf.Position
     patchRel32 buf jneShapeMissPatch slowPos
     patchRel32 buf jneNotOwnPatch slowPos
+    // Save R9 (IC slot addr) and RAX (symbol_idx, set in CurrentNameSymbol
+    // but also kept in RAX for the name-table lookup below).  Both are
+    // caller-saved; the callback will clobber them.
+    buf.Emit(X64.push Reg.R9)
+    buf.Emit(X64.push Reg.RAX)
     // Set up RSI = nameStr from the name table (RAX still holds symbol_idx).
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
     buf.Emit(X64.shlImm Reg.RAX 4)
@@ -3279,6 +3374,10 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RAX 0)
     buf.Emit(X64.jneRel32 0)
     let jneHasValuePatch = buf.Position - 4
+    // On ReferenceError path, drop the saved symbol/slot before falling
+    // through to the throw — we don't need to populate anything.
+    buf.Emit(X64.pop Reg.R10)  // pop saved symbol_idx (discarded)
+    buf.Emit(X64.pop Reg.R10)  // pop saved IC slot (discarded)
     // Reference-error path.
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
@@ -3295,6 +3394,31 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     emitThrowValueInRaxForWord buf
     let hasValuePos = buf.Position
     patchRel32 buf jneHasValuePatch hasValuePos
+    // Stack layout (entering this block):
+    //   [rsp+0]  saved symbol_idx (pushed before slow callback)
+    //   [rsp+8]  saved IC slot addr
+    // Stash the value (RAX) on top, then call populateGlobalICSlotCallback
+    // with (RDI=symbol, RSI=slot) so future reads at this site hit the fast
+    // path.  Read symbol/slot via mov-from-[rsp+disp] without popping so
+    // they stay live across the call's stack manipulation.
+    buf.Emit(X64.push Reg.RAX)                       // [rsp+0]=value, [rsp+8]=symbol, [rsp+16]=slot
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 8y)      // RDI = saved symbol_idx
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RSP 16y)     // RSI = saved IC slot addr
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPopulateGlobalICSlotCallbackAddr ())))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    // Recover value into RAX, then drop the two saves underneath.
+    buf.Emit(X64.pop Reg.RAX)          // value (originally returned by read callback)
+    buf.Emit(X64.pop Reg.R10)          // discard saved symbol_idx
+    buf.Emit(X64.pop Reg.R10)          // discard saved IC slot addr
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
