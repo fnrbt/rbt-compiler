@@ -78,6 +78,7 @@
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
     <Compile Include="Runtime\ObjectDef.fs" />
+    <Compile Include="Runtime\Snapshot.fs" />
     <!-- DOM integration (WIP) -->
     <!-- <Compile Include="Dom\SharedMemory.fs" /> -->
     <!-- <Compile Include="Dom\DomIntrinsics.fs" /> -->

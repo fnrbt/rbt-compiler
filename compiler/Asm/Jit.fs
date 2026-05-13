@@ -41,6 +41,11 @@ type JitCompiler(regionSize: int) =
     /// Indirect-call guard size for codegen (0 disables range checks).
     member _.RegionSize : int = 0
 
+    /// Enumerate all live segments (for snapshotting).  Each segment exposes
+    /// its ExecPtr (load-time base for relocations) and current Position
+    /// (size of the live byte range starting at WritePtr).
+    member _.Segments : seq<DualMappedRegion> = segments :> seq<_>
+
     /// Return true when `addr` points into emitted executable code.
     member _.ContainsExecAddress(addr: int64) : bool =
         lock syncRoot (fun () ->

@@ -392,6 +392,22 @@ let ensureJitInitialized() =
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
             t0 (t1-t0) (t2-t1) (t3-t2) t3
 
+        // Optional: dump a post-init snapshot to disk (env var JS_SNAPSHOT_SAVE=<path>).
+        // Useful for dev iteration — see js/Runtime/Snapshot.fs for the format
+        // and load-side roadmap (load is TODO).
+        match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_SAVE") with
+        | null | "" -> ()
+        | snapPath ->
+            try
+                let repoRoot =
+                    match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
+                    | null | "" -> System.IO.Directory.GetCurrentDirectory()
+                    | r -> r
+                let bytes = Js.Runtime.Snapshot.save snapPath jit repoRoot
+                eprintfn "[snapshot] wrote %d bytes to %s" bytes snapPath
+            with ex ->
+                eprintfn "[snapshot] save failed: %s" ex.Message
+
         // Capture the initialized runtime image. Page worlds clone this image;
         // compiled builtin/trampoline code is shared outside the JS heap.
         let heap = Js.Runtime.Heap.get()
