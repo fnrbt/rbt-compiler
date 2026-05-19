@@ -1971,6 +1971,14 @@ let installSymbolRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-symbol-install" func |> ignore
 
+let installUriRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.UriRuntime.uriGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-uri-install" func |> ignore
+
 let installMessageRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserMessageRuntime.messageGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1993,6 +2001,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installSymbolRuntimeGlobals jit
+    installUriRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
 
@@ -4579,20 +4588,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let objDeleteByKeyFn =
         defineMethodValue jit "objDeleteByKeyOp" (fun _ _ -> int64 jsTrue)
     publishGlobal "objDeleteByKeyOp" objDeleteByKeyFn
-
-    if baselineV4Enabled () then
-        let uriIdentity name =
-            defineMethodValue jit name (fun _ args ->
-                if args.Length = 0 || args[0] = int64 jsUndefined then stringValue ""
-                else stringValue (Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0])))))
-        publishGlobal "encodeURIComponent" (uriIdentity "encodeURIComponent")
-        publishGlobal "decodeURIComponent" (uriIdentity "decodeURIComponent")
-        publishGlobal "encodeURI" (uriIdentity "encodeURI")
-        publishGlobal "decodeURI" (uriIdentity "decodeURI")
-    else
-        let encodeDecodeUriBits =
-            defineMethodValueFromSource jit """((function() { var hexChars = '0123456789ABCDEF'; function byteToHex(b) { return '%' + hexChars.charAt((b >> 4) & 15) + hexChars.charAt(b & 15); } function hexVal(c) { if (c >= 48 && c <= 57) return c - 48; if (c >= 65 && c <= 70) return c - 55; if (c >= 97 && c <= 102) return c - 87; return -1; } var encodeURIComponent = function(str) { str = '' + str; var result = ''; for (var i = 0; i < str.length; i++) { var c = str.charCodeAt(i); if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45 || c === 95 || c === 46 || c === 33 || c === 126 || c === 42 || c === 39 || c === 40 || c === 41) result = result + str.charAt(i); else if (c < 128) result = result + byteToHex(c); else if (c < 2048) result = result + byteToHex(192 | (c >> 6)) + byteToHex(128 | (c & 63)); else result = result + byteToHex(224 | (c >> 12)) + byteToHex(128 | ((c >> 6) & 63)) + byteToHex(128 | (c & 63)); } return result; }; var decodeURIComponent = function(str) { str = '' + str; var result = ''; var i = 0; while (i < str.length) { if (str.charAt(i) === '%' && i + 2 < str.length) { var h1 = hexVal(str.charCodeAt(i + 1)); var h2 = hexVal(str.charCodeAt(i + 2)); if (h1 >= 0 && h2 >= 0) { var b = h1 * 16 + h2; if (b < 128) { result = result + String.fromCharCode(b); i = i + 3; } else if ((b & 224) === 192 && i + 5 < str.length) { var b2 = hexVal(str.charCodeAt(i + 4)) * 16 + hexVal(str.charCodeAt(i + 5)); result = result + String.fromCharCode(((b & 31) << 6) | (b2 & 63)); i = i + 6; } else if ((b & 240) === 224 && i + 8 < str.length) { var b2b = hexVal(str.charCodeAt(i + 4)) * 16 + hexVal(str.charCodeAt(i + 5)); var b3 = hexVal(str.charCodeAt(i + 7)) * 16 + hexVal(str.charCodeAt(i + 8)); result = result + String.fromCharCode(((b & 15) << 12) | ((b2b & 63) << 6) | (b3 & 63)); i = i + 9; } else { result = result + String.fromCharCode(b); i = i + 3; } } else { result = result + '%'; i = i + 1; } } else { result = result + str.charAt(i); i = i + 1; } } return result; }; var uriReserved = ';/?:@&=+$,#'; var encodeURI = function(str) { str = '' + str; var result = ''; for (var i = 0; i < str.length; i++) { var ch = str.charAt(i); if (uriReserved.indexOf(ch) >= 0) result = result + ch; else result = result + encodeURIComponent(ch); } return result; }; this.encodeURIComponent = encodeURIComponent; this.decodeURIComponent = decodeURIComponent; this.encodeURI = encodeURI; this.decodeURI = decodeURIComponent; return 0; })())"""
-        ignore encodeDecodeUriBits
 
     let typeErrorCtorBits = LegacyManagedRuntime.getGlobalProperty "TypeError"
     let typeErrorProtoBits =
