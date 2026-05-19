@@ -61,6 +61,7 @@
     <Compile Include="QuoteLang\CollectionRuntime.fs" />
     <Compile Include="QuoteLang\CorePrototypeRuntime.fs" />
     <Compile Include="QuoteLang\ForOfRuntime.fs" />
+    <Compile Include="QuoteLang\RegExpRuntime.fs" />
     <Compile Include="QuoteLang\ErrorRuntime.fs" />
     <Compile Include="QuoteLang\Compile.fs" />
     <Compile Include="QuoteLang\BrowserCoreRuntime.fs" />

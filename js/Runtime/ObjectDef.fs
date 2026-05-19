@@ -1878,6 +1878,14 @@ let installForOfRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-for-of-install" func |> ignore
 
+let installRegExpRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.RegExpRuntime.regexpPrototypeQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-regexp-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1908,6 +1916,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installStringRuntimeGlobals jit
     installCollectionRuntimeGlobals jit
     installForOfRuntimeGlobals jit
+    installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
@@ -3335,70 +3344,12 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     if dbg then eprintfn "[objectdef-bootstrap] after-boolean-proto"
 
     let regexpProto =
-        realizePrototypeDef jit (
-            Js.Runtime.JsEntityDef.prototype
-                (Some "RegExp.prototype")
-                (fun () -> objectProto)
-                (Some 32)
-                [
-                    Js.Runtime.JsEntityDef.methodRuntime "toString" (fun thisBits _ ->
-                        match tryGetRegexState thisBits with
-                        | Some(_, source, flags) -> stringValue ("/" + source + "/" + regexFlagsText flags)
-                        | None -> stringValue "/(?:)/")
-                    Js.Runtime.JsEntityDef.accessorNamed
-                        "source"
-                        (Some (Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod("RegExp.prototype.source", (fun thisBits _ ->
-                            match tryGetRegexState thisBits with
-                            | Some(_, source, _) -> stringValue source
-                            | None -> stringValue "(?:)"))))
-                        None
-                        (Js.Runtime.JsEntityDef.PropertyAttrs.create false false true)
-                    Js.Runtime.JsEntityDef.accessorNamed
-                        "flags"
-                        (Some (Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod("RegExp.prototype.flags", (fun thisBits _ ->
-                            match tryGetRegexState thisBits with
-                            | Some(_, _, flags) -> stringValue (regexFlagsText flags)
-                            | None -> stringValue ""))))
-                        None
-                        (Js.Runtime.JsEntityDef.PropertyAttrs.create false false true)
-                    Js.Runtime.JsEntityDef.methodRuntime "test" (fun thisBits args ->
-                        let input =
-                            if args.Length > 0 then
-                                Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args.[0])))
-                            else
-                                ""
-                        match tryGetRegexState thisBits with
-                        | Some(ptr, source, flags) ->
-                            let isGlobal = (flags &&& 1) <> 0
-                            let fromPos = if isGlobal then max 0 (Marshal.ReadInt32(ptr + 4n)) else 0
-                            let regex = createRegexForFlags source flags
-                            let m = regex.Match(input, min fromPos input.Length)
-                            if isGlobal then
-                                Marshal.WriteInt32(ptr + 4n, if m.Success then m.Index + m.Length else 0)
-                            if m.Success then int64 jsTrue else int64 jsFalse
-                        | None -> int64 jsFalse)
-                    Js.Runtime.JsEntityDef.methodRuntime "exec" (fun thisBits args ->
-                        let input =
-                            if args.Length > 0 then
-                                Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args.[0])))
-                            else
-                                ""
-                        match tryGetRegexState thisBits with
-                        | Some(ptr, source, flags) ->
-                            let isGlobal = (flags &&& 1) <> 0
-                            let fromPos = if isGlobal then max 0 (Marshal.ReadInt32(ptr + 4n)) else 0
-                            let regex = createRegexForFlags source flags
-                            let m = regex.Match(input, min fromPos input.Length)
-                            if m.Success then
-                                let resultBits = buildRegexMatchArray input m
-                                if isGlobal then Marshal.WriteInt32(ptr + 4n, m.Index + m.Length)
-                                resultBits
-                            else
-                                if isGlobal then Marshal.WriteInt32(ptr + 4n, 0)
-                                int64 jsNull
-                        | None ->
-                            int64 jsNull)
-                ])
+        definePrototypeRaw {
+            DebugName = Some "RegExp.prototype"
+            Prototype = Some objectProto
+            SlotCapacity = Some 32
+            Properties = []
+        }
     publishContext ContextOffsets.RegExpProtoAddr regexpProto
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-proto"
 
@@ -3837,12 +3788,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "regexGetSourceNative" (defineBuiltinFunctionValue1 jit "regex_get_source")
     publishGlobal "regexGetFlagsBitsNative" (defineBuiltinFunctionValue1 jit "regex_get_flags_bits")
     publishGlobal "regexExecFromNative" (defineBuiltinFunctionValue3 jit "regex_exec_from")
-    let regexTestFn = defineBuiltinFunctionValue2 jit "regex_test"
-    publishGlobal "regexTestNative" regexTestFn
-    publishGlobal "regExpTestMethod" (
-        defineMethodValue jit "regExpTestMethod" (fun thisBits args ->
-            let strBits = if args.Length > 0 then args[0] else int64 jsUndefined
-            invokeMethod jit regexTestFn (int64 jsUndefined) [| thisBits; strBits |]))
+    publishGlobal "regexTestNative" (defineBuiltinFunctionValue2 jit "regex_test")
     publishGlobal "strSearchRegexNative" (defineBuiltinFunctionValue2 jit "str_search_re")
     publishGlobal "strMatchRegexNative" (defineBuiltinFunctionValue2 jit "str_match_re")
     publishGlobal "strCharAtNative" (defineBuiltinFunctionValue2 jit "method_str_charAt")
