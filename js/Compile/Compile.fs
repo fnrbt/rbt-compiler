@@ -4537,13 +4537,10 @@ let mutable private invokeArrGetManagedRef : (JitCompiler -> int64 -> int -> int
 let mutable private invokeArrSetManagedRef : (JitCompiler -> int64 -> int -> int64 -> int64) option = None
 let mutable private invokeArrAllocManagedRef : (JitCompiler -> int -> int64) option = None
 let mutable private invokeFnApplyManagedRef : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
-let mutable private invokeMethodArrPushManagedRef : (JitCompiler -> int64 -> int64 -> int64) option = None
 let mutable private invokeObjSetByValManagedRef : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
 let mutable createGeneratorIteratorObjectRef : (int64 -> int64 -> int64 -> int64) option = None
 let mutable definePropertyDirectRef : (int64 -> int64 -> int64 -> int64) option = None
 let mutable invokeAccessorGetterManagedRef : (JitCompiler -> int64) option = None
-let mutable invokeClosureCallManaged0Ref : (JitCompiler -> int64 -> int64 -> int64) option = None
-let mutable invokeClosureCallManaged1Ref : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
 let mutable private rawArrGetBuiltinAddr : int64 option = None
 let mutable private rawArrSetBuiltinAddr : int64 option = None
 let mutable private rawArrLenBuiltinAddr : int64 option = None
@@ -11263,55 +11260,6 @@ let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64)
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
         writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArgs
 
-let private createManagedArrayValue (items: int64 array) : int64 =
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots items
-    try
-        let heap = Js.Runtime.Heap.get()
-        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
-        if jitAllocPtr > 0L then
-            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
-        let rootedItems = Js.Runtime.Roots.readTemporaryRoots rootStart items.Length
-        let ptr = heap.AllocRaw(8 + items.Length * 4)
-        Marshal.WriteInt32(ptr, int32 (4L ||| (0x42L <<< 8) ||| (int64 items.Length <<< 16)))
-        Marshal.WriteInt32(ptr + 4n, 0)
-        for i = 0 to rootedItems.Length - 1 do
-            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
-        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
-        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
-
-let createManagedBoundFunctionValue
-    (jit: JitCompiler)
-    (fnBits: int64)
-    (boundThisBits: int64)
-    (boundArgs: int64 array)
-    : int64 =
-    let capturedFn = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue fnBits
-    let capturedThis = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue boundThisBits
-    let capturedArgs = boundArgs |> Array.map Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    let codeAddr =
-        registerJsCallTrampoline jit "bound" (fun frame ->
-            let incomingCount = int (MethodFrame.argCount frame)
-            let callArgs = Array.zeroCreate<int64> (capturedArgs.Length + incomingCount)
-            Array.Copy(capturedArgs, callArgs, capturedArgs.Length)
-            for i = 0 to incomingCount - 1 do
-                callArgs.[capturedArgs.Length + i] <- MethodFrame.arg frame i
-            let argsArrayBits = createManagedArrayValue callArgs
-            invokeFnApplyManaged jit capturedFn capturedThis argsArrayBits)
-    let funcIdx = Js.Runtime.FuncTable.register codeAddr
-    let heap = Js.Runtime.Heap.get()
-    let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
-    if jitAllocPtr > 0L then
-        heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let ptr = heap.AllocRaw(16)
-    Marshal.WriteInt32(ptr, int32 (3L ||| (0x42L <<< 8) ||| (3L <<< 16)))
-    Marshal.WriteInt32(ptr + 4n, (funcIdx <<< 3) ||| 1)
-    Marshal.WriteInt32(ptr + 8n, int32 Js.Value.Tagged.jsUndefined)
-    Marshal.WriteInt32(ptr + 12n, 0)
-    Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
-    int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-
 let invokeClosureCallManaged0 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) : int64 =
     let caller =
         match managedClosureCaller0Delegate with
@@ -11385,10 +11333,7 @@ let invokeAccessorGetterManaged (jit: JitCompiler) : int64 =
     caller.Invoke(contextPtr)
 
 do invokeAccessorGetterManagedRef <- Some invokeAccessorGetterManaged
-do invokeClosureCallManaged0Ref <- Some invokeClosureCallManaged0
 do invokeFnApplyManagedRef <- Some invokeFnApplyManaged
-do invokeClosureCallManaged0Ref <- Some invokeClosureCallManaged0
-do invokeClosureCallManaged1Ref <- Some invokeClosureCallManaged1
 
 let invokeBridgeAddClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
     domAddClassCallback handleBits classBits
@@ -11490,8 +11435,6 @@ let invokeMethodArrPushManaged (jit: JitCompiler) (arrBits: int64) (valueBits: i
     finally
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
         writeCtx64 (int ContextOffsets.AccessorThisObj) savedValue
-
-do invokeMethodArrPushManagedRef <- Some invokeMethodArrPushManaged
 
 /// Managed-callable helper that reads arr from context and invokes method_arr_pop.
 let private compileManagedMethodArrPopCaller (jit: JitCompiler) : int64 =
