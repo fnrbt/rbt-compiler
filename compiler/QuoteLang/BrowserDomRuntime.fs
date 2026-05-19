@@ -8,6 +8,7 @@ open Microsoft.FSharp.Quotations
 module HostDom = Js.QuoteLang.HostDom
 module HostCanvas = Js.QuoteLang.HostCanvas
 module HostBuffer = Js.QuoteLang.HostBuffer
+module HostTimer = Js.QuoteLang.HostTimer
 module JsArgs = Js.QuoteLang.JsArgs
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
@@ -45,6 +46,10 @@ type MediaSourceBrand = MediaSourceBrand
 type SourceBufferBrand = SourceBufferBrand
 type TimeRangesBrand = TimeRangesBrand
 type URLBrand = URLBrand
+type BlobBrand = BlobBrand
+type FileBrand = FileBrand
+type FileReaderBrand = FileReaderBrand
+type FileReaderJobBrand = FileReaderJobBrand
 type DOMParserBrand = DOMParserBrand
 type XMLSerializerBrand = XMLSerializerBrand
 type ParsedDocumentBrand = ParsedDocumentBrand
@@ -471,6 +476,192 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     else
                         out <- JsHeap.concat out (JsHeap.stringFromCodeUnit cp)
                 out
+
+        and bytesFromText (text: JsHeap.Value) =
+            let len = JsHeap.stringLength text
+            let bytes = createByteArray len
+            let mutable i = 0L
+            while i < len do
+                byteArrayWrite bytes i (JsHeap.stringCharCodeAt text i &&& 255L) |> ignore
+                i <- i + 1L
+            bytes
+
+        and blobTextOf (value: JsHeap.Value) =
+            let qlText = JsHeap.get value (JsHeap.nameLiteral "__qlBlobText")
+            if usable qlText then
+                qlText
+            else
+                let responseText = JsHeap.get value (JsHeap.nameLiteral "__text")
+                if usable responseText then responseText
+                else if usable value then JsHeap.toString value
+                else JsHeap.stringLiteral ""
+
+        and blobTypeOf (value: JsHeap.Value) =
+            let typ = JsHeap.get value (JsHeap.nameLiteral "type")
+            if usable typ then JsHeap.toString typ else JsHeap.stringLiteral ""
+
+        and initBlobFromText (self: JsHeap.Value) (text: JsHeap.Value) (typ: JsHeap.Value) =
+            JsObjectDef.ofValue<BlobBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "__qlBlobText") text
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "type") typ
+            |> JsObjectDef.value
+
+        and collectBlobParts (parts: JsHeap.Value) =
+            let mutable text = JsHeap.stringLiteral ""
+            if usable parts then
+                let len = numericInt (JsHeap.get parts (JsHeap.nameLiteral "length"))
+                let mutable i = 0L
+                while i < len do
+                    text <- JsHeap.concat text (blobTextOf (JsHeap.getByValue parts (JsHeap.int i)))
+                    i <- i + 1L
+            text
+
+        and blobOptionsType (options: JsHeap.Value) =
+            if usable options then
+                let typ = JsHeap.get options (JsHeap.nameLiteral "type")
+                if usable typ then JsHeap.toString typ else JsHeap.stringLiteral ""
+            else
+                JsHeap.stringLiteral ""
+
+        and blobCtor (thisArg: JsHeap.Value) (parts: JsHeap.Value) (options: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "Blob")
+            initBlobFromText self (collectBlobParts parts) (blobOptionsType options)
+
+        and blobText (thisArg: JsHeap.Value) =
+            promiseResolveValue (blobTextOf thisArg)
+
+        and blobArrayBuffer (thisArg: JsHeap.Value) =
+            promiseResolveValue (bytesFromText (blobTextOf thisArg))
+
+        and blobSlice (thisArg: JsHeap.Value) (startValue: JsHeap.Value) (endValue: JsHeap.Value) (contentType: JsHeap.Value) =
+            let text = blobTextOf thisArg
+            let len = JsHeap.stringLength text
+            let rawStart = numericInt startValue
+            let rawEnd = if usable endValue then numericInt endValue else len
+            let start =
+                if rawStart < 0L then
+                    let adjusted = len + rawStart
+                    if adjusted < 0L then 0L else adjusted
+                elif rawStart > len then len
+                else rawStart
+            let finish =
+                if rawEnd < 0L then
+                    let adjusted = len + rawEnd
+                    if adjusted < 0L then 0L else adjusted
+                elif rawEnd > len then len
+                else rawEnd
+            let sliceLen = if finish > start then finish - start else 0L
+            let typ = if usable contentType then JsHeap.toString contentType else blobTypeOf thisArg
+            let sliced = JsHeap.stringSlice text start sliceLen
+            let result = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "Blob"))
+            initBlobFromText result sliced typ
+
+        and fileCtor (thisArg: JsHeap.Value) (parts: JsHeap.Value) (name: JsHeap.Value) (options: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "File")
+            initBlobFromText self (collectBlobParts parts) (blobOptionsType options) |> ignore
+            let lastModified =
+                if usable options then
+                    let lm = JsHeap.get options (JsHeap.nameLiteral "lastModified")
+                    if usable lm then JsHeap.int (numericInt lm) else JsHeap.int (HostTimer.nowMs())
+                else
+                    JsHeap.int (HostTimer.nowMs())
+            JsObjectDef.ofValue<FileBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "name") (if usable name then JsHeap.toString name else JsHeap.stringLiteral "")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "lastModified") lastModified
+            |> JsObjectDef.value
+
+        and fileReaderQueue () =
+            let globalObj = ensureGlobalAliases()
+            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlFileReaderQueue")
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__qlFileReaderQueue") created |> ignore
+                created
+
+        and dispatchFileReaderEvent (reader: JsHeap.Value) (eventType: JsHeap.Value) =
+            let eventObj = makeEvent (JsHeap.nameLiteral "Event") eventType (JsHeap.newObject())
+            eventTargetDispatchEvent reader eventObj |> ignore
+            JsHeap.undefined()
+
+        and drainFileReaderQueue (_thisArg: JsHeap.Value) =
+            let queue = fileReaderQueue()
+            let len = JsHeap.arrayLength queue
+            JsHeap.set (ensureGlobalAliases()) (JsHeap.nameLiteral "__qlFileReaderQueue") (JsHeap.newArray 0L) |> ignore
+            let mutable i = 0L
+            while i < len do
+                let job = JsHeap.arrayGetIndex queue i
+                let reader = JsHeap.get job (JsHeap.nameLiteral "reader")
+                let result = JsHeap.get job (JsHeap.nameLiteral "result")
+                let token = JsHeap.get job (JsHeap.nameLiteral "token")
+                if usable reader then
+                    let currentToken = JsHeap.get reader (JsHeap.nameLiteral "__qlFileReaderToken")
+                    if numericInt token = numericInt currentToken then
+                        JsHeap.set reader (JsHeap.nameLiteral "result") result |> ignore
+                        JsHeap.set reader (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
+                        dispatchFileReaderEvent reader (JsHeap.stringLiteral "load") |> ignore
+                        dispatchFileReaderEvent reader (JsHeap.stringLiteral "loadend") |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and queueFileReaderResult (reader: JsHeap.Value) (result: JsHeap.Value) =
+            let currentTokenValue = JsHeap.get reader (JsHeap.nameLiteral "__qlFileReaderToken")
+            let currentToken = if usable currentTokenValue then numericInt currentTokenValue else 0L
+            let token = currentToken + 1L
+            JsHeap.set reader (JsHeap.nameLiteral "__qlFileReaderToken") (JsHeap.int token) |> ignore
+            JsHeap.set reader (JsHeap.nameLiteral "readyState") (JsHeap.int 1L) |> ignore
+            JsHeap.set reader (JsHeap.nameLiteral "result") (JsHeap.null_()) |> ignore
+            let job =
+                JsObjectDef.defineDefault<FileReaderJobBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "reader") reader
+                    JsObjectDef.data (JsHeap.nameLiteral "result") result
+                    JsObjectDef.data (JsHeap.nameLiteral "token") (JsHeap.int token)
+                ]
+                |> JsObjectDef.value
+            JsHeap.arrayPush (fileReaderQueue()) job |> ignore
+            HostTimer.enqueueMicrotask (JsHeap.functionValue drainFileReaderQueue (JsHeap.nameLiteral "FileReader.drain")) |> ignore
+            JsHeap.undefined()
+
+        and fileReaderCtor (thisArg: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "FileReader")
+            JsObjectDef.ofValue<FileReaderBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "result") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "error") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "onload") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "onerror") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "onloadend") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "onabort") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "__qlFileReaderToken") (JsHeap.int 0L)
+            |> JsObjectDef.value
+
+        and fileReaderReadAsText (thisArg: JsHeap.Value) (blob: JsHeap.Value) =
+            queueFileReaderResult thisArg (blobTextOf blob)
+
+        and fileReaderReadAsDataUrl (thisArg: JsHeap.Value) (blob: JsHeap.Value) =
+            let typ = blobTypeOf blob
+            let contentType = if JsHeap.stringLength typ > 0L then typ else JsHeap.stringLiteral "application/octet-stream"
+            let payload = windowBtoa (JsHeap.undefined()) (blobTextOf blob)
+            let result =
+                JsHeap.concat
+                    (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "data:") contentType) (JsHeap.stringLiteral ";base64,"))
+                    payload
+            queueFileReaderResult thisArg result
+
+        and fileReaderReadAsArrayBuffer (thisArg: JsHeap.Value) (blob: JsHeap.Value) =
+            queueFileReaderResult thisArg (bytesFromText (blobTextOf blob))
+
+        and fileReaderAbort (thisArg: JsHeap.Value) =
+            let currentTokenValue = JsHeap.get thisArg (JsHeap.nameLiteral "__qlFileReaderToken")
+            let currentToken = if usable currentTokenValue then numericInt currentTokenValue else 0L
+            JsHeap.set thisArg (JsHeap.nameLiteral "__qlFileReaderToken") (JsHeap.int (currentToken + 1L)) |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "result") (JsHeap.null_()) |> ignore
+            dispatchFileReaderEvent thisArg (JsHeap.stringLiteral "abort") |> ignore
+            dispatchFileReaderEvent thisArg (JsHeap.stringLiteral "loadend") |> ignore
+            JsHeap.undefined()
 
         and abortSignalThrowIfAborted (_thisArg: JsHeap.Value) =
             JsHeap.undefined()
@@ -3295,6 +3486,64 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.value
         |> ignore
 
+        let blobClass =
+            JsClass.defineClass<BlobBrand, _> (JsHeap.nameLiteral "Blob") blobCtor objectPrototype
+
+        let blobPrototypeValue =
+            blobClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<BlobBrand> blobPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "text")
+            (JsHeap.nameLiteral "Blob.text")
+            blobText
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "arrayBuffer")
+            (JsHeap.nameLiteral "Blob.arrayBuffer")
+            blobArrayBuffer
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "slice")
+            (JsHeap.nameLiteral "Blob.slice")
+            blobSlice
+        |> JsObjectDef.value
+        |> ignore
+
+        let fileClass =
+            JsClass.defineClass<FileBrand, _> (JsHeap.nameLiteral "File") fileCtor blobPrototypeValue
+
+        let fileReaderClass =
+            JsClass.defineClass<FileReaderBrand, _> (JsHeap.nameLiteral "FileReader") fileReaderCtor eventTargetPrototypeValue
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "EMPTY") (JsHeap.int 0L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "LOADING") (JsHeap.int 1L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "DONE") (JsHeap.int 2L)
+
+        let fileReaderPrototypeValue =
+            fileReaderClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<FileReaderBrand> fileReaderPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "readAsText")
+            (JsHeap.nameLiteral "FileReader.readAsText")
+            fileReaderReadAsText
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "readAsDataURL")
+            (JsHeap.nameLiteral "FileReader.readAsDataURL")
+            fileReaderReadAsDataUrl
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "readAsArrayBuffer")
+            (JsHeap.nameLiteral "FileReader.readAsArrayBuffer")
+            fileReaderReadAsArrayBuffer
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "abort")
+            (JsHeap.nameLiteral "FileReader.abort")
+            fileReaderAbort
+        |> JsObjectDef.value
+        |> ignore
+
         let domParserClass =
             JsClass.defineClass<DOMParserBrand, _> (JsHeap.nameLiteral "DOMParser") domParserCtor objectPrototype
 
@@ -4252,6 +4501,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
         publish (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass) |> ignore
+        publish (JsHeap.nameLiteral "Blob") (JsClass.classConstructor blobClass) |> ignore
+        publish (JsHeap.nameLiteral "File") (JsClass.classConstructor fileClass) |> ignore
+        publish (JsHeap.nameLiteral "FileReader") (JsClass.classConstructor fileReaderClass) |> ignore
         publish (JsHeap.nameLiteral "DOMParser") (JsClass.classConstructor domParserClass) |> ignore
         publish (JsHeap.nameLiteral "XMLSerializer") (JsClass.classConstructor xmlSerializerClass) |> ignore
         publish (JsHeap.nameLiteral "TextEncoder") (JsClass.classConstructor textEncoderClass) |> ignore

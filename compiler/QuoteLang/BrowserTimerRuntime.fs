@@ -252,12 +252,23 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.undefined()
 
+        and drainMicrotasksUntilEmpty () =
+            let mutable total = 0L
+            let mutable drained = HostTimer.microtaskCheckpoint()
+            while drained > 0L do
+                total <- total + drained
+                drained <- HostTimer.microtaskCheckpoint()
+            total
+
         and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) =
             let maxMs = numberOrZero maxMsValue
             let endTime = HostTimer.nowMs() + maxMs
             let mutable ran = 0L
             let mutable keepGoing = true
             while keepGoing do
+                let drainedBeforeTimers = drainMicrotasksUntilEmpty()
+                if drainedBeforeTimers > 0L then
+                    ran <- ran + drainedBeforeTimers
                 let now = HostTimer.nowMs()
                 let nextIdValue = JsHeap.get (timerState()) (JsHeap.nameLiteral "nextId")
                 let nextId = if JsHeap.kind nextIdValue = JsHeap.ValueKind.number then JsHeap.intValue nextIdValue else 1L
@@ -271,9 +282,9 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                         let wait = time - now
                         if wait <= 0L then
                             callRecord id |> ignore
-                            let mutable drainedMicrotasks = HostTimer.microtaskCheckpoint()
-                            while drainedMicrotasks > 0L do
-                                drainedMicrotasks <- HostTimer.microtaskCheckpoint()
+                            let drainedMicrotasks = drainMicrotasksUntilEmpty()
+                            if drainedMicrotasks > 0L then
+                                ran <- ran + drainedMicrotasks
                             ran <- ran + 1L
                             didRun <- true
                         elif nextDelay < 0L || wait < nextDelay then
@@ -282,17 +293,21 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                 if didRun then
                     ()
                 else
-                    let now2 = HostTimer.nowMs()
-                    if now2 >= endTime || nextDelay < 0L then
-                        keepGoing <- false
+                    let drainedAfterScan = drainMicrotasksUntilEmpty()
+                    if drainedAfterScan > 0L then
+                        ran <- ran + drainedAfterScan
                     else
-                        let mutable waitFor = nextDelay
-                        let remaining = endTime - now2
-                        if waitFor > remaining then waitFor <- remaining
-                        if waitFor > 0L then
-                            HostTimer.waitMs waitFor |> ignore
-                        else
+                        let now2 = HostTimer.nowMs()
+                        if now2 >= endTime || nextDelay < 0L then
                             keepGoing <- false
+                        else
+                            let mutable waitFor = nextDelay
+                            let remaining = endTime - now2
+                            if waitFor > remaining then waitFor <- remaining
+                            if waitFor > 0L then
+                                HostTimer.waitMs waitFor |> ignore
+                            else
+                                keepGoing <- false
             JsHeap.int ran
 
         ensureGlobalAliases() |> ignore
