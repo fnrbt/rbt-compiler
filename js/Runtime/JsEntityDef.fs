@@ -23,6 +23,7 @@ type ValueDef =
     | ManagedServiceMethod of name: string * impl: (int64 -> int64 array -> int64)
     | SourceMethod of source: string
     | NativeBuiltin of builtinName: string * arityHint: int option
+    | NativeBuiltinArgc1 of builtinName: string
 
 type MemberKey =
     | StringKey of string

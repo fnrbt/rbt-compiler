@@ -6,6 +6,7 @@
 module Js.QuoteLang.BrowserCoreRuntime
 
 open Microsoft.FSharp.Quotations
+module JsArgs = Js.QuoteLang.JsArgs
 module JsHeap = Js.QuoteLang.JsHeap
 
 let coreGlobalsQuotation : Expr<JsHeap.Value> =
@@ -45,13 +46,19 @@ let coreGlobalsQuotation : Expr<JsHeap.Value> =
             define globalObj name value |> ignore
             value
 
-        and stringConstructor (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if value = JsHeap.undefined() then JsHeap.stringLiteral "" else JsHeap.toString value
+        and stringConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            let args = JsArgs.current()
+            if JsArgs.count args = 0L then
+                JsHeap.stringLiteral ""
+            else
+                JsHeap.toString (JsArgs.at args 0L)
 
-        and numberConstructor (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if value = JsHeap.undefined() then
+        and numberConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            let args = JsArgs.current()
+            if JsArgs.count args = 0L then
                 JsHeap.int 0L
             else
+                let value = JsArgs.at args 0L
                 JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
 
         and booleanConstructor (_thisArg: JsHeap.Value) (value: JsHeap.Value) =

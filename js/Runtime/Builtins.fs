@@ -7606,8 +7606,8 @@ let createJsObjectConstructorBuiltin () : Builtin =
 
 let createJsStringConstructorBuiltin (toStringAddr: int64) : Builtin =
     let quot = <@
-        fun (value: int64) ->
-            if value = int64 jsUndefined then
+        fun (argc: int64) (value: int64) ->
+            if argc <= 0L then
                 int64 (Str.literal "")
             else
                 callIndirect1 toStringAddr value

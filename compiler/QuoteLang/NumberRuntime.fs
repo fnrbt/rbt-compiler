@@ -8,6 +8,7 @@ module Js.QuoteLang.NumberRuntime
 
 open Microsoft.FSharp.Quotations
 module Float = Js.QuoteLang.Float
+module JsArgs = Js.QuoteLang.JsArgs
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 
@@ -48,10 +49,12 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 let absInt = if asInt < 0L then -asInt else asInt
                 absInt <= 9007199254740991L
 
-        and numberConstructor (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if isUndefined value then
+        and numberConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            let args = JsArgs.current()
+            if JsArgs.count args = 0L then
                 JsHeap.int 0L
             else
+                let value = JsArgs.at args 0L
                 JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
 
         and numberIsNaN (_thisArg: JsHeap.Value) (value: JsHeap.Value) =

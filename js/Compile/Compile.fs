@@ -8741,6 +8741,33 @@ let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.ret ())
     int64 (jit.WriteCode(buf.ToArray()))
 
+let compileJsBuiltinAdapterArgc1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    let jgHasArgPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x8Fuy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    let jmpArgReadyPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let hasArgPos = buf.Position
+    buf.PatchInt32(jgHasArgPos + 2, hasArgPos - (jgHasArgPos + 6))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBX 32y)
+    let argReadyPos = buf.Position
+    buf.PatchInt32(jmpArgReadyPos + 1, argReadyPos - (jmpArgReadyPos + 5))
+    emitAdapterSaveR13BeforeRawArgs buf 2
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RCX)
+    emitAdapterRawCallAfterArgs buf builtinAddr 2
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.ret ())
+    int64 (jit.WriteCode(buf.ToArray()))
+
 let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
@@ -12400,7 +12427,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsValueKindBuiltin()) 1 |> ignore
     let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
-    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr) 1 |> ignore
+    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr) 2 |> ignore
     let jsNotAddr = Js.Runtime.BuiltinRegistry.getAddress "js_not"
     compileSingleBuiltin jit (createJsBooleanConstructorBuiltin jsNotAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsStringLengthValueBuiltin()) 1 |> ignore

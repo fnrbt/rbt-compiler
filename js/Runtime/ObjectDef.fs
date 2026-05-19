@@ -1077,6 +1077,9 @@ let private defineBuiltinFunctionValue0 (jit: Js.Asm.Jit.JitCompiler) (builtinNa
 let private defineBuiltinFunctionValue1 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeFunctionCode1 jit (builtinAddress builtinName)))
 
+let private defineBuiltinFunctionValueArgc1 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
+    int64 (BridgeClass.createFunction (Compile.compileJsBuiltinAdapterArgc1 jit (builtinAddress builtinName)))
+
 let private defineBuiltinFunctionValue2 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeFunctionCode2 jit (builtinAddress builtinName)))
 
@@ -1409,6 +1412,8 @@ let private realizeValueDef (jit: Js.Asm.Jit.JitCompiler) = function
         | Some 3 -> defineBuiltinFunctionValue3 jit builtinName
         | Some n -> invalidArg "arityHint" (sprintf "Unsupported builtin arity hint: %d" n)
         | None -> defineBuiltinFunctionValue0 jit builtinName
+    | Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 builtinName ->
+        defineBuiltinFunctionValueArgc1 jit builtinName
 
 let private memberKeyToKeyedSpec (key: Js.Runtime.JsEntityDef.MemberKey) (valueBits: int64) (flags: PropertyFlags) =
     let keySpec =
@@ -3443,7 +3448,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let stringClass =
         Js.Runtime.JsEntityDef.classDef
             "String"
-            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_string_constructor", Some 1))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_string_constructor")
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "String.prototype") (fun () -> objectProto) (Some 40) [])
             [
