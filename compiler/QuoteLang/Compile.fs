@@ -1691,6 +1691,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (rightImp, _, env'') = compileExpr env' rightExpr
         (HL.Builtin("math_imul", [leftImp; rightImp]), TInt64, env'')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "consoleLogValue" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("console_log_val", [valueImp]), TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "consoleLogSpace" ->
+        (HL.Builtin("console_log_space", [HL.Lit(HL.LInt 0L)]), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "consoleLogNewline" ->
+        (HL.Builtin("console_log_newline", [HL.Lit(HL.LInt 0L)]), TInt64, env)
+
     | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
         match functionExpr, tryNameLiteralExpr nameExpr with
         | Var _, Some jsName ->

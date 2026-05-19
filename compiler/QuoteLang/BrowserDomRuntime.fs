@@ -8,6 +8,7 @@ open Microsoft.FSharp.Quotations
 module HostDom = Js.QuoteLang.HostDom
 module HostCanvas = Js.QuoteLang.HostCanvas
 module HostBuffer = Js.QuoteLang.HostBuffer
+module JsArgs = Js.QuoteLang.JsArgs
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
@@ -237,6 +238,18 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and noop2 (_thisArg: JsHeap.Value) (_arg0: JsHeap.Value) (_arg1: JsHeap.Value) =
+            JsHeap.undefined()
+
+        and consoleWriteArgs (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let mutable i = 0L
+            while i < argc do
+                if i > 0L then
+                    JsHeap.consoleLogSpace() |> ignore
+                JsHeap.consoleLogValue (JsArgs.at args i) |> ignore
+                i <- i + 1L
+            JsHeap.consoleLogNewline() |> ignore
             JsHeap.undefined()
 
         and returnNull0 (_thisArg: JsHeap.Value) =
@@ -565,24 +578,24 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and createConsoleObject () =
             JsObjectDef.defineDefault<ConsoleBrand> [
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "log") (JsHeap.nameLiteral "console.log") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "warn") (JsHeap.nameLiteral "console.warn") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "error") (JsHeap.nameLiteral "console.error") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "info") (JsHeap.nameLiteral "console.info") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "debug") (JsHeap.nameLiteral "console.debug") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "dir") (JsHeap.nameLiteral "console.dir") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "table") (JsHeap.nameLiteral "console.table") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "time") (JsHeap.nameLiteral "console.time") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "timeEnd") (JsHeap.nameLiteral "console.timeEnd") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "timeLog") (JsHeap.nameLiteral "console.timeLog") noop1
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "log") (JsHeap.nameLiteral "console.log") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "warn") (JsHeap.nameLiteral "console.warn") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "error") (JsHeap.nameLiteral "console.error") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "info") (JsHeap.nameLiteral "console.info") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "debug") (JsHeap.nameLiteral "console.debug") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "dir") (JsHeap.nameLiteral "console.dir") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "table") (JsHeap.nameLiteral "console.table") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "time") (JsHeap.nameLiteral "console.time") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "timeEnd") (JsHeap.nameLiteral "console.timeEnd") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "timeLog") (JsHeap.nameLiteral "console.timeLog") consoleWriteArgs
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "assert") (JsHeap.nameLiteral "console.assert") noop2
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "count") (JsHeap.nameLiteral "console.count") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "countReset") (JsHeap.nameLiteral "console.countReset") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "group") (JsHeap.nameLiteral "console.group") noop1
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "groupCollapsed") (JsHeap.nameLiteral "console.groupCollapsed") noop1
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "count") (JsHeap.nameLiteral "console.count") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "countReset") (JsHeap.nameLiteral "console.countReset") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "group") (JsHeap.nameLiteral "console.group") consoleWriteArgs
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "groupCollapsed") (JsHeap.nameLiteral "console.groupCollapsed") consoleWriteArgs
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "groupEnd") (JsHeap.nameLiteral "console.groupEnd") noop0
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "console.clear") noop0
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "trace") (JsHeap.nameLiteral "console.trace") noop1
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "trace") (JsHeap.nameLiteral "console.trace") consoleWriteArgs
             ]
             |> JsObjectDef.value
 

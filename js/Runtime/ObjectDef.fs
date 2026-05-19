@@ -1902,6 +1902,14 @@ let installMathRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-math-install" func |> ignore
 
+let installConsoleRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.ConsoleRuntime.consoleGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-console-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1934,6 +1942,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installForOfRuntimeGlobals jit
     installNumberRuntimeGlobals jit
     installMathRuntimeGlobals jit
+    installConsoleRuntimeGlobals jit
     installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
@@ -3692,9 +3701,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "proxyCreateNative" (defineBuiltinFunctionValue5 jit "proxy_create")
     publishGlobal "proxySetDeleteTrapNative" (defineBuiltinFunctionValue2 jit "proxy_set_delete_trap")
     let dynamicImportNativeFn = defineBuiltinFunctionValue1 jit "dynamic_import"
-    let consoleValFn = defineBuiltinFunctionValue1 jit "console_log_val"
-    let consoleSpaceFn = defineBuiltinFunctionValue0 jit "console_log_space"
-    let consoleNewlineFn = defineBuiltinFunctionValue0 jit "console_log_newline"
     publishGlobal "compiledCountNative" (defineBuiltinFunctionValue0 jit "lazy_compiled_count")
     if dbg then eprintfn "[objectdef-bootstrap] after-runtime-helper-globals"
 
@@ -4584,27 +4590,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
 
     let queueMicrotaskFn = microtaskEnqueueFn
     publishGlobal "queueMicrotask" queueMicrotaskFn
-
-    let consoleObj =
-        defineObjectRaw {
-            DebugName = Some "console"
-            Prototype = Some objectProto
-            SlotCapacity = Some 8
-            Properties = []
-        }
-    let defineConsoleMethod (name: string) =
-        ignore (defineMethodProperty jit consoleObj name PropertyFlags.method_ (fun _ args ->
-            for i = 0 to args.Length - 1 do
-                if i > 0 then System.Console.Write(" ")
-                let v = args[i]
-                let vv = JsValue.FromBits(int32 v)
-                System.Console.Write(Js.Runtime.LegacyManagedRuntime.valueToString vv)
-            System.Console.WriteLine()
-            int64 jsUndefined))
-    defineConsoleMethod "log"
-    defineConsoleMethod "warn"
-    defineConsoleMethod "error"
-    publishGlobal "console" consoleObj
 
     let jsInstanceOfHandler objBits ctorBits =
         let normalizeBits (bits: int64) =

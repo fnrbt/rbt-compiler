@@ -63,6 +63,7 @@
     <Compile Include="QuoteLang\ForOfRuntime.fs" />
     <Compile Include="QuoteLang\NumberRuntime.fs" />
     <Compile Include="QuoteLang\MathRuntime.fs" />
+    <Compile Include="QuoteLang\ConsoleRuntime.fs" />
     <Compile Include="QuoteLang\RegExpRuntime.fs" />
     <Compile Include="QuoteLang\ErrorRuntime.fs" />
     <Compile Include="QuoteLang\Compile.fs" />
