@@ -59,8 +59,53 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
         and booleanValueOf (thisArg: JsHeap.Value) =
             JsHeap.bool (truthy thisArg)
 
+        and objectKeys (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
+            JsHeap.ownEnumerableStringKeys obj
+
+        and objectValues (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
+            let keys = JsHeap.ownEnumerableStringKeys obj
+            let len = JsHeap.arrayLength keys
+            let values = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                JsHeap.arrayPush values (JsHeap.getOwnValueByKey obj key) |> ignore
+                i <- i + 1L
+            values
+
+        and objectEntries (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
+            let keys = JsHeap.ownEnumerableStringKeys obj
+            let len = JsHeap.arrayLength keys
+            let entries = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                let pair = JsHeap.newArray 0L
+                JsHeap.arrayPush pair key |> ignore
+                JsHeap.arrayPush pair (JsHeap.getOwnValueByKey obj key) |> ignore
+                JsHeap.arrayPush entries pair |> ignore
+                i <- i + 1L
+            entries
+
         let globalObj = JsHeap.globalThis()
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
+        if not (isUndefinedOrNull objectCtor) then
+            JsObjectDef.ofValue<CorePrototypeBrand> objectCtor
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "keys")
+                (JsHeap.nameLiteral "Object.keys")
+                objectKeys
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "values")
+                (JsHeap.nameLiteral "Object.values")
+                objectValues
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "entries")
+                (JsHeap.nameLiteral "Object.entries")
+                objectEntries
+            |> JsObjectDef.value
+            |> ignore
+
         let objectProto = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
         if not (isUndefinedOrNull objectProto) then
             JsObjectDef.ofValue<CorePrototypeBrand> objectProto

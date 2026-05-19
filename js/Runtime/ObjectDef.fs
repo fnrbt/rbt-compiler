@@ -1723,98 +1723,6 @@ let defineObjectAssignMethod
     =
     defineNativeBuiltinFoldMethodProperty1 jit targetBits "assign" PropertyFlags.method_ "js_object_assign"
 
-let private objectEnumerableKeysOf (objBits: int64) =
-    let objBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits
-    if objBits = int64 jsNull || objBits = int64 jsUndefined || objBits = 0L then
-        [||]
-    else
-        Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys objBits
-        |> Array.map Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-
-let private objectValueByKeyBits (objBits: int64) (keyBits: int64) =
-    let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
-    Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits keyStr
-    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-
-let private objectArrayValue (items: int64 array) =
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots items
-    syncHeapFromContext ()
-    try
-        let heap = Heap.get()
-        let len = items.Length
-        let ptr = heap.AllocRaw(8 + len * 4)
-        let rootedItems = Js.Runtime.Roots.readTemporaryRoots rootStart len
-        let header = 4 ||| (0x42 <<< 8) ||| (len <<< 16)
-        Marshal.WriteInt32(ptr, header)
-        Marshal.WriteInt32(ptr + 4n, mkSmi len)
-        for i = 0 to len - 1 do
-            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
-        syncAllocPtrToContext ()
-        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
-
-let private objectKeysImpl (args: int64 array) =
-    let objBits = if args.Length > 0 then args[0] else int64 jsUndefined
-    objectEnumerableKeysOf objBits |> objectArrayValue
-
-let private objectGetOwnPropertySymbolsImpl (_thisBits: int64) (args: int64 array) =
-    let objBits =
-        if args.Length > 0 then args[0] else int64 jsUndefined
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    if objBits = int64 jsUndefined || objBits = int64 jsNull then
-        objectArrayValue [||]
-    else
-        Js.Runtime.LegacyManagedRuntime.enumerateOwnSymbolKeys objBits
-        |> Array.map Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        |> objectArrayValue
-
-let private objectValuesImpl (args: int64 array) =
-    let objBits =
-        if args.Length > 0 then args[0] else int64 jsUndefined
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    let keys = objectEnumerableKeysOf objBits
-    keys |> Array.map (objectValueByKeyBits objBits) |> objectArrayValue
-
-let private objectEntriesImpl (args: int64 array) =
-    let objBits =
-        if args.Length > 0 then args[0] else int64 jsUndefined
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    let keys = objectEnumerableKeysOf objBits
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots (Array.create keys.Length (int64 jsUndefined))
-    try
-        for i = 0 to keys.Length - 1 do
-            let keyBits = keys.[i]
-            let valueBits = objectValueByKeyBits objBits keyBits
-            Js.Runtime.Roots.writeTemporaryRoot (rootStart + i) (objectArrayValue [| keyBits; valueBits |])
-        Js.Runtime.Roots.readTemporaryRoots rootStart keys.Length |> objectArrayValue
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
-
-let private defineObjectKeysFunctionValue jit =
-    defineMethodValue jit "keys" (fun _this args -> objectKeysImpl args)
-
-let private defineObjectValuesFunctionValue jit =
-    defineMethodValue jit "values" (fun _this args -> objectValuesImpl args)
-
-let private defineObjectEntriesFunctionValue jit =
-    defineMethodValue jit "entries" (fun _this args -> objectEntriesImpl args)
-
-let private defineObjectKeysMethod jit targetBits =
-    let methodBits = defineObjectKeysFunctionValue jit
-    defineProperty targetBits { Name = "keys"; Value = methodBits; Flags = PropertyFlags.method_ }
-    methodBits
-
-let private defineObjectValuesMethod jit targetBits =
-    let methodBits = defineObjectValuesFunctionValue jit
-    defineProperty targetBits { Name = "values"; Value = methodBits; Flags = PropertyFlags.method_ }
-    methodBits
-
-let private defineObjectEntriesMethod jit targetBits =
-    let methodBits = defineObjectEntriesFunctionValue jit
-    defineProperty targetBits { Name = "entries"; Value = methodBits; Flags = PropertyFlags.method_ }
-    methodBits
-
 let defineObjectDefinePropertiesMethod
     (jit: Js.Asm.Jit.JitCompiler)
     (targetBits: int64)
@@ -2116,6 +2024,7 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
         ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "isExtensible" PropertyFlags.method_ "js_object_is_extensible")
         ensureMethod "hasOwn" (fun () ->
             ignore (defineObjectHasOwnMethod jit objectCtor))
+        installCorePrototypeRuntimeGlobals jit
         // Keep the managed global root store aligned with the repaired live
         // constructor. Navigation/test reset replays the store onto globalThis;
         // without this, late-added statics can disappear after checkpoint reset.
@@ -3292,9 +3201,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishContext ContextOffsets.RegExpProtoAddr regexpProto
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-proto"
 
-    let objectKeysFn = defineObjectKeysFunctionValue jit
-    let objectValuesFn = defineObjectValuesFunctionValue jit
-    let objectEntriesFn = defineObjectEntriesFunctionValue jit
     let objectGetOwnPropertyDescriptorFn =
         int64 (BridgeClass.createFunction (Compile.compileJsObjectGetOwnPropertyDescriptorMethodAdapter jit))
     let arrayOfFn =
@@ -3307,18 +3213,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             []
             (Js.Runtime.JsEntityDef.prototype (Some "Object.prototype") (fun () -> int64 jsNull) (Some 64) [])
             [
-                Js.Runtime.JsEntityDef.valueMember
-                    (Js.Runtime.JsEntityDef.StringKey "keys")
-                    objectKeysFn
-                    Js.Runtime.JsEntityDef.PropertyAttrs.method_
-                Js.Runtime.JsEntityDef.valueMember
-                    (Js.Runtime.JsEntityDef.StringKey "values")
-                    objectValuesFn
-                    Js.Runtime.JsEntityDef.PropertyAttrs.method_
-                Js.Runtime.JsEntityDef.valueMember
-                    (Js.Runtime.JsEntityDef.StringKey "entries")
-                    objectEntriesFn
-                    Js.Runtime.JsEntityDef.PropertyAttrs.method_
+                Js.Runtime.JsEntityDef.methodBuiltin1 "keys" "obj_keys_enum"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "values" "obj_values"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "entries" "obj_entries"
                 Js.Runtime.JsEntityDef.valueMember
                     (Js.Runtime.JsEntityDef.StringKey "getOwnPropertyDescriptor")
                     objectGetOwnPropertyDescriptorFn
