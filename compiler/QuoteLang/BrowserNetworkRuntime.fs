@@ -18,8 +18,6 @@ type RequestBrand = RequestBrand
 type ResponseBrand = ResponseBrand
 type BufferBrand = BufferBrand
 type BlobBrand = BlobBrand
-type ThenableBrand = ThenableBrand
-type FetchThenableBrand = FetchThenableBrand
 type XhrUploadBrand = XhrUploadBrand
 type XhrBrand = XhrBrand
 type EventBrand = EventBrand
@@ -78,19 +76,13 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         and typeErrorText (message: JsHeap.Value) =
             JsHeap.concat (JsHeap.stringLiteral "TypeError: ") (textOrEmpty message)
 
-        and resolvedThen (arrowThis: JsHeap.Value) (onFulfilled: JsHeap.Value) (_onRejected: JsHeap.Value) =
-            let value = JsHeap.get arrowThis (JsHeap.nameLiteral "__value")
-            if isFunction onFulfilled then
-                JsHeap.call1 onFulfilled (JsHeap.undefined()) value
+        and promiseResolve (value: JsHeap.Value) =
+            let promiseCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
+            let resolve = JsHeap.get promiseCtor (JsHeap.nameLiteral "resolve")
+            if isFunction resolve then
+                JsHeap.call1 resolve promiseCtor value
             else
                 value
-
-        and promiseResolve (value: JsHeap.Value) =
-            JsObjectDef.defineDefault<ThenableBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "__value") value
-                JsObjectDef.method_ (JsHeap.nameLiteral "then") resolvedThen
-            ]
-            |> JsObjectDef.value
 
         and construct0 (ctor: JsHeap.Value) =
             let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
@@ -467,129 +459,6 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.setByValue (fetchPending()) (JsHeap.int id) (JsHeap.undefined()) |> ignore
                 typeErrorText (JsHeap.stringLiteral "fetch commit failed")
-
-        and chainToTextAndRelease (chainId: int64) =
-            let chain = HostBuffer.ofInt chainId
-            let len = HostBuffer.length chain
-            let mutable out = JsHeap.stringLiteral ""
-            let mutable i = 0L
-            while i < len do
-                let b0 = HostBuffer.byteAt chain i
-                let mutable cp = 65533L
-                if b0 < 128L then
-                    cp <- b0
-                    i <- i + 1L
-                elif b0 < 224L && i + 1L < len then
-                    let b1 = HostBuffer.byteAt chain (i + 1L)
-                    cp <- ((b0 &&& 31L) <<< 6) ||| (b1 &&& 63L)
-                    i <- i + 2L
-                elif b0 < 240L && i + 2L < len then
-                    let b1 = HostBuffer.byteAt chain (i + 1L)
-                    let b2 = HostBuffer.byteAt chain (i + 2L)
-                    cp <- ((b0 &&& 15L) <<< 12) ||| ((b1 &&& 63L) <<< 6) ||| (b2 &&& 63L)
-                    i <- i + 3L
-                elif i + 3L < len then
-                    let b1 = HostBuffer.byteAt chain (i + 1L)
-                    let b2 = HostBuffer.byteAt chain (i + 2L)
-                    let b3 = HostBuffer.byteAt chain (i + 3L)
-                    cp <- ((b0 &&& 7L) <<< 18) ||| ((b1 &&& 63L) <<< 12) ||| ((b2 &&& 63L) <<< 6) ||| (b3 &&& 63L)
-                    i <- i + 4L
-                else
-                    i <- i + 1L
-                if cp > 65535L then
-                    let scalar = cp - 65536L
-                    out <- JsHeap.concat out (fromCodeUnit (55296L + (scalar >>> 10)))
-                    out <- JsHeap.concat out (fromCodeUnit (56320L + (scalar &&& 1023L)))
-                else
-                    out <- JsHeap.concat out (fromCodeUnit cp)
-            HostBuffer.release chain |> ignore
-            out
-
-        and makeResponseFromChain (url: JsHeap.Value) (status: int64) (contentType: JsHeap.Value) (chainId: int64) =
-            let headers = JsHeap.newObject()
-            JsHeap.setByValue headers (JsHeap.stringLiteral "content-type") (contentTypeOrDefault contentType) |> ignore
-            let init = JsHeap.newObject()
-            JsHeap.set init (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "statusText") (if status >= 200L && status < 300L then JsHeap.stringLiteral "OK" else JsHeap.stringLiteral "Error") |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "url") url |> ignore
-            JsHeap.set init (JsHeap.nameLiteral "headers") headers |> ignore
-            let body =
-                if chainId > 0L then chainToTextAndRelease chainId
-                else JsHeap.stringLiteral ""
-            responseCtor (JsHeap.undefined()) body init
-
-        and completeXhrFetch (entry: JsHeap.Value) (status: int64) (bodyChainId: int64) (contentType: JsHeap.Value) (errorText: JsHeap.Value) =
-            let self = JsHeap.get entry (JsHeap.nameLiteral "xhr")
-            let seqValue = JsHeap.get entry (JsHeap.nameLiteral "xhrSeq")
-            let currentSeq = JsHeap.get self (JsHeap.nameLiteral "__xhrSeq")
-            if JsHeap.get self (JsHeap.nameLiteral "__xhrAborted") = JsHeap.bool true || seqValue <> currentSeq then
-                HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-            elif status <= 0L then
-                HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-                failXhrObject self |> ignore
-            else
-                JsHeap.set self (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "statusText") (if status >= 200L && status < 300L then JsHeap.stringLiteral "OK" else JsHeap.stringLiteral "Error") |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "responseURL") (JsHeap.get entry (JsHeap.nameLiteral "url")) |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
-                let responseHeaders = JsHeap.newObject()
-                JsHeap.setByValue responseHeaders (JsHeap.stringLiteral "content-type") (contentTypeOrDefault contentType) |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "__xhrResponseHeaders") responseHeaders |> ignore
-                fire self (JsHeap.stringLiteral "readystatechange") |> ignore
-                let response = makeResponseFromChain (JsHeap.get entry (JsHeap.nameLiteral "url")) status contentType bodyChainId
-                let text = JsHeap.get response (JsHeap.nameLiteral "__responseBody")
-                JsHeap.set self (JsHeap.nameLiteral "responseText") text |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "response") text |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
-                fire self (JsHeap.stringLiteral "readystatechange") |> ignore
-                fire self (JsHeap.stringLiteral "load") |> ignore
-                fire self (JsHeap.stringLiteral "loadend") |> ignore
-            JsHeap.undefined()
-
-        and browserFetchComplete (arrowThis: JsHeap.Value) (fetchIdValue: JsHeap.Value) (statusValue: JsHeap.Value) (bodyChainIdValue: JsHeap.Value) (contentType: JsHeap.Value) (errorText: JsHeap.Value) =
-            let fetchId = JsHeap.intValue fetchIdValue
-            let status = JsHeap.intValue statusValue
-            let bodyChainId = JsHeap.intValue bodyChainIdValue
-            let entry = JsHeap.getByValue (fetchPending()) (JsHeap.int fetchId)
-            if not (usable entry) then
-                HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-            else
-                JsHeap.setByValue (fetchPending()) (JsHeap.int fetchId) (JsHeap.undefined()) |> ignore
-                let xhr = JsHeap.get entry (JsHeap.nameLiteral "xhr")
-                if usable xhr then
-                    completeXhrFetch entry status bodyChainId contentType errorText |> ignore
-                elif status > 0L then
-                    let resolve = JsHeap.get entry (JsHeap.nameLiteral "resolve")
-                    if isFunction resolve then
-                        JsHeap.call1 resolve (JsHeap.undefined()) (makeResponseFromChain (JsHeap.get entry (JsHeap.nameLiteral "url")) status contentType bodyChainId) |> ignore
-                    else
-                        HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-                else
-                    HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-                    let reject = JsHeap.get entry (JsHeap.nameLiteral "reject")
-                    if isFunction reject then
-                        JsHeap.call1 reject (JsHeap.undefined()) (typeErrorText (if usable errorText then errorText else JsHeap.stringLiteral "fetch failed")) |> ignore
-            JsHeap.undefined()
-
-        and fetchThen (arrowThis: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
-            if JsHeap.get arrowThis (JsHeap.nameLiteral "__started") <> JsHeap.bool true then
-                JsHeap.set arrowThis (JsHeap.nameLiteral "__started") (JsHeap.bool true) |> ignore
-                let entry = JsHeap.newObject()
-                JsHeap.set entry (JsHeap.nameLiteral "resolve") onFulfilled |> ignore
-                JsHeap.set entry (JsHeap.nameLiteral "reject") onRejected |> ignore
-                let err = startFetchEntry (JsHeap.get arrowThis (JsHeap.nameLiteral "__input")) (JsHeap.get arrowThis (JsHeap.nameLiteral "__init")) entry
-                if usable err && isFunction onRejected then
-                    JsHeap.call1 onRejected (JsHeap.undefined()) err |> ignore
-            arrowThis
-
-        and fetchEntrypoint (arrowThis: JsHeap.Value) (input: JsHeap.Value) (init: JsHeap.Value) =
-            let thenable = JsHeap.newObject()
-            JsHeap.set thenable (JsHeap.nameLiteral "__input") input |> ignore
-            JsHeap.set thenable (JsHeap.nameLiteral "__init") init |> ignore
-            JsHeap.set thenable (JsHeap.nameLiteral "__started") (JsHeap.bool false) |> ignore
-            let state = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
-            JsHeap.set thenable (JsHeap.nameLiteral "then") (JsHeap.get state (JsHeap.nameLiteral "__browserFetchThen")) |> ignore
-            thenable
 
         and eventObject (eventType: JsHeap.Value) (target: JsHeap.Value) =
             JsObjectDef.defineDefault<EventBrand> [
@@ -1184,36 +1053,22 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.call1 reject (JsHeap.undefined()) (typeErrorText (if usable errorText then errorText else JsHeap.stringLiteral "fetch failed")) |> ignore
             JsHeap.undefined()
 
-        and fetchThen (arrowThis: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
-            if JsHeap.get arrowThis (JsHeap.nameLiteral "__started") <> JsHeap.bool true then
-                JsHeap.set arrowThis (JsHeap.nameLiteral "__started") (JsHeap.bool true) |> ignore
-                let entry = JsHeap.newObject()
-                JsHeap.set entry (JsHeap.nameLiteral "resolve") onFulfilled |> ignore
-                JsHeap.set entry (JsHeap.nameLiteral "reject") onRejected |> ignore
-                let err = startFetchEntry (JsHeap.get arrowThis (JsHeap.nameLiteral "__input")) (JsHeap.get arrowThis (JsHeap.nameLiteral "__init")) entry
-                if usable err && isFunction onRejected then
-                    JsHeap.call1 onRejected (JsHeap.undefined()) err |> ignore
-            arrowThis
-
         and fetchEntrypoint (arrowThis: JsHeap.Value) (input: JsHeap.Value) (init: JsHeap.Value) =
-            let thenable = JsHeap.newObject()
-            JsHeap.set thenable (JsHeap.nameLiteral "__input") input |> ignore
-            JsHeap.set thenable (JsHeap.nameLiteral "__init") init |> ignore
-            JsHeap.set thenable (JsHeap.nameLiteral "__started") (JsHeap.bool false) |> ignore
-            let state = ensureFetchState()
-            let existingThen = JsHeap.get state (JsHeap.nameLiteral "__browserFetchThen")
-            let thenFn =
-                if isFunction existingThen then
-                    existingThen
-                else
-                    let created = JsHeap.functionValue fetchThen (JsHeap.nameLiteral "then")
-                    JsHeap.set state (JsHeap.nameLiteral "__browserFetchThen") created |> ignore
-                    created
-            JsHeap.set thenable (JsHeap.nameLiteral "then") thenFn |> ignore
-            thenable
+            let promiseCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
+            if isFunction promiseCtor then
+                let executor (_thisArg: JsHeap.Value) (resolve: JsHeap.Value) (reject: JsHeap.Value) =
+                    let entry = JsHeap.newObject()
+                    JsHeap.set entry (JsHeap.nameLiteral "resolve") resolve |> ignore
+                    JsHeap.set entry (JsHeap.nameLiteral "reject") reject |> ignore
+                    let err = startFetchEntry input init entry
+                    if usable err && isFunction reject then
+                        JsHeap.call1 reject (JsHeap.undefined()) err |> ignore
+                    JsHeap.undefined()
+                construct1 promiseCtor (JsHeap.functionValue executor (JsHeap.nameLiteral "fetch.executor"))
+            else
+                typeErrorText (JsHeap.stringLiteral "Promise is unavailable")
 
         let state = ensureFetchState()
-        JsHeap.set state (JsHeap.nameLiteral "__browserFetchThen") (JsHeap.functionValue fetchThen (JsHeap.nameLiteral "then")) |> ignore
         let fetchValue = JsHeap.functionValue fetchEntrypoint (JsHeap.nameLiteral "fetch")
         publishReplace (JsHeap.nameLiteral "fetch") fetchValue |> ignore
         HostFetch.setCompleteHandler (JsHeap.functionValue browserFetchComplete (JsHeap.nameLiteral "__browserFetchComplete")) |> ignore
