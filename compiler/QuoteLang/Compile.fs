@@ -2014,18 +2014,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "id" ->
         compileExpr env requestExpr
 
-    | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "beginMessage" ->
+    | Call(None, mi, [requestExpr; chainExpr]) when isModuleCall "HostFetch" mi && mi.Name = "sendMessageChain" ->
         let (requestImp, _, env') = compileExpr env requestExpr
-        (HL.Builtin("browser_fetch_message_begin", [mkSmiExpr requestImp]) |> decodeSmiExpr, TInt64, env')
-
-    | Call(None, mi, [requestExpr; codeUnitExpr]) when isModuleCall "HostFetch" mi && mi.Name = "writeMessageCodeUnit" ->
-        let (requestImp, _, env') = compileExpr env requestExpr
-        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
-        (HL.Builtin("browser_fetch_message_code_unit", [mkSmiExpr requestImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
-
-    | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "commitMessage" ->
-        let (requestImp, _, env') = compileExpr env requestExpr
-        (HL.Builtin("browser_fetch_message_commit", [mkSmiExpr requestImp]) |> decodeSmiExpr, TInt64, env')
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("browser_fetch_message_chain", [mkSmiExpr requestImp; mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env'')
 
     | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "beginBody" ->
         let (requestImp, _, env') = compileExpr env requestExpr

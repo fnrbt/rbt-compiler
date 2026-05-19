@@ -333,24 +333,24 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
             construct2 ctor (JsHeap.get arrowThis (JsHeap.nameLiteral "__responseBody")) init
 
-        and writeMessageText (request: HostFetch.RequestId) (textValue: JsHeap.Value) =
+        and writeMessageText (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
             let len = JsHeap.stringLength text
             let mutable i = 0L
-            while i < len do
-                HostFetch.writeMessageCodeUnit request (JsHeap.stringCharCodeAt text i) |> ignore
+            let mutable ok = 1L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt text i)
                 i <- i + 1L
-            JsHeap.undefined()
+            ok
 
-        and writeMessageLine (request: HostFetch.RequestId) (textValue: JsHeap.Value) =
-            writeMessageText request textValue |> ignore
-            HostFetch.writeMessageCodeUnit request 10L |> ignore
-            JsHeap.undefined()
+        and writeMessageLine (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
+            let ok = writeMessageText builder textValue
+            if ok = 0L then 0L else HostBuffer.writeBuilderCodeUnit builder 10L
 
-        and writeMessageField (request: HostFetch.RequestId) (textValue: JsHeap.Value) =
+        and writeMessageField (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
-            writeMessageLine request (JsHeap.toString (JsHeap.int (JsHeap.stringLength text))) |> ignore
-            writeMessageText request text
+            let ok = writeMessageLine builder (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
+            if ok = 0L then 0L else writeMessageText builder text
 
         and writeBodyChain (request: HostFetch.RequestId) (bodyValue: JsHeap.Value) =
             if HostFetch.beginBody request = 0L then
@@ -409,30 +409,40 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and writeFetchMessage (requestId: int64) (url: JsHeap.Value) (methodText: JsHeap.Value) (headerInit: JsHeap.Value) (bodyText: JsHeap.Value) =
             let request = HostFetch.requestId requestId
-            if HostFetch.beginMessage request = 0L then
-                false
-            else
-                let mutable bodyChainId = 0L
-                writeMessageLine request (JsHeap.stringLiteral "BRHTTP2") |> ignore
-                writeMessageField request methodText |> ignore
-                writeMessageField request url |> ignore
-                let headers = collectHeaderPairs headerInit
-                let count = JsHeap.arrayLength headers / 2L
-                writeMessageLine request (JsHeap.toString (JsHeap.int count)) |> ignore
-                let mutable i = 0L
-                while i < JsHeap.arrayLength headers do
-                    writeMessageField request (JsHeap.arrayGetIndex headers i) |> ignore
-                    writeMessageField request (JsHeap.arrayGetIndex headers (i + 1L)) |> ignore
-                    i <- i + 2L
+            let builder = HostBuffer.beginBuilder()
+            let mutable bodyChainId = 0L
+            let mutable ok = writeMessageLine builder (JsHeap.stringLiteral "BRHTTP2")
+            if ok <> 0L then ok <- writeMessageField builder methodText
+            if ok <> 0L then ok <- writeMessageField builder url
+            let headers = collectHeaderPairs headerInit
+            let count = JsHeap.arrayLength headers / 2L
+            if ok <> 0L then ok <- writeMessageLine builder (JsHeap.toString (JsHeap.int count))
+            let mutable i = 0L
+            while i < JsHeap.arrayLength headers && ok <> 0L do
+                ok <- writeMessageField builder (JsHeap.arrayGetIndex headers i)
+                if ok <> 0L then ok <- writeMessageField builder (JsHeap.arrayGetIndex headers (i + 1L))
+                i <- i + 2L
+            if ok <> 0L then
                 if isUndefinedOrNull bodyText then
-                    writeMessageLine request (JsHeap.stringLiteral "-1") |> ignore
+                    ok <- writeMessageLine builder (JsHeap.stringLiteral "-1")
                 else
                     bodyChainId <- writeBodyChain request bodyText
-                    writeMessageLine request (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId))) |> ignore
-                let committed = HostFetch.commitMessage request <> 0L
-                if not committed && bodyChainId > 0L then
-                    HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-                committed
+                    ok <- writeMessageLine builder (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId)))
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                false
+            else
+                let messageChain = HostBuffer.commitBuilder builder
+                if HostBuffer.id messageChain <= 0L then
+                    if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                    false
+                else
+                    let sent = HostFetch.sendMessageChain request messageChain <> 0L
+                    if not sent then
+                        HostBuffer.release messageChain |> ignore
+                        if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                    sent
 
         and fetchRoot () =
             let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
@@ -793,24 +803,24 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
         and typeErrorText (message: JsHeap.Value) =
             JsHeap.concat (JsHeap.stringLiteral "TypeError: ") (textOrEmpty message)
 
-        and writeMessageText (request: HostFetch.RequestId) (textValue: JsHeap.Value) =
+        and writeMessageText (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
             let len = JsHeap.stringLength text
             let mutable i = 0L
-            while i < len do
-                HostFetch.writeMessageCodeUnit request (JsHeap.stringCharCodeAt text i) |> ignore
+            let mutable ok = 1L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt text i)
                 i <- i + 1L
-            JsHeap.undefined()
+            ok
 
-        and writeMessageLine (request: HostFetch.RequestId) (textValue: JsHeap.Value) =
-            writeMessageText request textValue |> ignore
-            HostFetch.writeMessageCodeUnit request 10L |> ignore
-            JsHeap.undefined()
+        and writeMessageLine (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
+            let ok = writeMessageText builder textValue
+            if ok = 0L then 0L else HostBuffer.writeBuilderCodeUnit builder 10L
 
-        and writeMessageField (request: HostFetch.RequestId) (textValue: JsHeap.Value) =
+        and writeMessageField (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
-            writeMessageLine request (JsHeap.toString (JsHeap.int (JsHeap.stringLength text))) |> ignore
-            writeMessageText request text
+            let ok = writeMessageLine builder (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
+            if ok = 0L then 0L else writeMessageText builder text
 
         and writeBodyChain (request: HostFetch.RequestId) (bodyValue: JsHeap.Value) =
             if HostFetch.beginBody request = 0L then
@@ -869,30 +879,40 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
 
         and writeFetchMessage (requestId: int64) (url: JsHeap.Value) (methodText: JsHeap.Value) (headerInit: JsHeap.Value) (bodyText: JsHeap.Value) =
             let request = HostFetch.requestId requestId
-            if HostFetch.beginMessage request = 0L then
-                false
-            else
-                let mutable bodyChainId = 0L
-                writeMessageLine request (JsHeap.stringLiteral "BRHTTP2") |> ignore
-                writeMessageField request methodText |> ignore
-                writeMessageField request url |> ignore
-                let headers = collectHeaderPairs headerInit
-                let count = JsHeap.arrayLength headers / 2L
-                writeMessageLine request (JsHeap.toString (JsHeap.int count)) |> ignore
-                let mutable i = 0L
-                while i < JsHeap.arrayLength headers do
-                    writeMessageField request (JsHeap.arrayGetIndex headers i) |> ignore
-                    writeMessageField request (JsHeap.arrayGetIndex headers (i + 1L)) |> ignore
-                    i <- i + 2L
+            let builder = HostBuffer.beginBuilder()
+            let mutable bodyChainId = 0L
+            let mutable ok = writeMessageLine builder (JsHeap.stringLiteral "BRHTTP2")
+            if ok <> 0L then ok <- writeMessageField builder methodText
+            if ok <> 0L then ok <- writeMessageField builder url
+            let headers = collectHeaderPairs headerInit
+            let count = JsHeap.arrayLength headers / 2L
+            if ok <> 0L then ok <- writeMessageLine builder (JsHeap.toString (JsHeap.int count))
+            let mutable i = 0L
+            while i < JsHeap.arrayLength headers && ok <> 0L do
+                ok <- writeMessageField builder (JsHeap.arrayGetIndex headers i)
+                if ok <> 0L then ok <- writeMessageField builder (JsHeap.arrayGetIndex headers (i + 1L))
+                i <- i + 2L
+            if ok <> 0L then
                 if isUndefinedOrNull bodyText then
-                    writeMessageLine request (JsHeap.stringLiteral "-1") |> ignore
+                    ok <- writeMessageLine builder (JsHeap.stringLiteral "-1")
                 else
                     bodyChainId <- writeBodyChain request bodyText
-                    writeMessageLine request (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId))) |> ignore
-                let committed = HostFetch.commitMessage request <> 0L
-                if not committed && bodyChainId > 0L then
-                    HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
-                committed
+                    ok <- writeMessageLine builder (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId)))
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                false
+            else
+                let messageChain = HostBuffer.commitBuilder builder
+                if HostBuffer.id messageChain <= 0L then
+                    if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                    false
+                else
+                    let sent = HostFetch.sendMessageChain request messageChain <> 0L
+                    if not sent then
+                        HostBuffer.release messageChain |> ignore
+                        if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                    sent
 
         and fetchRoot () =
             let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
