@@ -183,6 +183,8 @@ let setShapeTable (baseAddr: int64) (cap: int) =
 let getPropNameStringCache () = propNameStringCache
 let setPropNameStringCache (cache: System.Collections.Generic.Dictionary<string, int32>) =
     propNameStringCache <- cache
+let clearPropNameStringCache () =
+    propNameStringCache.Clear()
 
 /// Clear a suffix of the active native shape table before rewinding ShapeCount.
 /// This prevents runtime-created shapes from reusing stale descriptor blocks.
@@ -6685,6 +6687,24 @@ let private resetCompileWithFunctionsState () =
     if lazyCompileCounterAddr <> 0n then
         Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
 
+let resetLazyCompilationForTesting () =
+    resetCompileWithFunctionsState ()
+    lazyJit <- None
+    activeLazyJit <- None
+    if lazyCompileCounterAddr <> 0n then
+        Marshal.FreeHGlobal(lazyCompileCounterAddr)
+        lazyCompileCounterAddr <- 0n
+    lazyCallbackDelegate <- null
+    lazyTrampolineInitialized <- false
+    lazyDebugReturnUndefinedAddr <- 0L
+    lazyTotalIRFunctions <- 0
+    lazyEagerCount <- 0
+    lazyDeferrableCount <- 0
+    lazyEagerBytes <- 0
+    lazyDeferredBytes <- 0
+    lazyDeferredModules <- 0
+    lazyCompilations <- 0
+
 let private compileBaselineJsIrDirect
     (jit: JitCompiler)
     (compileShapes: Js.Object.Shape.ShapeRegistry)
@@ -12155,6 +12175,47 @@ let invokeArrLenManaged (jit: JitCompiler) (valueBits: int64) : int64 =
     finally
         writeCtx64 (int ContextOffsets.AccessorGetterFn) savedValue
 
+let resetProcessLocalRuntimeAdaptersForTesting () =
+    rawArrGetBuiltinAddr <- None
+    rawArrSetBuiltinAddr <- None
+    rawArrLenBuiltinAddr <- None
+    numToStrDelegate <- null
+    numToStrTrampolineAddr <- 0L
+    dynCompileJit <- None
+    dynCompileDelegate <- null
+    dynCompileCache <- System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
+    dynCompileNoopFactory <- None
+    dynImportDelegate <- null
+    moduleCache.Clear()
+    baselineV3OsrEnterDelegate <- null
+    baselineV3AwaitTraceDelegate <- null
+    baselineV3PromiseStateDelegate <- null
+    baselineV3PromiseCreateDelegate <- null
+    baselineV3OsrMicrotaskDelegate <- null
+    baselineV3OsrJit <- None
+    baselineV3OsrMicrotaskFuncIdx <- None
+    osrEnterCount <- 0L
+    microtaskCallerDelegate <- None
+    managedFnApplyCallerDelegate <- None
+    managedClosureCaller0Delegate <- None
+    managedClosureCaller1Delegate <- None
+    managedClosureCaller2Delegate <- None
+    managedMethodArrPushCallerDelegate <- None
+    managedMethodArrPopCallerDelegate <- None
+    managedMethodArrShiftCallerDelegate <- None
+    managedMethodArrUnshiftCallerDelegate <- None
+    managedMethodStrSplitCallerDelegate <- None
+    managedObjGetByNameCallerDelegate <- None
+    managedObjSetPropCallerDelegate <- None
+    managedObjSetByValCallerDelegate <- None
+    managedArrAllocCallerDelegate <- None
+    managedArrGetCallerDelegate <- None
+    managedArrSetCallerDelegate <- None
+    managedArrLenCallerDelegate <- None
+    managedInvokeAccessorGetterDelegate <- None
+    nativeMicrotaskCheckpointDelegate <- None
+    nativeMicrotaskCheckpointBuiltinAddr <- None
+
 let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     let ctxAddr = int64 contextPtr
     compileBatchBuiltins jit
@@ -12304,6 +12365,7 @@ let initializeIC (jit: JitCompiler) =
         for b in descriptorBuiltins do
             yield (b, List.length b.Parameters)
     ]
+    compileSingleBuiltin jit (createJsObjectDefinePropertyBuiltin ctxAddr objGetByNameAddr objSetPropFlagsAddr objGetPropFlagsAddr) 4 |> ignore
     compileSingleBuiltin jit (createJsObjectGetOwnPropertyDescriptorBuiltin ctxAddr) 3 |> ignore
     let definePropertyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_define_property"
     compileSingleBuiltin jit (createReflectDefinePropertyBuiltin()) 3 |> ignore
@@ -12351,6 +12413,43 @@ let initializeIC (jit: JitCompiler) =
 /// Initialize heap state with allocation pointer from JS heap
 /// Memory layout: [Context][Heap space 0][Heap space 1]
 /// R14 points to heap base. Context at negative offsets from R14.
+let private clearHeapWorldContextSlots () =
+    writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
+    writeCtx64 (int ContextOffsets.ExceptionValue) 0L
+    writeCtx64 (int ContextOffsets.EntryRBP) 0L
+    writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
+    writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
+    writeCtx32 (int ContextOffsets.GlobalThis) 0
+    writeCtx64 (int ContextOffsets.FunctionProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.StringProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.NumberProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.BooleanProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.ArrayProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.TypeErrorNullValue) 0L
+    writeCtx64 (int ContextOffsets.TypeErrorUndefinedValue) 0L
+    writeCtx64 (int ContextOffsets.ObjectProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.AccessorGetterFn) 0L
+    writeCtx64 (int ContextOffsets.AccessorThisObj) 0L
+    writeCtx64 (int ContextOffsets.RegExpProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.AccessorSetterFn) 0L
+    writeCtx64 (int ContextOffsets.AccessorSetterThisObj) 0L
+    writeCtx64 (int ContextOffsets.AccessorSetterValue) 0L
+    writeCtx64 (int ContextOffsets.ProxyTarget) 0L
+    writeCtx64 (int ContextOffsets.ProxyPropKey) 0L
+    writeCtx64 (int ContextOffsets.ProxyReceiver) 0L
+    writeCtx64 (int ContextOffsets.CurrentBaselineFtIdx) -1L
+    writeCtx64 (int ContextOffsets.BridgeSymbolScriptStarted) 0L
+    writeCtx64 (int ContextOffsets.BridgeSymbolCeUp) 0L
+    writeCtx64 (int ContextOffsets.BridgeSymbolHostHandle) 0L
+    writeCtx64 (int ContextOffsets.BridgeSymbolAttrStore) 0L
+    writeCtx64 (int ContextOffsets.SymbolCtorAddr) 0L
+    writeCtx64 (int ContextOffsets.SymbolProtoAddr) 0L
+    writeCtx64 (int ContextOffsets.SymbolIteratorValue) 0L
+    writeCtx64 (int ContextOffsets.SymbolToPrimitiveValue) 0L
+    writeCtx64 (int ContextOffsets.SymbolToStringTagValue) 0L
+    writeCtx64 (int ContextOffsets.SymbolHasInstanceValue) 0L
+    writeCtx64 (int ContextOffsets.CurrentNameSymbol) 0L
+
 let initHeapState () =
     // Initialize the JS heap if not already done
     if Js.Runtime.Heap.globalHeap.IsNone then
@@ -12368,13 +12467,11 @@ let initHeapState () =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeDynamicPropertyTable()
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
-    writeCtx64 (int ContextOffsets.EntryRBP) 0L  // set by main entry prologue
-    writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
-    writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
     // Initialize validity cells for proto IC caching
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
@@ -12404,13 +12501,11 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
+    clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeDynamicPropertyTable()
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
-    writeCtx64 (int ContextOffsets.EntryRBP) 0L
-    writeCtx64 (int ContextOffsets.MicrotaskQueueHead) 0L
-    writeCtx64 (int ContextOffsets.MicrotaskQueueTail) 0L
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())

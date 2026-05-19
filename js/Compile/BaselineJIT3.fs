@@ -2574,6 +2574,24 @@ let private currentNameSymbolDisp = int (Js.Runtime.Context.ContextOffsets.Curre
 
 let mutable private currentEmitterState : CompilerState option = None
 
+let resetProcessLocalCachesForTesting () =
+    safepointRootCopyStubAddr <- 0L
+    safepointRootRestoreStubAddr <- 0L
+    threadedSelfTestHasRun <- false
+    threadedLoadNameToRsiWordAddr <- 0L
+    deferredFunctionCompileInfos.Clear()
+    deferredCompileDelegate <- null
+    currentDeferredEmitStartTicks <- 0L
+    resetDeferredEmitTiming()
+    tierUpFunctions.Clear()
+    tieredUpFunctions.Clear()
+    stringLiteralBitsCache.Clear()
+    propertyNameOffsetCache.Clear()
+    builtinAddrCache.Clear()
+    rootDispTableCache.Clear()
+    bodyFreeVarsCache.Clear()
+    currentEmitterState <- None
+
 let private updateCurrentEmitterState (f: CompilerState -> CompilerState) =
     match currentEmitterState with
     | Some state -> currentEmitterState <- Some (f state)

@@ -462,6 +462,9 @@ let private emitHeapNumberAlloc (ctx: CompileCtx) (value: float) : HL.Expr * HL.
 let private permStringCache = System.Collections.Generic.Dictionary<string, int64>()
 let private traceGetPropStr = false
 
+let clearPermanentStringCacheForTesting () =
+    permStringCache.Clear()
+
 let private getPropLog fmt =
     Printf.kprintf (fun s -> if traceGetPropStr then eprintfn "%s" s) fmt
 

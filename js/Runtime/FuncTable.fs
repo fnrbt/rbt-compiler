@@ -89,7 +89,20 @@ let reset () =
     // Unmap old region
     munmap(tablePtr, unativeint reservationSize) |> ignore
     // Allocate new region
-    let ptr = mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
+    let p =
+        mmap(
+            nativeint preferredBase,
+            unativeint reservationSize,
+            PROT_READ ||| PROT_WRITE,
+            MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_FIXED_NOREPLACE,
+            -1,
+            0L)
+    let ptr =
+        if p <> nativeint -1 && p = nativeint preferredBase then p
+        else
+            if p <> nativeint -1 && p <> nativeint preferredBase then
+                munmap(p, unativeint reservationSize) |> ignore
+            mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
     if ptr = nativeint -1 then
         failwithf "FuncTable mmap failed on reset: %d" (Marshal.GetLastWin32Error())
     tablePtr <- ptr

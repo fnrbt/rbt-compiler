@@ -1642,15 +1642,19 @@ let private namedICSlotByName =
 /// for normal cache entries and can be invalidated by GC without losing the
 /// stable property identity.
 let private getOrAllocNamedICSlot (name: string) : int64 =
-    match namedICSlotByName.TryGetValue name with
-    | true, addr -> addr
-    | _ ->
-        let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    let writeMetadata (addr: int64) =
         let propHash = Js.Runtime.Builtins.hashPropertyName name
         let nameStr = getPropertyNameOffset name
         Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
         Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
         Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
+    match namedICSlotByName.TryGetValue name with
+    | true, addr ->
+        writeMetadata addr
+        addr
+    | _ ->
+        let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+        writeMetadata addr
         namedICSlotByName.[name] <- addr
         addr
 
@@ -1670,6 +1674,77 @@ let invalidateAllICSlots () =
         let addr = nativeint kv.Value
         Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
         Marshal.WriteInt32(addr + 20n, 0)
+
+let resetProcessLocalCachesForTesting () =
+    builtinAddrCache.Clear()
+    binaryWordAddrCache.Clear()
+    unaryWordAddrCache.Clear()
+    nullaryWordAddrCache.Clear()
+    binaryCachedWordAddrCache.Clear()
+    unaryCachedWordAddrCache.Clear()
+    stackCacheWordAddrCache.Clear()
+    rootDispTableCache.Clear()
+    namedICSlotByName.Clear()
+    wordPushI64Addr <- 0L
+    wordPushI32Addr <- 0L
+    wordPushUndefinedAddr <- 0L
+    wordPushGlobalThisAddr <- 0L
+    wordPushThisAddr <- 0L
+    wordLoadLocalAddr <- 0L
+    wordLoadEnvSlotAddr <- 0L
+    wordStoreLocalAddr <- 0L
+    wordStoreLocalPopAddr <- 0L
+    wordInitLocalUndefinedAddr <- 0L
+    wordDupAddr <- 0L
+    wordDropAddr <- 0L
+    wordDropPushUndefinedAddr <- 0L
+    wordResultAddr <- 0L
+    wordBuiltinCall1RaxAddr <- 0L
+    wordBuiltinCall2RdiRsiAddr <- 0L
+    wordBuiltinCall3RdiRsiRdxAddr <- 0L
+    wordUnsupportedAddr <- 0L
+    wordJumpAddr <- 0L
+    wordJumpIfFalseAddr <- 0L
+    wordAndKeepFalseAddr <- 0L
+    wordOrKeepTrueAddr <- 0L
+    wordNullishKeepAddr <- 0L
+    wordSemanticUnaryAddr <- 0L
+    wordSemanticBinaryFallbackAddr <- 0L
+    wordSemanticReadAddr <- 0L
+    wordSemanticWriteAddr <- 0L
+    wordSemanticNamedReadAddr <- 0L
+    wordSemanticNamedReadICAddr <- 0L
+    wordSemanticNamedWriteICAddr <- 0L
+    wordMethodNamedReadAddr <- 0L
+    wordMethodNamedReadICAddr <- 0L
+    wordMethodValueReadAddr <- 0L
+    wordGlobalBindingReadAddr <- 0L
+    wordGlobalBindingReadICAddr <- 0L
+    wordGlobalVarDeclareAddr <- 0L
+    wordSemanticNamedWriteAddr <- 0L
+    wordSemanticGlobalNamedWriteAddr <- 0L
+    wordSemanticGlobalNamedWriteICAddr <- 0L
+    wordSemanticCallAddr <- 0L
+    wordCallFromStackAddr <- 0L
+    wordCallNoThisFromStackAddr <- 0L
+    wordConstructNoThisFromStackAddr <- 0L
+    wordSemanticObjectAddr <- 0L
+    wordSemanticArrayAddr <- 0L
+    wordArrayFromStackAddr <- 0L
+    wordObjectLiteralStaticAddr <- 0L
+    wordSemanticObjectSetAddr <- 0L
+    wordSemanticArrayPushAddr <- 0L
+    wordFunctionObjectAddr <- 0L
+    wordSemanticFunctionAddr <- 0L
+    wordSemanticThrowAddr <- 0L
+    wordForInKeysAddr <- 0L
+    wordPropertyDeleteKeyAddr <- 0L
+    wordDeleteByValueKeyAddr <- 0L
+    wordAddAddr <- 0L
+    wordTypeofAddr <- 0L
+    wordPushNumberAddr <- 0L
+    wordForceMinorGcAddr <- 0L
+    wordObjectGetOwnPropertyDescriptorAddr <- 0L
 
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with

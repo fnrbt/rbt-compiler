@@ -94,6 +94,14 @@ let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
 /// Pending builtin definitions to be batch-compiled
 let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * MethodInfo option * QLang.BuiltinMode option>()
 
+let resetForTesting () =
+    builtinsByMethod.Clear()
+    builtinsByName <- Map.empty
+    jit <- None
+    backend <- None
+    initialized <- false
+    pendingBuiltins.Clear()
+
 /// Rewrite HL.Builtin(name, args) → HL.Call(name, args) for intra-module references
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
     let rec rw e =

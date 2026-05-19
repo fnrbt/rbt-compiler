@@ -6375,52 +6375,77 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "js_object_get_own_property_descriptor" quot.Raw
 
 let createJsObjectDefinePropertyBuiltin
-    (_ctxAddr: int64)
+    (ctxAddr: int64)
     (objGetByNameAddr: int64)
     (objSetPropFlagsAddr: int64)
     (objGetPropFlagsAddr: int64)
     : Builtin =
+    let targetRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot0"))
+    let nameRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot1"))
+    let descRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot2"))
+    let valueRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot3"))
     let quot = <@
         fun (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) ->
             let objTag = obj &&& 7L
             let keyTag = nameStr &&& 7L
             let descTag = desc &&& 7L
             if objTag = 0L && obj <> 0L && keyTag = 0L && nameStr <> 0L && descTag = 0L && desc <> 0L then
+                store64i (ctxAddr + targetRootOffset) obj |> ignore
+                store64i (ctxAddr + nameRootOffset) nameStr |> ignore
+                store64i (ctxAddr + descRootOffset) desc |> ignore
+                store64i (ctxAddr + valueRootOffset) 0L |> ignore
                 let missingFlags = int64 (mkSmi (-1))
                 let undefinedVal = int64 jsUndefined
-                let valueName = int64 (Str.literal "value")
-                let writableName = int64 (Str.literal "writable")
-                let enumerableName = int64 (Str.literal "enumerable")
-                let configurableName = int64 (Str.literal "configurable")
-                let getName = int64 (Str.literal "get")
-                let setName = int64 (Str.literal "set")
 
-                let getterFlags = callIndirect2 objGetPropFlagsAddr desc getName
-                let setterFlags = callIndirect2 objGetPropFlagsAddr desc setName
+                let getterFlags =
+                    callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "get"))
+                let setterFlags =
+                    callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "set"))
                 let hasGetter = getterFlags <> missingFlags
                 let hasSetter = setterFlags <> missingFlags
                 let hasAccessor = hasGetter || hasSetter
+                let existingFlagsTagged =
+                    callIndirect2
+                        objGetPropFlagsAddr
+                        (load64i (ctxAddr + targetRootOffset))
+                        (load64i (ctxAddr + nameRootOffset))
+                let existingFlags =
+                    if existingFlagsTagged = missingFlags then -1L
+                    elif (existingFlagsTagged &&& 7L) = 1L then existingFlagsTagged >>> 3
+                    else existingFlagsTagged
                 if hasAccessor then
-                    let getter =
-                        if hasGetter then callIndirect2 objGetByNameAddr desc getName
-                        else undefinedVal
-                    let setter =
-                        if hasSetter then callIndirect2 objGetByNameAddr desc setName
-                        else undefinedVal
-                    let enumerableFlags = callIndirect2 objGetPropFlagsAddr desc enumerableName
-                    let configurableFlags = callIndirect2 objGetPropFlagsAddr desc configurableName
+                    let enumerableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
+                    let configurableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
                     let enumerableVal =
-                        if enumerableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc enumerableName
-                        else undefinedVal
+                        if enumerableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
+                        elif existingFlags >= 0L && (existingFlags &&& 2L) <> 0L then
+                            int64 jsTrue
+                        else
+                            undefinedVal
                     let configurableVal =
-                        if configurableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc configurableName
-                        else undefinedVal
+                        if configurableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
+                        elif existingFlags >= 0L && (existingFlags &&& 4L) <> 0L then
+                            int64 jsTrue
+                        else
+                            undefinedVal
                     let mutable flags = 0L
                     if enumerableVal = 5L then flags <- flags + 2L
                     if configurableVal = 5L then flags <- flags + 4L
                     if hasGetter then
-                        objSetNamedObjectProp obj nameStr getter |> ignore
-                        let ks = Str.open_ (int32 nameStr)
+                        let getter =
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "get"))
+                        store64i (ctxAddr + valueRootOffset) getter |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
+                        let keyName = load64i (ctxAddr + nameRootOffset)
+                        let ks = Str.open_ (int32 keyName)
                         let keyLen = Str.length ks
                         let ps = Str.open_ (Str.literal "__get_")
                         let prefixLen = Str.length ps
@@ -6434,12 +6459,25 @@ let createJsObjectDefinePropertyBuiltin
                             Str.set ns (prefixLen + ki) (Str.get ks ki)
                             ki <- ki + 1L
                         let getterName = int64 (Str.finish ns)
-                        objSetNamedObjectProp obj getterName getter |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            getterName
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                         flags <- flags + 8L
                     else
-                        objSetNamedObjectProp obj nameStr undefinedVal |> ignore
+                        store64i (ctxAddr + valueRootOffset) undefinedVal |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                     if hasSetter then
-                        let ks = Str.open_ (int32 nameStr)
+                        let setter =
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "set"))
+                        store64i (ctxAddr + valueRootOffset) setter |> ignore
+                        let keyName = load64i (ctxAddr + nameRootOffset)
+                        let ks = Str.open_ (int32 keyName)
                         let keyLen = Str.length ks
                         let ps = Str.open_ (Str.literal "__set_")
                         let prefixLen = Str.length ps
@@ -6453,35 +6491,85 @@ let createJsObjectDefinePropertyBuiltin
                             Str.set ns (prefixLen + ki) (Str.get ks ki)
                             ki <- ki + 1L
                         let setterName = int64 (Str.finish ns)
-                        objSetNamedObjectProp obj setterName setter |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            setterName
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                         flags <- flags + 16L
-                    callIndirect3 objSetPropFlagsAddr obj nameStr flags |> ignore
-                    obj
+                    callIndirect3
+                        objSetPropFlagsAddr
+                        (load64i (ctxAddr + targetRootOffset))
+                        (load64i (ctxAddr + nameRootOffset))
+                        flags
+                    |> ignore
+                    let resultObj = load64i (ctxAddr + targetRootOffset)
+                    store64i (ctxAddr + targetRootOffset) 0L |> ignore
+                    store64i (ctxAddr + nameRootOffset) 0L |> ignore
+                    store64i (ctxAddr + descRootOffset) 0L |> ignore
+                    store64i (ctxAddr + valueRootOffset) 0L |> ignore
+                    resultObj
                 else
-                    let valueFlags = callIndirect2 objGetPropFlagsAddr desc valueName
-                    let value =
-                        if valueFlags <> missingFlags then callIndirect2 objGetByNameAddr desc valueName
-                        else undefinedVal
-                    let writableFlags = callIndirect2 objGetPropFlagsAddr desc writableName
+                    let valueFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "value"))
+                    let writableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "writable"))
                     let writableVal =
-                        if writableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc writableName
-                        else undefinedVal
-                    let enumerableFlags = callIndirect2 objGetPropFlagsAddr desc enumerableName
+                        if writableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "writable"))
+                        elif existingFlags >= 0L && (existingFlags &&& 1L) <> 0L then
+                            int64 jsTrue
+                        else
+                            undefinedVal
+                    let enumerableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
                     let enumerableVal =
-                        if enumerableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc enumerableName
-                        else undefinedVal
-                    let configurableFlags = callIndirect2 objGetPropFlagsAddr desc configurableName
+                        if enumerableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
+                        elif existingFlags >= 0L && (existingFlags &&& 2L) <> 0L then
+                            int64 jsTrue
+                        else
+                            undefinedVal
+                    let configurableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
                     let configurableVal =
-                        if configurableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc configurableName
-                        else undefinedVal
+                        if configurableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
+                        elif existingFlags >= 0L && (existingFlags &&& 4L) <> 0L then
+                            int64 jsTrue
+                        else
+                            undefinedVal
                     if writableFlags <> missingFlags || enumerableFlags <> missingFlags || configurableFlags <> missingFlags || valueFlags <> missingFlags then
-                        objSetNamedObjectProp obj nameStr value |> ignore
+                        let value =
+                            if valueFlags <> missingFlags then
+                                callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "value"))
+                            else
+                                callIndirect2
+                                    objGetByNameAddr
+                                    (load64i (ctxAddr + targetRootOffset))
+                                    (load64i (ctxAddr + nameRootOffset))
+                        store64i (ctxAddr + valueRootOffset) value |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                         let mutable flags = 0L
                         if writableVal = 5L then flags <- flags + 1L
                         if enumerableVal = 5L then flags <- flags + 2L
                         if configurableVal = 5L then flags <- flags + 4L
-                        callIndirect3 objSetPropFlagsAddr obj nameStr flags |> ignore
-                    obj
+                        callIndirect3
+                            objSetPropFlagsAddr
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            flags
+                        |> ignore
+                    let resultObj = load64i (ctxAddr + targetRootOffset)
+                    store64i (ctxAddr + targetRootOffset) 0L |> ignore
+                    store64i (ctxAddr + nameRootOffset) 0L |> ignore
+                    store64i (ctxAddr + descRootOffset) 0L |> ignore
+                    store64i (ctxAddr + valueRootOffset) 0L |> ignore
+                    resultObj
             else
                 obj
     @>
@@ -6494,6 +6582,10 @@ let createJsObjectDescriptorBuiltins
     (objSetPropFlagsAddr: int64)
     (objGetPropFlagsAddr: int64)
     : Builtin list =
+    let targetRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot0"))
+    let nameRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot1"))
+    let descRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot2"))
+    let valueRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot3"))
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
@@ -7013,6 +7105,10 @@ let createJsObjectDescriptorBuiltins
             let keyTag = nameStr &&& 7L
             let descTag = desc &&& 7L
             if objTag = 0L && obj <> 0L && keyTag = 0L && nameStr <> 0L && descTag = 0L && desc <> 0L then
+                store64i (ctxAddr + targetRootOffset) obj |> ignore
+                store64i (ctxAddr + nameRootOffset) nameStr |> ignore
+                store64i (ctxAddr + descRootOffset) desc |> ignore
+                store64i (ctxAddr + valueRootOffset) 0L |> ignore
                 let mutable rawAbsPtr = obj + QMarkers.heapBase()
                 let mutable hdrTag = int64 (load32i rawAbsPtr) &&& 0xFFL
                 while hdrTag = 7L do
@@ -7026,6 +7122,7 @@ let createJsObjectDescriptorBuiltins
                         if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw else obj
                     else
                         obj
+                store64i (ctxAddr + targetRootOffset) targetObj |> ignore
                 let missingFlags = int64 (mkSmi (-1))
                 let undefinedVal = int64 jsUndefined
                 let valueName = int64 (Str.literal "value")
@@ -7035,32 +7132,40 @@ let createJsObjectDescriptorBuiltins
                 let getName = int64 (Str.literal "get")
                 let setName = int64 (Str.literal "set")
 
-                let getterFlags = callIndirect2 objGetPropFlagsAddr desc getName
-                let setterFlags = callIndirect2 objGetPropFlagsAddr desc setName
+                let getterFlags =
+                    callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "get"))
+                let setterFlags =
+                    callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "set"))
                 let hasGetter = getterFlags <> missingFlags
                 let hasSetter = setterFlags <> missingFlags
                 let hasAccessor = hasGetter || hasSetter
                 if hasAccessor then
-                    let getter =
-                        if hasGetter then callIndirect2 objGetByNameAddr desc getName
-                        else undefinedVal
-                    let setter =
-                        if hasSetter then callIndirect2 objGetByNameAddr desc setName
-                        else undefinedVal
-                    let enumerableFlags = callIndirect2 objGetPropFlagsAddr desc enumerableName
-                    let configurableFlags = callIndirect2 objGetPropFlagsAddr desc configurableName
+                    let enumerableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
+                    let configurableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
                     let enumerableVal =
-                        if enumerableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc enumerableName
+                        if enumerableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
                         else undefinedVal
                     let configurableVal =
-                        if configurableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc configurableName
+                        if configurableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
                         else undefinedVal
                     let mutable flags = 0L
                     if enumerableVal = 5L then flags <- flags + 2L
                     if configurableVal = 5L then flags <- flags + 4L
                     if hasGetter then
-                        callIndirect3 objSetPropAddr targetObj nameStr getter |> ignore
-                        let ks = Str.open_ (int32 nameStr)
+                        let getter =
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "get"))
+                        store64i (ctxAddr + valueRootOffset) getter |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
+                        let keyName = load64i (ctxAddr + nameRootOffset)
+                        let ks = Str.open_ (int32 keyName)
                         let keyLen = Str.length ks
                         let ps = Str.open_ (Str.literal "__get_")
                         let prefixLen = Str.length ps
@@ -7074,12 +7179,25 @@ let createJsObjectDescriptorBuiltins
                             Str.set ns (prefixLen + ki) (Str.get ks ki)
                             ki <- ki + 1L
                         let getterName = int64 (Str.finish ns)
-                        callIndirect3 objSetPropAddr targetObj getterName getter |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            getterName
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                         flags <- flags + 8L
                     else
-                        callIndirect3 objSetPropAddr targetObj nameStr undefinedVal |> ignore
+                        store64i (ctxAddr + valueRootOffset) undefinedVal |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                     if hasSetter then
-                        let ks = Str.open_ (int32 nameStr)
+                        let setter =
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "set"))
+                        store64i (ctxAddr + valueRootOffset) setter |> ignore
+                        let keyName = load64i (ctxAddr + nameRootOffset)
+                        let ks = Str.open_ (int32 keyName)
                         let keyLen = Str.length ks
                         let ps = Str.open_ (Str.literal "__set_")
                         let prefixLen = Str.length ps
@@ -7093,39 +7211,77 @@ let createJsObjectDescriptorBuiltins
                             Str.set ns (prefixLen + ki) (Str.get ks ki)
                             ki <- ki + 1L
                         let setterName = int64 (Str.finish ns)
-                        callIndirect3 objSetPropAddr targetObj setterName setter |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            setterName
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                         flags <- flags + 16L
-                    setOwnPropertyFlagsRaw targetObj nameStr flags |> ignore
-                    obj
+                    setOwnPropertyFlagsRaw
+                        (load64i (ctxAddr + targetRootOffset))
+                        (load64i (ctxAddr + nameRootOffset))
+                        flags
+                    |> ignore
+                    let resultObj = load64i (ctxAddr + targetRootOffset)
+                    store64i (ctxAddr + targetRootOffset) 0L |> ignore
+                    store64i (ctxAddr + nameRootOffset) 0L |> ignore
+                    store64i (ctxAddr + descRootOffset) 0L |> ignore
+                    store64i (ctxAddr + valueRootOffset) 0L |> ignore
+                    resultObj
                 else
-                    let valueFlags = callIndirect2 objGetPropFlagsAddr desc valueName
-                    let value =
-                        if valueFlags <> missingFlags then callIndirect2 objGetByNameAddr desc valueName
-                        else undefinedVal
-                    let writableFlags = callIndirect2 objGetPropFlagsAddr desc writableName
+                    let valueFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "value"))
+                    let writableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "writable"))
                     let writableVal =
-                        if writableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc writableName
+                        if writableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "writable"))
                         else undefinedVal
-                    let enumerableFlags = callIndirect2 objGetPropFlagsAddr desc enumerableName
+                    let enumerableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
                     let enumerableVal =
-                        if enumerableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc enumerableName
+                        if enumerableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "enumerable"))
                         else undefinedVal
-                    let configurableFlags = callIndirect2 objGetPropFlagsAddr desc configurableName
+                    let configurableFlags =
+                        callIndirect2 objGetPropFlagsAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
                     let configurableVal =
-                        if configurableFlags <> missingFlags then callIndirect2 objGetByNameAddr desc configurableName
+                        if configurableFlags <> missingFlags then
+                            callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "configurable"))
                         else undefinedVal
                     if writableFlags <> missingFlags || enumerableFlags <> missingFlags || configurableFlags <> missingFlags || valueFlags <> missingFlags then
-                        let existedBefore = readOwnPropertyFlagsRaw targetObj nameStr <> -1L
-                        callIndirect3 objSetPropAddr targetObj nameStr value |> ignore
+                        let existingValue =
+                            readOwnRawSlotValue
+                                (load64i (ctxAddr + targetRootOffset))
+                                (load64i (ctxAddr + nameRootOffset))
+                        let value =
+                            if valueFlags <> missingFlags then
+                                callIndirect2 objGetByNameAddr (load64i (ctxAddr + descRootOffset)) (int64 (Str.literal "value"))
+                            elif existingValue <> -0x4000000000000000L then
+                                existingValue
+                            else
+                                undefinedVal
+                        store64i (ctxAddr + valueRootOffset) value |> ignore
+                        objSetNamedObjectProp
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            (load64i (ctxAddr + valueRootOffset))
+                        |> ignore
                         let mutable flags = 0L
                         if writableVal = 5L then flags <- flags + 1L
                         if enumerableVal = 5L then flags <- flags + 2L
                         if configurableVal = 5L then flags <- flags + 4L
-                        if existedBefore then
-                            setOwnPropertyFlagsRaw targetObj nameStr flags |> ignore
-                        else
-                            patchLastPropertyFlagsRaw targetObj flags |> ignore
-                    obj
+                        setOwnPropertyFlagsRaw
+                            (load64i (ctxAddr + targetRootOffset))
+                            (load64i (ctxAddr + nameRootOffset))
+                            flags
+                        |> ignore
+                    let resultObj = load64i (ctxAddr + targetRootOffset)
+                    store64i (ctxAddr + targetRootOffset) 0L |> ignore
+                    store64i (ctxAddr + nameRootOffset) 0L |> ignore
+                    store64i (ctxAddr + descRootOffset) 0L |> ignore
+                    store64i (ctxAddr + valueRootOffset) 0L |> ignore
+                    resultObj
             else
                 obj
 

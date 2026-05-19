@@ -159,8 +159,17 @@ let private coreGlobalSyncNames =
       "typeErrorNullObj"
       "typeErrorUndefinedObj" ]
 
+let private managedBoundaryStrict () =
+    match Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
 let private syncCoreGlobalsToGlobalThis () =
-    Js.Runtime.LegacyManagedRuntime.syncSelectedGlobalsToGlobalThis coreGlobalSyncNames
+    if not (managedBoundaryStrict()) then
+        Js.Runtime.LegacyManagedRuntime.syncSelectedGlobalsToGlobalThis coreGlobalSyncNames
 
 let syncCoreRuntimeGlobalsToGlobalThis () =
     syncCoreGlobalsToGlobalThis ()
@@ -231,7 +240,21 @@ let resetEngineForTesting () =
     cachedBridgePrelude <- None
     cachedBridgePreludeMode <- None
     pageSnippetCache.Clear()
+    match Js.Runtime.Heap.globalHeap with
+    | Some heap -> heap.Reset()
+    | None -> ()
+    Js.Runtime.NameSymbols.resetForCurrentWorld()
+    Js.Object.Shape.registry <- Js.Object.Shape.ShapeRegistry()
+    Js.Runtime.FuncTable.reset()
+    Js.Runtime.BuiltinRegistry.resetForTesting()
+    Js.Compile.Compile.resetLazyCompilationForTesting()
+    Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
+    Js.Compile.BaselineJIT3.resetProcessLocalCachesForTesting()
+    Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
+    Js.Compile.Compile.clearPropNameStringCache()
+    Js.Compile.JsToHL.clearPermanentStringCacheForTesting()
     Js.Runtime.ObjectDef.clearSourceMethodCacheForTesting()
+    Js.Runtime.ObjectDef.resetRegisteredPrototypesForTesting()
     Js.Runtime.LegacyManagedRuntime.setGlobalStore Map.empty
 
 /// Initialize JIT and heap for tests
@@ -374,7 +397,8 @@ let ensureJitInitialized() =
             syncCoreGlobalsToGlobalThis ()
             Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
-            Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
+            if not (managedBoundaryStrict()) then
+                Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
             Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
             gt
         if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_HASOWN") = "1" then
@@ -773,7 +797,8 @@ try {
         eprintfn "[post-prelude-sync] relinkCoreConstructorsToIntrinsicPrototypes done"
     if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
         eprintfn "[post-prelude-sync] syncMissingGlobalStoreToGlobalThis start"
-    Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
+    if not (managedBoundaryStrict()) then
+        Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
     Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
     if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
         eprintfn "[post-prelude-sync] syncMissingGlobalStoreToGlobalThis done"

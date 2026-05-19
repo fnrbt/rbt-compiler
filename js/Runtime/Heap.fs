@@ -240,10 +240,12 @@ type Heap(size: int) =
     /// Get total size
     member _.Size = size
 
-    /// Reset heap (for testing/GC)
+    /// Reset heap allocator state for a fresh test world.
     member _.Reset() =
-        // Start at 0 - no reserved slots needed (special values are immediate)
-        nextFree <- 0
+        currentSpace <- 0
+        // Keep offset 0 reserved so compressed heap pointers never alias null.
+        nextFree <- 8
+        permFree <- 0
 
     interface IDisposable with
         member _.Dispose() =
