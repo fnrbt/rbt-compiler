@@ -1691,57 +1691,11 @@ let applyObjectCreate (fallbackObjectProto: int64) (protoBits: int64) (propsBits
     finally
         Js.Runtime.Roots.popTemporaryRoots rootStart
 
-let defineObjectSetPrototypeOfMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    // Temporary baseline/runtime-exec bring-up path:
-    // keep Object.setPrototypeOf on a managed shared implementation to avoid
-    // late source-wrapper crashes in the page-script path while still using the
-    // canonical prototype mutation helper.
-    defineMethodProperty jit targetBits "setPrototypeOf" PropertyFlags.method_ (fun _this args ->
-        let objBits = if args.Length > 0 then args[0] else int64 jsUndefined
-        let protoBits = if args.Length > 1 then args[1] else int64 jsUndefined
-        applyObjectSetPrototypeOf objBits protoBits)
-
-let defineObjectCreateMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    // Temporary baseline/runtime-exec bring-up path:
-    // keep Object.create on a managed shared implementation so runtime-exec
-    // stops depending on the fragile source-wrapper chain around create +
-    // setPrototypeOf during large page bootstrap.
-    defineMethodProperty jit targetBits "create" PropertyFlags.method_ (fun _this args ->
-        let protoBits = if args.Length > 0 then args[0] else int64 jsUndefined
-        let propsBits = if args.Length > 1 then args[1] else int64 jsUndefined
-        applyObjectCreate targetBits protoBits propsBits)
-
 let defineObjectAssignMethod
     (jit: Js.Asm.Jit.JitCompiler)
     (targetBits: int64)
     =
     defineNativeBuiltinFoldMethodProperty1 jit targetBits "assign" PropertyFlags.method_ "js_object_assign"
-
-let defineObjectDefinePropertiesMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    defineMethodProperty jit targetBits "defineProperties" PropertyFlags.method_ (fun _this args ->
-        let objBits = if args.Length > 0 then args[0] else int64 jsUndefined
-        let propsBits = if args.Length > 1 then args[1] else int64 jsUndefined
-        if objBits = int64 jsNull || objBits = int64 jsUndefined then
-            raise (System.Exception("TypeError: Cannot convert undefined or null to object"))
-        if propsBits <> int64 jsUndefined && propsBits <> int64 jsNull then
-            let propsVal = JsValue.FromBits(int32 propsBits)
-            if propsVal.IsObject || propsVal.IsFunction then
-                let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys propsBits
-                for keyBits in keys do
-                    let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits
-                    let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
-                    let descBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty propsBits keyStr
-                    applyDefinePropertyDirect objBits keyBits descBits |> ignore
-        objBits)
 
 let private installJsonRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.JsonRuntimeRegistration.installGlobalsQuotation
@@ -2005,7 +1959,7 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
         ignore (defineBuiltinFunctionProperty1 jit objectCtor "values" PropertyFlags.method_ "obj_values")
         ignore (defineBuiltinFunctionProperty1 jit objectCtor "entries" PropertyFlags.method_ "obj_entries")
         ignore (defineNativeBuiltinMethodProperty3 jit objectCtor "defineProperty" PropertyFlags.method_ "js_object_define_property")
-        ignore (defineNativeBuiltinMethodProperty2 jit objectCtor "defineProperties" PropertyFlags.method_ "js_object_define_properties")
+        ignore (defineBuiltinFunctionProperty2 jit objectCtor "defineProperties" PropertyFlags.method_ "js_object_define_properties_static")
         ignore (defineBuiltinFunctionProperty1 jit objectCtor "getPrototypeOf" PropertyFlags.method_ "js_object_get_prototype_static")
         ignore (defineBuiltinFunctionProperty2 jit objectCtor "setPrototypeOf" PropertyFlags.method_ "js_object_set_prototype_static")
         ignore (defineObjectGetOwnPropertyDescriptorMethod jit objectCtor)
@@ -4678,7 +4632,7 @@ let registerCorePrototypeOverrides () =
                 p.NativeBuiltinFunction1("entries", "obj_entries")
                 p.NativeBuiltinFoldMethod1("assign", "js_object_assign")
                 p.NativeBuiltinMethod3("defineProperty", "js_object_define_property")
-                p.NativeBuiltinMethod2("defineProperties", "js_object_define_properties")
+                p.NativeBuiltinFunction2("defineProperties", "js_object_define_properties_static")
                 p.NativeBuiltinFunction1("getPrototypeOf", "js_object_get_prototype_static")
                 p.NativeBuiltinFunction2("setPrototypeOf", "js_object_set_prototype_static")
                 p.NativeBuiltinFunction2("create", "js_object_create_static_native")

@@ -7594,6 +7594,26 @@ let createJsObjectDefinePropertiesBuiltin () : Builtin =
     @>
     defineBuiltin "js_object_define_properties" quot.Raw
 
+let createJsObjectDefinePropertiesStaticBuiltin () : Builtin =
+    let quot = <@
+        fun (obj: int64) (props: int64) ->
+            if props <> int64 jsUndefined && props <> int64 jsNull then
+                let keys = obj_keys props
+                let lenSmi = arr_len_smi keys
+                let len =
+                    if (lenSmi &&& 7L) = 1L then lenSmi >>> 3
+                    else 0L
+                let mutable i = 0L
+                while i < len do
+                    let idx = int64 (mkSmi (int32 i))
+                    let key = arr_get keys idx
+                    let desc = obj_get_by_name props key
+                    js_object_define_property (int64 jsUndefined) obj key desc |> ignore
+                    i <- i + 1L
+            obj
+    @>
+    defineBuiltin "js_object_define_properties_static" quot.Raw
+
 let createJsObjectConstructorBuiltin () : Builtin =
     let quot = <@
         fun (value: int64) ->

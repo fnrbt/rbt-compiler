@@ -12461,6 +12461,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsObjectDefinePropertyBuiltin ctxAddr objGetByNameAddr objSetPropFlagsAddr objGetPropFlagsAddr) 4 |> ignore
     compileSingleBuiltin jit (createJsObjectGetOwnPropertyDescriptorBuiltin ctxAddr) 3 |> ignore
     let definePropertyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_define_property"
+    compileSingleBuiltin jit (createJsObjectDefinePropertiesStaticBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectDefinePropertyBuiltin()) 3 |> ignore
     compileSingleBuiltin jit (createJsObjectCreateStaticBuiltin ctxAddr) 2 |> ignore
     let methodArrIndexOfAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf"
