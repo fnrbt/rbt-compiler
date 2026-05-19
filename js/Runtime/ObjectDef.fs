@@ -1870,6 +1870,14 @@ let installCorePrototypeRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-core-prototype-install" func |> ignore
 
+let installForOfRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.ForOfRuntime.forOfGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-for-of-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1899,6 +1907,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installArrayRuntimeGlobals jit
     installStringRuntimeGlobals jit
     installCollectionRuntimeGlobals jit
+    installForOfRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
@@ -5060,52 +5069,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let objDeleteByKeyFn =
         defineMethodValue jit "objDeleteByKeyOp" (fun _ _ -> int64 jsTrue)
     publishGlobal "objDeleteByKeyOp" objDeleteByKeyFn
-
-    let forOfFn =
-        defineMethodValue jit "forOfIter" (fun _ args ->
-            let iterableBits =
-                (if args.Length > 0 then args[0] else int64 jsUndefined)
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let iterableVal = JsValue.FromBits(int32 iterableBits)
-            if iterableBits = int64 jsNull || iterableBits = int64 jsUndefined then
-                raise (System.Exception("TypeError: Cannot iterate over null/undefined"))
-            elif iterableVal.IsArray then
-                iterableBits
-            elif iterableVal.IsString then
-                let text = Js.Runtime.LegacyManagedRuntime.valueToString iterableVal
-                arrayValue (text |> Seq.map (fun ch -> stringValue (string ch)) |> Seq.toArray)
-            else
-                let iterFnBits = LegacyManagedRuntime.getNamedProperty iterableBits "@@1"
-                let iterFnVal = JsValue.FromBits(int32 iterFnBits)
-                if iterFnVal.IsFunction then
-                    let iterBits = Compile.invokeFnApplyManaged jit iterFnBits iterableBits (arrayValue [||]) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    let nextFnBits = LegacyManagedRuntime.getNamedProperty iterBits "next" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    let resultBits = arrayValue [||]
-                    let mutable doneIter = false
-                    while not doneIter do
-                        let stepBits = Compile.invokeFnApplyManaged jit nextFnBits iterBits (arrayValue [||]) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                        let doneBits = LegacyManagedRuntime.getNamedProperty stepBits "done" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                        if doneBits <> int64 jsFalse && doneBits <> int64 jsUndefined && doneBits <> 0L then
-                            doneIter <- true
-                        else
-                            let valueBits = LegacyManagedRuntime.getNamedProperty stepBits "value" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                            ignore (arrayPushValue resultBits valueBits)
-                    resultBits
-                else
-                    let lenBits = LegacyManagedRuntime.getNamedProperty iterableBits "length" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    let lenVal = JsValue.FromBits(int32 lenBits)
-                    if lenVal.IsNumber || lenVal.IsInt32 || lenVal.IsSmi then
-                        let len =
-                            if lenVal.IsSmi then int (lenBits >>> 3)
-                            elif lenVal.IsInt32 then lenVal.ToInt32()
-                            else int lenVal.AsDouble
-                        let resultBits = arrayValue [||]
-                        for i = 0 to max 0 (len - 1) do
-                            ignore (arrayPushValue resultBits (LegacyManagedRuntime.getNamedProperty iterableBits (string i)))
-                        resultBits
-                    else
-                        raise (System.Exception("TypeError: object is not iterable")))
-    publishGlobal "forOfIter" forOfFn
 
     if baselineV4Enabled () then
         let uriIdentity name =
