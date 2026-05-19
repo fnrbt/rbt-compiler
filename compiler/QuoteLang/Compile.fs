@@ -1701,6 +1701,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "consoleLogNewline" ->
         (HL.Builtin("console_log_newline", [HL.Lit(HL.LInt 0L)]), TInt64, env)
 
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "symbolAlloc" ->
+        (HL.Builtin("symbol_alloc", [intLit 0L]), TInt64, env)
+
+    | Call(None, mi, [idExpr]) when isModuleCall "JsHeap" mi && mi.Name = "wellKnownSymbol" ->
+        let (idImp, _, env') = compileExpr env idExpr
+        (HL.Builtin("symbol_wellknown", [mkSmiExpr idImp]), TInt64, env')
+
+    | Call(None, mi, [ctorExpr; protoExpr; iteratorExpr; toPrimitiveExpr; toStringTagExpr; hasInstanceExpr])
+        when isModuleCall "JsHeap" mi && mi.Name = "publishSymbolContext" ->
+        let (ctorImp, _, env') = compileExpr env ctorExpr
+        let (protoImp, _, env'') = compileExpr env' protoExpr
+        let (iteratorImp, _, env''') = compileExpr env'' iteratorExpr
+        let (toPrimitiveImp, _, env'''') = compileExpr env''' toPrimitiveExpr
+        let (toStringTagImp, _, env''''') = compileExpr env'''' toStringTagExpr
+        let (hasInstanceImp, _, env'''''') = compileExpr env''''' hasInstanceExpr
+        (HL.Builtin(
+            "symbol_publish_context",
+            [ctorImp; protoImp; iteratorImp; toPrimitiveImp; toStringTagImp; hasInstanceImp]),
+         TInt64,
+         env'''''')
+
     | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
         match functionExpr, tryNameLiteralExpr nameExpr with
         | Var _, Some jsName ->

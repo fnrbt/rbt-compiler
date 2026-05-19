@@ -2977,7 +2977,7 @@ let createObjGetByHashBuiltin (ctxAddr: int64) : Builtin =
                         mkSmi (load32i(absPtr + 4L))
                     else
                         lookupProtoByOffset regexpProtoOffset liveObj
-                elif heapTag = 2L then
+                elif heapTag = 2L || heapTag = 5L then
                     let result = objGetShapeChain absPtr nameHash liveObj 0L
                     let mutable currentGlobalLiveOff = int64 (load32i(ctxAddr + globalThisOffset))
                     if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
@@ -4217,8 +4217,8 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let reProtoOff = load64i(ctxAddr + regexpProtoOffset3)
                         objGetProtoByName reProtoOff obj liveNameStr
-                elif heapTag = 2L then
-                    // Plain object / companion object path
+                elif heapTag = 2L || heapTag = 5L then
+                    // Plain object / companion object / heap-symbol path.
                     let sObj = Str.open_ (int32 liveNameStr)
                     let nObj = Str.length sObj
                     if nObj = 9L && Str.get sObj 0L = 95L && Str.get sObj 1L = 95L && Str.get sObj 2L = 112L && Str.get sObj 3L = 114L && Str.get sObj 4L = 111L && Str.get sObj 5L = 116L && Str.get sObj 6L = 111L && Str.get sObj 7L = 95L && Str.get sObj 8L = 95L then
@@ -9304,7 +9304,7 @@ let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
                             rawAbsPtr <- fwd + QMarkers.heapBase()
                             liveObjOff <- rawAbsPtr - QMarkers.heapBase()
                             headerTag <- int64 (load32i rawAbsPtr) &&& 0xFFL
-                if headerTag <> 2L then
+                if headerTag <> 2L && headerTag <> 5L then
                     value
                 else
                 let s = Str.open_ (int32 nameStr)

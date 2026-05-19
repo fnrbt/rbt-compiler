@@ -6336,10 +6336,28 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Symbol builtins
         // =========================================================================
 
+        let symbolCtorAddrOffset = Js.Runtime.Context.ContextOffsets.SymbolCtorAddr
+        let symbolProtoAddrOffset = Js.Runtime.Context.ContextOffsets.SymbolProtoAddr
+        let symbolIteratorValueOffset = Js.Runtime.Context.ContextOffsets.SymbolIteratorValue
+        let symbolToPrimitiveValueOffset = Js.Runtime.Context.ContextOffsets.SymbolToPrimitiveValue
+        let symbolToStringTagValueOffset = Js.Runtime.Context.ContextOffsets.SymbolToStringTagValue
+        let symbolHasInstanceValueOffset = Js.Runtime.Context.ContextOffsets.SymbolHasInstanceValue
+
         // Create a well-known symbol immediate: (id << 3) | 6
         define "symbol_wellknown" <@ fun (id: Val) ->
             let rawId = id >>> 3  // decode Smi
             (rawId <<< 3) ||| 6
+        @>
+
+        define "symbol_publish_context" <@ fun (ctor: Val) (proto: Val) (iterator: Val) (toPrimitive: Val) (toStringTag: Val) (hasInstance: Val) ->
+            let ctx = contextBase()
+            store64i (ctx + symbolCtorAddrOffset) (int64 ctor) |> ignore
+            store64i (ctx + symbolProtoAddrOffset) (int64 proto) |> ignore
+            store64i (ctx + symbolIteratorValueOffset) (int64 iterator) |> ignore
+            store64i (ctx + symbolToPrimitiveValueOffset) (int64 toPrimitive) |> ignore
+            store64i (ctx + symbolToStringTagValueOffset) (int64 toStringTag) |> ignore
+            store64i (ctx + symbolHasInstanceValueOffset) (int64 hasInstance) |> ignore
+            int64 ctor
         @>
 
         // Convert a symbol to an internal property key string
@@ -6864,8 +6882,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             while zi < 512L do
                 store64i (objAddr + zi) 0L |> ignore
                 zi <- zi + 8L
-            // Slot 0 = null (no prototype for symbols)
-            store32i (objAddr + 8L) 2 |> ignore  // null
+            // Slot 0 = active Symbol.prototype when installed; null during
+            // early bootstrap before the QuoteLang Symbol surface is published.
+            let proto = load64i (contextBase() + symbolProtoAddrOffset)
+            if proto <> 0L then
+                store32i (objAddr + 8L) (int32 proto) |> ignore
+            else
+                store32i (objAddr + 8L) 2 |> ignore
             allocPtrSet objEnd |> ignore
             toOffset objAddr
         @>

@@ -61,6 +61,17 @@ let mathImul (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker
 let consoleLogValue (_value: Value) : Value = failwith "QuoteLang marker"
 let consoleLogSpace () : Value = failwith "QuoteLang marker"
 let consoleLogNewline () : Value = failwith "QuoteLang marker"
+let symbolAlloc () : Value = failwith "QuoteLang marker"
+let wellKnownSymbol (_id: int64) : Value = failwith "QuoteLang marker"
+let publishSymbolContext
+    (_ctor: Value)
+    (_proto: Value)
+    (_iterator: Value)
+    (_toPrimitive: Value)
+    (_toStringTag: Value)
+    (_hasInstance: Value)
+    : Value =
+    failwith "QuoteLang marker"
 
 let call (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
 let callProtected (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
