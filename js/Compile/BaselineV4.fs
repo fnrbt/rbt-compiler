@@ -2799,9 +2799,14 @@ let private compileNamedReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     buf.Emit(X64.pop Reg.R10)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R10 0y)
-    buf.Emit(X64.addImm32 Reg.R10 8)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
@@ -2811,7 +2816,7 @@ let private compileNamedReadWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeNullPatch = buf.Position - 4
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 8 2 "obj_get_by_hash"
+    emitRootedRawBuiltinCall buf 8 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 8
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -2927,11 +2932,16 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jneNonHeapPatch namedSlowPos
     patchRel32 buf jneNonOrdinaryHeapPatch namedSlowPos
 
-    // Non-ordinary receivers use hash-only lookup so this path does not depend
-    // on managed-owned heap string literals.
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    // Non-ordinary receivers use the name-aware accessor because function
+    // companion properties, arrays, and primitive prototypes need string-key
+    // identity, not hash-only lookup.
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 8 2 "obj_get_by_hash"
+    emitRootedRawBuiltinCall buf 8 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     let namedSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -3028,9 +3038,14 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
         buf.Emit(X64.ret())
 
     buf.Emit(X64.pop Reg.R10)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R10 0y)
-    buf.Emit(X64.addImm32 Reg.R10 8)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
     buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.jeRel32 0)
@@ -3039,7 +3054,7 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeNullPatch = buf.Position - 4
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_hash"
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 0
     emitResultWithReceiver ()
@@ -3151,11 +3166,16 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jneNonHeapPatch namedSlowPos
     patchRel32 buf jneNonOrdinaryHeapPatch namedSlowPos
 
-    // Non-ordinary receivers use hash-only lookup so this path does not depend
-    // on managed-owned heap string literals.
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    // Non-ordinary receivers use the name-aware accessor because function
+    // companion properties, arrays, and primitive prototypes need string-key
+    // identity, not hash-only lookup.
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_hash"
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     let namedSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -3280,12 +3300,17 @@ let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
 let private compileGlobalBindingReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R10 0y)
-    buf.Emit(X64.addImm32 Reg.R10 8)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_hash"
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -5806,7 +5831,7 @@ let private emitLoadNameInline jit emitter name =
             emitI64 emitter icSlotAddr
         else
             emitThreadedCall emitter (getGlobalBindingReadWord jit)
-            emitI64 emitter (getPropertyNameHash name)
+            emitI32 emitter (getNameSymbol name)
 
 let private emitPushGlobalThisInline emitter =
     if stackCacheActive emitter then
@@ -5843,9 +5868,9 @@ let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitThreadedCall emitter (getObjectLiteralStaticWord emitter.Jit)
     emitI64 emitter descriptorAddr
 
-let private emitMethodNamedReadInline emitter nameHash =
+let private emitMethodNamedReadInline emitter nameSymbol =
     emitThreadedCall emitter (getMethodNamedReadWord emitter.Jit)
-    emitI64 emitter nameHash
+    emitI32 emitter nameSymbol
 
 let private emitMethodNamedReadICInline emitter nameSymbol (icSlotAddr: int64) =
     emitThreadedCall emitter (getMethodNamedReadICWord emitter.Jit)
@@ -6694,10 +6719,10 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitI64 emitter icSlotAddr
         | Named _ ->
             emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI64 emitter (match key with | Named name -> getPropertyNameHash name | _ -> 0L)
+            emitI32 emitter (propertyKeyOperand key)
         | Computed(ELiteral(LString name)) ->
             emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI64 emitter (getPropertyNameHash name)
+            emitI32 emitter (getNameSymbol name)
         | Computed keyExpr ->
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
             emitThreadedCall emitter (getSemanticReadWord jit)
@@ -6750,12 +6775,12 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             let icSlotAddr = getOrAllocNamedICSlot name
             emitMethodNamedReadICInline emitter (propertyKeyOperand key) icSlotAddr
         | Named _ ->
-            emitMethodNamedReadInline emitter (match key with | Named name -> getPropertyNameHash name | _ -> 0L)
+            emitMethodNamedReadInline emitter (propertyKeyOperand key)
         | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
             let icSlotAddr = getOrAllocNamedICSlot name
             emitMethodNamedReadICInline emitter (getNameSymbol name) icSlotAddr
         | Computed(ELiteral(LString name)) ->
-            emitMethodNamedReadInline emitter (getPropertyNameHash name)
+            emitMethodNamedReadInline emitter (getNameSymbol name)
         | Computed keyExpr ->
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
             emitMethodValueReadInline emitter

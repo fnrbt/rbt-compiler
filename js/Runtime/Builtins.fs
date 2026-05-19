@@ -1691,7 +1691,7 @@ let obj_get_by_val (obj: int64) (key: int64) : int64 =
             | Some idx -> obj_get_by_name obj (intKeyToStringBits (int64 idx))
             | None -> int64 jsUndefined
         elif isHeap (int32 key) && readHeapTagVal (int32 key) = HeapTag.Symbol then
-            obj_get_by_name obj key
+            obj_get_by_name obj (symbolKeyToStringBits key)
         else
             int64 jsUndefined
     else
@@ -2461,7 +2461,7 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
                                 descNameStr = 0L || stringEquals activeNameStr descNameStr
                         let descriptorMatches =
                             nameStringMatches ||
-                            (activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
+                            (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
                         if descriptorMatches then
                             let rawSI = int64 (load32i(pd + 8L))
                             let si = rawSI &&& 0xFFFFL
@@ -4807,8 +4807,10 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             let named = obj_get_by_name obj liveKey
                             if named = 3L then dyn_prop_get obj liveKey else named
                 elif keyHeapTag = 5L then
+                    let liveKey = normalizeHeapBits (keyAbs - QMarkers.heapBase())
+                    let keyName = symbolKeyToString liveKey
                     store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
-                    obj_get_by_name obj (keyAbs - QMarkers.heapBase())
+                    obj_get_by_name obj keyName
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
                     let sign = (bits >>> 63) &&& 1L
@@ -5063,8 +5065,10 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                             store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
                             objSetNamedObjectProp obj liveKey value
                 elif keyHeapTag = 5L then
+                    let liveKey = normalizeHeapBits (keyAbs - QMarkers.heapBase())
+                    let keyName = symbolKeyToString liveKey
                     store64i (ctxAddr + currentNameSymbolOffset) 0L |> ignore
-                    objSetNamedObjectProp obj (keyAbs - QMarkers.heapBase()) value
+                    objSetNamedObjectProp obj keyName value
                 elif keyHeapTag = 0L then
                     let bits = Num.bits keyAbs
                     let sign = (bits >>> 63) &&& 1L

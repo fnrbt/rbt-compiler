@@ -395,8 +395,9 @@ let private setPropertyNativeCore (initialObjPtr: nativeint) (propertyName: stri
         let h = Marshal.ReadInt64(pdAddr)
         let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
         let descSymbol = Marshal.ReadInt32(pdAddr + 16n)
-        if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-           || (h = hash && descriptorNameMatches propertyName h rawNameBits) then
+        if h = hash
+           && ((descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
+               || descriptorNameMatches propertyName h rawNameBits) then
             let rawSlotAndFlags = Marshal.ReadInt32(pdAddr + 8n)
             let rawFlags = (rawSlotAndFlags >>> 16) &&& 0xFF
             let writable =
@@ -493,6 +494,7 @@ let setPropertyNative (objPtr: nativeint) (propertyName: string) (value: int32) 
 let private setNativePropertyDescriptorFlags (objPtr: nativeint) (propertyName: string) (flags: int) : unit =
     let ctx = Js.Runtime.Context.contextPtr
     let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
+    let hash = Js.Runtime.Builtins.hashPropertyName propertyName
     let nameSymbol = Js.Runtime.NameSymbols.tryFindName propertyName
     if shapeTableBase <> 0L then
         let maxPB = MaxPropsPerBlock
@@ -514,8 +516,9 @@ let private setNativePropertyDescriptorFlags (objPtr: nativeint) (propertyName: 
             let h = Marshal.ReadInt64(pdAddr)
             let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
             let descSymbol = Marshal.ReadInt32(pdAddr + 16n)
-            if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-               || descriptorNameMatches propertyName h rawNameBits then
+            if h = hash
+               && ((descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
+                   || descriptorNameMatches propertyName h rawNameBits) then
                 let slotIndex = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
                 Marshal.WriteInt32(pdAddr + 8n, slotIndex ||| (flags <<< 16))
                 found <- true
@@ -558,8 +561,9 @@ let private getPropertyNative (objPtr: nativeint) (propertyName: string) : int64
         let h = Marshal.ReadInt64(pdAddr)
         let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
         let descSymbol = Marshal.ReadInt32(pdAddr + 16n)
-        if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-           || descriptorNameMatches propertyName h rawNameBits then
+        if h = hash
+           && ((descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
+               || descriptorNameMatches propertyName h rawNameBits) then
             let si = Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
             value <- int64 (Marshal.ReadInt32(objPtr + nativeint (8 + si * 4)))
             found <- true
@@ -594,8 +598,9 @@ let private hasPropertyNative (objPtr: nativeint) (propertyName: string) : bool 
         let h = Marshal.ReadInt64(pdAddr)
         let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
         let descSymbol = Marshal.ReadInt32(pdAddr + 16n)
-        if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-           || descriptorNameMatches propertyName h rawNameBits then
+        if h = hash
+           && ((descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
+               || descriptorNameMatches propertyName h rawNameBits) then
             let rawSlotAndFlags = Marshal.ReadInt32(pdAddr + 8n)
             let slotIdx = rawSlotAndFlags &&& 0xFFFF
             let slotVal = Marshal.ReadInt32(objPtr + nativeint (8 + slotIdx * 4))
@@ -2722,7 +2727,7 @@ let syncSelectedGlobalsToGlobalThis (names: string seq) =
         match preferredValue with
         | Some value ->
             setGlobal name value
-            setGlobalPropertySafe name value
+            setGlobalProperty name value
         | None -> ()
 
 /// Initialize native root table context fields for the compiler-visible global store.

@@ -1768,39 +1768,7 @@ let defineObjectAssignMethod
     (jit: Js.Asm.Jit.JitCompiler)
     (targetBits: int64)
     =
-    // Temporary baseline/runtime-exec bring-up path:
-    // keep Object.assign on shared LegacyManagedRuntime enumeration/property reads until
-    // the native fold builtin can handle shared/bridge-backed object shells on
-    // the page-script path.
-    defineMethodProperty jit targetBits "assign" PropertyFlags.method_ (fun _this args ->
-        let targetObj =
-            if args.Length > 0 then args[0] else int64 jsUndefined
-            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        let mutable sourceIdx = 1
-        while sourceIdx < args.Length do
-            let sourceObj =
-                args[sourceIdx]
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            if sourceObj <> int64 jsUndefined && sourceObj <> int64 jsNull then
-                let rootStart =
-                    Js.Runtime.Roots.pushTemporaryRoots
-                        [| targetObj; sourceObj |]
-                try
-                    let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
-                    let liveTargetObj = rooted[0]
-                    let liveSourceObj = rooted[1]
-                    let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys liveSourceObj
-                    for keyBits in keys do
-                        let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits
-                        let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
-                        let valueBits =
-                            Js.Runtime.LegacyManagedRuntime.getNamedProperty liveSourceObj keyStr
-                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                        Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetObj keyStr valueBits
-                finally
-                    Js.Runtime.Roots.popTemporaryRoots rootStart
-            sourceIdx <- sourceIdx + 1
-        targetObj)
+    defineNativeBuiltinFoldMethodProperty1 jit targetBits "assign" PropertyFlags.method_ "js_object_assign"
 
 let private objectEnumerableKeysOf (objBits: int64) =
     let objBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits
@@ -2040,7 +2008,7 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
         ignore (defineObjectGetOwnPropertyDescriptorMethod jit objectCtor)
         ignore (defineBuiltinFunctionProperty1 jit objectCtor "getOwnPropertyNames" PropertyFlags.method_ "obj_keys")
         ignore (defineBuiltinFunctionProperty2 jit objectCtor "create" PropertyFlags.method_ "js_object_create_static_native")
-        ignore (defineMethodProperty jit objectCtor "getOwnPropertySymbols" PropertyFlags.method_ objectGetOwnPropertySymbolsImpl)
+        ignore (defineBuiltinFunctionProperty1 jit objectCtor "getOwnPropertySymbols" PropertyFlags.method_ "js_object_get_own_property_symbols")
         ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "freeze" PropertyFlags.method_ "js_object_freeze")
         ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "seal" PropertyFlags.method_ "js_object_seal")
         ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "isFrozen" PropertyFlags.method_ "js_object_is_frozen")
@@ -3486,7 +3454,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     (Js.Runtime.JsEntityDef.StringKey "getOwnPropertyDescriptor")
                     objectGetOwnPropertyDescriptorFn
                     Js.Runtime.JsEntityDef.PropertyAttrs.method_
-                Js.Runtime.JsEntityDef.methodManagedService "getOwnPropertySymbols" objectGetOwnPropertySymbolsImpl
+                Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertySymbols" "js_object_get_own_property_symbols"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertyNames" "obj_keys_enum"
                 Js.Runtime.JsEntityDef.methodManagedService "getPrototypeOf" (fun _thisBits args ->
                     let targetBits = if args.Length > 0 then args[0] else int64 jsUndefined
@@ -6330,45 +6298,14 @@ let registerCorePrototypeOverrides () =
                 p.NativeBuiltinFunction1("keys", "obj_keys_enum")
                 p.NativeBuiltinFunction1("values", "obj_values")
                 p.NativeBuiltinFunction1("entries", "obj_entries")
-                p.MethodV("assign", fun _this args ->
-                    let targetObj =
-                        args.Value(0).Bits
-                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    if targetObj = int64 jsNull || targetObj = int64 jsUndefined then
-                        raise (System.Exception("TypeError: Cannot convert undefined or null to object"))
-                    let mutable sourceIdx = 1
-                    while sourceIdx < args.Length do
-                        let sourceObj =
-                            args.Value(sourceIdx).Bits
-                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                        if sourceObj <> int64 jsUndefined && sourceObj <> int64 jsNull then
-                            let rootStart =
-                                Js.Runtime.Roots.pushTemporaryRoots
-                                    [| targetObj; sourceObj |]
-                            try
-                                let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
-                                let liveTargetObj = rooted[0]
-                                let liveSourceObj = rooted[1]
-                                let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys liveSourceObj
-                                for keyBits in keys do
-                                    let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits
-                                    let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
-                                    let valueBits =
-                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty liveSourceObj keyStr
-                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetObj keyStr valueBits
-                            finally
-                                Js.Runtime.Roots.popTemporaryRoots rootStart
-                        sourceIdx <- sourceIdx + 1
-                    JsVal.FromBits targetObj)
+                p.NativeBuiltinFoldMethod1("assign", "js_object_assign")
                 p.NativeBuiltinMethod3("defineProperty", "js_object_define_property")
                 p.NativeBuiltinMethod2("defineProperties", "js_object_define_properties")
                 p.NativeBuiltinFunction1("getPrototypeOf", "js_object_get_prototype_static")
                 p.NativeBuiltinFunction2("setPrototypeOf", "js_object_set_prototype_static")
                 p.NativeBuiltinFunction2("create", "js_object_create_static_native")
                 p.JsMethodCode("getOwnPropertyDescriptor", Compile.compileJsObjectGetOwnPropertyDescriptorMethodAdapter)
-                p.MethodV("getOwnPropertySymbols", fun this args ->
-                    JsVal.FromBits(objectGetOwnPropertySymbolsImpl this.Bits args.Values))
+                p.NativeBuiltinFunction1("getOwnPropertySymbols", "js_object_get_own_property_symbols")
                 p.NativeBuiltinFunction1("getOwnPropertyNames", "obj_keys")
                 p.NativeBuiltinMethod1("freeze", "js_object_freeze")
                 p.NativeBuiltinMethod1("seal", "js_object_seal")
