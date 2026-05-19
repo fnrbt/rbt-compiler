@@ -184,13 +184,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             promiseThen thisArg onFinally onFinally
 
         and promiseCtor (thisArg: JsHeap.Value) (executor: JsHeap.Value) =
-            initPromise thisArg 0L (JsHeap.undefined()) |> ignore
+            let promise = thisArg
+            initPromise promise 0L (JsHeap.undefined()) |> ignore
             if isFunction executor then
-                let resolveCallback (_thisForResolve: JsHeap.Value) (value: JsHeap.Value) =
-                    resolvePromise thisArg value |> ignore
+                let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                    resolvePromise promise value |> ignore
                     JsHeap.undefined()
-                let rejectCallback (_thisForReject: JsHeap.Value) (reason: JsHeap.Value) =
-                    rejectPromise thisArg reason |> ignore
+                let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                    rejectPromise promise reason |> ignore
                     JsHeap.undefined()
                 JsHeap.call2
                     executor
@@ -198,7 +199,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.resolveCallback"))
                     (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.rejectCallback"))
                 |> ignore
-            thisArg
+            promise
 
         and promiseResolve (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             if isPromise value then value else makePromise 1L value
