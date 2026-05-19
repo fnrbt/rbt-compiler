@@ -2118,9 +2118,8 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
     if symbolCtorBits <> 0L && symbolCtorBits <> int64 jsUndefined then
         relinkSymbolStaticMethod "for" (LegacyManagedRuntime.getNamedProperty symbolCtorBits "for" |> LegacyManagedRuntime.normalizeForwardedHeapValue)
         relinkSymbolStaticMethod "keyFor" (LegacyManagedRuntime.getNamedProperty symbolCtorBits "keyFor" |> LegacyManagedRuntime.normalizeForwardedHeapValue)
-    relinkPrototypeMethod "WeakMap" "set" "weakMapSetMethod"
-    relinkPrototypeMethod "WeakMap" "get" "weakMapGetMethod"
-    relinkPrototypeMethod "WeakMap" "has" "weakMapHasMethod"
+    // WeakMap/WeakSet are published by the QuoteLang collection runtime. Do
+    // not relink their prototype methods to the legacy managed helper globals.
 
 let publishGlobal (name: string) (valueBits: int64) =
     LegacyManagedRuntime.setGlobal name valueBits

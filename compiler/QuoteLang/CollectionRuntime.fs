@@ -1,4 +1,4 @@
-/// GC-mode QuoteLang Map/Set runtime.
+/// GC-mode QuoteLang collection runtime.
 ///
 /// The collection objects, callbacks, and iterators live in compiled QuoteLang.
 /// Managed code installs the quotation but does not inspect collection storage,
@@ -11,6 +11,8 @@ module JsHeap = Js.QuoteLang.JsHeap
 
 type MapBrand = MapBrand
 type SetBrand = SetBrand
+type WeakMapBrand = WeakMapBrand
+type WeakSetBrand = WeakSetBrand
 
 let collectionGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -26,6 +28,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
 
         and isArray (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.array
+
+        and isObjectLike (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
 
         and truthy (value: JsHeap.Value) =
             if isUndefinedOrNull value || value = JsHeap.bool false then
@@ -425,6 +431,166 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 thisArg
                 (JsHeap.functionValue setEntriesNext (JsHeap.nameLiteral "Set.entries.next"))
 
+        and weakMapKeysOf (map: JsHeap.Value) =
+            let keys = JsHeap.get map (JsHeap.nameLiteral "__qlWeakMapKeys")
+            if usable keys then keys else JsHeap.newArray 0L
+
+        and weakMapValuesOf (map: JsHeap.Value) =
+            let values = JsHeap.get map (JsHeap.nameLiteral "__qlWeakMapValues")
+            if usable values then values else JsHeap.newArray 0L
+
+        and initWeakMapStorage (target: JsHeap.Value) =
+            JsHeap.set target (JsHeap.nameLiteral "__qlWeakMapKeys") (JsHeap.newArray 0L) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__qlWeakMapValues") (JsHeap.newArray 0L) |> ignore
+            target
+
+        and weakMapFindIndex (target: JsHeap.Value) (key: JsHeap.Value) =
+            let keys = weakMapKeysOf target
+            let len = JsHeap.arrayLength keys
+            let mutable i = 0L
+            let mutable found = -1L
+            while i < len && found < 0L do
+                if truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex keys i) key) then
+                    found <- i
+                i <- i + 1L
+            found
+
+        and weakMapSet (thisArg: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
+            if isObjectLike key then
+                let keys = weakMapKeysOf thisArg
+                let values = weakMapValuesOf thisArg
+                let index = weakMapFindIndex thisArg key
+                if index >= 0L then
+                    JsHeap.arraySet values index value |> ignore
+                else
+                    JsHeap.arrayPush keys key |> ignore
+                    JsHeap.arrayPush values value |> ignore
+            thisArg
+
+        and weakMapGet (thisArg: JsHeap.Value) (key: JsHeap.Value) =
+            let index = weakMapFindIndex thisArg key
+            if index >= 0L then JsHeap.arrayGetIndex (weakMapValuesOf thisArg) index else JsHeap.undefined()
+
+        and weakMapHas (thisArg: JsHeap.Value) (key: JsHeap.Value) =
+            JsHeap.bool (weakMapFindIndex thisArg key >= 0L)
+
+        and weakMapDelete (thisArg: JsHeap.Value) (key: JsHeap.Value) =
+            let index = weakMapFindIndex thisArg key
+            if index >= 0L then
+                let keys = weakMapKeysOf thisArg
+                let values = weakMapValuesOf thisArg
+                removeAt keys index |> ignore
+                removeAt values index |> ignore
+                JsHeap.bool true
+            else
+                JsHeap.bool false
+
+        and addWeakMapEntry (target: JsHeap.Value) (entry: JsHeap.Value) =
+            if usable entry then
+                weakMapSet
+                    target
+                    (JsHeap.getByValue entry (JsHeap.int 0L))
+                    (JsHeap.getByValue entry (JsHeap.int 1L))
+                |> ignore
+            JsHeap.undefined()
+
+        and addWeakMapArrayEntries (target: JsHeap.Value) (entries: JsHeap.Value) =
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                addWeakMapEntry target (JsHeap.arrayGetIndex entries i) |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and addWeakMapIteratorEntries (target: JsHeap.Value) (iterable: JsHeap.Value) =
+            let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
+            let iterator = if isFunction iteratorFn then JsHeap.call0 iteratorFn iterable else iterable
+            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
+            if isFunction nextFn then
+                let mutable done_ = false
+                while not done_ do
+                    let step = JsHeap.call0 nextFn iterator
+                    if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
+                        done_ <- true
+                    else
+                        addWeakMapEntry target (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
+            JsHeap.undefined()
+
+        and weakMapCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            initWeakMapStorage thisArg |> ignore
+            if usable init then
+                if isArray init then
+                    addWeakMapArrayEntries thisArg init |> ignore
+                else
+                    addWeakMapIteratorEntries thisArg init |> ignore
+            thisArg
+
+        and weakSetItemsOf (set: JsHeap.Value) =
+            let items = JsHeap.get set (JsHeap.nameLiteral "__qlWeakSetItems")
+            if usable items then items else JsHeap.newArray 0L
+
+        and initWeakSetStorage (target: JsHeap.Value) =
+            JsHeap.set target (JsHeap.nameLiteral "__qlWeakSetItems") (JsHeap.newArray 0L) |> ignore
+            target
+
+        and weakSetFindIndex (target: JsHeap.Value) (value: JsHeap.Value) =
+            let items = weakSetItemsOf target
+            let len = JsHeap.arrayLength items
+            let mutable i = 0L
+            let mutable found = -1L
+            while i < len && found < 0L do
+                if truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex items i) value) then
+                    found <- i
+                i <- i + 1L
+            found
+
+        and weakSetAdd (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if isObjectLike value && weakSetFindIndex thisArg value < 0L then
+                JsHeap.arrayPush (weakSetItemsOf thisArg) value |> ignore
+            thisArg
+
+        and weakSetHas (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.bool (weakSetFindIndex thisArg value >= 0L)
+
+        and weakSetDelete (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let index = weakSetFindIndex thisArg value
+            if index >= 0L then
+                removeAt (weakSetItemsOf thisArg) index |> ignore
+                JsHeap.bool true
+            else
+                JsHeap.bool false
+
+        and addWeakSetArrayValues (target: JsHeap.Value) (values: JsHeap.Value) =
+            let len = JsHeap.arrayLength values
+            let mutable i = 0L
+            while i < len do
+                weakSetAdd target (JsHeap.arrayGetIndex values i) |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and addWeakSetIteratorValues (target: JsHeap.Value) (iterable: JsHeap.Value) =
+            let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
+            let iterator = if isFunction iteratorFn then JsHeap.call0 iteratorFn iterable else iterable
+            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
+            if isFunction nextFn then
+                let mutable done_ = false
+                while not done_ do
+                    let step = JsHeap.call0 nextFn iterator
+                    if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
+                        done_ <- true
+                    else
+                        weakSetAdd target (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
+            JsHeap.undefined()
+
+        and weakSetCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            initWeakSetStorage thisArg |> ignore
+            if usable init then
+                if isArray init then
+                    addWeakSetArrayValues thisArg init |> ignore
+                else
+                    addWeakSetIteratorValues thisArg init |> ignore
+            thisArg
+
         let mapClass =
             JsClass.defineNamedClass<MapBrand, _>
                 (JsHeap.nameLiteral "Map")
@@ -468,6 +634,39 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsClass.prototypeValue
         |> ignore
 
+        let weakMapClass =
+            JsClass.defineNamedClass<WeakMapBrand, _>
+                (JsHeap.nameLiteral "WeakMap")
+                (JsHeap.nameLiteral "WeakMap")
+                weakMapCtor
+                (objectPrototypeValue())
+
+        weakMapClass
+        |> JsClass.classPrototype
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "set") (JsHeap.nameLiteral "WeakMap.prototype.set") weakMapSet
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "get") (JsHeap.nameLiteral "WeakMap.prototype.get") weakMapGet
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "WeakMap.prototype.has") weakMapHas
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "WeakMap.prototype.delete") weakMapDelete
+        |> JsClass.prototypeValue
+        |> ignore
+
+        let weakSetClass =
+            JsClass.defineNamedClass<WeakSetBrand, _>
+                (JsHeap.nameLiteral "WeakSet")
+                (JsHeap.nameLiteral "WeakSet")
+                weakSetCtor
+                (objectPrototypeValue())
+
+        weakSetClass
+        |> JsClass.classPrototype
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "WeakSet.prototype.add") weakSetAdd
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "WeakSet.prototype.has") weakSetHas
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "WeakSet.prototype.delete") weakSetDelete
+        |> JsClass.prototypeValue
+        |> ignore
+
         publish (JsHeap.nameLiteral "Map") (JsClass.classConstructor mapClass) |> ignore
-        publish (JsHeap.nameLiteral "Set") (JsClass.classConstructor setClass)
+        publish (JsHeap.nameLiteral "Set") (JsClass.classConstructor setClass) |> ignore
+        publish (JsHeap.nameLiteral "WeakMap") (JsClass.classConstructor weakMapClass) |> ignore
+        publish (JsHeap.nameLiteral "WeakSet") (JsClass.classConstructor weakSetClass)
     @>
