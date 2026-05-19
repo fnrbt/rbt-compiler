@@ -352,22 +352,20 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let ok = writeMessageLine builder (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
             if ok = 0L then 0L else writeMessageText builder text
 
-        and writeBodyChain (request: HostFetch.RequestId) (bodyValue: JsHeap.Value) =
-            if HostFetch.beginBody request = 0L then
-                0L
+        and writeBodyChain (bodyValue: JsHeap.Value) =
+            let builder = HostBuffer.beginBuilder()
+            let body = JsHeap.toString bodyValue
+            let len = JsHeap.stringLength body
+            let mutable i = 0L
+            let mutable ok = 1L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt body i)
+                i <- i + 1L
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
             else
-                let body = JsHeap.toString bodyValue
-                let len = JsHeap.stringLength body
-                let mutable i = 0L
-                let mutable ok = 1L
-                while i < len && ok <> 0L do
-                    ok <- HostFetch.writeBodyCodeUnit request (JsHeap.stringCharCodeAt body i)
-                    i <- i + 1L
-                if ok = 0L then
-                    HostFetch.commitBody request |> ignore
-                    0L
-                else
-                    HostFetch.commitBody request
+                HostBuffer.commitBuilder builder
 
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
@@ -426,7 +424,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 if isUndefinedOrNull bodyText then
                     ok <- writeMessageLine builder (JsHeap.stringLiteral "-1")
                 else
-                    bodyChainId <- writeBodyChain request bodyText
+                    bodyChainId <- HostBuffer.id (writeBodyChain bodyText)
                     ok <- writeMessageLine builder (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId)))
             if ok = 0L then
                 HostBuffer.abortBuilder builder |> ignore
@@ -822,22 +820,20 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let ok = writeMessageLine builder (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
             if ok = 0L then 0L else writeMessageText builder text
 
-        and writeBodyChain (request: HostFetch.RequestId) (bodyValue: JsHeap.Value) =
-            if HostFetch.beginBody request = 0L then
-                0L
+        and writeBodyChain (bodyValue: JsHeap.Value) =
+            let builder = HostBuffer.beginBuilder()
+            let body = JsHeap.toString bodyValue
+            let len = JsHeap.stringLength body
+            let mutable i = 0L
+            let mutable ok = 1L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt body i)
+                i <- i + 1L
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
             else
-                let body = JsHeap.toString bodyValue
-                let len = JsHeap.stringLength body
-                let mutable i = 0L
-                let mutable ok = 1L
-                while i < len && ok <> 0L do
-                    ok <- HostFetch.writeBodyCodeUnit request (JsHeap.stringCharCodeAt body i)
-                    i <- i + 1L
-                if ok = 0L then
-                    HostFetch.commitBody request |> ignore
-                    0L
-                else
-                    HostFetch.commitBody request
+                HostBuffer.commitBuilder builder
 
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
@@ -896,7 +892,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 if isUndefinedOrNull bodyText then
                     ok <- writeMessageLine builder (JsHeap.stringLiteral "-1")
                 else
-                    bodyChainId <- writeBodyChain request bodyText
+                    bodyChainId <- HostBuffer.id (writeBodyChain bodyText)
                     ok <- writeMessageLine builder (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId)))
             if ok = 0L then
                 HostBuffer.abortBuilder builder |> ignore

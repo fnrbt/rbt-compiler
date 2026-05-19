@@ -13,10 +13,6 @@ let id (_request: RequestId) : int64 = failwith "QuoteLang marker"
 
 let sendMessageChain (_request: RequestId) (_chain: Js.QuoteLang.HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 
-let beginBody (_request: RequestId) : int64 = failwith "QuoteLang marker"
-let writeBodyCodeUnit (_request: RequestId) (_codeUnit: int64) : int64 = failwith "QuoteLang marker"
-let commitBody (_request: RequestId) : int64 = failwith "QuoteLang marker"
-
 let responseFactory () : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
 let setResponseFactory (_factory: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
 
