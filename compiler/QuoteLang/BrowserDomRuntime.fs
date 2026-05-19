@@ -46,6 +46,7 @@ type MediaSourceBrand = MediaSourceBrand
 type SourceBufferBrand = SourceBufferBrand
 type TimeRangesBrand = TimeRangesBrand
 type URLBrand = URLBrand
+type URLSearchParamsBrand = URLSearchParamsBrand
 type BlobBrand = BlobBrand
 type FileBrand = FileBrand
 type FileReaderBrand = FileReaderBrand
@@ -1955,18 +1956,350 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and mediaElementCanPlayType (_thisArg: JsHeap.Value) (_mediaType: JsHeap.Value) =
             JsHeap.stringLiteral "maybe"
 
+        and stringIndexOfCharFrom (text: JsHeap.Value) (code: int64) (start: int64) =
+            let len = JsHeap.stringLength text
+            let mutable i = if start < 0L then 0L else start
+            let mutable found = -1L
+            while i < len && found < 0L do
+                if JsHeap.stringCharCodeAt text i = code then
+                    found <- i
+                i <- i + 1L
+            found
+
+        and stringIndexOfCharUntil (text: JsHeap.Value) (code: int64) (start: int64) (finish: int64) =
+            let len = JsHeap.stringLength text
+            let stop = if finish > len then len else finish
+            let mutable i = if start < 0L then 0L else start
+            let mutable found = -1L
+            while i < stop && found < 0L do
+                if JsHeap.stringCharCodeAt text i = code then
+                    found <- i
+                i <- i + 1L
+            found
+
+        and urlHexValue (code: int64) =
+            if code >= 48L && code <= 57L then code - 48L
+            elif code >= 65L && code <= 70L then code - 55L
+            elif code >= 97L && code <= 102L then code - 87L
+            else -1L
+
+        and urlHexDigit (value: int64) =
+            let n = value % 16L
+            if n < 10L then
+                JsHeap.stringFromCodeUnit (48L + n)
+            else
+                JsHeap.stringFromCodeUnit (55L + n)
+
+        and urlQueryDecode (value: JsHeap.Value) =
+            let text = JsHeap.toString value
+            let len = JsHeap.stringLength text
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < len do
+                let code = JsHeap.stringCharCodeAt text i
+                if code = 43L then
+                    out <- JsHeap.concat out (JsHeap.stringLiteral " ")
+                elif code = 37L && i + 2L < len then
+                    let hi = urlHexValue (JsHeap.stringCharCodeAt text (i + 1L))
+                    let lo = urlHexValue (JsHeap.stringCharCodeAt text (i + 2L))
+                    if hi >= 0L && lo >= 0L then
+                        out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (hi * 16L + lo))
+                        i <- i + 2L
+                    else
+                        out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                else
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                i <- i + 1L
+            out
+
+        and urlQueryEncode (value: JsHeap.Value) =
+            let text = JsHeap.toString value
+            let len = JsHeap.stringLength text
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < len do
+                let code = JsHeap.stringCharCodeAt text i
+                let safe =
+                    (code >= 48L && code <= 57L)
+                    || (code >= 65L && code <= 90L)
+                    || (code >= 97L && code <= 122L)
+                    || code = 45L
+                    || code = 46L
+                    || code = 95L
+                    || code = 42L
+                if code = 32L then
+                    out <- JsHeap.concat out (JsHeap.stringLiteral "+")
+                elif safe then
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                else
+                    let byte = code &&& 255L
+                    out <-
+                        JsHeap.concat
+                            out
+                            (JsHeap.concat
+                                (JsHeap.concat (JsHeap.stringLiteral "%") (urlHexDigit (byte / 16L)))
+                                (urlHexDigit byte))
+                i <- i + 1L
+            out
+
+        and urlSearchParamsPair (name: JsHeap.Value) (value: JsHeap.Value) =
+            let pair = JsHeap.newArray 0L
+            JsHeap.arrayPush pair (JsHeap.toString name) |> ignore
+            JsHeap.arrayPush pair (JsHeap.toString value) |> ignore
+            pair
+
+        and urlSearchParamsEntries (thisArg: JsHeap.Value) =
+            let entries = JsHeap.get thisArg (JsHeap.nameLiteral "__qlUrlSearchParamsEntries")
+            if JsHeap.kind entries = JsHeap.ValueKind.array then
+                entries
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "__qlUrlSearchParamsEntries") created |> ignore
+                created
+
+        and urlSearchParamsSetEntries (thisArg: JsHeap.Value) (entries: JsHeap.Value) =
+            JsHeap.set thisArg (JsHeap.nameLiteral "__qlUrlSearchParamsEntries") entries |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
+            entries
+
+        and urlSearchParamsAppendText (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
+            let entries = urlSearchParamsEntries thisArg
+            JsHeap.arrayPush entries (urlSearchParamsPair name value) |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
+            JsHeap.undefined()
+
+        and urlSearchParamsParseString (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            let raw = JsHeap.toString init
+            let len = JsHeap.stringLength raw
+            let mutable pos =
+                if len > 0L && JsHeap.stringCharCodeAt raw 0L = 63L then 1L else 0L
+            while pos <= len do
+                let amp = stringIndexOfCharFrom raw 38L pos
+                let finish = if amp >= 0L then amp else len
+                if finish > pos then
+                    let eq = stringIndexOfCharUntil raw 61L pos finish
+                    let name =
+                        if eq >= 0L then JsHeap.stringSlice raw pos (eq - pos)
+                        else JsHeap.stringSlice raw pos (finish - pos)
+                    let value =
+                        if eq >= 0L then JsHeap.stringSlice raw (eq + 1L) (finish - eq - 1L)
+                        else JsHeap.stringLiteral ""
+                    urlSearchParamsAppendText thisArg (urlQueryDecode name) (urlQueryDecode value) |> ignore
+                if amp >= 0L then pos <- amp + 1L else pos <- len + 1L
+            JsHeap.undefined()
+
+        and urlSearchParamsInit (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            urlSearchParamsSetEntries thisArg (JsHeap.newArray 0L) |> ignore
+            if usable init then
+                urlSearchParamsParseString thisArg init |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength (urlSearchParamsEntries thisArg))) |> ignore
+            thisArg
+
+        and urlSearchParamsCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "URLSearchParams")
+            JsObjectDef.ofValue<URLSearchParamsBrand> self
+            |> JsObjectDef.value
+            |> ignore
+            urlSearchParamsInit self init
+
+        and urlSearchParamsGet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = urlSearchParamsEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            let mutable found = JsHeap.null_()
+            while i < len && found = JsHeap.null_() do
+                let pair = JsHeap.arrayGetIndex entries i
+                if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                    found <- JsHeap.arrayGetIndex pair 1L
+                i <- i + 1L
+            found
+
+        and urlSearchParamsGetAll (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = urlSearchParamsEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let result = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                    JsHeap.arrayPush result (JsHeap.arrayGetIndex pair 1L) |> ignore
+                i <- i + 1L
+            result
+
+        and urlSearchParamsHas (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            JsHeap.bool (urlSearchParamsGet thisArg nameValue <> JsHeap.null_())
+
+        and urlSearchParamsSet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (value: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let valueText = JsHeap.toString value
+            let entries = urlSearchParamsEntries thisArg
+            let next = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            let mutable replaced = false
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                    if not replaced then
+                        JsHeap.arrayPush next (urlSearchParamsPair name valueText) |> ignore
+                        replaced <- true
+                else
+                    JsHeap.arrayPush next pair |> ignore
+                i <- i + 1L
+            if not replaced then
+                JsHeap.arrayPush next (urlSearchParamsPair name valueText) |> ignore
+            urlSearchParamsSetEntries thisArg next |> ignore
+            JsHeap.undefined()
+
+        and urlSearchParamsAppend (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (value: JsHeap.Value) =
+            urlSearchParamsAppendText thisArg (JsHeap.toString nameValue) (JsHeap.toString value)
+
+        and urlSearchParamsDelete (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = urlSearchParamsEntries thisArg
+            let next = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if not (urlStringEquals (JsHeap.arrayGetIndex pair 0L) name) then
+                    JsHeap.arrayPush next pair |> ignore
+                i <- i + 1L
+            urlSearchParamsSetEntries thisArg next |> ignore
+            JsHeap.undefined()
+
+        and urlSearchParamsForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (thisValue: JsHeap.Value) =
+            if JsHeap.kind callback = JsHeap.ValueKind.function_ then
+                let entries = urlSearchParamsEntries thisArg
+                let len = JsHeap.arrayLength entries
+                let callbackThis = if usable thisValue then thisValue else JsHeap.undefined()
+                let mutable i = 0L
+                while i < len do
+                    let pair = JsHeap.arrayGetIndex entries i
+                    JsHeap.call3 callback callbackThis (JsHeap.arrayGetIndex pair 1L) (JsHeap.arrayGetIndex pair 0L) thisArg |> ignore
+                    i <- i + 1L
+            JsHeap.undefined()
+
+        and urlSearchParamsEntriesMethod (thisArg: JsHeap.Value) =
+            let entries = urlSearchParamsEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                JsHeap.arrayPush result (urlSearchParamsPair (JsHeap.arrayGetIndex pair 0L) (JsHeap.arrayGetIndex pair 1L)) |> ignore
+                i <- i + 1L
+            result
+
+        and urlSearchParamsKeys (thisArg: JsHeap.Value) =
+            let entries = urlSearchParamsEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (JsHeap.arrayGetIndex (JsHeap.arrayGetIndex entries i) 0L) |> ignore
+                i <- i + 1L
+            result
+
+        and urlSearchParamsValues (thisArg: JsHeap.Value) =
+            let entries = urlSearchParamsEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (JsHeap.arrayGetIndex (JsHeap.arrayGetIndex entries i) 1L) |> ignore
+                i <- i + 1L
+            result
+
+        and urlSearchParamsToString (thisArg: JsHeap.Value) =
+            let entries = urlSearchParamsEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if i > 0L then
+                    out <- JsHeap.concat out (JsHeap.stringLiteral "&")
+                out <-
+                    JsHeap.concat
+                        out
+                        (JsHeap.concat
+                            (JsHeap.concat (urlQueryEncode (JsHeap.arrayGetIndex pair 0L)) (JsHeap.stringLiteral "="))
+                            (urlQueryEncode (JsHeap.arrayGetIndex pair 1L)))
+                i <- i + 1L
+            out
+
+        and urlStringCompare (left: JsHeap.Value) (right: JsHeap.Value) =
+            let a = JsHeap.toString left
+            let b = JsHeap.toString right
+            let alen = JsHeap.stringLength a
+            let blen = JsHeap.stringLength b
+            let minLen = if alen < blen then alen else blen
+            let mutable i = 0L
+            let mutable result = 0L
+            while i < minLen && result = 0L do
+                let ac = JsHeap.stringCharCodeAt a i
+                let bc = JsHeap.stringCharCodeAt b i
+                if ac < bc then result <- -1L
+                elif ac > bc then result <- 1L
+                i <- i + 1L
+            if result <> 0L then result
+            elif alen < blen then -1L
+            elif alen > blen then 1L
+            else 0L
+
+        and urlStringEquals (left: JsHeap.Value) (right: JsHeap.Value) =
+            urlStringCompare left right = 0L
+
+        and urlSearchParamsSort (thisArg: JsHeap.Value) =
+            let entries = urlSearchParamsEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let mutable j = 0L
+                while j + 1L < len - i do
+                    let left = JsHeap.arrayGetIndex entries j
+                    let right = JsHeap.arrayGetIndex entries (j + 1L)
+                    if urlStringCompare (JsHeap.arrayGetIndex left 0L) (JsHeap.arrayGetIndex right 0L) > 0L then
+                        JsHeap.arraySet entries j right |> ignore
+                        JsHeap.arraySet entries (j + 1L) left |> ignore
+                    j <- j + 1L
+                i <- i + 1L
+            JsHeap.undefined()
+
         and urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (_base: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
             let href = JsHeap.toString urlValue
+            let hrefLen = JsHeap.stringLength href
+            let hashStart = stringIndexOfCharFrom href 35L 0L
+            let queryStart = stringIndexOfCharFrom href 63L 0L
+            let pathEnd = if hashStart >= 0L then hashStart else hrefLen
+            let search =
+                if queryStart >= 0L && queryStart < pathEnd then
+                    JsHeap.stringSlice href queryStart (pathEnd - queryStart)
+                else
+                    JsHeap.stringLiteral ""
+            let pathname =
+                if queryStart >= 0L then JsHeap.stringSlice href 0L queryStart
+                elif hashStart >= 0L then JsHeap.stringSlice href 0L hashStart
+                else href
+            let hash =
+                if hashStart >= 0L then JsHeap.stringSlice href hashStart (hrefLen - hashStart)
+                else JsHeap.stringLiteral ""
+            let searchParams = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "URLSearchParams"))
+            urlSearchParamsInit searchParams search |> ignore
             JsObjectDef.ofValue<URLBrand> self
             |> JsObjectDef.defineData (JsHeap.nameLiteral "href") href
             |> JsObjectDef.defineData (JsHeap.nameLiteral "protocol") (JsHeap.stringLiteral "")
             |> JsObjectDef.defineData (JsHeap.nameLiteral "host") (JsHeap.stringLiteral "")
             |> JsObjectDef.defineData (JsHeap.nameLiteral "hostname") (JsHeap.stringLiteral "")
             |> JsObjectDef.defineData (JsHeap.nameLiteral "port") (JsHeap.stringLiteral "")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "pathname") href
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "search") (JsHeap.stringLiteral "")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "hash") (JsHeap.stringLiteral "")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "pathname") pathname
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "search") search
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "searchParams") searchParams
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "hash") hash
             |> JsObjectDef.defineData (JsHeap.nameLiteral "origin") (JsHeap.stringLiteral "")
             |> JsObjectDef.value
 
@@ -3458,6 +3791,66 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.value
         |> ignore
 
+        let urlSearchParamsClass =
+            JsClass.defineClass<URLSearchParamsBrand, _> (JsHeap.nameLiteral "URLSearchParams") urlSearchParamsCtor objectPrototype
+
+        let urlSearchParamsPrototypeValue =
+            urlSearchParamsClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<URLSearchParamsBrand> urlSearchParamsPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "get")
+            (JsHeap.nameLiteral "URLSearchParams.get")
+            urlSearchParamsGet
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAll")
+            (JsHeap.nameLiteral "URLSearchParams.getAll")
+            urlSearchParamsGetAll
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "has")
+            (JsHeap.nameLiteral "URLSearchParams.has")
+            urlSearchParamsHas
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "set")
+            (JsHeap.nameLiteral "URLSearchParams.set")
+            urlSearchParamsSet
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "append")
+            (JsHeap.nameLiteral "URLSearchParams.append")
+            urlSearchParamsAppend
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "delete")
+            (JsHeap.nameLiteral "URLSearchParams.delete")
+            urlSearchParamsDelete
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "forEach")
+            (JsHeap.nameLiteral "URLSearchParams.forEach")
+            urlSearchParamsForEach
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "entries")
+            (JsHeap.nameLiteral "URLSearchParams.entries")
+            urlSearchParamsEntriesMethod
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "keys")
+            (JsHeap.nameLiteral "URLSearchParams.keys")
+            urlSearchParamsKeys
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "values")
+            (JsHeap.nameLiteral "URLSearchParams.values")
+            urlSearchParamsValues
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "toString")
+            (JsHeap.nameLiteral "URLSearchParams.toString")
+            urlSearchParamsToString
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "sort")
+            (JsHeap.nameLiteral "URLSearchParams.sort")
+            urlSearchParamsSort
+        |> JsObjectDef.value
+        |> ignore
+
         let urlClass =
             JsClass.defineClass<URLBrand, _> (JsHeap.nameLiteral "URL") urlCtor objectPrototype
             |> JsClass.defineNamedStaticMethod
@@ -4500,6 +4893,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass) |> ignore
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
+        publish (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass) |> ignore
         publish (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass) |> ignore
         publish (JsHeap.nameLiteral "Blob") (JsClass.classConstructor blobClass) |> ignore
         publish (JsHeap.nameLiteral "File") (JsClass.classConstructor fileClass) |> ignore
