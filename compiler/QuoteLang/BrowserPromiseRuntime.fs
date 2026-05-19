@@ -13,6 +13,7 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type PromiseBrand = PromiseBrand
 type PromiseReactionBrand = PromiseReactionBrand
+type PromiseSettledResultBrand = PromiseSettledResultBrand
 
 let promiseGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -25,6 +26,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
+
+        and intProp (obj: JsHeap.Value) (name: JsHeap.Name) =
+            let value = JsHeap.get obj name
+            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
+        and setIntProp (obj: JsHeap.Value) (name: JsHeap.Name) (value: int64) =
+            JsHeap.set obj name (JsHeap.int value) |> ignore
+            value
 
         and ensureGlobalAliases () =
             let globalObj = JsHeap.globalThis()
@@ -167,6 +176,57 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
+        and makeController (result: JsHeap.Value) (values: JsHeap.Value) (remaining: int64) =
+            let controller = JsHeap.newObject()
+            JsHeap.set controller (JsHeap.nameLiteral "result") result |> ignore
+            JsHeap.set controller (JsHeap.nameLiteral "values") values |> ignore
+            JsHeap.set controller (JsHeap.nameLiteral "remaining") (JsHeap.int remaining) |> ignore
+            JsHeap.set controller (JsHeap.nameLiteral "done") (JsHeap.int 0L) |> ignore
+            controller
+
+        and controllerDone (controller: JsHeap.Value) =
+            intProp controller (JsHeap.nameLiteral "done") <> 0L
+
+        and markControllerDone (controller: JsHeap.Value) =
+            setIntProp controller (JsHeap.nameLiteral "done") 1L |> ignore
+
+        and controllerResult (controller: JsHeap.Value) =
+            JsHeap.get controller (JsHeap.nameLiteral "result")
+
+        and controllerValues (controller: JsHeap.Value) =
+            JsHeap.get controller (JsHeap.nameLiteral "values")
+
+        and decrementRemaining (controller: JsHeap.Value) =
+            let next = intProp controller (JsHeap.nameLiteral "remaining") - 1L
+            setIntProp controller (JsHeap.nameLiteral "remaining") next |> ignore
+            next
+
+        and resolveControllerIfDone (controller: JsHeap.Value) =
+            if not (controllerDone controller) && intProp controller (JsHeap.nameLiteral "remaining") <= 0L then
+                markControllerDone controller
+                resolvePromise (controllerResult controller) (controllerValues controller) |> ignore
+            JsHeap.undefined()
+
+        and rejectController (controller: JsHeap.Value) (reason: JsHeap.Value) =
+            if not (controllerDone controller) then
+                markControllerDone controller
+                rejectPromise (controllerResult controller) reason |> ignore
+            JsHeap.undefined()
+
+        and makeSettledResult (status: JsHeap.Value) (valueName: JsHeap.Name) (value: JsHeap.Value) =
+            JsObjectDef.defineDefault<PromiseSettledResultBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "status") status
+                JsObjectDef.data valueName value
+            ]
+            |> JsObjectDef.value
+
+        and makeAnyError () =
+            JsObjectDef.defineDefault<PromiseSettledResultBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "AggregateError")
+                JsObjectDef.data (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "All promises were rejected")
+            ]
+            |> JsObjectDef.value
+
         and promiseThen (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
             let child = makePromise 0L (JsHeap.undefined())
             let reaction = makeReaction onFulfilled onRejected child
@@ -207,6 +267,144 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and promiseReject (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
             makePromise 2L reason
 
+        and promiseAll (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+            let len = JsHeap.arrayLength values
+            let result = makePromise 0L (JsHeap.undefined())
+            let out = JsHeap.newArray len
+            let controller = makeController result out len
+            if len <= 0L then
+                resolveControllerIfDone controller |> ignore
+            else
+                let mutable i = 0L
+                while i < len do
+                    let index = i
+                    let item = JsHeap.arrayGetIndex values index
+                    if isPromise item then
+                        let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                            if not (controllerDone controller) then
+                                JsHeap.arraySet (controllerValues controller) index value |> ignore
+                                decrementRemaining controller |> ignore
+                                resolveControllerIfDone controller |> ignore
+                            JsHeap.undefined()
+                        let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                            rejectController controller reason
+                        promiseThen
+                            item
+                            (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.all.fulfill"))
+                            (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.all.reject"))
+                        |> ignore
+                    else
+                        JsHeap.arraySet out index item |> ignore
+                        decrementRemaining controller |> ignore
+                    i <- i + 1L
+                resolveControllerIfDone controller |> ignore
+            result
+
+        and promiseRace (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+            let len = JsHeap.arrayLength values
+            let result = makePromise 0L (JsHeap.undefined())
+            let controller = makeController result (JsHeap.undefined()) 1L
+            let mutable i = 0L
+            while i < len do
+                let item = JsHeap.arrayGetIndex values i
+                if isPromise item then
+                    let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                        if not (controllerDone controller) then
+                            markControllerDone controller
+                            resolvePromise (controllerResult controller) value |> ignore
+                        JsHeap.undefined()
+                    let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                        rejectController controller reason
+                    promiseThen
+                        item
+                        (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.race.fulfill"))
+                        (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.race.reject"))
+                    |> ignore
+                else
+                    if not (controllerDone controller) then
+                        markControllerDone controller
+                        resolvePromise result item |> ignore
+                i <- i + 1L
+            result
+
+        and promiseAllSettled (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+            let len = JsHeap.arrayLength values
+            let result = makePromise 0L (JsHeap.undefined())
+            let out = JsHeap.newArray len
+            let controller = makeController result out len
+            if len <= 0L then
+                resolveControllerIfDone controller |> ignore
+            else
+                let mutable i = 0L
+                while i < len do
+                    let index = i
+                    let item = JsHeap.arrayGetIndex values index
+                    if isPromise item then
+                        let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                            if not (controllerDone controller) then
+                                let settled =
+                                    makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") value
+                                JsHeap.arraySet (controllerValues controller) index settled |> ignore
+                                decrementRemaining controller |> ignore
+                                resolveControllerIfDone controller |> ignore
+                            JsHeap.undefined()
+                        let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                            if not (controllerDone controller) then
+                                let settled =
+                                    makeSettledResult (JsHeap.stringLiteral "rejected") (JsHeap.nameLiteral "reason") reason
+                                JsHeap.arraySet (controllerValues controller) index settled |> ignore
+                                decrementRemaining controller |> ignore
+                                resolveControllerIfDone controller |> ignore
+                            JsHeap.undefined()
+                        promiseThen
+                            item
+                            (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.allSettled.fulfill"))
+                            (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.allSettled.reject"))
+                        |> ignore
+                    else
+                        if not (controllerDone controller) then
+                            let settled =
+                                makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") item
+                            JsHeap.arraySet (controllerValues controller) index settled |> ignore
+                            decrementRemaining controller |> ignore
+                            resolveControllerIfDone controller |> ignore
+                    i <- i + 1L
+            result
+
+        and promiseAny (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+            let len = JsHeap.arrayLength values
+            let result = makePromise 0L (JsHeap.undefined())
+            let controller = makeController result (JsHeap.undefined()) len
+            if len <= 0L then
+                rejectController controller (makeAnyError()) |> ignore
+            else
+                let mutable i = 0L
+                while i < len do
+                    let item = JsHeap.arrayGetIndex values i
+                    if isPromise item then
+                        let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                            if not (controllerDone controller) then
+                                markControllerDone controller
+                                resolvePromise (controllerResult controller) value |> ignore
+                            JsHeap.undefined()
+                        let onRejected (_thisArg: JsHeap.Value) (_reason: JsHeap.Value) =
+                            if not (controllerDone controller) then
+                                decrementRemaining controller |> ignore
+                                if intProp controller (JsHeap.nameLiteral "remaining") <= 0L then
+                                    rejectController controller (makeAnyError()) |> ignore
+                            JsHeap.undefined()
+                        promiseThen
+                            item
+                            (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.any.fulfill"))
+                            (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.any.reject"))
+                        |> ignore
+                    else
+                        if not (controllerDone controller) then
+                            markControllerDone controller
+                            resolvePromise result item |> ignore
+                    i <- i + 1L
+            result
+
         let globalObj = ensureGlobalAliases()
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
         let objectProtoCandidate = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
@@ -222,6 +420,22 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "reject")
                 (JsHeap.nameLiteral "Promise.reject")
                 promiseReject
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "all")
+                (JsHeap.nameLiteral "Promise.all")
+                promiseAll
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "race")
+                (JsHeap.nameLiteral "Promise.race")
+                promiseRace
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "allSettled")
+                (JsHeap.nameLiteral "Promise.allSettled")
+                promiseAllSettled
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "any")
+                (JsHeap.nameLiteral "Promise.any")
+                promiseAny
 
         let promisePrototype =
             promiseClass
