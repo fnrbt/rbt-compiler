@@ -1,0 +1,140 @@
+/// GC-mode QuoteLang MessageChannel surface.
+///
+/// Channel ports, queued message records, message events, and handler calls
+/// live in compiled QuoteLang. Managed code only provides the primitive
+/// microtask enqueue edge.
+module Js.QuoteLang.BrowserMessageRuntime
+
+open Microsoft.FSharp.Quotations
+module HostTimer = Js.QuoteLang.HostTimer
+module JsClass = Js.QuoteLang.JsClass
+module JsHeap = Js.QuoteLang.JsHeap
+module JsObjectDef = Js.QuoteLang.JsObjectDef
+
+type MessageChannelBrand = MessageChannelBrand
+type MessagePortBrand = MessagePortBrand
+type MessageRecordBrand = MessageRecordBrand
+type MessageEventBrand = MessageEventBrand
+
+let messageGlobalsQuotation : Expr<JsHeap.Value> =
+    <@
+        let rec isUndefinedOrNull (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
+
+        and usable (value: JsHeap.Value) =
+            not (isUndefinedOrNull value)
+
+        and isFunction (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.function_
+
+        and ensureGlobalAliases () =
+            let globalObj = JsHeap.globalThis()
+            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
+            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
+            JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
+            JsHeap.setGlobal (JsHeap.nameLiteral "window") globalObj |> ignore
+            JsHeap.setGlobal (JsHeap.nameLiteral "self") globalObj |> ignore
+            JsHeap.setGlobal (JsHeap.nameLiteral "globalThis") globalObj |> ignore
+            globalObj
+
+        and publish (name: JsHeap.Name) (value: JsHeap.Value) =
+            let globalObj = ensureGlobalAliases()
+            JsHeap.defineOwnData globalObj name value |> ignore
+            JsHeap.setGlobal name value |> ignore
+            let win = JsHeap.get globalObj (JsHeap.nameLiteral "window")
+            if usable win then JsHeap.defineOwnData win name value |> ignore
+            value
+
+        and objectPrototypeValue () =
+            let objectCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Object")
+            let prototype = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
+            if usable prototype then prototype else JsHeap.null_()
+
+        and messageQueue () =
+            let globalObj = ensureGlobalAliases()
+            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlMessageChannelQueue")
+            if usable existing then
+                existing
+            else
+                let queue = JsHeap.newArray 0L
+                JsHeap.set globalObj (JsHeap.nameLiteral "__qlMessageChannelQueue") queue |> ignore
+                queue
+
+        and makeMessageEvent (data: JsHeap.Value) (target: JsHeap.Value) =
+            JsObjectDef.defineDefault<MessageEventBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "type") (JsHeap.stringLiteral "message")
+                JsObjectDef.data (JsHeap.nameLiteral "data") data
+                JsObjectDef.data (JsHeap.nameLiteral "target") target
+                JsObjectDef.data (JsHeap.nameLiteral "currentTarget") target
+            ]
+            |> JsObjectDef.value
+
+        and makeRecord (peer: JsHeap.Value) (data: JsHeap.Value) =
+            JsObjectDef.defineDefault<MessageRecordBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "peer") peer
+                JsObjectDef.data (JsHeap.nameLiteral "data") data
+            ]
+            |> JsObjectDef.value
+
+        and drainMessageQueue (_thisArg: JsHeap.Value) =
+            let globalObj = ensureGlobalAliases()
+            let queue = messageQueue()
+            let len = JsHeap.arrayLength queue
+            JsHeap.set globalObj (JsHeap.nameLiteral "__qlMessageChannelQueue") (JsHeap.newArray 0L) |> ignore
+            let mutable i = 0L
+            while i < len do
+                let record = JsHeap.arrayGetIndex queue i
+                let peer = JsHeap.get record (JsHeap.nameLiteral "peer")
+                let handler = JsHeap.get peer (JsHeap.nameLiteral "onmessage")
+                if isFunction handler then
+                    JsHeap.call1 handler peer (makeMessageEvent (JsHeap.get record (JsHeap.nameLiteral "data")) peer) |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and queueDelivery (peer: JsHeap.Value) (data: JsHeap.Value) =
+            if usable peer then
+                JsHeap.arrayPush (messageQueue()) (makeRecord peer data) |> ignore
+                HostTimer.enqueueMicrotask (JsHeap.functionValue drainMessageQueue (JsHeap.nameLiteral "MessageChannel.drain")) |> ignore
+            JsHeap.undefined()
+
+        and portClose (thisArg: JsHeap.Value) =
+            JsHeap.set thisArg (JsHeap.nameLiteral "__closed") (JsHeap.bool true) |> ignore
+            JsHeap.undefined()
+
+        and portPostMessage (thisArg: JsHeap.Value) (data: JsHeap.Value) =
+            if JsHeap.get thisArg (JsHeap.nameLiteral "__closed") = JsHeap.bool true then
+                JsHeap.undefined()
+            else
+                queueDelivery (JsHeap.get thisArg (JsHeap.nameLiteral "peerPort")) data
+
+        and createPort () =
+            JsObjectDef.defineDefault<MessagePortBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "onmessage") (JsHeap.null_())
+                JsObjectDef.data (JsHeap.nameLiteral "__closed") (JsHeap.bool false)
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "close") (JsHeap.nameLiteral "MessagePort.close") portClose
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "postMessage") (JsHeap.nameLiteral "MessagePort.postMessage") portPostMessage
+            ]
+            |> JsObjectDef.value
+
+        and messageChannelCtor (thisArg: JsHeap.Value) =
+            let port1 = createPort()
+            let port2 = createPort()
+            JsHeap.defineOwnData port1 (JsHeap.nameLiteral "peerPort") port2 |> ignore
+            JsHeap.defineOwnData port2 (JsHeap.nameLiteral "peerPort") port1 |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "port1") port1 |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "port2") port2 |> ignore
+            thisArg
+
+        ensureGlobalAliases() |> ignore
+        messageQueue() |> ignore
+
+        let channelClass =
+            JsClass.defineNamedClass<MessageChannelBrand, _>
+                (JsHeap.nameLiteral "MessageChannel")
+                (JsHeap.nameLiteral "MessageChannel")
+                messageChannelCtor
+                (objectPrototypeValue())
+
+        publish (JsHeap.nameLiteral "MessageChannel") (JsClass.classConstructor channelClass)
+    @>

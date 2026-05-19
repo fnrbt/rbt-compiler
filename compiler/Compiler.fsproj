@@ -65,6 +65,7 @@
     <Compile Include="QuoteLang\BrowserNetworkRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTimerRuntime.fs" />
     <Compile Include="QuoteLang\BrowserPromiseRuntime.fs" />
+    <Compile Include="QuoteLang\BrowserMessageRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTestRuntime.fs" />
     <Compile Include="QuoteLang\JsonExperiment.fs" />
     <Compile Include="NamedFunctions.fs" />
