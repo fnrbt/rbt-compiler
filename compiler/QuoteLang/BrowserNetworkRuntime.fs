@@ -1167,8 +1167,41 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
                 let code = JsHeap.stringCharCodeAt text i
                 if writerKind = 0L then HostWebSocket.writeUrlCodeUnit socket code |> ignore
                 elif writerKind = 1L then HostWebSocket.writeProtocolCodeUnit socket code |> ignore
-                else HostWebSocket.writeSendCodeUnit socket code |> ignore
                 i <- i + 1L
+            JsHeap.undefined()
+
+        and buildTextChain (textValue: JsHeap.Value) =
+            let builder = HostBuffer.beginBuilder()
+            let text = textOrEmpty textValue
+            let len = JsHeap.stringLength text
+            let mutable i = 0L
+            let mutable ok = 1L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt text i)
+                i <- i + 1L
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
+            else
+                HostBuffer.commitBuilder builder
+
+        and buildByteChain (data: JsHeap.Value) (len: int64) =
+            let builder = HostBuffer.beginBuilder()
+            let mutable i = 0L
+            let mutable ok = 1L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderByte builder (JsHeap.intValue (JsHeap.getByValue data (JsHeap.int i)))
+                i <- i + 1L
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
+            else
+                HostBuffer.commitBuilder builder
+
+        and sendWsChain (socket: HostWebSocket.SocketId) (opcode: int64) (chain: HostBuffer.Chain) =
+            if HostBuffer.id chain > 0L then
+                if HostWebSocket.sendChain socket opcode chain = 0L then
+                    HostBuffer.release chain |> ignore
             JsHeap.undefined()
 
         and nextWsId () =
@@ -1285,16 +1318,10 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
                 let byteLength = JsHeap.get data (JsHeap.nameLiteral "byteLength")
                 let binary = usable data && JsHeap.kind data <> JsHeap.ValueKind.string && JsHeap.kind byteLength = JsHeap.ValueKind.number
                 let opcode = if binary then 2L else 1L
-                if HostWebSocket.beginSend socket opcode <> 0L then
-                    if binary then
-                        let len = JsHeap.intValue byteLength
-                        let mutable i = 0L
-                        while i < len do
-                            HostWebSocket.writeSendByte socket (JsHeap.intValue (JsHeap.getByValue data (JsHeap.int i))) |> ignore
-                            i <- i + 1L
-                    else
-                        writeWsText 2L socket (textOrEmpty data) |> ignore
-                    HostWebSocket.commitSend socket |> ignore
+                let chain =
+                    if binary then buildByteChain data (JsHeap.intValue byteLength)
+                    else buildTextChain data
+                sendWsChain socket opcode chain |> ignore
             JsHeap.undefined()
 
         and wsClose (arrowThis: JsHeap.Value) (codeValue: JsHeap.Value) =

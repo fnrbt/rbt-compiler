@@ -8,6 +8,9 @@ module Js.QuoteLang.HostBuffer
 [<Struct>]
 type Chain = private Chain of int64
 
+[<Struct>]
+type Builder = private Builder of int64
+
 let none () : Chain = failwith "QuoteLang marker"
 let ofInt (_id: int64) : Chain = failwith "QuoteLang marker"
 let id (_chain: Chain) : int64 = failwith "QuoteLang marker"
@@ -15,3 +18,9 @@ let length (_chain: Chain) : int64 = failwith "QuoteLang marker"
 let byteAt (_chain: Chain) (_offset: int64) : int64 = failwith "QuoteLang marker"
 let retain (_chain: Chain) : int64 = failwith "QuoteLang marker"
 let release (_chain: Chain) : int64 = failwith "QuoteLang marker"
+
+let beginBuilder () : Builder = failwith "QuoteLang marker"
+let writeBuilderCodeUnit (_builder: Builder) (_codeUnit: int64) : int64 = failwith "QuoteLang marker"
+let writeBuilderByte (_builder: Builder) (_value: int64) : int64 = failwith "QuoteLang marker"
+let commitBuilder (_builder: Builder) : Chain = failwith "QuoteLang marker"
+let abortBuilder (_builder: Builder) : int64 = failwith "QuoteLang marker"

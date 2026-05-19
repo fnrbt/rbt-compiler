@@ -16,10 +16,7 @@ let writeUrlCodeUnit (_socket: SocketId) (_codeUnit: int64) : int64 = failwith "
 let writeProtocolCodeUnit (_socket: SocketId) (_codeUnit: int64) : int64 = failwith "QuoteLang marker"
 let connect (_socket: SocketId) : int64 = failwith "QuoteLang marker"
 
-let beginSend (_socket: SocketId) (_opcode: int64) : int64 = failwith "QuoteLang marker"
-let writeSendCodeUnit (_socket: SocketId) (_codeUnit: int64) : int64 = failwith "QuoteLang marker"
-let writeSendByte (_socket: SocketId) (_value: int64) : int64 = failwith "QuoteLang marker"
-let commitSend (_socket: SocketId) : int64 = failwith "QuoteLang marker"
+let sendChain (_socket: SocketId) (_opcode: int64) (_chain: Js.QuoteLang.HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 let close (_socket: SocketId) (_code: int64) : int64 = failwith "QuoteLang marker"
 
 let dispatchHandler () : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"

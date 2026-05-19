@@ -1983,6 +1983,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (chainImp, _, env') = compileExpr env chainExpr
         (HL.Builtin("browser_buffer_release", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
 
+    | Call(None, mi, []) when isModuleCall "HostBuffer" mi && mi.Name = "beginBuilder" ->
+        (HL.Builtin("browser_buffer_builder_begin", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [builderExpr; codeUnitExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "writeBuilderCodeUnit" ->
+        let (builderImp, _, env') = compileExpr env builderExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_buffer_builder_code_unit", [mkSmiExpr builderImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [builderExpr; valueExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "writeBuilderByte" ->
+        let (builderImp, _, env') = compileExpr env builderExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        (HL.Builtin("browser_buffer_builder_byte", [mkSmiExpr builderImp; mkSmiExpr valueImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [builderExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "commitBuilder" ->
+        let (builderImp, _, env') = compileExpr env builderExpr
+        (HL.Builtin("browser_buffer_builder_commit", [mkSmiExpr builderImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [builderExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "abortBuilder" ->
+        let (builderImp, _, env') = compileExpr env builderExpr
+        (HL.Builtin("browser_buffer_builder_abort", [mkSmiExpr builderImp]) |> decodeSmiExpr, TInt64, env')
+
     // ========================================================================
     // HostFetch module: abstract HTTP message emission handles
     // ========================================================================
@@ -2061,24 +2082,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (socketImp, _, env') = compileExpr env socketExpr
         (HL.Builtin("browser_ws_connect", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
 
-    | Call(None, mi, [socketExpr; opcodeExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "beginSend" ->
+    | Call(None, mi, [socketExpr; opcodeExpr; chainExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "sendChain" ->
         let (socketImp, _, env') = compileExpr env socketExpr
         let (opcodeImp, _, env'') = compileExpr env' opcodeExpr
-        (HL.Builtin("browser_ws_send_begin", [mkSmiExpr socketImp; mkSmiExpr opcodeImp]) |> decodeSmiExpr, TInt64, env'')
-
-    | Call(None, mi, [socketExpr; codeUnitExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeSendCodeUnit" ->
-        let (socketImp, _, env') = compileExpr env socketExpr
-        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
-        (HL.Builtin("browser_ws_send_code_unit", [mkSmiExpr socketImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
-
-    | Call(None, mi, [socketExpr; valueExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeSendByte" ->
-        let (socketImp, _, env') = compileExpr env socketExpr
-        let (valueImp, _, env'') = compileExpr env' valueExpr
-        (HL.Builtin("browser_ws_send_byte", [mkSmiExpr socketImp; mkSmiExpr valueImp]) |> decodeSmiExpr, TInt64, env'')
-
-    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "commitSend" ->
-        let (socketImp, _, env') = compileExpr env socketExpr
-        (HL.Builtin("browser_ws_send_commit", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
+        let (chainImp, _, env''') = compileExpr env'' chainExpr
+        (HL.Builtin("browser_ws_send_chain", [mkSmiExpr socketImp; mkSmiExpr opcodeImp; mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env''')
 
     | Call(None, mi, [socketExpr; codeExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "close" ->
         let (socketImp, _, env') = compileExpr env socketExpr
