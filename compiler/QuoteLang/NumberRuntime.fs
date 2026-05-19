@@ -1,0 +1,333 @@
+/// GC-mode QuoteLang Number/global numeric surface.
+///
+/// Numeric conversion, parsing, and formatting stay inside JIT code. Managed
+/// bootstrap may still create the initial prototype scaffold during the
+/// transition, but the JS-visible Number methods and parse globals are replaced
+/// here with ordinary heap functions.
+module Js.QuoteLang.NumberRuntime
+
+open Microsoft.FSharp.Quotations
+module Float = Js.QuoteLang.Float
+module JsHeap = Js.QuoteLang.JsHeap
+module JsObjectDef = Js.QuoteLang.JsObjectDef
+
+type NumberConstructorBrand = NumberConstructorBrand
+type NumberPrototypeBrand = NumberPrototypeBrand
+type GlobalNumericBrand = GlobalNumericBrand
+
+let numberGlobalsQuotation : Expr<JsHeap.Value> =
+    <@
+        let rec isUndefinedOrNull (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
+
+        and isUndefined (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.undefined
+
+        and isNaNBits (bits: int64) =
+            let expMask = 9218868437227405312L
+            let mantissaMask = 4503599627370495L
+            (bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L
+
+        and isFiniteBits (bits: int64) =
+            let expMask = 9218868437227405312L
+            (bits &&& expMask) <> expMask
+
+        and isIntegerBits (bits: int64) =
+            if not (isFiniteBits bits) then
+                false
+            else
+                let asInt = Float.toInt bits
+                Float.cmp bits (Float.fromInt asInt) = 0L
+
+        and isSafeIntegerBits (bits: int64) =
+            if not (isIntegerBits bits) then
+                false
+            else
+                let asInt = Float.toInt bits
+                let absInt = if asInt < 0L then -asInt else asInt
+                absInt <= 9007199254740991L
+
+        and numberConstructor (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if isUndefined value then
+                JsHeap.int 0L
+            else
+                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+
+        and numberIsNaN (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.number then
+                JsHeap.bool (isNaNBits (JsHeap.float64Bits value))
+            else
+                JsHeap.bool false
+
+        and numberIsFinite (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.number then
+                JsHeap.bool (isFiniteBits (JsHeap.float64Bits value))
+            else
+                JsHeap.bool false
+
+        and numberIsInteger (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.number then
+                JsHeap.bool (isIntegerBits (JsHeap.float64Bits value))
+            else
+                JsHeap.bool false
+
+        and numberIsSafeInteger (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.number then
+                JsHeap.bool (isSafeIntegerBits (JsHeap.float64Bits value))
+            else
+                JsHeap.bool false
+
+        and numberToString (thisArg: JsHeap.Value) (radix: JsHeap.Value) =
+            if isUndefined radix then
+                JsHeap.toString thisArg
+            else
+                let r = Float.toInt (JsHeap.float64Bits radix)
+                if r < 2L || r > 36L || r = 10L then
+                    JsHeap.toString thisArg
+                else
+                    JsHeap.numberToStringRadix thisArg (JsHeap.int r)
+
+        and numberToLocaleString (thisArg: JsHeap.Value) =
+            JsHeap.toString thisArg
+
+        and numberToFixed (thisArg: JsHeap.Value) (digits: JsHeap.Value) =
+            let rawDigits =
+                if isUndefined digits then
+                    0L
+                else
+                    Float.toInt (JsHeap.float64Bits digits)
+            let clamped =
+                if rawDigits < 0L then 0L
+                elif rawDigits > 20L then 20L
+                else rawDigits
+            JsHeap.numberToFixed thisArg (JsHeap.int clamped)
+
+        and numberValueOf (thisArg: JsHeap.Value) =
+            if JsHeap.kind thisArg = JsHeap.ValueKind.number then
+                thisArg
+            else
+                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
+
+        and isWhitespace (code: int64) =
+            code = 32L || code = 9L || code = 10L || code = 13L || code = 12L || code = 11L
+
+        and digitValue (code: int64) =
+            if code >= 48L && code <= 57L then code - 48L else -1L
+
+        and hasInfinityAt (text: JsHeap.Value) (len: int64) (pos: int64) =
+            pos + 7L < len
+            && JsHeap.stringCharCodeAt text pos = 73L
+            && JsHeap.stringCharCodeAt text (pos + 1L) = 110L
+            && JsHeap.stringCharCodeAt text (pos + 2L) = 102L
+            && JsHeap.stringCharCodeAt text (pos + 3L) = 105L
+            && JsHeap.stringCharCodeAt text (pos + 4L) = 110L
+            && JsHeap.stringCharCodeAt text (pos + 5L) = 105L
+            && JsHeap.stringCharCodeAt text (pos + 6L) = 116L
+            && JsHeap.stringCharCodeAt text (pos + 7L) = 121L
+
+        and parseFloatValue (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let text = JsHeap.toString value
+            let len = JsHeap.stringLength text
+            let mutable i = 0L
+            while i < len && isWhitespace (JsHeap.stringCharCodeAt text i) do
+                i <- i + 1L
+
+            let mutable sign = 1L
+            if i < len then
+                let c = JsHeap.stringCharCodeAt text i
+                if c = 45L then
+                    sign <- -1L
+                    i <- i + 1L
+                elif c = 43L then
+                    i <- i + 1L
+
+            if hasInfinityAt text len i then
+                if sign < 0L then
+                    JsHeap.numberFromFloat64Bits -4503599627370496L
+                else
+                    JsHeap.numberFromFloat64Bits 9218868437227405312L
+            else
+                let mutable intPart = 0L
+                let mutable valid = false
+                while i < len do
+                    let d = digitValue (JsHeap.stringCharCodeAt text i)
+                    if d >= 0L then
+                        intPart <- intPart * 10L + d
+                        valid <- true
+                        i <- i + 1L
+                    else
+                        i <- i + len + 1L
+                if i > len then
+                    i <- i - len - 1L
+
+                let mutable fracPart = 0L
+                let mutable fracDiv = 1L
+                if i < len && JsHeap.stringCharCodeAt text i = 46L then
+                    i <- i + 1L
+                    while i < len do
+                        let d = digitValue (JsHeap.stringCharCodeAt text i)
+                        if d >= 0L then
+                            fracPart <- fracPart * 10L + d
+                            fracDiv <- fracDiv * 10L
+                            valid <- true
+                            i <- i + 1L
+                        else
+                            i <- i + len + 1L
+                    if i > len then
+                        i <- i - len - 1L
+
+                if not valid then
+                    JsHeap.numberFromFloat64Bits 9221120237041090560L
+                else
+                    let mutable result = Float.fromInt intPart
+                    if fracDiv > 1L then
+                        result <- Float.add result (Float.div (Float.fromInt fracPart) (Float.fromInt fracDiv))
+
+                    if i < len then
+                        let marker = JsHeap.stringCharCodeAt text i
+                        if marker = 101L || marker = 69L then
+                            let expStart = i
+                            let mutable j = i + 1L
+                            let mutable expSign = 1L
+                            if j < len then
+                                let sc = JsHeap.stringCharCodeAt text j
+                                if sc = 45L then
+                                    expSign <- -1L
+                                    j <- j + 1L
+                                elif sc = 43L then
+                                    j <- j + 1L
+                            let mutable expValid = false
+                            let mutable expValue = 0L
+                            while j < len do
+                                let d = digitValue (JsHeap.stringCharCodeAt text j)
+                                if d >= 0L then
+                                    expValue <- expValue * 10L + d
+                                    expValid <- true
+                                    j <- j + 1L
+                                else
+                                    j <- len
+                            if expValid then
+                                i <- j
+                                let ten = Float.fromInt 10L
+                                let mutable n = expValue
+                                while n > 0L do
+                                    if expSign > 0L then
+                                        result <- Float.mul result ten
+                                    else
+                                        result <- Float.div result ten
+                                    n <- n - 1L
+                            else
+                                i <- expStart
+
+                    if sign < 0L then
+                        result <- Float.sub (Float.fromInt 0L) result
+                    JsHeap.numberFromFloat64Bits result
+
+        and parseIntValue (_thisArg: JsHeap.Value) (value: JsHeap.Value) (radix: JsHeap.Value) =
+            let text = JsHeap.toString value
+            if isUndefined radix then
+                JsHeap.parseIntValue text
+            else
+                let r = Float.toInt (JsHeap.float64Bits radix)
+                if r = 0L then
+                    JsHeap.parseIntValue text
+                else
+                    JsHeap.parseIntRadixValue text (JsHeap.int r)
+
+        and globalIsNaN (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.bool (isNaNBits (JsHeap.float64Bits value))
+
+        and globalIsFinite (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.bool (isFiniteBits (JsHeap.float64Bits value))
+
+        and publishValue (globalObj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
+            JsHeap.defineOwnData globalObj name value |> ignore
+            JsHeap.setGlobal name value |> ignore
+            value
+
+        let globalObj = JsHeap.globalThis()
+        let oldNumberCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Number")
+        let numberProto = JsHeap.get oldNumberCtor (JsHeap.nameLiteral "prototype")
+
+        let parseFloatFn = JsHeap.functionValue parseFloatValue (JsHeap.nameLiteral "parseFloat")
+        let parseIntFn = JsHeap.functionValue parseIntValue (JsHeap.nameLiteral "parseInt")
+        let globalIsNaNFn = JsHeap.functionValue globalIsNaN (JsHeap.nameLiteral "isNaN")
+        let globalIsFiniteFn = JsHeap.functionValue globalIsFinite (JsHeap.nameLiteral "isFinite")
+
+        publishValue globalObj (JsHeap.nameLiteral "parseFloat") parseFloatFn |> ignore
+        publishValue globalObj (JsHeap.nameLiteral "parseInt") parseIntFn |> ignore
+        publishValue globalObj (JsHeap.nameLiteral "isNaN") globalIsNaNFn |> ignore
+        publishValue globalObj (JsHeap.nameLiteral "isFinite") globalIsFiniteFn |> ignore
+
+        let numberCtor = JsHeap.functionValue numberConstructor (JsHeap.nameLiteral "Number")
+        if not (isUndefinedOrNull numberProto) then
+            JsObjectDef.ofValue<NumberConstructorBrand> numberCtor
+            |> JsObjectDef.defineProperty
+                (JsHeap.nameLiteral "prototype")
+                numberProto
+                false
+                false
+                false
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "NaN") (JsHeap.numberFromFloat64Bits 9221120237041090560L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "POSITIVE_INFINITY") (JsHeap.numberFromFloat64Bits 9218868437227405312L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "NEGATIVE_INFINITY") (JsHeap.numberFromFloat64Bits -4503599627370496L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "MAX_VALUE") (JsHeap.numberFromFloat64Bits 9218868437227405311L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "MIN_VALUE") (JsHeap.numberFromFloat64Bits 1L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "MAX_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits 4845873199050653695L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "MIN_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits -4377498837804122113L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "EPSILON") (JsHeap.numberFromFloat64Bits 4372995238176751616L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "parseFloat") parseFloatFn
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "parseInt") parseIntFn
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "isNaN")
+                (JsHeap.nameLiteral "Number.isNaN")
+                numberIsNaN
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "isFinite")
+                (JsHeap.nameLiteral "Number.isFinite")
+                numberIsFinite
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "isInteger")
+                (JsHeap.nameLiteral "Number.isInteger")
+                numberIsInteger
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "isSafeInteger")
+                (JsHeap.nameLiteral "Number.isSafeInteger")
+                numberIsSafeInteger
+            |> JsObjectDef.value
+            |> ignore
+
+            JsObjectDef.ofValue<NumberPrototypeBrand> numberProto
+            |> JsObjectDef.defineProperty
+                (JsHeap.nameLiteral "constructor")
+                numberCtor
+                true
+                false
+                true
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "toString")
+                (JsHeap.nameLiteral "Number.prototype.toString")
+                numberToString
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "toLocaleString")
+                (JsHeap.nameLiteral "Number.prototype.toLocaleString")
+                numberToLocaleString
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "toFixed")
+                (JsHeap.nameLiteral "Number.prototype.toFixed")
+                numberToFixed
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "valueOf")
+                (JsHeap.nameLiteral "Number.prototype.valueOf")
+                numberValueOf
+            |> JsObjectDef.value
+            |> ignore
+
+            publishValue globalObj (JsHeap.nameLiteral "Number") numberCtor |> ignore
+
+        publishValue globalObj (JsHeap.nameLiteral "NaN") (JsHeap.numberFromFloat64Bits 9221120237041090560L) |> ignore
+        publishValue globalObj (JsHeap.nameLiteral "Infinity") (JsHeap.numberFromFloat64Bits 9218868437227405312L) |> ignore
+
+        JsHeap.undefined()
+    @>

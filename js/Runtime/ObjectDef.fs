@@ -1886,6 +1886,14 @@ let installRegExpRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-regexp-install" func |> ignore
 
+let installNumberRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.NumberRuntime.numberGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-number-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1916,6 +1924,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installStringRuntimeGlobals jit
     installCollectionRuntimeGlobals jit
     installForOfRuntimeGlobals jit
+    installNumberRuntimeGlobals jit
     installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
@@ -2149,19 +2158,6 @@ let private valueBitsToNumber (bits: int64) =
             | _ -> nan
     else nan
 
-let private parseFloatPrefix (text: string) =
-    let m =
-        Regex.Match(
-            text,
-            @"^[\s]*[+-]?(?:(?:\d+\.\d*)|(?:\.\d+)|(?:\d+))(?:[eE][+-]?\d+)?",
-            RegexOptions.CultureInvariant)
-    if m.Success then
-        match Double.TryParse(m.Value, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
-        | true, n -> n
-        | _ -> nan
-    else
-        nan
-
 let private dateTimestampBitsOrNaN (thisBits: int64) =
     Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DateTimestamp
     |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
@@ -2169,14 +2165,6 @@ let private dateTimestampBitsOrNaN (thisBits: int64) =
 
 let private dateTimestampMillisOrNaN (thisBits: int64) =
     valueBitsToNumber (dateTimestampBitsOrNaN thisBits)
-
-let private numberPrimitiveBits (bits: int64) =
-    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-    let value = JsValue.FromBits(int32 bits)
-    if value.IsNumber then
-        bits
-    else
-        Compile.domFloat System.Double.NaN
 
 let private isObjectLikeValueBits (bits: int64) =
     let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
@@ -3692,10 +3680,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "strPadEndNative" (defineBuiltinFunctionValue3 jit "method_str_padEnd")
     let enqueueMicrotaskDirect callbackBits =
         enqueueMicrotaskViaBuiltin jit callbackBits
-    let parseIntNativeFn = defineBuiltinFunctionValue1 jit "parseInt"
-    let parseIntRadixNativeFn = defineBuiltinFunctionValue2 jit "parseInt_radix"
-    let numberIsNaNNativeFn = defineBuiltinFunctionValue1 jit "number_isNaN"
-    let numberIsFiniteNativeFn = defineBuiltinFunctionValue1 jit "number_isFinite"
     publishGlobal "proxyCreateNative" (defineBuiltinFunctionValue5 jit "proxy_create")
     publishGlobal "proxySetDeleteTrapNative" (defineBuiltinFunctionValue2 jit "proxy_set_delete_trap")
     let dynamicImportNativeFn = defineBuiltinFunctionValue1 jit "dynamic_import"
@@ -4642,50 +4626,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     ignore (defineBuiltinFunctionProperty1 jit reflectObj "preventExtensions" PropertyFlags.method_ "reflect_prevent_extensions")
     publishGlobal "Reflect" reflectObj
 
-    let parseFloatFn =
-        defineMethodValue jit "parseFloat" (fun _ args ->
-            if args.Length = 0 then
-                Compile.domFloat nan
-            else
-                let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]
-                let value = JsValue.FromBits(int32 bits)
-                if value.IsNumber || value.IsSmi || value.IsInt32 then
-                    Compile.domFloat (valueBitsToNumber bits)
-                else
-                    let text = Js.Runtime.LegacyManagedRuntime.valueToString value
-                    Compile.domFloat (parseFloatPrefix text))
-    publishGlobal "parseFloat" parseFloatFn
-    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe numberCtor "parseFloat" parseFloatFn
-
-    let parseIntFn =
-        defineMethodValue jit "parseInt" (fun _ args ->
-            let sBits = if args.Length > 0 then args[0] else int64 jsUndefined
-            let radixBits = if args.Length > 1 then args[1] else int64 jsUndefined
-            if radixBits = int64 jsUndefined then
-                invokeMethod jit parseIntNativeFn (int64 jsUndefined) [| sBits |]
-            else
-                invokeMethod jit parseIntRadixNativeFn (int64 jsUndefined) [| sBits; radixBits |])
-    publishGlobal "parseInt" parseIntFn
-    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe numberCtor "parseInt" parseIntFn
-    let isNaNFn =
-        defineMethodValue jit "isNaN" (fun _ args ->
-            let xBits = if args.Length > 0 then args[0] else int64 jsUndefined
-            if xBits = int64 jsUndefined then
-                int64 jsTrue
-            else
-                let xVal = JsValue.FromBits(int32 xBits)
-                let targetBits =
-                    if xVal.IsNumber || xVal.IsInt32 || xVal.IsSmi then xBits
-                    else
-                        let numberCtor = LegacyManagedRuntime.getGlobalProperty "Number"
-                        invokeMethod jit numberCtor (int64 jsUndefined) [| xBits |]
-                invokeMethod jit numberIsNaNNativeFn (int64 jsUndefined) [| targetBits |])
-    publishGlobal "isNaN" isNaNFn
-    let isFiniteFn =
-        defineMethodValue jit "isFinite" (fun _ args ->
-            let xBits = if args.Length > 0 then args[0] else int64 jsUndefined
-            invokeMethod jit numberIsFiniteNativeFn (int64 jsUndefined) [| xBits |])
-    publishGlobal "isFinite" isFiniteFn
     let queueMicrotaskFn = microtaskEnqueueFn
     publishGlobal "queueMicrotask" queueMicrotaskFn
 
@@ -5117,43 +5057,6 @@ let registerCorePrototypeOverrides () =
         definePrototype StringPrototype <|
             fun p ->
                 p.NativeBuiltinMethod1("normalize", "unicode_normalize")
-
-        definePrototype NumberPrototype <|
-            fun p ->
-                p.MethodV("toString", fun this args ->
-                    let nBits = numberPrimitiveBits this.Bits
-                    let radix = args.Value(0)
-                    let numberText () =
-                        Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 nBits))
-                    if radix.IsUndefined then
-                        JsVal.FromBits(stringValue (numberText()))
-                    else
-                        let radixInt = radix.AsInt()
-                        if radixInt < 2 || radixInt > 36 then
-                            raise (System.Exception("RangeError: radix must be between 2 and 36"))
-                        elif radixInt = 10 then
-                            JsVal.FromBits(stringValue (numberText()))
-                        else
-                            let n = valueBitsToNumber nBits
-                            if Double.IsNaN n || Double.IsInfinity n || Math.Truncate n <> n then
-                                JsVal.FromBits(stringValue (numberText()))
-                            else
-                                JsVal.FromBits(stringValue (Convert.ToString(int64 n, radixInt))))
-                p.MethodV("toLocaleString", fun this _ ->
-                    let nBits = numberPrimitiveBits this.Bits
-                    JsVal.FromBits(stringValue (Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 nBits)))))
-                p.MethodV("toFixed", fun this args ->
-                    let n = valueBitsToNumber this.Bits
-                    let digits =
-                        if args.Length > 0 then
-                            let raw = args.Value(0).AsInt()
-                            if raw < 0 then 0 elif raw > 20 then 20 else raw
-                        else
-                            0
-                    let text = n.ToString("F" + string digits, System.Globalization.CultureInfo.InvariantCulture)
-                    JsVal.FromBits(stringValue text))
-                p.MethodV("valueOf", fun this _ ->
-                    JsVal.FromBits(numberPrimitiveBits this.Bits))
 
         definePrototype BooleanPrototype <|
             fun _p ->

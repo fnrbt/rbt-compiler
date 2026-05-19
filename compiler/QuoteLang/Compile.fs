@@ -322,13 +322,7 @@ let private jsHeapAbsExpr (value: HL.Expr) =
     HL.Op(IAdd W64, [zext32To64 value; HL.Builtin("HeapBase", [])])
 
 let private jsNumberFromFloat64BitsExpr (bits: HL.Expr) =
-    let numberId = freshIdent "__js_number_alloc"
-    let numberRef = HL.Var numberId
-    let storeHeader = HL.Store(W32, numberRef, intLit 0x4200L)
-    let storeBits = HL.Store(W64, HL.Op(IAdd W64, [numberRef; intLit 4L]), bits)
-    let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [numberRef; intLit 16L])])
-    let offset = HL.Op(ISub W64, [numberRef; HL.Builtin("HeapBase", [])])
-    HL.Let([numberId], HL.Builtin("AllocPtr", []), HL.Seq(storeHeader, HL.Seq(storeBits, HL.Seq(bump, offset))))
+    HL.Builtin("num_from_f64_bits", [bits])
 
 let private jsNumberFloat64BitsExpr (value: HL.Expr) =
     let numberId = freshIdent "__js_number_value"
@@ -1653,6 +1647,25 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [codeUnitExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringFromCodeUnit" ->
         let (codeUnitImp, _, env') = compileExpr env codeUnitExpr
         (stringFromCodeUnitExpr codeUnitImp, TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "parseIntValue" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("parseInt", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr; radixExpr]) when isModuleCall "JsHeap" mi && mi.Name = "parseIntRadixValue" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        let (radixImp, _, env'') = compileExpr env' radixExpr
+        (HL.Builtin("parseInt_radix", [valueImp; radixImp]), TInt64, env'')
+
+    | Call(None, mi, [valueExpr; digitsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberToFixed" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        let (digitsImp, _, env'') = compileExpr env' digitsExpr
+        (HL.Builtin("num_toFixed", [valueImp; digitsImp]), TInt64, env'')
+
+    | Call(None, mi, [valueExpr; radixExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberToStringRadix" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        let (radixImp, _, env'') = compileExpr env' radixExpr
+        (HL.Builtin("num_toString_radix", [valueImp; radixImp]), TInt64, env'')
 
     | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
         match functionExpr, tryNameLiteralExpr nameExpr with
