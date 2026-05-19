@@ -3274,6 +3274,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let objectEntriesFn = defineObjectEntriesFunctionValue jit
     let objectGetOwnPropertyDescriptorFn =
         int64 (BridgeClass.createFunction (Compile.compileJsObjectGetOwnPropertyDescriptorMethodAdapter jit))
+    let arrayOfFn =
+        int64 (BridgeClass.createFunction (Compile.compileJsArrayOfAdapter jit))
     let objectClass =
         Js.Runtime.JsEntityDef.classDefWithHidden
             "Object"
@@ -3364,7 +3366,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             [
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isArray" "js_array_is_array_static"
                 Js.Runtime.JsEntityDef.methodBuiltin3 "from" "js_array_from_static"
-                Js.Runtime.JsEntityDef.methodManagedService "of" (fun _thisBits args -> arrayValue args)
+                Js.Runtime.JsEntityDef.valueMember
+                    (Js.Runtime.JsEntityDef.StringKey "of")
+                    arrayOfFn
+                    Js.Runtime.JsEntityDef.PropertyAttrs.method_
             ]
     let arrayCtor, arrayProto = realizeClassDef jit arrayClass
     publishContext ContextOffsets.ArrayProtoAddr arrayProto
