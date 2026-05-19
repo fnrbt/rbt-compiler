@@ -7604,6 +7604,26 @@ let createJsObjectConstructorBuiltin () : Builtin =
     @>
     defineBuiltin "js_object_constructor" quot.Raw
 
+let createJsStringConstructorBuiltin (toStringAddr: int64) : Builtin =
+    let quot = <@
+        fun (value: int64) ->
+            if value = int64 jsUndefined then
+                int64 (Str.literal "")
+            else
+                callIndirect1 toStringAddr value
+    @>
+    defineBuiltin "js_string_constructor" quot.Raw
+
+let createJsBooleanConstructorBuiltin (jsNotAddr: int64) : Builtin =
+    let quot = <@
+        fun (value: int64) ->
+            if callIndirect1 jsNotAddr value = int64 jsTrue then
+                int64 jsFalse
+            else
+                int64 jsTrue
+    @>
+    defineBuiltin "js_boolean_constructor" quot.Raw
+
 let createJsObjectCreateBuiltin () : Builtin =
     let quot = <@
         fun (_this: int64) (proto: int64) (props: int64) ->

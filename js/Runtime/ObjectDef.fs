@@ -3443,11 +3443,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let stringClass =
         Js.Runtime.JsEntityDef.classDef
             "String"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("String", (fun _thisBits args ->
-                if args.Length = 0 || args[0] = int64 jsUndefined then
-                    stringValue ""
-                else
-                    stringValue (Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0])))))))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_string_constructor", Some 1))
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "String.prototype") (fun () -> objectProto) (Some 40) [])
             [
@@ -3502,16 +3498,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let booleanClass =
         Js.Runtime.JsEntityDef.classDef
             "Boolean"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("Boolean", (fun _thisBits args ->
-                if args.Length = 0 then int64 jsFalse
-                else
-                    let value = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]
-                    if value = int64 jsUndefined || value = int64 jsNull || value = int64 jsFalse then
-                        int64 jsFalse
-                    else
-                        let v = JsValue.FromBits(int32 value)
-                        if (v.IsSmi && v.ToSmi() = 0) || (v.IsInt32 && v.ToInt32() = 0) then int64 jsFalse
-                        else int64 jsTrue)))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_boolean_constructor", Some 1))
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "Boolean.prototype") (fun () -> objectProto) (Some 8) [])
             []

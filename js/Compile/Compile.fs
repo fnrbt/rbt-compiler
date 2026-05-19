@@ -12399,6 +12399,10 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsObjectConstructorBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsValueKindBuiltin()) 1 |> ignore
+    let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
+    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr) 1 |> ignore
+    let jsNotAddr = Js.Runtime.BuiltinRegistry.getAddress "js_not"
+    compileSingleBuiltin jit (createJsBooleanConstructorBuiltin jsNotAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsStringLengthValueBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsStringCharCodeAtBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayLengthValueBuiltin()) 1 |> ignore
