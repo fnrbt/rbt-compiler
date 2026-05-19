@@ -248,6 +248,10 @@ type RuntimeContext =
     val mutable FetchResponseFactory: int64       // [616:8] bridge-private function value for fetch response construction
     val mutable FetchCompleteHandler: int64       // [624:8] bridge-private function value for fetch/XHR completion dispatch
     val mutable WsDispatchHandler: int64          // [632:8] bridge-private function value for WebSocket event dispatch
+    val mutable RuntimeScratchRoot0: int64        // [640:8] transient JIT runtime root
+    val mutable RuntimeScratchRoot1: int64        // [648:8] transient JIT runtime root
+    val mutable RuntimeScratchRoot2: int64        // [656:8] transient JIT runtime root
+    val mutable RuntimeScratchRoot3: int64        // [664:8] transient JIT runtime root
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -349,6 +353,10 @@ module ContextOffsets =
     let FetchResponseFactory = 616L
     let FetchCompleteHandler = 624L
     let WsDispatchHandler = 632L
+    let RuntimeScratchRoot0 = 640L
+    let RuntimeScratchRoot1 = 648L
+    let RuntimeScratchRoot2 = 656L
+    let RuntimeScratchRoot3 = 664L
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0
@@ -364,7 +372,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 640
+let ContextSize = 672
 
 [<Literal>]
 let NativeDynamicPropBucketCapacity = 1 <<< 22
