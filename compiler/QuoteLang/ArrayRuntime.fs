@@ -194,6 +194,36 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             result
 
+        and arrayKeys (thisArg: JsHeap.Value) =
+            let len = lengthOf thisArg
+            let result = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (JsHeap.int i) |> ignore
+                i <- i + 1L
+            result
+
+        and arrayValues (thisArg: JsHeap.Value) =
+            let len = lengthOf thisArg
+            let result = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (itemAt thisArg i) |> ignore
+                i <- i + 1L
+            result
+
+        and arrayEntries (thisArg: JsHeap.Value) =
+            let len = lengthOf thisArg
+            let result = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.newArray 2L
+                setItem pair 0L (JsHeap.int i)
+                setItem pair 1L (itemAt thisArg i)
+                JsHeap.arrayPush result pair |> ignore
+                i <- i + 1L
+            result
+
         and arrayIndexOf (thisArg: JsHeap.Value) (search: JsHeap.Value) (fromIndex: JsHeap.Value) =
             let len = lengthOf thisArg
             let mutable i = clampIndex len 0L fromIndex
@@ -458,6 +488,18 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         let arrayProtoValue = JsHeap.intrinsicArrayPrototype()
         if usable arrayProtoValue then
             JsObjectDef.ofValue<ArrayPrototypeBrand> arrayProtoValue
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "keys")
+                    (JsHeap.nameLiteral "Array.prototype.keys")
+                    arrayKeys
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "values")
+                    (JsHeap.nameLiteral "Array.prototype.values")
+                    arrayValues
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "entries")
+                    (JsHeap.nameLiteral "Array.prototype.entries")
+                    arrayEntries
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "forEach")
                     (JsHeap.nameLiteral "Array.prototype.forEach")

@@ -4659,31 +4659,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             // WeakMap storage is allocated as packed arrays by this runtime.
             Js.Runtime.Builtins.obj_set_by_val arrBits (int64 (mkSmi idx)) (int64 jsUndefined) |> ignore
 
-    let arrayEntriesArray (sourceBits: int64) =
-        let mutable liveSourceBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue sourceBits
-        let len = arrayLengthBits liveSourceBits
-        let entries = ResizeArray<int64>()
-        for i = 0 to len - 1 do
-            let valueBits =
-                arrayIndexBits liveSourceBits i
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let roots =
-                Array.concat [|
-                    [| liveSourceBits; valueBits |]
-                    entries.ToArray()
-                |]
-            let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
-            try
-                let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
-                liveSourceBits <- rooted[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                entries.Clear()
-                for j = 2 to rooted.Length - 1 do
-                    entries.Add(rooted[j] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
-                entries.Add(arrayValue [| int64 (mkSmi i); rooted[1] |])
-            finally
-                Js.Runtime.Roots.popTemporaryRoots rootStart
-        arrayValue (entries.ToArray())
-
     let sameValueZeroBits (leftBits: int64) (rightBits: int64) =
         let leftBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue leftBits
         let rightBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue rightBits
@@ -4955,15 +4930,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // shared-prototype iterator transpiled helpers fall back to array-like
     // wrappers under baseline runtime-exec.
     ignore (defineArrayValueIteratorMethod arrayProto "@@1")
-    ignore (defineMethodProperty jit arrayProto "keys" PropertyFlags.method_ (fun thisBits _ ->
-        let len = arrayLengthBits thisBits
-        Array.init len (fun i -> int64 (mkSmi i)) |> arrayValue))
-    ignore (defineMethodProperty jit arrayProto "values" PropertyFlags.method_ (fun thisBits _ ->
-        let sourceBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-        let len = arrayLengthBits sourceBits
-        Array.init len (fun i -> arrayIndexBits sourceBits i) |> arrayValue))
-    ignore (defineMethodProperty jit arrayProto "entries" PropertyFlags.method_ (fun thisBits _ ->
-        arrayEntriesArray thisBits))
 
     let mapProto =
         defineObjectRaw {
