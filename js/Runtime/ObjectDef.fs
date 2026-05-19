@@ -1894,6 +1894,14 @@ let installNumberRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-number-install" func |> ignore
 
+let installMathRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.MathRuntime.mathGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-math-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1925,6 +1933,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installCollectionRuntimeGlobals jit
     installForOfRuntimeGlobals jit
     installNumberRuntimeGlobals jit
+    installMathRuntimeGlobals jit
     installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
@@ -3687,59 +3696,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let consoleSpaceFn = defineBuiltinFunctionValue0 jit "console_log_space"
     let consoleNewlineFn = defineBuiltinFunctionValue0 jit "console_log_newline"
     publishGlobal "compiledCountNative" (defineBuiltinFunctionValue0 jit "lazy_compiled_count")
-    let managedMath1 name op =
-        defineMethodValue jit ("Math." + name) (fun _thisBits args ->
-            let x =
-                args
-                |> Array.tryItem 0
-                |> Option.defaultValue (int64 jsUndefined)
-                |> valueBitsToNumber
-            Compile.domFloat (op x))
-    let managedMath2 name op =
-        defineMethodValue jit ("Math." + name) (fun _thisBits args ->
-            let x =
-                args
-                |> Array.tryItem 0
-                |> Option.defaultValue (int64 jsUndefined)
-                |> valueBitsToNumber
-            let y =
-                args
-                |> Array.tryItem 1
-                |> Option.defaultValue (int64 jsUndefined)
-                |> valueBitsToNumber
-            Compile.domFloat (op x y))
-    let mathAbsFn = managedMath1 "abs" Math.Abs
-    let mathFloorFn = managedMath1 "floor" Math.Floor
-    let mathCeilFn = managedMath1 "ceil" Math.Ceiling
-    let mathRoundFn = managedMath1 "round" Math.Round
-    let mathRandomFn =
-        defineMethodValue jit "random" (fun _thisBits _args ->
-            Compile.domFloat (Random.Shared.NextDouble()))
-    let mathPowFn = managedMath2 "pow" (fun x y -> Math.Pow(x, y))
-    let mathSqrtFn = managedMath1 "sqrt" Math.Sqrt
-    let mathLogFn = managedMath1 "log" Math.Log
-    let mathLog2Fn = managedMath1 "log2" Math.Log2
-    let mathLog10Fn = managedMath1 "log10" Math.Log10
-    let mathExpFn = managedMath1 "exp" Math.Exp
-    let mathSinFn = managedMath1 "sin" Math.Sin
-    let mathCosFn = managedMath1 "cos" Math.Cos
-    let mathTanFn = managedMath1 "tan" Math.Tan
-    let mathCbrtFn = managedMath1 "cbrt" Math.Cbrt
-    let mathAtan2Fn = managedMath2 "atan2" (fun x y -> Math.Atan2(x, y))
-    let mathHypotFn = managedMath2 "hypot" (fun x y -> Math.Sqrt(x * x + y * y))
-    let mathAsinFn = managedMath1 "asin" Math.Asin
-    let mathAcosFn = managedMath1 "acos" Math.Acos
-    let mathAtanFn = managedMath1 "atan" Math.Atan
-    let mathSinhFn = managedMath1 "sinh" Math.Sinh
-    let mathCoshFn = managedMath1 "cosh" Math.Cosh
-    let mathTanhFn = managedMath1 "tanh" Math.Tanh
-    let mathLog1pFn = managedMath1 "log1p" (fun x -> Math.Log(1.0 + x))
-    let mathExpm1Fn = managedMath1 "expm1" (fun x -> Math.Exp(x) - 1.0)
-    let mathAsinhFn = managedMath1 "asinh" Math.Asinh
-    let mathAcoshFn = managedMath1 "acosh" Math.Acosh
-    let mathAtanhFn = managedMath1 "atanh" Math.Atanh
-    let mathClz32Fn = defineBuiltinFunctionValue1 jit "math_clz32"
-    let mathImulFn = defineBuiltinFunctionValue2 jit "math_imul"
     if dbg then eprintfn "[objectdef-bootstrap] after-runtime-helper-globals"
 
     let asyncFunctionCtor = functionCtor
@@ -4840,82 +4796,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             ]
         }
     publishGlobal "referenceErrorObj" referenceErrorObj
-
-    let mathObj =
-        defineObjectRaw {
-            DebugName = Some "Math"
-            Prototype = Some objectProto
-            SlotCapacity = Some 64
-            Properties = []
-        }
-    defineProperty mathObj { Name = "PI"; Value = legacyManagedNumberConstant Math.PI; Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "E"; Value = legacyManagedNumberConstant Math.E; Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "LN2"; Value = legacyManagedNumberConstant (Math.Log(2.0)); Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "LN10"; Value = legacyManagedNumberConstant (Math.Log(10.0)); Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "LOG2E"; Value = legacyManagedNumberConstant (1.0 / Math.Log(2.0)); Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "LOG10E"; Value = legacyManagedNumberConstant (1.0 / Math.Log(10.0)); Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "SQRT2"; Value = legacyManagedNumberConstant (Math.Sqrt(2.0)); Flags = PropertyFlags.data }
-    defineProperty mathObj { Name = "SQRT1_2"; Value = legacyManagedNumberConstant (Math.Sqrt 0.5); Flags = PropertyFlags.data }
-    let defineMath1 name fn =
-        defineProperty mathObj { Name = name; Value = fn; Flags = PropertyFlags.method_ }
-    let defineMath2 name fn =
-        defineProperty mathObj { Name = name; Value = fn; Flags = PropertyFlags.method_ }
-    defineMath1 "abs" mathAbsFn
-    defineMath1 "floor" mathFloorFn
-    defineMath1 "ceil" mathCeilFn
-    defineMath1 "round" mathRoundFn
-    defineMath2 "pow" mathPowFn
-    defineMath1 "sqrt" mathSqrtFn
-    defineMath1 "log" mathLogFn
-    defineMath1 "log2" mathLog2Fn
-    defineMath1 "log10" mathLog10Fn
-    defineMath1 "exp" mathExpFn
-    defineMath1 "sin" mathSinFn
-    defineMath1 "cos" mathCosFn
-    defineMath1 "tan" mathTanFn
-    defineMath1 "cbrt" mathCbrtFn
-    defineMath2 "atan2" mathAtan2Fn
-    defineMath2 "hypot" mathHypotFn
-    defineMath1 "asin" mathAsinFn
-    defineMath1 "acos" mathAcosFn
-    defineMath1 "atan" mathAtanFn
-    defineMath1 "sinh" mathSinhFn
-    defineMath1 "cosh" mathCoshFn
-    defineMath1 "tanh" mathTanhFn
-    defineMath1 "log1p" mathLog1pFn
-    defineMath1 "expm1" mathExpm1Fn
-    defineMath1 "asinh" mathAsinhFn
-    defineMath1 "acosh" mathAcoshFn
-    defineMath1 "atanh" mathAtanhFn
-    defineMath1 "clz32" mathClz32Fn
-    defineMath2 "imul" mathImulFn
-    defineProperty mathObj { Name = "random"; Value = mathRandomFn; Flags = PropertyFlags.method_ }
-    ignore (defineMethodProperty jit mathObj "max" PropertyFlags.method_ (fun _ args ->
-        if args.Length = 0 then Compile.domFloat Double.NegativeInfinity
-        else
-            let mutable result = valueBitsToNumber args[0]
-            for i = 1 to args.Length - 1 do
-                let v = valueBitsToNumber args[i]
-                if v > result then result <- v
-            Compile.domFloat result))
-    ignore (defineMethodProperty jit mathObj "min" PropertyFlags.method_ (fun _ args ->
-        if args.Length = 0 then Compile.domFloat Double.PositiveInfinity
-        else
-            let mutable result = valueBitsToNumber args[0]
-            for i = 1 to args.Length - 1 do
-                let v = valueBitsToNumber args[i]
-                if v < result then result <- v
-            Compile.domFloat result))
-    ignore (defineMethodProperty jit mathObj "trunc" PropertyFlags.method_ (fun _ args ->
-        let x = if args.Length > 0 then valueBitsToNumber args[0] else nan
-        Compile.domFloat (if x > 0.0 then Math.Floor x else Math.Ceiling x)))
-    ignore (defineMethodProperty jit mathObj "sign" PropertyFlags.method_ (fun _ args ->
-        let x = if args.Length > 0 then valueBitsToNumber args[0] else nan
-        Compile.domFloat (if x > 0.0 then 1.0 elif x < 0.0 then -1.0 else 0.0)))
-    ignore (defineMethodProperty jit mathObj "fround" PropertyFlags.method_ (fun _ args ->
-        let x = if args.Length > 0 then valueBitsToNumber args[0] else nan
-        Compile.domFloat x))
-    publishGlobal "Math" mathObj
 
     let forInKeysFn =
         if suppressLegacyManagedCallbacks () then

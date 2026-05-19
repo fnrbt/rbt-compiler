@@ -1667,6 +1667,30 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (radixImp, _, env'') = compileExpr env' radixExpr
         (HL.Builtin("num_toString_radix", [valueImp; radixImp]), TInt64, env'')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "mathFloor" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("math_floor", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "mathCeil" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("math_ceil", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "mathRound" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("math_round", [valueImp]), TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "mathRandom" ->
+        (HL.Builtin("math_random", [HL.Lit(HL.LInt 0L)]), TInt64, env)
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "mathClz32" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("math_clz32", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "mathImul" ->
+        let (leftImp, _, env') = compileExpr env leftExpr
+        let (rightImp, _, env'') = compileExpr env' rightExpr
+        (HL.Builtin("math_imul", [leftImp; rightImp]), TInt64, env'')
+
     | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
         match functionExpr, tryNameLiteralExpr nameExpr with
         | Var _, Some jsName ->
