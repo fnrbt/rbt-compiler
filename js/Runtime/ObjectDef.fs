@@ -3279,19 +3279,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let objectClass =
         Js.Runtime.JsEntityDef.classDefWithHidden
             "Object"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("Object", (fun _thisBits args ->
-                let value =
-                    if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]
-                    else int64 jsUndefined
-                if value = int64 jsUndefined || value = int64 jsNull then
-                    defineObjectRaw {
-                        DebugName = Some "Object.constructor.empty"
-                        Prototype = Some objectProto
-                        SlotCapacity = Some 8
-                        Properties = []
-                    }
-                else
-                    value)))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_object_constructor", Some 1))
             (fun () -> functionProto)
             []
             (Js.Runtime.JsEntityDef.prototype (Some "Object.prototype") (fun () -> int64 jsNull) (Some 64) [])

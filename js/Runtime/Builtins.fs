@@ -7594,6 +7594,16 @@ let createJsObjectDefinePropertiesBuiltin () : Builtin =
     @>
     defineBuiltin "js_object_define_properties" quot.Raw
 
+let createJsObjectConstructorBuiltin () : Builtin =
+    let quot = <@
+        fun (value: int64) ->
+            if value = int64 jsUndefined || value = int64 jsNull then
+                obj_create_default 0L
+            else
+                value
+    @>
+    defineBuiltin "js_object_constructor" quot.Raw
+
 let createJsObjectCreateBuiltin () : Builtin =
     let quot = <@
         fun (_this: int64) (proto: int64) (props: int64) ->
