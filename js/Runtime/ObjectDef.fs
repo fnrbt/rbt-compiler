@@ -3451,21 +3451,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_string_constructor")
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "String.prototype") (fun () -> objectProto) (Some 40) [])
-            [
-                Js.Runtime.JsEntityDef.methodRuntime "fromCharCode" (fun _thisBits args ->
-                    if args.Length = 0 then
-                        stringValue ""
-                    else
-                        let chars =
-                            args
-                            |> Array.map (fun bits ->
-                                let n = valueBitsToNumber bits
-                                let code =
-                                    if Double.IsNaN n || Double.IsInfinity n then 0
-                                    else int (Math.Truncate n) &&& 0xFFFF
-                                char code)
-                        stringValue (String chars))
-            ]
+            []
     let stringCtor, _ = realizeClassDef jit stringClass
     publishGlobal "String" stringCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-string-ctor"

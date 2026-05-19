@@ -12,6 +12,7 @@ module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type StringPrototypeBrand = StringPrototypeBrand
+type StringConstructorBrand = StringConstructorBrand
 
 let prototypeMethodsQuotation : Expr<JsHeap.Value> =
     <@
@@ -568,6 +569,23 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let pad = repeatFill fill (target - len)
                 JsHeap.concat str pad
 
+        and stringFromCharCode (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let expMask = 9218868437227405312L
+            let mutable out = emptyString()
+            let mutable i = 0L
+            while i < argc do
+                let bits = JsHeap.float64Bits (JsArgs.at args i)
+                let code =
+                    if (bits &&& expMask) = expMask then
+                        0L
+                    else
+                        (Float.toInt bits) &&& 65535L
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                i <- i + 1L
+            out
+
         let stringProto = JsHeap.intrinsicStringPrototype()
         if usable stringProto then
             JsObjectDef.ofValue<StringPrototypeBrand> stringProto
@@ -680,6 +698,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "String.prototype.padEnd")
                     stringPadEnd
                 |> ignore
+            let stringCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "String")
+            if usable stringCtor then
+                JsObjectDef.ofValue<StringConstructorBrand> stringCtor
+                    |> JsObjectDef.defineNamedMethod
+                        (JsHeap.nameLiteral "fromCharCode")
+                        (JsHeap.nameLiteral "String.fromCharCode")
+                        stringFromCharCode
+                    |> ignore
             stringProto
         else
             JsHeap.undefined()

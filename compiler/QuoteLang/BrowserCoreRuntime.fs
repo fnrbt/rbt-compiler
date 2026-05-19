@@ -6,6 +6,7 @@
 module Js.QuoteLang.BrowserCoreRuntime
 
 open Microsoft.FSharp.Quotations
+module Float = Js.QuoteLang.Float
 module JsArgs = Js.QuoteLang.JsArgs
 module JsHeap = Js.QuoteLang.JsHeap
 
@@ -91,15 +92,34 @@ let coreGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             out
 
+        and stringFromCharCode (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let expMask = 9218868437227405312L
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < argc do
+                let bits = JsHeap.float64Bits (JsArgs.at args i)
+                let code =
+                    if (bits &&& expMask) = expMask then
+                        0L
+                    else
+                        (Float.toInt bits) &&& 65535L
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                i <- i + 1L
+            out
+
         let oldStringCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "String")
         let stringFn = JsHeap.functionValue stringConstructor (JsHeap.nameLiteral "String")
         if usable oldStringCtor then
             let stringProto = JsHeap.get oldStringCtor (JsHeap.nameLiteral "prototype")
             if usable stringProto then
                 define stringFn (JsHeap.nameLiteral "prototype") stringProto |> ignore
-            let fromCharCode = JsHeap.get oldStringCtor (JsHeap.nameLiteral "fromCharCode")
-            if usable fromCharCode then
-                define stringFn (JsHeap.nameLiteral "fromCharCode") fromCharCode |> ignore
+        define
+            stringFn
+            (JsHeap.nameLiteral "fromCharCode")
+            (JsHeap.functionValue stringFromCharCode (JsHeap.nameLiteral "String.fromCharCode"))
+        |> ignore
         publish (JsHeap.nameLiteral "String") stringFn |> ignore
 
         let oldBooleanCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Boolean")
