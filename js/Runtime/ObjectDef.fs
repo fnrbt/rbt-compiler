@@ -1285,12 +1285,6 @@ let private sourceMethodSnippet (source: string) =
     if s.Length > 96 then s.Substring(0, 96) + "..."
     else s
 
-let private sourceStringValue (value: string) =
-    syncHeapFromContext ()
-    let bits = int64 (Heap.get().AllocStringValue(value).Bits)
-    syncAllocPtrToContext ()
-    bits
-
 let private sourceArrayValue (items: int64 array) =
     let rootStart = Js.Runtime.Roots.pushTemporaryRoots items
     syncHeapFromContext ()
@@ -1311,56 +1305,9 @@ let private sourceArrayValue (items: int64 array) =
 let private sourceEmptyArrayValue () =
     sourceArrayValue [||]
 
-let private objectPrototypeToStringBits (thisBits: int64) =
-    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-    if bits = int64 jsUndefined then
-        sourceStringValue "[object Undefined]"
-    elif bits = int64 jsNull then
-        sourceStringValue "[object Null]"
-    else
-        let raw = int32 bits
-        let tag =
-            if raw <> 0 && isHeap raw then
-                Some (int (Js.Value.Tagged.readHeapTagVal raw))
-            else
-                None
-        let label =
-            match tag with
-            | Some t when t = int HeapTag.Array -> "Array"
-            | Some t when t = int HeapTag.Function -> "Function"
-            | Some t when t = int HeapTag.String -> "String"
-            | Some t when t = int HeapTag.Number -> "Number"
-            | Some t when t = int HeapTag.RegExp -> "RegExp"
-            | Some t when t = int HeapTag.Symbol -> "Symbol"
-            | _ ->
-                let value = JsValue.FromBits(raw)
-                if value.IsString then "String"
-                elif value.IsNumber then "Number"
-                elif value.IsBool then "Boolean"
-                else "Object"
-        sourceStringValue ("[object " + label + "]")
-
-let private boolPrimitiveBits (bits: int64) =
-    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-    if bits = int64 jsFalse || bits = int64 jsUndefined || bits = int64 jsNull then
-        int64 jsFalse
-    else
-        let value = JsValue.FromBits(int32 bits)
-        if (value.IsSmi && value.ToSmi() = 0) || (value.IsInt32 && value.ToInt32() = 0) then int64 jsFalse
-        else int64 jsTrue
-
 let private tryDefineBaselineV4SourceMethod (jit: Js.Asm.Jit.JitCompiler) (source: string) =
     let normalized = normalizeSourceMethodSource source
-    if normalized.Contains("if (this === undefined) return '[object Undefined]'") then
-        Some (defineMethodValue jit "Object.prototype.toString" (fun thisBits _ ->
-            objectPrototypeToStringBits thisBits))
-    elif normalized = "(function() { return this ? 'true' : 'false'; })" then
-        Some (defineMethodValue jit "Boolean.prototype.toString" (fun thisBits _ ->
-            if boolPrimitiveBits thisBits = int64 jsTrue then sourceStringValue "true" else sourceStringValue "false"))
-    elif normalized = "(function() { return !!this; })" then
-        Some (defineMethodValue jit "Boolean.prototype.valueOf" (fun thisBits _ ->
-            boolPrimitiveBits thisBits))
-    elif normalized = "(function() { this.defaultPrevented = true; })" then
+    if normalized = "(function() { this.defaultPrevented = true; })" then
         Some (defineMethodValue jit "Event.preventDefault" (fun thisBits _ ->
             Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "defaultPrevented" (int64 jsTrue)
             int64 jsUndefined))
@@ -2082,11 +2029,7 @@ let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
                 if existing = 0L || existing = int64 jsUndefined then
                     define ()
             ensureProtoMethod "toString" (fun () ->
-                let methodBits =
-                    defineMethodValueFromSource jit
-                        "(function() { if (this === undefined) return '[object Undefined]'; if (this === null) return '[object Null]'; if (Array.isArray(this)) return '[object Array]'; if (typeof this === 'function') return '[object Function]'; if (typeof this === 'string' || this instanceof String) return '[object String]'; if (typeof this === 'number' || this instanceof Number) return '[object Number]'; if (typeof this === 'boolean' || this instanceof Boolean) return '[object Boolean]'; if (isRegexValue(this)) return '[object RegExp]'; return '[object Object]'; })"
-                LegacyManagedRuntime.setNamedPropertySafe objectProtoBits "toString" methodBits
-                defineProperty objectProtoBits { Name = "toString"; Value = methodBits; Flags = PropertyFlags.method_ })
+                installCorePrototypeRuntimeGlobals jit)
     let relinkCtorStaticMethod liveName hiddenCtorName methodName =
         match LegacyManagedRuntime.tryGetGlobal hiddenCtorName with
         | Some ctorBits when ctorBits <> 0L && ctorBits <> int64 jsUndefined ->
@@ -6103,9 +6046,6 @@ let registerCorePrototypeOverrides () =
         definePrototype ObjectPrototype <|
             fun p ->
                 p.JsMethodCode("hasOwnProperty", Compile.compileJsObjectHasOwnPropertyMethodAdapter)
-                p.SourceMethod(
-                    "toString",
-                    "(function() { if (this === undefined) return '[object Undefined]'; if (this === null) return '[object Null]'; if (Array.isArray(this)) return '[object Array]'; if (typeof this === 'function') return '[object Function]'; if (typeof this === 'string' || this instanceof String) return '[object String]'; if (typeof this === 'number' || this instanceof Number) return '[object Number]'; if (typeof this === 'boolean' || this instanceof Boolean) return '[object Boolean]'; if (isRegexValue(this)) return '[object RegExp]'; return '[object Object]'; })")
 
         definePrototype FunctionPrototype <|
             fun p ->
@@ -6330,9 +6270,8 @@ let registerCorePrototypeOverrides () =
                     JsVal.FromBits(numberPrimitiveBits this.Bits))
 
         definePrototype BooleanPrototype <|
-            fun p ->
-                p.SourceMethod("toString", "(function() { return this ? 'true' : 'false'; })")
-                p.SourceMethod("valueOf", "(function() { return !!this; })")
+            fun _p ->
+                ()
 
         definePrototype (GlobalBinding "Object") <|
             fun p ->
