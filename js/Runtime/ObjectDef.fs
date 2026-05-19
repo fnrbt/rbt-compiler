@@ -1266,63 +1266,11 @@ let private sourceMethodSnippet (source: string) =
     if s.Length > 96 then s.Substring(0, 96) + "..."
     else s
 
-let private sourceArrayValue (items: int64 array) =
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots items
-    syncHeapFromContext ()
-    try
-        let heap = Heap.get()
-        let len = items.Length
-        let ptr = heap.AllocRaw(8 + len * 4)
-        let rootedItems = Js.Runtime.Roots.readTemporaryRoots rootStart len
-        Marshal.WriteInt32(ptr, 4 ||| (0x42 <<< 8) ||| (len <<< 16))
-        Marshal.WriteInt32(ptr + 4n, mkSmi len)
-        for i = 0 to len - 1 do
-            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
-        syncAllocPtrToContext ()
-        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
-
-let private sourceEmptyArrayValue () =
-    sourceArrayValue [||]
-
 let private tryDefineBaselineV4SourceMethod (jit: Js.Asm.Jit.JitCompiler) (source: string) =
     let normalized = normalizeSourceMethodSource source
     if normalized = "(function() { this.defaultPrevented = true; })" then
         Some (defineMethodValue jit "Event.preventDefault" (fun thisBits _ ->
             Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "defaultPrevented" (int64 jsTrue)
-            int64 jsUndefined))
-    elif normalized.Contains("globalThis.__promiseUnhandledQueue") && normalized.Contains("window.dispatchEvent") then
-        Some (defineMethodValue jit "Promise.unhandledRejectionDispatch" (fun _ _ ->
-            let queueBits =
-                Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__promiseUnhandledQueue"
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            Js.Runtime.LegacyManagedRuntime.setGlobalProperty "__promiseUnhandledQueue" (sourceEmptyArrayValue ())
-            let winBits =
-                Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let dispatchBits =
-                if winBits <> int64 jsUndefined && winBits <> int64 jsNull && winBits <> 0L then
-                    Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "dispatchEvent"
-                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                else
-                    int64 jsUndefined
-            if JsValue.FromBits(int32 dispatchBits).IsFunction then
-                let lenBits =
-                    Js.Runtime.LegacyManagedRuntime.getNamedProperty queueBits "length"
-                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                let lenValue = JsValue.FromBits(int32 lenBits)
-                let len =
-                    if lenValue.IsSmi then max 0 (lenValue.ToSmi())
-                    elif lenValue.IsInt32 then max 0 (lenValue.ToInt32())
-                    else 0
-                for i = 0 to len - 1 do
-                    let evBits =
-                        Js.Runtime.Builtins.obj_get_by_val queueBits (int64 (mkSmi i))
-                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    if evBits <> int64 jsUndefined && evBits <> int64 jsNull && evBits <> 0L then
-                        Compile.invokeFnApplyManaged jit dispatchBits winBits (sourceArrayValue [| evBits |])
-                        |> ignore
             int64 jsUndefined))
     else
         None
