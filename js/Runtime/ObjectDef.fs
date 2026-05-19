@@ -3312,14 +3312,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     Js.Runtime.JsEntityDef.PropertyAttrs.method_
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertySymbols" "js_object_get_own_property_symbols"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertyNames" "obj_keys_enum"
-                Js.Runtime.JsEntityDef.methodManagedService "getPrototypeOf" (fun _thisBits args ->
-                    let targetBits = if args.Length > 0 then args[0] else int64 jsUndefined
-                    tryGetDirectPrototypeBits targetBits |> Option.defaultValue (int64 jsNull))
+                Js.Runtime.JsEntityDef.methodBuiltin1 "getPrototypeOf" "js_object_get_prototype_static"
                 Js.Runtime.JsEntityDef.methodBuiltin2 "setPrototypeOf" "js_object_set_prototype_static"
-                Js.Runtime.JsEntityDef.methodManagedService "create" (fun thisBits args ->
-                    let protoBits = if args.Length > 0 then args[0] else int64 jsUndefined
-                    let propsBits = if args.Length > 1 then args[1] else int64 jsUndefined
-                    applyObjectCreate thisBits protoBits propsBits)
+                Js.Runtime.JsEntityDef.methodBuiltin2 "create" "js_object_create_static_native"
             ]
     let objectCtor, _ = realizeClassDef jit objectClass
     // Keep the live Object constructor bound to the bootstrap Object.prototype
