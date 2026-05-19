@@ -1910,6 +1910,24 @@ let installConsoleRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-console-install" func |> ignore
 
+let mutable private runtimeHostClockBaseTimestamp = Diagnostics.Stopwatch.GetTimestamp()
+
+let private registerRuntimeHostClockPrimitive (jit: Js.Asm.Jit.JitCompiler) =
+    runtimeHostClockBaseTimestamp <- Diagnostics.Stopwatch.GetTimestamp()
+    Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "runtime_host_now_ms"
+        (Compile.DomNullaryDelegate(fun () ->
+            (Diagnostics.Stopwatch.GetTimestamp() - runtimeHostClockBaseTimestamp) * 1000L
+            / int64 Diagnostics.Stopwatch.Frequency))
+
+let installPerformanceRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    registerRuntimeHostClockPrimitive jit
+    let quotation = Js.QuoteLang.PerformanceRuntime.performanceGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-performance-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1943,6 +1961,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installNumberRuntimeGlobals jit
     installMathRuntimeGlobals jit
     installConsoleRuntimeGlobals jit
+    installPerformanceRuntimeGlobals jit
     installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
@@ -4812,27 +4831,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             Properties = []
         }
     publishGlobal "esmCache" esmCacheObj
-
-    let performanceObj =
-        let timingBits =
-            defineObjectRaw {
-                DebugName = Some "performance.timing"
-                Prototype = Some objectProto
-                SlotCapacity = Some 4
-                Properties = [ { Name = "navigationStart"; Value = int64 (mkSmi 1000); Flags = PropertyFlags.data } ]
-            }
-        let pBits =
-            defineObjectRaw {
-                DebugName = Some "performance"
-                Prototype = Some objectProto
-                SlotCapacity = Some 8
-                Properties = [ { Name = "timing"; Value = timingBits; Flags = PropertyFlags.data } ]
-            }
-        ignore (defineMethodProperty jit pBits "now" PropertyFlags.method_ (fun _ _ ->
-            invokeMethod jit dateCtor (int64 jsUndefined) [||] |> ignore
-            Compile.domFloat (float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))))
-        pBits
-    publishGlobal "performance" performanceObj
 
     // Browser frame/idle timers are installed by the QuoteLang browser timer
     // runtime. Do not publish managed callback wrappers here.

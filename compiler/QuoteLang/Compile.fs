@@ -2421,6 +2421,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Builtin("microtask_enqueue", [callbackImp]), TInt64, env')
 
     // ========================================================================
+    // HostClock module: primitive monotonic host clock reads
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "HostClock" mi && mi.Name = "nowMs" ->
+        (HL.Builtin("runtime_host_now_ms", []) |> decodeSmiExpr, TInt64, env)
+
+    // ========================================================================
     // HostTestReport module: primitive browser test-report callbacks
     // ========================================================================
 
