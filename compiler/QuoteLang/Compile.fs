@@ -2043,23 +2043,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "id" ->
         compileExpr env socketExpr
 
-    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "beginConnect" ->
+    | Call(None, mi, [socketExpr; urlChainExpr; protocolsChainExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "connectChains" ->
         let (socketImp, _, env') = compileExpr env socketExpr
-        (HL.Builtin("browser_ws_begin", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
-
-    | Call(None, mi, [socketExpr; codeUnitExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeUrlCodeUnit" ->
-        let (socketImp, _, env') = compileExpr env socketExpr
-        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
-        (HL.Builtin("browser_ws_url_code_unit", [mkSmiExpr socketImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
-
-    | Call(None, mi, [socketExpr; codeUnitExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeProtocolCodeUnit" ->
-        let (socketImp, _, env') = compileExpr env socketExpr
-        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
-        (HL.Builtin("browser_ws_protocol_code_unit", [mkSmiExpr socketImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
-
-    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "connect" ->
-        let (socketImp, _, env') = compileExpr env socketExpr
-        (HL.Builtin("browser_ws_connect", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
+        let (urlChainImp, _, env'') = compileExpr env' urlChainExpr
+        let (protocolsChainImp, _, env''') = compileExpr env'' protocolsChainExpr
+        (HL.Builtin("browser_ws_connect_chains", [mkSmiExpr socketImp; mkSmiExpr urlChainImp; mkSmiExpr protocolsChainImp]) |> decodeSmiExpr, TInt64, env''')
 
     | Call(None, mi, [socketExpr; opcodeExpr; chainExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "sendChain" ->
         let (socketImp, _, env') = compileExpr env socketExpr

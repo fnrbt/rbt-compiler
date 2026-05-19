@@ -1175,19 +1175,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
             if usable win then JsHeap.defineOwnData win name value |> ignore
             value
 
-        and writeWsText (writerKind: int64) (socket: HostWebSocket.SocketId) (textValue: JsHeap.Value) =
-            let text = textOrEmpty textValue
-            let len = JsHeap.stringLength text
-            let mutable i = 0L
-            while i < len do
-                let code = JsHeap.stringCharCodeAt text i
-                if writerKind = 0L then HostWebSocket.writeUrlCodeUnit socket code |> ignore
-                elif writerKind = 1L then HostWebSocket.writeProtocolCodeUnit socket code |> ignore
-                i <- i + 1L
-            JsHeap.undefined()
-
-        and buildTextChain (textValue: JsHeap.Value) =
-            let builder = HostBuffer.beginBuilder()
+        and writeTextBuilder (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
             let len = JsHeap.stringLength text
             let mutable i = 0L
@@ -1195,11 +1183,37 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
             while i < len && ok <> 0L do
                 ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt text i)
                 i <- i + 1L
+            ok
+
+        and buildTextChain (textValue: JsHeap.Value) =
+            let builder = HostBuffer.beginBuilder()
+            let ok = writeTextBuilder builder textValue
             if ok = 0L then
                 HostBuffer.abortBuilder builder |> ignore
                 HostBuffer.none()
             else
                 HostBuffer.commitBuilder builder
+
+        and buildProtocolsChain (protocolsValue: JsHeap.Value) =
+            if not (usable protocolsValue) then
+                HostBuffer.none()
+            else
+                let builder = HostBuffer.beginBuilder()
+                let mutable ok = 1L
+                let len = propLength protocolsValue
+                if len >= 0L && JsHeap.kind protocolsValue <> JsHeap.ValueKind.string then
+                    let mutable i = 0L
+                    while i < len && ok <> 0L do
+                        if i > 0L then ok <- HostBuffer.writeBuilderCodeUnit builder 44L
+                        if ok <> 0L then ok <- writeTextBuilder builder (JsHeap.getByValue protocolsValue (JsHeap.int i))
+                        i <- i + 1L
+                else
+                    ok <- writeTextBuilder builder protocolsValue
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
 
         and buildByteChain (data: JsHeap.Value) (len: int64) =
             let builder = HostBuffer.beginBuilder()
@@ -1378,19 +1392,16 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set self (JsHeap.nameLiteral "onerror") (JsHeap.null_()) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "__listeners") (JsHeap.newObject()) |> ignore
             JsHeap.setByValue (wsRegistry()) (JsHeap.int id) self |> ignore
-            HostWebSocket.beginConnect socket |> ignore
-            writeWsText 0L socket urlText |> ignore
-            if usable inputProtocols then
-                let len = propLength inputProtocols
-                if len >= 0L && JsHeap.kind inputProtocols <> JsHeap.ValueKind.string then
-                    let mutable i = 0L
-                    while i < len do
-                        if i > 0L then HostWebSocket.writeProtocolCodeUnit socket 44L |> ignore
-                        writeWsText 1L socket (JsHeap.getByValue inputProtocols (JsHeap.int i)) |> ignore
-                        i <- i + 1L
-                else
-                    writeWsText 1L socket inputProtocols |> ignore
-            HostWebSocket.connect socket |> ignore
+            let urlChain = buildTextChain urlText
+            let protocolsChain = buildProtocolsChain inputProtocols
+            let protocolsProvided = if usable inputProtocols then 1L else 0L
+            let connected =
+                HostBuffer.id urlChain > 0L
+                && (protocolsProvided = 0L || HostBuffer.id protocolsChain > 0L)
+                && HostWebSocket.connectChains socket urlChain protocolsChain <> 0L
+            if not connected then
+                if HostBuffer.id urlChain > 0L then HostBuffer.release urlChain |> ignore
+                if HostBuffer.id protocolsChain > 0L then HostBuffer.release protocolsChain |> ignore
             self
 
         and browserWsDispatch (arrowThis: JsHeap.Value) (idValue: JsHeap.Value) (subtypeValue: JsHeap.Value) (opcodeValue: JsHeap.Value) (codeValue: JsHeap.Value) (chainIdValue: JsHeap.Value) =
