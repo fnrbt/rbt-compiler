@@ -1928,6 +1928,20 @@ let installPerformanceRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-performance-install" func |> ignore
 
+let private registerRuntimeHostDatePrimitive (jit: Js.Asm.Jit.JitCompiler) =
+    Compile.registerManagedPrimitiveBuiltin0 jit "runtime_host_date_now_ms"
+        (Compile.DomNullaryDelegate(fun () ->
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
+
+let installDateRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    registerRuntimeHostDatePrimitive jit
+    let quotation = Js.QuoteLang.DateRuntime.dateGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-date-install" func |> ignore
+
 let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1962,6 +1976,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installMathRuntimeGlobals jit
     installConsoleRuntimeGlobals jit
     installPerformanceRuntimeGlobals jit
+    installDateRuntimeGlobals jit
     installRegExpRuntimeGlobals jit
     installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
@@ -2194,14 +2209,6 @@ let private valueBitsToNumber (bits: int64) =
             | true, n -> n
             | _ -> nan
     else nan
-
-let private dateTimestampBitsOrNaN (thisBits: int64) =
-    Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DateTimestamp
-    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    |> fun bits -> if bits = 0L || bits = int64 jsUndefined then Compile.domFloat nan else bits
-
-let private dateTimestampMillisOrNaN (thisBits: int64) =
-    valueBitsToNumber (dateTimestampBitsOrNaN thisBits)
 
 let private isObjectLikeValueBits (bits: int64) =
     let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
@@ -3262,14 +3269,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishContext ContextOffsets.RegExpProtoAddr regexpProto
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-proto"
 
-    let dateProtoDef =
-        Js.Runtime.JsEntityDef.prototype
-            (Some "Date.prototype")
-            (fun () -> objectProto)
-            (Some 48)
-            []
-    if dbg then eprintfn "[objectdef-bootstrap] after-date-proto"
-
     let objectKeysFn = defineObjectKeysFunctionValue jit
     let objectValuesFn = defineObjectValuesFunctionValue jit
     let objectEntriesFn = defineObjectEntriesFunctionValue jit
@@ -3555,134 +3554,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineProperty regexpCtor { Name = "prototype"; Value = regexpProto; Flags = PropertyFlags.data }
     publishGlobal "RegExp" regexpCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-ctor"
-
-    let mkDateFromParts (year: int) (month: int) (day: int) (hour: int) (minute: int) (second: int) (millisecond: int) =
-        let baseDt = DateTimeOffset(year, 1, 1, 0, 0, 0, TimeSpan.Zero)
-        baseDt.AddMonths(month).AddDays(float (day - 1)).AddHours(float hour).AddMinutes(float minute).AddSeconds(float second).AddMilliseconds(float millisecond)
-
-    let parseDateBits (bits: int64) =
-        let v = JsValue.FromBits(int32 bits)
-        if v.IsString then
-            let text = Js.Runtime.LegacyManagedRuntime.valueToString v
-            match DateTimeOffset.TryParse(text, Globalization.CultureInfo.InvariantCulture, Globalization.DateTimeStyles.AssumeUniversal ||| Globalization.DateTimeStyles.AdjustToUniversal) with
-            | true, dt -> Compile.domFloat (float (dt.ToUnixTimeMilliseconds()))
-            | _ -> Compile.domFloat nan
-        else
-            bits
-
-    let mutable realizedDateProto = 0L
-
-    let dateClass =
-        Js.Runtime.JsEntityDef.classDefWithHidden
-            "Date"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("Date", (fun thisBits args ->
-                let thisVal = JsValue.FromBits(int32 thisBits)
-                let thisProtoBits =
-                    if thisVal.IsObject || thisVal.IsFunction || thisVal.IsArray then
-                        tryGetDirectPrototypeBits thisBits |> Option.defaultValue 0L
-                    else
-                        0L
-                let tsBits =
-                    if args.Length = 0 then
-                        Compile.domFloat (float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
-                    elif args.Length > 1 && args[1] <> int64 jsUndefined then
-                        let argInt idx def =
-                            if idx < args.Length && args[idx] <> int64 jsUndefined then
-                                let n = valueBitsToNumber args[idx]
-                                if Double.IsNaN n then def else int n
-                            else
-                                def
-                        try
-                            let dt =
-                                mkDateFromParts
-                                    (argInt 0 1970)
-                                    (argInt 1 0)
-                                    (argInt 2 1)
-                                    (argInt 3 0)
-                                    (argInt 4 0)
-                                    (argInt 5 0)
-                                    (argInt 6 0)
-                            Compile.domFloat (float (dt.ToUnixTimeMilliseconds()))
-                        with _ ->
-                            Compile.domFloat nan
-                    else
-                        parseDateBits args[0]
-                if thisProtoBits <> realizedDateProto then
-                    stringValue (DateTimeOffset.UtcNow.ToString("r", Globalization.CultureInfo.InvariantCulture))
-                else
-                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DateTimestamp tsBits
-                    thisBits)))
-            (fun () -> functionProto)
-            []
-            { dateProtoDef with
-                Members = [
-                    Js.Runtime.JsEntityDef.methodManagedService "getTime" (fun thisBits _ -> dateTimestampBitsOrNaN thisBits)
-                    Js.Runtime.JsEntityDef.methodManagedService "valueOf" (fun thisBits _ -> dateTimestampBitsOrNaN thisBits)
-                    Js.Runtime.JsEntityDef.methodManagedService "getFullYear" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Year)))
-                    Js.Runtime.JsEntityDef.methodManagedService "getMonth" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Month - 1)))
-                    Js.Runtime.JsEntityDef.methodManagedService "getDate" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Day)))
-                    Js.Runtime.JsEntityDef.methodManagedService "getHours" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Hour)))
-                    Js.Runtime.JsEntityDef.methodManagedService "getMinutes" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Minute)))
-                    Js.Runtime.JsEntityDef.methodManagedService "getSeconds" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Second)))
-                    Js.Runtime.JsEntityDef.methodManagedService "getMilliseconds" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then Compile.domFloat nan else int64 (mkSmi (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.Millisecond)))
-                    Js.Runtime.JsEntityDef.methodManagedService "toISOString" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then stringValue "Invalid Date"
-                        else stringValue (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", Globalization.CultureInfo.InvariantCulture)))
-                    Js.Runtime.JsEntityDef.methodManagedService "toString" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then stringValue "Invalid Date"
-                        else stringValue (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).ToUniversalTime().ToString("r", Globalization.CultureInfo.InvariantCulture)))
-                    Js.Runtime.JsEntityDef.methodManagedService "toJSON" (fun thisBits _ ->
-                        let ms = dateTimestampMillisOrNaN thisBits
-                        if Double.IsNaN ms then int64 jsNull
-                        else stringValue (DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", Globalization.CultureInfo.InvariantCulture)))
-                ] }
-            [
-                Js.Runtime.JsEntityDef.methodManagedService "now" (fun _this _args ->
-                    Compile.domFloat (float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())))
-                Js.Runtime.JsEntityDef.methodManagedService "parse" (fun _this args ->
-                    let argBits = if args.Length > 0 then args[0] else int64 jsUndefined
-                    parseDateBits argBits)
-                Js.Runtime.JsEntityDef.methodManagedService "UTC" (fun _this args ->
-                    let argInt idx def =
-                        if idx < args.Length && args[idx] <> int64 jsUndefined then
-                            let n = valueBitsToNumber args[idx]
-                            if Double.IsNaN n then def else int n
-                        else
-                            def
-                    try
-                        let dt =
-                            mkDateFromParts
-                                (argInt 0 1970)
-                                (argInt 1 0)
-                                (argInt 2 1)
-                                (argInt 3 0)
-                                (argInt 4 0)
-                                (argInt 5 0)
-                                (argInt 6 0)
-                        Compile.domFloat (float (dt.ToUnixTimeMilliseconds()))
-                    with _ ->
-                        Compile.domFloat nan)
-            ]
-    let dateCtor, dateProto = realizeClassDef jit dateClass
-    realizedDateProto <- dateProto
-    publishGlobal "Date" dateCtor
-    if dbg then eprintfn "[objectdef-bootstrap] after-date-ctor"
 
     if dbg then eprintfn "[objectdef-bootstrap] before-runtime-helper-globals"
     publishGlobal "symbolAllocNative" (defineBuiltinFunctionValue0 jit "symbol_alloc")

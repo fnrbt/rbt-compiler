@@ -52,6 +52,7 @@
     <Compile Include="QuoteLang\HostCanvas.fs" />
     <Compile Include="QuoteLang\HostTimer.fs" />
     <Compile Include="QuoteLang\HostClock.fs" />
+    <Compile Include="QuoteLang\HostDate.fs" />
     <Compile Include="QuoteLang\HostTestReport.fs" />
     <Compile Include="QuoteLang\JsClass.fs" />
     <Compile Include="QuoteLang\JsObjectDef.fs" />
@@ -66,6 +67,7 @@
     <Compile Include="QuoteLang\MathRuntime.fs" />
     <Compile Include="QuoteLang\ConsoleRuntime.fs" />
     <Compile Include="QuoteLang\PerformanceRuntime.fs" />
+    <Compile Include="QuoteLang\DateRuntime.fs" />
     <Compile Include="QuoteLang\RegExpRuntime.fs" />
     <Compile Include="QuoteLang\ErrorRuntime.fs" />
     <Compile Include="QuoteLang\Compile.fs" />

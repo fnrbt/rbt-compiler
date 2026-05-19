@@ -2428,6 +2428,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Builtin("runtime_host_now_ms", []) |> decodeSmiExpr, TInt64, env)
 
     // ========================================================================
+    // HostDate module: primitive wall-clock reads
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "HostDate" mi && mi.Name = "nowUnixMs" ->
+        (HL.Builtin("runtime_host_date_now_ms", []), TInt64, env)
+
+    // ========================================================================
     // HostTestReport module: primitive browser test-report callbacks
     // ========================================================================
 
