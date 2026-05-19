@@ -12,6 +12,7 @@ module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type ArrayPrototypeBrand = ArrayPrototypeBrand
+type ArrayConstructorBrand = ArrayConstructorBrand
 
 let prototypeMethodsQuotation : Expr<JsHeap.Value> =
     <@
@@ -65,6 +66,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and setLength (arrayLike: JsHeap.Value) (length: int64) =
             JsHeap.set arrayLike (JsHeap.nameLiteral "length") (JsHeap.int length) |> ignore
 
+        and publishValue (globalObj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
+            JsHeap.defineOwnData globalObj name value |> ignore
+            JsHeap.setGlobal name value |> ignore
+            value
+
         and strictEqual (left: JsHeap.Value) (right: JsHeap.Value) =
             truthy (JsHeap.strictEquals left right)
 
@@ -111,6 +117,37 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.arrayPush result value |> ignore
             result
+
+        and arrayLengthArg (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.number then
+                let bits = JsHeap.float64Bits value
+                let length = Float.toInt bits
+                if length >= 0L && Float.cmp bits (Float.fromInt length) = 0L then
+                    length
+                else
+                    -1L
+            else
+                -1L
+
+        and arrayConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            if argc = 1L then
+                let first = JsArgs.at args 0L
+                let length = arrayLengthArg first
+                if length >= 0L then
+                    JsHeap.newArray length
+                else
+                    let result = JsHeap.newArray 0L
+                    JsHeap.arrayPush result first |> ignore
+                    result
+            else
+                let result = JsHeap.newArray 0L
+                let mutable i = 0L
+                while i < argc do
+                    JsHeap.arrayPush result (JsArgs.at args i) |> ignore
+                    i <- i + 1L
+                result
 
         and callback3 (callback: JsHeap.Value) (thisArg: JsHeap.Value) (value: JsHeap.Value) (index: int64) (self: JsHeap.Value) =
             if isFunction callback then
@@ -528,9 +565,37 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
             thisArg
 
+        let globalObj = JsHeap.globalThis()
+        let oldArrayCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Array")
+        let arrayCtor = JsHeap.functionValue arrayConstructor (JsHeap.nameLiteral "Array")
         let arrayProtoValue = JsHeap.intrinsicArrayPrototype()
         if usable arrayProtoValue then
+            JsObjectDef.ofValue<ArrayConstructorBrand> arrayCtor
+                |> JsObjectDef.defineProperty
+                    (JsHeap.nameLiteral "prototype")
+                    arrayProtoValue
+                    false
+                    false
+                    false
+                |> JsObjectDef.defineData
+                    (JsHeap.nameLiteral "isArray")
+                    (JsHeap.get oldArrayCtor (JsHeap.nameLiteral "isArray"))
+                |> JsObjectDef.defineData
+                    (JsHeap.nameLiteral "from")
+                    (JsHeap.get oldArrayCtor (JsHeap.nameLiteral "from"))
+                |> JsObjectDef.defineData
+                    (JsHeap.nameLiteral "of")
+                    (JsHeap.get oldArrayCtor (JsHeap.nameLiteral "of"))
+                |> JsObjectDef.value
+                |> ignore
+
             JsObjectDef.ofValue<ArrayPrototypeBrand> arrayProtoValue
+                |> JsObjectDef.defineProperty
+                    (JsHeap.nameLiteral "constructor")
+                    arrayCtor
+                    true
+                    false
+                    true
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "keys")
                     (JsHeap.nameLiteral "Array.prototype.keys")
@@ -640,6 +705,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "Array.prototype.sort")
                     arraySort
                 |> ignore
+            publishValue globalObj (JsHeap.nameLiteral "Array") arrayCtor |> ignore
             arrayProtoValue
         else
             JsHeap.undefined()
